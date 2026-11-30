@@ -60,8 +60,9 @@ const ENGINEERING_DIR: &str = "Metadata/cym";
 /// Engineering header: format version, unit, and one fingerprint per plate.
 const ENGINEERING_HEADER_PART: &str = "Metadata/cym/project.json";
 
-// Bound one editable plate's reconstructed geometry, including paint splits.
-const MAX_EDITOR_FACES: usize = 1_500_000;
+// Bound reconstructed geometry per plate, including the native paint splits.
+// A dense source plate can already carry over two million base triangles.
+const MAX_EDITOR_FACES: usize = 3_000_000;
 
 #[derive(Clone, Copy)]
 struct GeometryBudget {
@@ -79,7 +80,10 @@ impl GeometryBudget {
 
     fn check(&self, vertices: usize, faces: usize) -> Result<(), String> {
         if vertices > self.vertices || faces > self.faces {
-            return Err("3MF exceeds the cumulative vertex or triangle budget".into());
+            return Err(format!(
+                "3MF exceeds the cumulative vertex or triangle budget (needs {vertices} vertices and {faces} triangles; remaining: {} vertices and {} triangles)",
+                self.vertices, self.faces
+            ));
         }
         Ok(())
     }
@@ -473,6 +477,8 @@ fn import_plate(
     {
         expanded = refine::for_paint(expanded, budget);
     }
+    drop(assembled);
+    drop(trees);
 
     // The fingerprint domain is the world coordinates **as written into the
     // file**, i.e. before the plate-origin shift below. The writer hashes the
@@ -517,7 +523,7 @@ fn import_plate(
     mesh.vertices = vertices;
     mesh.faces = expanded.faces;
     mesh.face_colors = face_colors;
-    if let Some(palette) = context.palette.filter(|p| !p.mixed.is_empty()) {
+    if let Some(palette) = context.palette {
         mesh.source_material_colors = palette.source_colours();
         mesh.source_material_slots = expanded.slots;
     }
@@ -577,7 +583,10 @@ fn import_plate(
     // recipes produce the same preview swatch. Ordinary palettes still group
     // by colour and restored engineering projects retain their edited labels.
     if restore.state != EngineeringState::Restored {
-        mesh.segment_labels = if mesh.source_material_slots.is_empty() {
+        mesh.segment_labels = if context
+            .palette
+            .is_none_or(|palette| palette.mixed.is_empty())
+        {
             labels_from_values(&mesh.face_colors)
         } else {
             labels_from_values(&mesh.source_material_slots)
@@ -864,6 +873,7 @@ fn try_restore(
     mesh.segment_labels = state.segment_labels;
     mesh.segment_names = state.segment_names;
     mesh.next_manual_label = state.next_manual_label;
+    mesh.projection_faces = state.projection_faces;
 
     // In a CYM engineering file, public paint slots encode the current
     // print appearance. The original assignments belong to this sidecar.
@@ -900,6 +910,15 @@ fn try_restore(
     // a real loss, so the DTO reports it instead of silently emptying the
     // stack.
     let mut history_dropped = header.history_truncated;
+    for (face, value) in state.brush_state {
+        if let Some(source) = value.source {
+            mesh.paint_sources.insert(face, source);
+        }
+        if let Some(blend) = value.blend {
+            mesh.texture_paint_blends.insert(face, blend);
+        }
+    }
+
     if let Some(history_bytes) = read_optional(package, &history_part) {
         match project_state::decode_history_with_ramps(&history_bytes, mesh.faces.len(), &mesh.gradient_ramps) {
             Ok(Some(mut history)) => {
@@ -1343,6 +1362,30 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the original two-plate Panda G3 3MF (CYM_PANDA_G3_3MF)"]
+    fn opens_both_plates_of_the_dense_panda_g3() {
+        let path = std::env::var_os("CYM_PANDA_G3_3MF").expect("CYM_PANDA_G3_3MF");
+        let path = Path::new(&path);
+        let (index, first, layout) = open_active_plate(path, &|_, _| {}).unwrap();
+        assert_eq!(index.plates.len(), 2);
+        assert_eq!(index.active_index, 0);
+        assert!(index.plates[0].face_count > 2_000_000);
+        assert!(index.plates[1].face_count > 700_000);
+        let second = layout.unwrap().load(path, 1, &|_, _| {}).unwrap();
+        for (info, plate) in index.plates.iter().zip([&first, &second]) {
+            let mesh = &plate.mesh;
+            assert_eq!(info.plater_id, plate.plater_id);
+            assert!(mesh.faces.len() >= info.face_count as usize);
+            assert_eq!(mesh.face_colors.len(), mesh.faces.len());
+            assert_eq!(mesh.source_material_slots.len(), mesh.faces.len());
+            let slots: std::collections::BTreeSet<_> = mesh.source_material_slots.iter().collect();
+            assert!(slots.len() > 1, "{slots:?}");
+            eprintln!("Panda G3 plate {}: {} source faces, {} editable faces; slots {slots:?}",
+                plate.plater_id, info.face_count, mesh.faces.len());
+        }
+    }
+
+    #[test]
     #[ignore = "requires the real edited panda CYM 3MF"]
     fn panda_legacy_brushes_recover_as_drawing_colours() {
         let path = std::env::var("CYM_LEGACY_PAINT_3MF").expect("CYM_LEGACY_PAINT_3MF");
@@ -1453,6 +1496,8 @@ mod tests {
         stored.next_manual_label = 100_009;
         stored.history = History::from_raw(
             vec![RawEntry {
+                underpaint: None,
+                projection_toggles: Vec::new(),
                 gradient_context: None,
                 kind: OpKind::Paint,
                 stroke_id: Some(4),

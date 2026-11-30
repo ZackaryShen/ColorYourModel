@@ -34,6 +34,7 @@ pub fn list_export_presets() -> Vec<MachineSummary> {
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportPalettePreview {
+    active_plate_only: bool,
     flat: Vec<String>,
     gradient_by_slot_count: std::collections::BTreeMap<usize, GradientPalettePreview>,
 }
@@ -44,6 +45,13 @@ struct GradientPalettePreview {
     approximated: bool,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum PlateExportPreview {
+    Paint(ExportPalettePreview),
+    Mapping(TextureMappingPreview),
+}
+
 /// The filament palettes the project would export, as `#RRGGBB`.
 ///
 /// The export dialog renders one filament picker per entry. It has to come
@@ -51,10 +59,20 @@ struct GradientPalettePreview {
 /// written, and re-deriving them in TypeScript would mean two quantisers that
 /// can drift apart.
 #[tauri::command]
-pub fn export_palette_preview(tab_id: u64, state: State<AppState>) -> Result<ExportPalettePreview, String> {
+pub fn export_palette_preview(
+    tab_id: u64,
+    mapping_aware: Option<bool>,
+    state: State<AppState>,
+) -> Result<PlateExportPreview, String> {
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
-    ws.validate_active(tab_id)?;
-    workspace_palette_preview(&mut ws, &mut |_| {})
+    let index = ws.validate_active(tab_id)?;
+    if mapping_aware == Some(true) {
+        let mesh = ws.tabs[index].mesh.as_ref().ok_or("No mesh loaded")?;
+        if crate::export::texture_mapping::requires_mapping(mesh) {
+            return preview(mesh).map(PlateExportPreview::Mapping);
+        }
+    }
+    workspace_palette_preview(&mut ws, &mut |_| {}).map(PlateExportPreview::Paint)
 }
 
 #[tauri::command]
@@ -103,6 +121,18 @@ fn workspace_palette_preview(
         }
         gradients.absorb(histograms);
     }
+    let active_plate_only = ws.tabs.iter().any(|tab| {
+        tab.color_histogram
+            .as_ref()
+            .is_some_and(|h| h.requires_mapping)
+    });
+    if active_plate_only {
+        let index = ws.index(ws.active.ok_or("No active plate")?)?;
+        let active = ws.tabs[index].color_histogram.as_ref().unwrap();
+        merged = active.flat.iter().copied().collect();
+        gradients = GradientColors::default();
+        gradients.absorb(active);
+    }
     let histogram: Vec<_> = merged.into_iter().collect();
     let mut palette = quantize_histogram(&histogram, MAX_EXTRUDER_SLOT as usize);
     if palette.is_empty() && !ws.tabs.is_empty() {
@@ -122,6 +152,7 @@ fn workspace_palette_preview(
         }))
     }).collect();
     Ok(ExportPalettePreview {
+        active_plate_only,
         flat: palette.into_iter().map(hex).collect(),
         gradient_by_slot_count,
     })
@@ -181,14 +212,6 @@ fn save_workspace(
             }
         }
         ws.ensure_all_resident()?;
-        if !preserve_source
-            && ws
-                .tabs
-                .iter()
-                .any(|tab| tab.mesh.as_ref().is_some_and(|mesh| mesh.texture_painting))
-        {
-            return Err("Export each texture plate individually to confirm its filament slots. Use Save Project to save all plates together.".into());
-        }
         let active = ws.index(ws.active.ok_or("No plate is open")?)?;
         let source = if preserve_source {
             ws.source_presets
@@ -232,31 +255,26 @@ fn save_workspace(
             tab.engineering_state = Some("restored".into());
             tab.history_dropped = report.history_truncated[index];
             if let Some(mesh) = tab.mesh.as_mut() {
+                mesh.source_presets = ws.source_presets.clone();
                 mesh.source_path = Some(final_path.clone());
                 mesh.source_plate_count = count;
                 mesh.history.set_persisted_truncated(tab.history_dropped);
             }
         }
+        ws.bump_revision();
         Ok(report.omitted_gradient_recipes)
     })();
     ws.evict_clean_inactive();
     result
 }
 
-fn print_texture_plate(
-    ws: &mut Workspace,
-    tab_id: u64,
-    path: &Path,
-    texture: &TextureMappingRequest,
-    progress: &dyn Fn(f32, &str),
-) -> Result<(), String> {
-    let active = ws.validate_active(tab_id)?;
+fn validate_print_destination(ws: &Workspace, path: &Path) -> Result<(), String> {
     if !path
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("3mf"))
     {
-        return Err("Choose a .3mf filename for the texture plate".into());
+        return Err("Choose a .3mf filename for the active plate".into());
     }
     let destination = path.canonicalize().ok();
     let protected = |source: &Path| {
@@ -277,6 +295,45 @@ fn print_texture_plate(
         return Err("Choose a separate destination for the active plate's print export".into());
     }
 
+    Ok(())
+}
+
+fn print_plain_plate(
+    ws: &Workspace,
+    tab_id: u64,
+    path: &Path,
+    selection: Option<&ExportSelection>,
+    progress: &dyn Fn(f32, &str),
+) -> Result<usize, String> {
+    ws.ensure_idle()?;
+    let index = ws.validate_active(tab_id)?;
+    validate_print_destination(ws, path)?;
+    let active = &ws.tabs[index];
+    let mesh = active.mesh.as_ref().ok_or("No mesh loaded")?;
+    let report = write_project_3mf(
+        &[ProjectPlate {
+            name: active.name.clone(),
+            mesh,
+        }],
+        0,
+        path,
+        selection,
+        None,
+        ProjectWritePurpose::PrintExport,
+        progress,
+    )?;
+    Ok(report.omitted_gradient_recipes)
+}
+
+fn print_texture_plate(
+    ws: &mut Workspace,
+    tab_id: u64,
+    path: &Path,
+    texture: &TextureMappingRequest,
+    progress: &dyn Fn(f32, &str),
+) -> Result<(), String> {
+    let active = ws.validate_active(tab_id)?;
+    validate_print_destination(ws, path)?;
     let tab = &mut ws.tabs[active];
     let mesh = tab.mesh.as_mut().ok_or("No mesh loaded")?;
     let snapshot = TextureExportSnapshot::build(mesh, &texture.revision, &texture.mapping)?;
@@ -293,6 +350,7 @@ fn print_texture_plate(
         mesh.texture_slot_mapping = Some(snapshot.mapping);
         mesh.texture_state_dropped = false;
         tab.dirty = true;
+        ws.bump_revision();
     }
     Ok(())
 }
@@ -312,10 +370,8 @@ pub enum ExportCompletion {
 
 /// Export the loaded mesh as a `.3mf`.
 ///
-/// `selection` is optional. `None` keeps the original behaviour — a synthetic
-/// "Generic Printer / 0.20mm Standard / Generic PLA" profile — so the command
-/// still works before the user has ever opened the export dialog, and so a
-/// broken preset library can never block an export outright.
+/// Engineering saves use the source project or the built-in default. Explicit
+/// print exports use the chosen selection.
 #[tauri::command]
 pub async fn export_3mf_command(
     tab_id: u64,
@@ -323,6 +379,7 @@ pub async fn export_3mf_command(
     selection: Option<ExportSelection>,
     preserve_source: Option<bool>,
     report_warnings: Option<bool>,
+    active_plate_only: Option<bool>,
     texture: Option<TextureMappingRequest>,
     app: AppHandle,
     state: State<'_, AppState>,
@@ -341,6 +398,14 @@ pub async fn export_3mf_command(
         }
         print_texture_plate(&mut workspace, tab_id, &output_path, texture, &progress)?;
         0
+    } else if active_plate_only == Some(true) && !preserve_source {
+        print_plain_plate(
+            &workspace,
+            tab_id,
+            &output_path,
+            selection.as_ref(),
+            &progress,
+        )?
     } else {
         save_workspace(
             &mut workspace,
@@ -518,6 +583,34 @@ mod tests {
     }
 
     #[test]
+    fn mixed_workspace_can_preview_and_print_the_plain_plate_independently() {
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let mut ws = Workspace::new();
+        let mut a = textured_mesh(red, 3);
+        a.texture_painting = false;
+        a.projection_faces.insert(0);
+        ws.append(a, "projected".into()).unwrap();
+        let mut b = textured_mesh(blue, 1);
+        b.texture_painting = false;
+        b.texture_slot_mapping = None;
+        let tab = ws.append(b, "plain".into()).unwrap();
+        let view = workspace_palette_preview(&mut ws, &mut |_| {}).unwrap();
+        assert!(view.active_plate_only);
+        assert_eq!(view.flat, ["#0000FF"]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plain.3mf");
+        print_plain_plate(&ws, tab, &path, None, &|_, _| {}).unwrap();
+        let plain = crate::threemf::load_plate(&path, 0, &|_, _| {})
+            .unwrap()
+            .mesh;
+        assert_eq!(plain.face_colors, [blue]);
+        assert!(plain.projection_faces.is_empty());
+        assert!(ws.project_path.is_none());
+        assert!(ws.tabs.iter().all(|tab| tab.dirty));
+    }
+
+    #[test]
     fn saved_texture_mappings_and_history_are_isolated_across_lazy_plate_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let saved = dir.path().join("textured-plates.3mf");
@@ -660,15 +753,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(loaded.mesh.face_colors, vec![[20, 30, 40, 255]]);
-        // Saving work must not silently enlarge the actual printer bed.
+        // A first engineering save carries the real U1 preset even when it
+        // intentionally preserves an oversized STL for further editing.
         let mut package = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
         let settings: serde_json::Value =
             serde_json::from_reader(package.by_name("Metadata/project_settings.config").unwrap())
                 .unwrap();
+        assert_eq!(settings["printer_settings_id"], "Snapmaker U1 (0.4 nozzle)");
         assert_eq!(
-            settings["printable_area"],
-            serde_json::json!(["0x0", "220x0", "220x220", "0x220"])
+            settings["print_settings_id"],
+            "0.20 Standard @Snapmaker U1 (0.4 nozzle)"
         );
+        assert_eq!(
+            settings["filament_settings_id"],
+            serde_json::json!(vec!["Snapmaker PLA SnapSpeed @U1"; 4])
+        );
+        assert_eq!(settings["filament_colour"].as_array().unwrap().len(), 4);
+        assert_eq!(settings["printable_area"], serde_json::json!(["0.5x1", "270.5x1", "270.5x271", "0.5x271"]));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -693,10 +794,12 @@ mod tests {
         for (i, color) in colors.iter().enumerate() {
             let mut plate = crate::threemf::load_plate(&path, i, &|_, _| {}).unwrap();
             assert_eq!(plate.name, format!("Large {i}"));
-            assert_eq!(
-                plate.mesh.vertices,
-                vec![[0.0, 0.0, 0.0], [300.0, 0.0, 0.0], [0.0, 300.0, 0.0]]
-            );
+            let expected = [[0.0, 0.0, 0.0], [300.0, 0.0, 0.0], [0.0, 300.0, 0.0]];
+            assert_eq!(plate.mesh.vertices.len(), expected.len());
+            // Plate layout offsets become fractional with the U1 bed bounds.
+            for (actual, expected) in plate.mesh.vertices.iter().flatten().zip(expected.iter().flatten()) {
+                assert!((actual - expected).abs() <= f32::EPSILON * 600.0);
+            }
             assert_eq!(plate.mesh.face_colors, vec![*color]);
             assert_eq!(plate.mesh.segment_labels, vec![100001]);
             assert_eq!(plate.mesh.segment_names[&100001], "Large region");
@@ -804,6 +907,7 @@ mod histogram_invalidation_tests {
             .append(crate::mesh::model::MeshModel::new(), "A".into())
             .unwrap();
         state.workspace.lock().unwrap().tabs[0].color_histogram = Some(ColorHistograms {
+            requires_mapping: false,
             flat: vec![([1, 2, 3], 1)],
             gradient: None,
         });

@@ -11,6 +11,7 @@ import { log } from "../utils/logger";
 /** Row icon per backend wire key (`OpKind::key()`). */
 const KIND_ICON: Record<HistoryOpKind, string> = {
   paint: "🖌",
+  projection: "▧",
   gradientBrush: "🖌",
   gradientFill: "↗",
   legacyGradientPaint: "🌈",

@@ -64,6 +64,7 @@ pub struct HistoryResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gradient_context: Option<Option<GradientContext>>,
     pub has_gradient_paint: bool,
+    pub has_projection_paint: bool,
 }
 
 impl HistoryResult {
@@ -82,6 +83,7 @@ impl HistoryResult {
             can_redo,
             gradient_context: None,
             has_gradient_paint: false,
+            has_projection_paint: false,
         }
     }
 }
@@ -102,21 +104,12 @@ fn step(tab_id: u64, state: State<AppState>, dir: Direction) -> Result<HistoryRe
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
 
-    // Split the borrow: the history and the buffers it mutates are separate
-    // fields of the same struct, which the borrow checker cannot see through a
-    // method call.
-    let crate::mesh::model::MeshModel {
-        history,
-        face_colors,
-        segment_labels,
-        gradient_faces,
-        ..
-    } = mesh;
-
-    let outcome = match dir {
-        Direction::Undo => history.undo_with_gradients(face_colors, segment_labels, gradient_faces),
-        Direction::Redo => history.redo_with_gradients(face_colors, segment_labels, gradient_faces),
+    let current = mesh.history.undo_depth();
+    let target = match dir {
+        Direction::Undo => current.saturating_sub(1),
+        Direction::Redo => current.saturating_add(1),
     };
+    let outcome = mesh.seek_edit(target);
 
     let Some(outcome) = outcome else {
         return Ok(HistoryResult::empty(
@@ -187,6 +180,7 @@ fn history_result(
         gradient_context: restore_gradient_context
             .then(|| mesh.history.gradient_context().cloned()),
         has_gradient_paint: !mesh.gradient_faces.is_empty(),
+        has_projection_paint: !mesh.projection_faces.is_empty(),
     }
 }
 
@@ -290,16 +284,7 @@ pub fn history_jump(
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
 
-    let crate::mesh::model::MeshModel {
-        history,
-        face_colors,
-        segment_labels,
-        gradient_faces,
-        ..
-    } = mesh;
-
-    let Some(out) =
-        history.jump_to_with_gradients(target, face_colors, segment_labels, gradient_faces)
+    let Some(out) = mesh.seek_edit(target)
     else {
         return Ok(HistoryResult::empty(
             mesh.history.can_undo(),

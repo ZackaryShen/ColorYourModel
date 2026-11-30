@@ -52,15 +52,19 @@ function selectProfile(
 ): ExportSelection {
   const processes = machine.processes.filter((process) => process.nozzles.includes(nozzleDiameter));
   const filaments = machine.filaments.filter((filament) => filament.nozzles.includes(nozzleDiameter));
+  const defaults = machine.defaultSelection;
+  const defaultFilament = filaments.find(({ name }) => name === defaults?.filamentNames[0])?.name;
   return {
     machineId: machine.id,
     nozzleDiameter,
-    processName: processes.find(({ name }) => name === saved?.processName)?.name ?? processes[0]?.name ?? "",
+    processName: processes.find(({ name }) => name === saved?.processName)?.name
+      ?? processes.find(({ name }) => name === defaults?.processName)?.name ?? processes[0]?.name ?? "",
     filamentNames: Array.from({ length: slotCount }, (_, i) =>
-      filaments.find(({ name }) => name === saved?.filamentNames[i])?.name ?? filaments[0]?.name ?? ""),
+      filaments.find(({ name }) => name === saved?.filamentNames[i])?.name ?? defaultFilament ?? filaments[0]?.name ?? ""),
     targetSlicer: saved && machine.targetSlicers.includes(saved.targetSlicer)
       ? saved.targetSlicer
-      : machine.targetSlicers.find((target) => target === DEFAULT_TARGET) ?? machine.targetSlicers[0] ?? "",
+      : machine.targetSlicers.find((target) => target === (defaults?.targetSlicer ?? DEFAULT_TARGET))
+        ?? machine.targetSlicers[0] ?? "",
   };
 }
 
@@ -76,7 +80,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
   const tabEpoch = useAppStore((s) => s.tabEpoch);
   const [owner] = useState(captureTabOwnership);
   const [sourceMesh] = useState(meshData);
-  const isTexture = sourceMesh?.texturePainting === true;
+  const isGlb = sourceMesh?.texturePainting === true;
   const [format, setFormat] = useState<ModelFormat>("3mf");
   const [progress, setProgress] = useState(0);
   const [machines, setMachines] = useState<MachineSummary[]>([]);
@@ -89,6 +93,8 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
   const [bulkFilament, setBulkFilament] = useState("");
 
   const [mappingPreview, setMappingPreview] = useState<TextureMappingPreview | null>(null);
+  const isTexture = isGlb || mappingPreview !== null;
+  const sourceProfile = mappingPreview?.sourceProfile;
   const [assigned, setAssigned] = useState<ReadonlyMap<string, number>>(new Map());
   const [nominalColors, setNominalColors] = useState<(Rgb | null)[]>([]);
   const [suggestions, setSuggestions] = useState<{
@@ -111,22 +117,43 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
     if (!sourceMesh) return;
     let cancelled = false;
     const persisted = useAppStore.getState().lastExportSelection;
-    const loadPreview = isTexture
+    const loadPreview = isGlb
       ? invokeTab<TextureMappingPreview>("texture_mapping_preview", {}, owner.tabId)
-      : invokeTab<ExportPalettePreview>("export_palette_preview", {}, owner.tabId);
+      : invokeTab<ExportPalettePreview | TextureMappingPreview>("export_palette_preview", { mappingAware: true }, owner.tabId);
 
     void Promise.all([invoke<MachineSummary[]>("list_export_presets"), loadPreview]).then(([presets, preview]) => {
       if (cancelled) return;
+      if ("sourceProfile" in preview && preview.sourceProfile) {
+        const source = preview.sourceProfile;
+        const profile = source.selection;
+        const nozzles = [profile.nozzleDiameter];
+        // The source job may contain custom material presets unavailable in the catalogue.
+        setMachines([{
+          id: profile.machineId, name: source.machineName, vendor: "3MF", nozzles,
+          slotsByNozzle: { [profile.nozzleDiameter]: source.colors.length },
+          targetSlicers: [profile.targetSlicer],
+          processes: [{ name: profile.processName, nozzles, layerHeight: null }],
+          filaments: [...new Set(profile.filamentNames)].map(name => ({ name, nozzles, material: null, vendor: null })),
+        }]);
+        setSelection(profile);
+        setMappingPreview(preview);
+        setNominalColors(source.colors);
+        setAssigned(new Map(preview.accepted?.assignments.filter(a => a.slot <= source.colors.length)
+          .map(a => [rgbHex(a.rgb), a.slot])));
+        return;
+      }
       setMachines(presets);
       const accepted = "accepted" in preview ? preview.accepted : null;
       const preferred = accepted?.selection ?? persisted ?? undefined;
-      const machine = presets.find(({ id }) => id === preferred?.machineId) ?? presets[0];
+      const machine = presets.find(({ id }) => id === preferred?.machineId)
+        ?? presets.find(({ defaultSelection }) => defaultSelection !== undefined) ?? presets[0];
       if (!machine) {
         setLoadError("");
         return;
       }
       const saved = preferred?.machineId === machine.id ? preferred : undefined;
-      const nozzle = machine.nozzles.find((n) => n === saved?.nozzleDiameter) ?? machine.nozzles[0] ?? "";
+      const nozzle = machine.nozzles.find((n) => n === saved?.nozzleDiameter)
+        ?? machine.defaultSelection?.nozzleDiameter ?? machine.nozzles[0] ?? "";
       if ("flat" in preview) {
         const profile = selectProfile(machine, nozzle, 0, saved);
         const slotCount = exportColors(preview, machine, profile).length;
@@ -138,7 +165,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
       setSelection(selectProfile(machine, nozzle, slotCount, saved));
       setMappingPreview(preview);
       const matching = accepted?.selection.machineId === machine.id ? accepted : null;
-      setNominalColors(Array.from({ length: slotCount }, (_, i) => matching?.nominalColors[i] ?? null));
+      setNominalColors(Array.from({ length: slotCount }, (_, i) => matching ? matching.nominalColors[i] ?? null : preview.suggestedSlotColors?.[i] ?? null));
       setAssigned(new Map(matching?.assignments
         .filter(({ slot }) => slot >= 1 && slot <= slotCount)
         .map(({ rgb, slot }) => [rgbHex(rgb), slot])));
@@ -148,7 +175,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
       setLoadError(String(error));
     });
     return () => { cancelled = true; };
-  }, [isTexture, owner, sourceMesh]);
+  }, [isGlb, owner, sourceMesh]);
 
   const machine = machines.find(({ id }) => id === selection?.machineId);
   const palette = exportColors(paintPreview, machine, selection);
@@ -184,7 +211,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
   [currentSuggestions, nominalColors]);
   const sourceReplaced = !sourceMesh || !meshData || owner.tabId !== activeTabId || owner.epoch !== tabEpoch
     || meshData.vertices !== sourceMesh.vertices || meshData.faces !== sourceMesh.faces;
-  const textureReady = !!mappingPreview?.rows.length && !!currentSuggestions?.data
+  const textureReady = !!mappingPreview && !!currentSuggestions?.data
     && mappingPreview.rows.every(({ rgb }) => assigned.has(rgbHex(rgb)));
   const canExport = !exporting && !sourceReplaced && (format !== "3mf" || (!!validProfile && (!isTexture || textureReady)));
 
@@ -231,7 +258,9 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
     });
   };
 
-  const bulkTarget = filaments.find(({ name }) => name === bulkFilament)?.name ?? filaments[0]?.name ?? "";
+  const bulkTarget = filaments.find(({ name }) => name === bulkFilament)?.name
+    ?? filaments.find(({ name }) => name === machine?.defaultSelection?.filamentNames[0])?.name
+    ?? filaments[0]?.name ?? "";
   const applyBulk = () => {
     if (!bulkTarget) return;
     setSelection((previous) => previous && {
@@ -301,9 +330,10 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
 
       if (format === "3mf" && selection) {
         // The native overwrite prompt covers this exact path.
-        if (mappingRequest) await export3mf(path, selection, false, mappingRequest);
+        if (mappingRequest) await export3mf(path, mappingRequest.mapping.selection, false, mappingRequest);
+        else if (paintPreview?.activePlateOnly) await export3mf(path, selection, false, undefined, true);
         else await export3mf(path, selection);
-        setLastExportSelection(selection);
+        if (!sourceProfile) setLastExportSelection(selection);
       } else if (format === "obj") {
         await exportObj(path);
       } else if (format !== "3mf") {
@@ -390,7 +420,8 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
               </select>
             </label>
 
-            {showMapping && <p style={styles.note}>{t("export.textureScope")}</p>}
+            {!showMapping && format === "3mf" && paintPreview?.activePlateOnly && <p style={styles.note}>{t("export.plainActivePlateScope")}</p>}
+            {showMapping && <p style={styles.note}>{t(sourceProfile ? "export.sourceProjectionScope" : isGlb ? "export.textureScope" : "export.projectionScope")}</p>}
             {format !== "3mf" ? (
               <p style={styles.note}>
                 {t("export.meshScope")} {t(format === "obj" ? "export.objNote"
@@ -408,10 +439,10 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
                     <select
                       style={styles.select}
                       value={machine?.id ?? ""}
-                      disabled={!machines.length}
+                      disabled={!!sourceProfile || !machines.length}
                       onChange={(e) => {
                         const next = machines.find(({ id }) => id === e.target.value);
-                        if (next) chooseProfile(next, next.nozzles[0] ?? "");
+                        if (next) chooseProfile(next, next.defaultSelection?.nozzleDiameter ?? next.nozzles[0] ?? "");
                       }}
                     >
                       {machines.map((m) => <option key={m.id} value={m.id}>{m.vendor} — {m.name}</option>)}
@@ -443,7 +474,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
                       style={styles.select}
                       value={selection?.processName ?? ""}
                       onChange={(e) => selection && setSelection({ ...selection, processName: e.target.value })}
-                      disabled={!processes.length}
+                      disabled={!!sourceProfile || !processes.length}
                     >
                       {processes.map((process) => (
                         <option key={process.name} value={process.name}>
@@ -455,7 +486,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
 
                   {showMapping ? (
                     <>
-                      {mappingPreview && (
+                      {mappingPreview && mappingPreview.rows.length > 0 && (
                         <TextureMappingTable
                           preview={mappingPreview}
                           slots={slots}
@@ -475,6 +506,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
                                 {t("export.textureSlot", slot)}
                                 <select
                                   style={styles.select}
+                                  disabled={!!sourceProfile}
                                   value={selection?.filamentNames[i] ?? ""}
                                   onChange={(e) => setFilament(i, e.target.value)}
                                 >
@@ -484,6 +516,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
                               <label className="texture-export-nominal-colour" title={t("export.textureNominalColour", slot)}>
                                 <input
                                   type="color"
+                                  disabled={!!sourceProfile}
                                   aria-label={t("export.textureNominalColour", slot)}
                                   value={rgbHex(displayColor)}
                                   onChange={(e) => {
@@ -493,7 +526,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
                                 />
                                 {nominalColor ? rgbHex(nominalColor) : t("export.textureUnknown")}
                               </label>
-                              {nominalColors[i] && (
+                              {nominalColors[i] && !sourceProfile && (
                                 <button
                                   className="cym-btn texture-export-action"
                                   aria-label={t("export.textureClearColour", slot)}
@@ -578,6 +611,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
                     {t("export.target")}
                     <select
                       style={styles.select}
+                      disabled={!!sourceProfile}
                       value={selection?.targetSlicer ?? ""}
                       onChange={(e) => chooseTarget(e.target.value)}
                     >

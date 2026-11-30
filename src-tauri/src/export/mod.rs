@@ -8,3 +8,6 @@ pub mod quantize;
 pub mod source_presets;
 pub mod threemf;
 pub mod texture_mapping;
+
+#[cfg(test)]
+mod projection_tests;

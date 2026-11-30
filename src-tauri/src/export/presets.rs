@@ -229,6 +229,49 @@ impl ExportSelection {
     }
 }
 
+pub(crate) fn default_u1() -> ExportSelection {
+    ExportSelection {
+        machine_id: "snapmaker_u1".into(),
+        nozzle_diameter: "0.4".into(),
+        process_name: "0.20 Standard @Snapmaker U1 (0.4 nozzle)".into(),
+        filament_names: vec!["Snapmaker PLA SnapSpeed @U1".into()],
+        target_slicer: "snapmaker_orca".into(),
+    }
+}
+
+pub(crate) fn u1_build_volume() -> Result<[f64; 3], String> {
+    let resolved = default_u1().resolve(0)?;
+    let config = &resolved.variant.config;
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    for point in config
+        .get("printable_area")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some((x, y)) = point.as_str().and_then(|s| s.split_once('x')) {
+            let (Ok(x), Ok(y)) = (x.parse::<f64>(), y.parse::<f64>()) else {
+                continue;
+            };
+            for (axis, value) in [x, y].into_iter().enumerate() {
+                min[axis] = min[axis].min(value);
+                max[axis] = max[axis].max(value);
+            }
+        }
+    }
+    let height = config
+        .get("printable_height")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let volume = [max[0] - min[0], max[1] - min[1], height];
+    if volume.iter().any(|dim| !dim.is_finite() || *dim <= 0.0) {
+        return Err("The built-in U1 build volume is invalid".into());
+    }
+    Ok(volume)
+}
+
 /// The embedded library. Parsed once; a parse failure is a build-time data
 /// error, so it panics rather than degrading at runtime.
 pub fn library() -> &'static [MachinePreset] {
@@ -255,6 +298,8 @@ pub struct MachineSummary {
     pub nozzles: Vec<String>,
     pub slots_by_nozzle: std::collections::BTreeMap<String, usize>,
     pub target_slicers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_selection: Option<ExportSelection>,
     pub processes: Vec<ProcessSummary>,
     pub filaments: Vec<FilamentSummary>,
 }
@@ -277,6 +322,7 @@ pub struct FilamentSummary {
 }
 
 pub fn summary() -> Vec<MachineSummary> {
+    let default = default_u1();
     library()
         .iter()
         .map(|m| MachineSummary {
@@ -300,6 +346,7 @@ pub fn summary() -> Vec<MachineSummary> {
                 })
                 .collect(),
             target_slicers: m.model_ids.keys().cloned().collect(),
+            default_selection: (m.id == default.machine_id).then(|| default.clone()),
             processes: m
                 .processes
                 .iter()

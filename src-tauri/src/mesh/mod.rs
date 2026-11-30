@@ -14,3 +14,4 @@ pub(crate) mod exchange_blender;
 pub(crate) mod exchange_gltf;
 pub(crate) mod exchange_obj;
 pub(crate) mod exchange_ply;
+pub mod projection;

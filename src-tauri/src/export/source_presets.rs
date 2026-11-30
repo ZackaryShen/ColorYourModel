@@ -22,6 +22,96 @@ pub struct SourcePresets {
     project: Value,
     files: Vec<(String, Vec<u8>)>,
     gradient_print: Option<usize>,
+    cym_project: bool,
+}
+
+pub(crate) const SOURCE_MACHINE_ID: &str = "source-3mf";
+
+/// Native virtual IDs follow the original physical spools, including custom
+/// filament presets which need not be present in the bundled catalogue.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceMappingProfile {
+    pub selection: super::presets::ExportSelection,
+    pub machine_name: String,
+    pub colors: Vec<[u8; 3]>,
+}
+
+impl SourceMappingProfile {
+    pub(crate) fn matches(&self, mapping: &super::texture_mapping::TextureSlotMapping) -> bool {
+        self.selection == mapping.selection
+            && self
+                .colors
+                .iter()
+                .copied()
+                .map(Some)
+                .eq(mapping.nominal_colors.iter().copied())
+    }
+
+    pub(crate) fn for_mesh(mesh: &crate::mesh::model::MeshModel) -> Result<Option<Self>, String> {
+        if mesh.texture_painting || mesh.source_material_slots.is_empty() {
+            return Ok(None);
+        }
+        let Some(source) = mesh
+            .source_presets
+            .as_ref()
+            .map(|r| r.as_ref().map_err(Clone::clone))
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        if source.native_definitions().is_empty() {
+            return Ok(None);
+        }
+        let colors = source.physical_palette()?;
+        let retained = mesh
+            .source_material_slots
+            .iter()
+            .enumerate()
+            .any(|(i, &slot)| {
+                usize::from(slot) > colors.len()
+                    && super::gradient::original_slot(mesh, i) == Some(slot)
+            });
+        if !retained {
+            return Ok(None);
+        }
+        if colors.len() > usize::from(MAX_EXTRUDER_SLOT) {
+            return Err(
+                "The source mixed-filament configuration exceeds the 16 physical-slot limit".into(),
+            );
+        }
+        let project = &source.project;
+        let original_name = |key: &str| project[key].as_str().filter(|s| !s.is_empty());
+        let nozzle = project["nozzle_diameter"]
+            .as_array()
+            .and_then(|v| v.first())
+            .and_then(Value::as_str)
+            .unwrap_or("3MF");
+        let filaments = project["filament_settings_id"].as_array();
+        let selection = super::presets::ExportSelection {
+            machine_id: SOURCE_MACHINE_ID.into(),
+            nozzle_diameter: nozzle.into(),
+            process_name: original_name("print_settings_id").unwrap_or("3MF").into(),
+            filament_names: (0..colors.len())
+                .map(|i| {
+                    filaments
+                        .and_then(|f| f.get(i))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("3MF #{}", i + 1))
+                })
+                .collect(),
+            target_slicer: "snapmaker_orca".into(),
+        };
+        Ok(Some(Self {
+            selection,
+            colors,
+            machine_name: original_name("printer_settings_id")
+                .or_else(|| original_name("printer_model"))
+                .unwrap_or("3MF")
+                .into(),
+        }))
+    }
 }
 
 impl SourcePresets {
@@ -62,7 +152,34 @@ impl SourcePresets {
         } else {
             None
         };
-        Ok(Some(Self { project, files, gradient_print }))
+        let cym_project = names.iter().any(|name| name == "Metadata/cym/project.json");
+        Ok(Some(Self { project, files, gradient_print, cym_project }))
+    }
+
+    pub(crate) fn is_legacy_cym_generic(&self) -> bool {
+        use super::project_config::{GENERIC_FILAMENT_NAME, MACHINE_PRESET_NAME, PROCESS_PRESET_NAME};
+        self.cym_project
+            && self.project["printer_model"].is_null()
+            && self.project["printer_settings_id"] == MACHINE_PRESET_NAME
+            && self.project["print_settings_id"] == PROCESS_PRESET_NAME
+            && self.project["filament_settings_id"].as_array().is_some_and(|ids|
+                !ids.is_empty() && ids.iter().all(|id| id == GENERIC_FILAMENT_NAME))
+            && self.native_definitions().is_empty()
+    }
+
+    pub(crate) fn uses_u1_physical_tools(&self) -> bool {
+        self.project["printer_model"] == "Snapmaker U1"
+            && self.project["filament_colour"].as_array().is_some_and(|palette| palette.len() == 4)
+    }
+
+    pub(crate) fn physical_palette(&self) -> Result<Vec<[u8; 3]>, String> {
+        self.project["filament_colour"]
+            .as_array()
+            .filter(|v| !v.is_empty())
+            .ok_or("Source has no physical filament palette")?
+            .iter()
+            .map(parse_rgb)
+            .collect()
     }
 
     pub(crate) fn native_definitions(&self) -> &str {
@@ -109,7 +226,12 @@ impl SourcePresets {
         Ok(())
     }
 
-    pub fn quantize(&self, colors: &[[u8; 4]], face_count: usize) -> Result<Quantized, String> {
+    pub fn quantize(
+        &self,
+        colors: &[[u8; 4]],
+        face_count: usize,
+        keep_physical_slots: bool,
+    ) -> Result<Quantized, String> {
         let original = self.project["filament_colour"]
             .as_array()
             .ok_or("Source has no filament palette")?
@@ -146,10 +268,15 @@ impl SourcePresets {
                 }
             }
         }
+        // The editor can later project onto this saved plate. Reserve the original
+        // indices, even for equal swatches on independent physical materials.
+        if keep_physical_slots {
+            referenced.extend(0..original.len());
+        }
         let mut palette = Vec::new();
         for slot in referenced {
             let rgb = original[slot];
-            if original.iter().filter(|&&color| color == rgb).count() > 1 {
+            if !keep_physical_slots && original.iter().filter(|&&color| color == rgb).count() > 1 {
                 return Err("Referenced source materials have duplicate colours; use Export to choose materials explicitly".into());
             }
             palette.push(rgb);
@@ -221,7 +348,11 @@ impl SourcePresets {
         let original: Vec<[u8; 3]> = old.iter().map(parse_rgb).collect::<Result<_, _>>()?;
         let mapping: Vec<usize> = palette
             .iter()
-            .map(|rgb| {
+            .enumerate()
+            .map(|(slot, rgb)| {
+                if original.get(slot) == Some(rgb) {
+                    return slot;
+                }
                 original
                     .iter()
                     .enumerate()
@@ -507,6 +638,7 @@ mod tests {
     fn source() -> SourcePresets {
         SourcePresets {
             gradient_print: None,
+            cym_project: false,
             project: json!({"printer_settings_id":"Custom U1", "print_settings_id":"Fine Custom", "filament_colour":["#FF0000","#0000FF"], "filament_type":["PLA","PETG"], "nozzle_temperature":["210","240"], "filament_settings_id":["Red PLA","Blue PETG"], "nozzle_diameter":["0.4"], "inherits_group":["Fine","PLA","PETG","U1"], "my_scalar":"keep"}),
             files: vec![
                 (
@@ -719,7 +851,7 @@ mod tests {
             source.project[*key] = Value::String((i + 1).to_string());
         }
         let quantized = source
-            .quantize(&[[0, 255, 255, 255], [255, 255, 255, 255]], 2)
+            .quantize(&[[0, 255, 255, 255], [255, 255, 255, 255]], 2, false)
             .unwrap();
         assert_eq!(quantized.palette, original);
         assert_eq!(quantized.face_slots.len(), 2);
@@ -737,7 +869,7 @@ mod tests {
         source.project["filament_colour"] = json!(["#FF0000", "#FF0000"]);
         source.project["support_filament"] = Value::String("2".into());
         assert!(source
-            .quantize(&[[255, 0, 0, 255]], 1)
+            .quantize(&[[255, 0, 0, 255]], 1, false)
             .err()
             .unwrap()
             .contains("duplicate colours"));

@@ -24,7 +24,9 @@ use crate::mesh::history::{
     GradientContext, GradientTool, History, OpKind, RawEntry, DEFAULT_BYTE_BUDGET,
     DEFAULT_MAX_DEPTH,
 };
-use crate::mesh::model::{GradientSample, MeshModel, DEFAULT_FACE_COLOR};
+use crate::mesh::model::{
+    FaceUnderpaint, GradientSample, MeshModel, TexturePaintBlend, DEFAULT_FACE_COLOR,
+};
 use crate::paint::gradient::{GradientHit, MAX_POINTS, MAX_RADIUS, MAX_STOPS};
 
 /// Major version of the engineering parts.
@@ -270,10 +272,12 @@ fn name_table_limit(face_count: usize) -> usize {
 
 /// Per-face project state for one plate. The history lives in its own part and
 /// is deliberately absent here.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlateState {
+    pub(crate) brush_state: Vec<(u32, FaceUnderpaint)>,
     pub segment_labels: Vec<u32>,
     pub face_colors: Vec<[u8; 4]>,
+    pub projection_faces: std::collections::HashSet<u32>,
     pub next_manual_label: u32,
     pub segment_names: HashMap<u32, String>,
 }
@@ -325,6 +329,32 @@ pub fn encode_plate_state(mesh: &MeshModel) -> Vec<u8> {
         out.extend_from_slice(&(len as u16).to_le_bytes());
         out.extend_from_slice(&bytes[..len]);
     }
+    if !mesh.projection_faces.is_empty() {
+        out.extend_from_slice(b"PROJ");
+        let mut owners: Vec<_> = mesh.projection_faces.iter().copied().collect();
+        owners.sort_unstable();
+        out.extend_from_slice(&(owners.len() as u32).to_le_bytes());
+        for face in owners {
+            out.extend_from_slice(&face.to_le_bytes());
+        }
+    }
+
+    if mesh.tracks_projection_edits() {
+        let mut faces = std::collections::BTreeSet::new();
+        faces.extend(mesh.texture_paint_blends.keys().copied());
+        // Plain plates already persist their paint-source table separately.
+        if mesh.texture_painting {
+            faces.extend(mesh.paint_sources.keys().copied());
+        }
+        if !faces.is_empty() {
+            out.extend_from_slice(b"BRSH");
+            out.extend_from_slice(&(faces.len() as u32).to_le_bytes());
+            for face in faces {
+                write_underpaint(&mut out, face, mesh.underpaint(face, false));
+            }
+        }
+    }
+
     out
 }
 
@@ -402,14 +432,35 @@ pub fn decode_plate_state(bytes: &[u8], face_count: usize) -> Result<PlateState,
         segment_names.insert(label, name.to_string());
     }
 
-    if cursor.remaining() != 0 {
-        return Err(format!(
-            "plate state: size mismatch, {} trailing bytes",
-            cursor.remaining()
-        ));
+    let mut projection_faces = std::collections::HashSet::new();
+    let mut brush_state = Vec::new();
+    while cursor.remaining() != 0 {
+        match cursor.take(4)? {
+            b"PROJ" if projection_faces.is_empty() => {
+                let count = cursor.u32()? as usize;
+                if count == 0 || count > stored_face_count || !cursor.has_room_for(count, 4) {
+                    return Err("plate state: invalid projection face count".into());
+                }
+                for _ in 0..count {
+                    let face = cursor.u32()?;
+                    if face as usize >= stored_face_count || !projection_faces.insert(face) {
+                        return Err("plate state: invalid projection face".into());
+                    }
+                }
+            }
+            b"BRSH" if brush_state.is_empty() => {
+                brush_state = read_underpaint(&mut cursor, stored_face_count, false)?;
+                if brush_state.is_empty() {
+                    return Err("plate state: empty brush state".into());
+                }
+            }
+            _ => return Err("plate state: unknown or repeated face metadata".into()),
+        }
     }
 
     Ok(PlateState {
+        brush_state,
+        projection_faces,
         segment_labels,
         face_colors,
         next_manual_label,
@@ -458,7 +509,7 @@ pub fn decode_paint_sources(bytes: &[u8], face_count: usize) -> Result<PaintSour
 const LEGACY_GRADIENT_MAGIC: &[u8; 8] = b"CYMGR1\x01\0";
 const GRADIENT_MAGIC: &[u8; 8] = b"CYMGR1\x02\0";
 const LEGACY_GRADIENT_RECORD_BYTES: usize = 4 + 4 + 4 + 2;
-const GRADIENT_RECORD_BYTES: usize = LEGACY_GRADIENT_RECORD_BYTES + 4;
+pub(crate) const GRADIENT_RECORD_BYTES: usize = LEGACY_GRADIENT_RECORD_BYTES + 4;
 
 fn gradient_record_bytes(has_ramp_ids: bool) -> usize {
     if has_ramp_ids {
@@ -612,8 +663,81 @@ pub fn encode_history_report(history: &History) -> (Vec<u8>, bool) {
     encode_history_with_budget_report(history, MAX_PERSISTED_HISTORY_BYTES)
 }
 
+// A record has a face ID, native slot and presence bits; brush swatches
+// and the original texture base plus coverage each add eight bytes.
+pub(crate) fn underpaint_wire_len(value: &FaceUnderpaint) -> usize {
+    6 + 8 * (usize::from(value.source.is_some()) + usize::from(value.blend.is_some()))
+}
+
+fn write_underpaint(out: &mut Vec<u8>, face: u32, value: FaceUnderpaint) {
+    out.extend_from_slice(&face.to_le_bytes());
+    out.push(value.slot);
+    out.push(u8::from(value.source.is_some()) | (u8::from(value.blend.is_some()) << 1));
+    if let Some((source, painted)) = value.source {
+        out.extend_from_slice(&source);
+        out.extend_from_slice(&painted);
+    }
+    if let Some(blend) = value.blend {
+        out.extend_from_slice(&blend.base);
+        out.extend_from_slice(&blend.coverage.to_le_bytes());
+    }
+}
+
+fn read_underpaint(
+    cursor: &mut Cursor<'_>,
+    face_count: usize,
+    native: bool,
+) -> Result<Vec<(u32, FaceUnderpaint)>, String> {
+    let count = cursor.u32()? as usize;
+    if count > face_count || !cursor.has_room_for(count, 6) {
+        return Err("Invalid brush state record count".into());
+    }
+    let mut records = Vec::with_capacity(count);
+    let mut seen = std::collections::HashSet::with_capacity(count);
+    for _ in 0..count {
+        let face = cursor.u32()?;
+        let slot = cursor.u8()?;
+        let flags = cursor.u8()?;
+        if flags > 3
+            || (!native && slot != 0)
+            || (slot == 0 && flags == 0)
+            || face as usize >= face_count
+            || !seen.insert(face)
+        {
+            return Err("Invalid brush state record".into());
+        }
+        let source = if flags & 1 != 0 {
+            Some((
+                cursor.take(4)?.try_into().unwrap(),
+                cursor.take(4)?.try_into().unwrap(),
+            ))
+        } else {
+            None
+        };
+        let blend = if flags & 2 != 0 {
+            let base = cursor.take(4)?.try_into().unwrap();
+            let coverage = cursor.f32()?;
+            if !(0.0..=1.0).contains(&coverage) {
+                return Err("Invalid texture dab coverage".into());
+            }
+            Some(TexturePaintBlend { base, coverage })
+        } else {
+            None
+        };
+        records.push((
+            face,
+            FaceUnderpaint {
+                slot,
+                source,
+                blend,
+            },
+        ));
+    }
+    Ok(records)
+}
+
 /// Byte length of one entry exactly as [`write_entry`] emits it.
-fn entry_wire_len(entry: &RawEntry) -> usize {
+pub(crate) fn entry_wire_len(entry: &RawEntry) -> usize {
     let stroke = if entry.stroke_id.is_some() { 8 } else { 0 };
     // kind + flag + (stroke) + colour count + colours + label count + labels
     let gradients = if entry.gradients.is_empty() {
@@ -626,18 +750,40 @@ fn entry_wire_len(entry: &RawEntry) -> usize {
             + context.stops.len() * 4
             + context.points.len() * GRADIENT_HIT_BYTES
     });
-    1 + 1 + stroke + 4 + entry.colors.len() * 8 + 4 + entry.labels.len() * 8 + gradients + context
+    let brush = entry.underpaint.as_ref().map_or(0, |v| {
+        4 + v
+            .iter()
+            .map(|(_, value)| underpaint_wire_len(value))
+            .sum::<usize>()
+    });
+    1 + 1
+        + stroke
+        + 4
+        + entry.colors.len() * 8
+        + 4
+        + entry.labels.len() * 8
+        + gradients
+        + context
+        + brush
+        + if entry.projection_toggles.is_empty() {
+            0
+        } else {
+            4 + 4 * entry.projection_toggles.len()
+        }
 }
 
 fn write_entry(out: &mut Vec<u8>, entry: &RawEntry) {
     out.push(entry.kind.to_u8());
     // Bit 0 carries the stroke ID, bit 1 gradient samples, bit 2 the gesture,
-    // and bit 3 the ramp ID in each sample. Earlier samples omit the ID.
+    // and bit 3 the ramp ID in each sample. Bits 4 and 5 add projection
+    // ownership and sparse brush/native provenance. Older entries omit them.
     out.push(
         u8::from(entry.stroke_id.is_some())
             | (u8::from(!entry.gradients.is_empty()) << 1)
             | (u8::from(entry.gradient_context.is_some()) << 2)
-            | (u8::from(!entry.gradients.is_empty()) << 3),
+            | (u8::from(!entry.gradients.is_empty()) << 3)
+            | (u8::from(!entry.projection_toggles.is_empty()) << 4)
+            | (u8::from(entry.underpaint.is_some()) << 5),
     );
     if let Some(stroke_id) = entry.stroke_id {
         out.extend_from_slice(&stroke_id.to_le_bytes());
@@ -671,6 +817,18 @@ fn write_entry(out: &mut Vec<u8>, entry: &RawEntry) {
             for value in hit.point {
                 out.extend_from_slice(&value.to_le_bytes());
             }
+        }
+    }
+    if !entry.projection_toggles.is_empty() {
+        out.extend_from_slice(&(entry.projection_toggles.len() as u32).to_le_bytes());
+        for face in &entry.projection_toggles {
+            out.extend_from_slice(&face.to_le_bytes());
+        }
+    }
+    if let Some(records) = &entry.underpaint {
+        out.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        for &(face, value) in records {
+            write_underpaint(out, face, value);
         }
     }
 }
@@ -860,8 +1018,12 @@ pub fn decode_history(bytes: &[u8], face_count: usize) -> Result<Option<History>
 /// In-memory footprint of one decoded entry, matching [`History::from_raw`]'s
 /// len-based accounting. Used to keep a file from exceeding the live history's
 /// byte budget.
-fn entry_memory_bytes(entry: &RawEntry) -> usize {
+pub(crate) fn entry_memory_bytes(entry: &RawEntry) -> usize {
     std::mem::size_of::<RawEntry>()
+        + entry.underpaint.as_ref().map_or(0, |v| {
+            v.len() * std::mem::size_of::<(u32, FaceUnderpaint)>()
+        })
+        + entry.projection_toggles.len() * std::mem::size_of::<u32>()
         + entry.colors.len() * std::mem::size_of::<(u32, [u8; 4])>()
         + entry.labels.len() * std::mem::size_of::<(u32, u32)>()
         + entry.gradients.len() * std::mem::size_of::<(u32, GradientSample)>()
@@ -884,7 +1046,7 @@ fn decode_entry(
 
     let flags = cursor.u8()?;
     let has_ramp_ids = flags & 8 != 0;
-    if flags & !15 != 0 || (has_ramp_ids && flags & 2 == 0) {
+    if flags & !63 != 0 || (has_ramp_ids && flags & 2 == 0) {
         return Err(format!("history: unknown entry flags {flags}"));
     }
     let stroke_id = (flags & 1 != 0).then(|| cursor.u64()).transpose()?;
@@ -970,13 +1132,43 @@ fn decode_entry(
         _ => None,
     };
 
+    let mut projection_toggles = Vec::new();
+    if flags & 16 != 0 {
+        let count = cursor.u32()? as usize;
+        if count > color_count.min(face_count) || !cursor.has_room_for(count, 4) {
+            return Err("history: invalid projection owner count".into());
+        }
+        projection_toggles.reserve_exact(count);
+        // Colour records follow first contact in the stroke. Ownership can
+        // change on a later dab, so its records need not share that order.
+        let mut touched: std::collections::HashSet<_> = colors.iter().map(|&(id, _)| id).collect();
+        for _ in 0..count {
+            let face = cursor.u32()?;
+            if !touched.remove(&face) {
+                return Err("history: projection owner does not match color record".into());
+            }
+            projection_toggles.push(face);
+        }
+    }
+    let underpaint = if flags & 32 != 0 {
+        let records = read_underpaint(cursor, face_count, kind == OpKind::Projection)?;
+        let touched: std::collections::HashSet<_> = colors.iter().map(|&(face, _)| face).collect();
+        if records.iter().any(|(face, _)| !touched.contains(face)) {
+            return Err("history: brush state outside colour records".into());
+        }
+        Some(records)
+    } else {
+        None
+    };
     Ok(Some(RawEntry {
+        underpaint,
         kind,
         stroke_id,
         colors,
         labels,
         gradients,
         gradient_context,
+        projection_toggles,
     }))
 }
 
@@ -1142,6 +1334,8 @@ mod tests {
             colors: vec![(0, colors[0])],
             labels: vec![],
             gradients: vec![(0, sample)],
+            underpaint: None,
+            projection_toggles: Vec::new(),
             gradient_context: None,
         };
         let mut history = vec![];
@@ -1629,6 +1823,8 @@ mod tests {
             colors: (0..16u32).map(|face| (face, [1, 2, 3, 4])).collect(),
             labels: vec![],
             gradients: Vec::new(),
+            underpaint: None,
+            projection_toggles: Vec::new(),
             gradient_context: None,
         };
         let redo_entry = RawEntry {
@@ -1637,6 +1833,8 @@ mod tests {
             colors: vec![(20, [5, 6, 7, 8])],
             labels: vec![],
             gradients: Vec::new(),
+            underpaint: None,
+            projection_toggles: Vec::new(),
             gradient_context: None,
         };
         let history = History::from_raw(vec![undo_entry], vec![redo_entry]);
@@ -1663,6 +1861,8 @@ mod tests {
             colors: vec![(0, [1, 2, 3, 4])],
             labels: vec![],
             gradients: Vec::new(),
+            underpaint: None,
+            projection_toggles: Vec::new(),
             gradient_context: None,
         };
         let top = RawEntry {
@@ -1671,6 +1871,8 @@ mod tests {
             colors: vec![(1, [5, 6, 7, 8])],
             labels: vec![],
             gradients: Vec::new(),
+            underpaint: None,
+            projection_toggles: Vec::new(),
             gradient_context: None,
         };
         let history = History::from_raw(Vec::new(), vec![bottom, top]);

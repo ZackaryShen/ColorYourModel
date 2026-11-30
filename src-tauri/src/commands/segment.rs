@@ -54,7 +54,7 @@ pub struct SegmentResult {
 type PersistedState = (
     Vec<u32>,
     Vec<[u8; 4]>,
-    usize,
+    (usize, usize),
     std::collections::HashMap<u32, String>,
     u32,
     (usize, usize, usize),
@@ -63,7 +63,7 @@ fn persisted_state(mesh: &crate::mesh::model::MeshModel) -> PersistedState {
     (
         mesh.segment_labels.clone(),
         mesh.face_colors.clone(),
-        mesh.gradient_faces.len(),
+        (mesh.gradient_faces.len(), mesh.projection_faces.len()),
         mesh.segment_names.clone(),
         mesh.next_manual_label,
         (

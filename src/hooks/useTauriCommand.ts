@@ -84,6 +84,8 @@ export function useTauriCommand() {
     try {
       setStatusMessage(t("cmd.reset.working"));
       const result = await invoke<SegmentResult>("reset_segmentation");
+      if (!isCurrentTabResult(result)) return;
+      useAppStore.getState().syncProjectionOwnership(false);
       // faceColors length matches meshData.faceColors, so the store guard passes
       // and the canvas repaints to neutral grey.
       updateSegmentLabels(result.segmentLabels, result.segments, result.faceColors);
@@ -263,7 +265,7 @@ export function useTauriCommand() {
    * in lib.rs as a stable legacy entry point but is no longer wired to the UI.
    */
 
-  const export3mf = async (path: string, selection?: ExportSelection, preserveSource = false, texture?: TextureMappingRequest) => {
+  const export3mf = async (path: string, selection?: ExportSelection, preserveSource = false, texture?: TextureMappingRequest, activePlateOnly = false) => {
     log.info("useTauriCommand", `export3mf("${path}")`, { selection });
     try {
       setStatusMessage(t("export.exporting"));
@@ -273,6 +275,7 @@ export function useTauriCommand() {
         preserveSource,
         ...(preserveSource ? { reportWarnings: true } : {}),
         ...(texture ? { texture } : {}),
+        ...(activePlateOnly ? { activePlateOnly } : {}),
       });
       const msg = typeof completion === "string" ? completion : completion.message;
       log.info("useTauriCommand", "export3mf complete", { msg });
@@ -289,7 +292,7 @@ export function useTauriCommand() {
             };
           });
         }
-      } else {
+      } else if (!activePlateOnly) {
         setProjectPath(msg.startsWith("Exported to ") ? msg.slice(12) : path);
         markPaintExported();
       }

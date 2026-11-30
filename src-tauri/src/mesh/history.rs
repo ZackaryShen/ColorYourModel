@@ -40,7 +40,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::mesh::model::GradientSample;
+use crate::mesh::model::{FaceUnderpaint, GradientSample};
 use crate::paint::gradient::GradientHit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +104,7 @@ pub enum OpKind {
     GradientFill,
     /// An older Paint entry that introduced exact gradient samples.
     LegacyGradientPaint,
+    Projection,
 }
 
 impl OpKind {
@@ -131,6 +132,7 @@ impl OpKind {
     /// the IPC contract and must not be renamed casually.
     pub fn key(self) -> &'static str {
         match self {
+            OpKind::Projection => "projection",
             OpKind::Paint => "paint",
             OpKind::SegmentPaint => "segmentPaint",
             OpKind::ManualRegion => "region",
@@ -157,6 +159,7 @@ impl OpKind {
             OpKind::Split => 4,
             OpKind::GradientBrush => 6,
             OpKind::GradientFill => 7,
+            OpKind::Projection => 8,
         }
     }
 
@@ -174,12 +177,14 @@ impl OpKind {
             4 => Some(OpKind::Split),
             6 => Some(OpKind::GradientBrush),
             7 => Some(OpKind::GradientFill),
+            8 => Some(OpKind::Projection),
             _ => None,
         }
     }
 }
 
 /// One undoable operation, stored as the state that existed before it ran.
+#[derive(Clone)]
 pub struct HistoryEntry {
     pub kind: OpKind,
     /// Which pointer stroke this entry belongs to. `None` for one-shot
@@ -192,6 +197,9 @@ pub struct HistoryEntry {
     pub labels: Vec<(u32, u32)>,
     /// Previous ramp samples for the colour records that carried a gradient.
     pub gradients: Vec<(u32, GradientSample)>,
+    /// Faces whose RGB print ownership changes in either direction.
+    pub projection_toggles: Vec<u32>,
+    pub(crate) underpaint: Option<Vec<(u32, FaceUnderpaint)>>,
     pub gradient_context: Option<Box<GradientContext>>,
 }
 
@@ -203,6 +211,10 @@ impl HistoryEntry {
     /// bound real memory rather than to look tidy.
     fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
+            + self.underpaint.as_ref().map_or(0, |v| {
+                v.capacity() * std::mem::size_of::<(u32, FaceUnderpaint)>()
+            })
+            + self.projection_toggles.capacity() * std::mem::size_of::<u32>()
             + self.colors.capacity() * std::mem::size_of::<(u32, [u8; 4])>()
             + self.labels.capacity() * std::mem::size_of::<(u32, u32)>()
             + self.gradients.capacity() * std::mem::size_of::<(u32, GradientSample)>()
@@ -220,6 +232,10 @@ impl HistoryEntry {
     /// depend on the load path rather than on what it stored.
     fn bytes_by_len(&self) -> usize {
         std::mem::size_of::<Self>()
+            + self.underpaint.as_ref().map_or(0, |v| {
+                v.len() * std::mem::size_of::<(u32, FaceUnderpaint)>()
+            })
+            + self.projection_toggles.len() * std::mem::size_of::<u32>()
             + self.colors.len() * std::mem::size_of::<(u32, [u8; 4])>()
             + self.labels.len() * std::mem::size_of::<(u32, u32)>()
             + self.gradients.len() * std::mem::size_of::<(u32, GradientSample)>()
@@ -230,13 +246,15 @@ impl HistoryEntry {
     }
 
     /// Project this entry into the owned form the project file persists.
-    fn as_raw(&self) -> RawEntry {
+    pub(super) fn as_raw(&self) -> RawEntry {
         RawEntry {
             kind: self.kind,
             stroke_id: self.stroke_id,
             colors: self.colors.clone(),
             labels: self.labels.clone(),
             gradients: self.gradients.clone(),
+            projection_toggles: self.projection_toggles.clone(),
+            underpaint: self.underpaint.clone(),
             gradient_context: self.gradient_context.clone(),
         }
     }
@@ -256,6 +274,7 @@ impl HistoryEntry {
                 swapped_gradients.push((*face, sample));
             }
         }
+        swapped_gradients.shrink_to_fit();
         gradients.extend(std::mem::replace(&mut self.gradients, swapped_gradients));
         for (face, stored) in self.labels.iter_mut() {
             std::mem::swap(&mut labels[*face as usize], stored);
@@ -275,6 +294,9 @@ pub struct RawEntry {
     pub colors: Vec<(u32, [u8; 4])>,
     pub labels: Vec<(u32, u32)>,
     pub gradients: Vec<(u32, GradientSample)>,
+    /// Faces whose RGB print ownership changes in either direction.
+    pub projection_toggles: Vec<u32>,
+    pub(crate) underpaint: Option<Vec<(u32, FaceUnderpaint)>>,
     pub gradient_context: Option<Box<GradientContext>>,
 }
 
@@ -286,6 +308,8 @@ impl RawEntry {
             colors: self.colors,
             labels: self.labels,
             gradients: self.gradients,
+            projection_toggles: self.projection_toggles,
+            underpaint: self.underpaint,
             gradient_context: self.gradient_context,
         }
     }
@@ -471,12 +495,37 @@ impl History {
         self.jump_to_with_gradients(depth, colors, labels, &mut HashMap::new())
     }
 
+    #[cfg(test)]
     pub fn jump_to_with_gradients(
         &mut self,
         depth: usize,
         colors: &mut [[u8; 4]],
         labels: &mut [u32],
         gradients: &mut HashMap<u32, GradientSample>,
+    ) -> Option<JumpOutcome> {
+        self.jump_to_with_owners(depth, colors, labels, gradients, &mut HashSet::new())
+    }
+
+    #[cfg(test)]
+    pub fn jump_to_with_owners(
+        &mut self,
+        depth: usize,
+        colors: &mut [[u8; 4]],
+        labels: &mut [u32],
+        gradients: &mut HashMap<u32, GradientSample>,
+        owners: &mut HashSet<u32>,
+    ) -> Option<JumpOutcome> {
+        self.jump_to_full(depth, colors, labels, gradients, owners, &mut |_| {})
+    }
+
+    pub fn jump_to_full(
+        &mut self,
+        depth: usize,
+        colors: &mut [[u8; 4]],
+        labels: &mut [u32],
+        gradients: &mut HashMap<u32, GradientSample>,
+        owners: &mut HashSet<u32>,
+        swap_extra: &mut impl FnMut(&mut HistoryEntry),
     ) -> Option<JumpOutcome> {
         let current = self.undo.len();
         if depth == current {
@@ -497,27 +546,35 @@ impl History {
         } else {
             (depth - current).min(self.redo.len())
         };
+        if steps == 0 {
+            return None;
+        }
+        self.open_stroke = None;
+        self.open_faces.clear();
         for _ in 0..steps {
             let mut entry = if going_back {
                 self.undo.pop_back()?
             } else {
                 self.redo.pop()?
             };
-            let out = self.apply(&mut entry, colors, labels, gradients);
+            let out = self.apply(&mut entry, colors, labels, gradients, owners, swap_extra);
             if going_back {
                 self.redo.push(entry);
             } else {
                 self.undo.push_back(entry);
             }
+            if steps == 1 {
+                return Some(JumpOutcome {
+                    kind: out.kind,
+                    faces: out.faces,
+                    colors: out.colors,
+                    labels_changed: out.labels_changed,
+                });
+            }
             union_into(&out.faces, &mut faces, &mut seen);
             labels_changed |= out.labels_changed;
             last_kind = Some(out.kind);
         }
-
-        // A jump is a timeline move: whatever stroke was accepting appends is
-        // now closed, exactly as a plain undo would have closed it.
-        self.open_stroke = None;
-        self.open_faces.clear();
 
         Some(JumpOutcome {
             kind: last_kind?,
@@ -580,6 +637,52 @@ impl History {
         history
     }
 
+    pub(super) fn byte_budget(&self) -> usize {
+        self.byte_budget
+    }
+
+    pub(super) fn has_underpaint(&self) -> bool {
+        self.undo
+            .iter()
+            .chain(&self.redo)
+            .any(|e| e.underpaint.is_some())
+    }
+
+    /// A successful projection forks at the current cursor. Its worker never
+    /// needs a copy of the abandoned redo branch or the active stroke cache.
+    pub(super) fn applied_snapshot(&self) -> Self {
+        let mut result = Self::with_limits(self.max_depth, self.byte_budget);
+        result.undo = self.undo.clone();
+        result.bytes = result.undo.iter().map(HistoryEntry::bytes).sum();
+        result.persisted_truncated = self.persisted_truncated;
+        result
+    }
+
+    pub(super) fn projection_history(&self, undo: Vec<RawEntry>) -> Option<Self> {
+        if undo.len() > self.max_depth {
+            return None;
+        }
+        let mut history = Self::with_limits(self.max_depth, self.byte_budget);
+        history.persisted_truncated = self.persisted_truncated;
+        for raw in undo {
+            // Baking grows vectors by push. A candidate pays their actual
+            // allocations and cannot evict older records to make itself fit.
+            let mut entry = raw.into_entry();
+            entry.colors.shrink_to_fit();
+            entry.labels.shrink_to_fit();
+            entry.gradients.shrink_to_fit();
+            entry.projection_toggles.shrink_to_fit();
+            if let Some(values) = &mut entry.underpaint {
+                values.shrink_to_fit();
+            }
+            history.push_entry(entry);
+            if history.bytes > self.byte_budget {
+                return None;
+            }
+        }
+        Some(history)
+    }
+
     /// Drop everything.
     ///
     /// Required whenever an operation rewrites state the diffs can no longer be
@@ -640,6 +743,29 @@ impl History {
         prev_gradients: &HashMap<u32, GradientSample>,
         gradient_context: Option<GradientContext>,
     ) {
+        self.record_face_state(
+            kind,
+            stroke_id,
+            prev_colors,
+            prev_labels,
+            prev_gradients,
+            gradient_context,
+            HashSet::new(),
+            None,
+        );
+    }
+
+    pub fn record_face_state(
+        &mut self,
+        kind: OpKind,
+        stroke_id: Option<u64>,
+        prev_colors: &[(u32, [u8; 4])],
+        prev_labels: &[(u32, u32)],
+        prev_gradients: &HashMap<u32, GradientSample>,
+        gradient_context: Option<GradientContext>,
+        mut projection_toggles: HashSet<u32>,
+        underpaint: Option<&HashMap<u32, FaceUnderpaint>>,
+    ) {
         debug_assert!(
             if kind.touches_labels() {
                 prev_colors.is_empty() || prev_labels.len() == prev_colors.len()
@@ -682,6 +808,8 @@ impl History {
                 colors: Vec::new(),
                 labels: Vec::new(),
                 gradients: Vec::new(),
+                projection_toggles: Vec::new(),
+                underpaint: underpaint.map(|_| Vec::new()),
                 gradient_context: gradient_context.map(Box::new),
             });
         }
@@ -703,8 +831,18 @@ impl History {
         } else {
             let aligned = prev_labels.len() == prev_colors.len();
             for (i, &(face, color)) in prev_colors.iter().enumerate() {
+                // An eraser can take ownership away after an earlier dab in
+                // this stroke already recorded the face's original colour.
+                if projection_toggles.remove(&face) {
+                    entry.projection_toggles.push(face);
+                }
                 if open_faces.insert(face) {
                     entry.colors.push((face, color));
+                    if let (Some(saved), Some(&value)) =
+                        (&mut entry.underpaint, underpaint.and_then(|v| v.get(&face)))
+                    {
+                        saved.push((face, value));
+                    }
                     if let Some(&sample) = prev_gradients.get(&face) {
                         entry.gradients.push((face, sample));
                     }
@@ -728,14 +866,26 @@ impl History {
         self.undo_with_gradients(colors, labels, &mut HashMap::new())
     }
 
+    #[cfg(test)]
     pub fn undo_with_gradients(
         &mut self,
         colors: &mut [[u8; 4]],
         labels: &mut [u32],
         gradients: &mut HashMap<u32, GradientSample>,
     ) -> Option<HistoryOutcome> {
+        self.undo_with_owners(colors, labels, gradients, &mut HashSet::new())
+    }
+
+    #[cfg(test)]
+    pub fn undo_with_owners(
+        &mut self,
+        colors: &mut [[u8; 4]],
+        labels: &mut [u32],
+        gradients: &mut HashMap<u32, GradientSample>,
+        owners: &mut HashSet<u32>,
+    ) -> Option<HistoryOutcome> {
         let mut entry = self.undo.pop_back()?;
-        let outcome = self.apply(&mut entry, colors, labels, gradients);
+        let outcome = self.apply(&mut entry, colors, labels, gradients, owners, &mut |_| {});
         self.redo.push(entry);
         // An undo ends whatever stroke was still accepting appends; the next
         // paint call must not merge into an entry that has already moved.
@@ -751,14 +901,26 @@ impl History {
         self.redo_with_gradients(colors, labels, &mut HashMap::new())
     }
 
+    #[cfg(test)]
     pub fn redo_with_gradients(
         &mut self,
         colors: &mut [[u8; 4]],
         labels: &mut [u32],
         gradients: &mut HashMap<u32, GradientSample>,
     ) -> Option<HistoryOutcome> {
+        self.redo_with_owners(colors, labels, gradients, &mut HashSet::new())
+    }
+
+    #[cfg(test)]
+    pub fn redo_with_owners(
+        &mut self,
+        colors: &mut [[u8; 4]],
+        labels: &mut [u32],
+        gradients: &mut HashMap<u32, GradientSample>,
+        owners: &mut HashSet<u32>,
+    ) -> Option<HistoryOutcome> {
         let mut entry = self.redo.pop()?;
-        let outcome = self.apply(&mut entry, colors, labels, gradients);
+        let outcome = self.apply(&mut entry, colors, labels, gradients, owners, &mut |_| {});
         self.undo.push_back(entry);
         self.open_stroke = None;
         self.open_faces.clear();
@@ -771,13 +933,18 @@ impl History {
         colors: &mut [[u8; 4]],
         labels: &mut [u32],
         gradients: &mut HashMap<u32, GradientSample>,
+        owners: &mut HashSet<u32>,
+        swap_extra: &mut impl FnMut(&mut HistoryEntry),
     ) -> HistoryOutcome {
-        let old_gradient_bytes =
-            entry.gradients.capacity() * std::mem::size_of::<(u32, GradientSample)>();
+        for &face in &entry.projection_toggles {
+            if !owners.remove(&face) {
+                owners.insert(face);
+            }
+        }
+        let old_bytes = entry.bytes();
         entry.apply_swap(colors, labels, gradients);
-        let new_gradient_bytes =
-            entry.gradients.capacity() * std::mem::size_of::<(u32, GradientSample)>();
-        self.bytes = self.bytes.saturating_sub(old_gradient_bytes) + new_gradient_bytes;
+        swap_extra(entry);
+        self.bytes = self.bytes.saturating_sub(old_bytes) + entry.bytes();
         HistoryOutcome {
             kind: entry.kind,
             faces: entry.colors.iter().map(|&(f, _)| f).collect(),
@@ -1200,6 +1367,8 @@ mod tests {
                 colors,
                 labels,
                 gradients: Vec::new(),
+                projection_toggles: Vec::new(),
+                underpaint: None,
                 gradient_context: None,
             }],
             Vec::new(),
@@ -1242,6 +1411,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn projection_history_fits_the_actual_vectors_including_the_new_action() {
+        let budget = std::mem::size_of::<HistoryEntry>() + 12;
+        let mut colors = Vec::with_capacity(128);
+        colors.push((0, [0; 4]));
+        let mut projection_toggles = Vec::with_capacity(64);
+        projection_toggles.push(0);
+        let action = RawEntry {
+            kind: OpKind::Projection,
+            stroke_id: None,
+            colors,
+            labels: Vec::new(),
+            gradients: Vec::new(),
+            projection_toggles,
+            underpaint: None,
+            gradient_context: None,
+        };
+        let history = History::with_limits(1, budget)
+            .projection_history(vec![action])
+            .unwrap();
+        let allocated: usize = history.applied_entries().map(HistoryEntry::bytes).sum();
+        assert_eq!(allocated, history.bytes());
+        assert!(allocated <= budget);
+    }
+
     /// Kind bytes are a persisted contract; byte 5 is reserved for a future
     /// model-transform op and must not be reused before that op exists.
     #[test]
@@ -1253,6 +1447,7 @@ mod tests {
         assert_eq!(OpKind::Split.to_u8(), 4);
         assert_eq!(OpKind::GradientBrush.to_u8(), 6);
         assert_eq!(OpKind::GradientFill.to_u8(), 7);
+        assert_eq!(OpKind::Projection.to_u8(), 8);
 
         for kind in [
             OpKind::Paint,
@@ -1262,6 +1457,7 @@ mod tests {
             OpKind::Split,
             OpKind::GradientBrush,
             OpKind::GradientFill,
+            OpKind::Projection,
         ] {
             assert_eq!(
                 OpKind::from_u8(kind.to_u8()),
@@ -1276,7 +1472,7 @@ mod tests {
             None,
             "kind 5 预留给模型变换，本版本不可加载"
         );
-        for b in 8..=u8::MAX {
+        for b in 9..=u8::MAX {
             assert_eq!(OpKind::from_u8(b), None, "byte {b} is not a known op kind");
         }
     }

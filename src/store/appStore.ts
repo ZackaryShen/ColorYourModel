@@ -195,6 +195,7 @@ interface AppStore {
   setGradientEnabled: (enabled: boolean) => void;
   setGradientStops: (stops: GradientColor[]) => void;
   rememberGradientContext: (context: GradientPaintContext) => void;
+  syncProjectionOwnership: (hasProjectionPaint: boolean | undefined) => void;
   restoreHistoryGradient: (context: GradientPaintContext | null | undefined, hasGradientPaint: boolean | undefined) => void;
   setSavedGradientGuide: (show: boolean) => void;
   setShadingMode: (m: "flat" | "shaded") => void;
@@ -740,6 +741,10 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
   setGradientEnabled: (gradientEnabled) => set({ gradientEnabled, showSavedGradientGuide: false }),
   setGradientStops: (gradientStops) => set({ gradientStops, showSavedGradientGuide: false }),
   rememberGradientContext: (gradientContext) => set({ gradientContext, hasGradientPaint: true, showSavedGradientGuide: false }),
+  syncProjectionOwnership: (hasProjectionPaint) => set(state => {
+    if (!state.meshData || hasProjectionPaint === undefined || !!state.meshData.hasProjectionPaint === hasProjectionPaint) return state;
+    return { meshData: { ...state.meshData, hasProjectionPaint } };
+  }),
   restoreHistoryGradient: (context, hasGradientPaint) => set(state => ({
     hasGradientPaint: hasGradientPaint ?? state.hasGradientPaint,
     ...(context

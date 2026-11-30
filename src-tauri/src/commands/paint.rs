@@ -18,6 +18,8 @@ use crate::paint::spray::spray_hit;
 pub struct PaintResult {
     pub updated_faces: Vec<u32>,
     pub updated_colors: Vec<[u8; 4]>,
+    #[serde(default)]
+    pub has_projection_paint: bool,
 }
 
 /// Turn a list of `(face, colour)` updates into the wire format, after
@@ -38,7 +40,10 @@ fn commit(
         .into_iter()
         .filter(|(face, color)| {
             mesh.face_colors.get(*face as usize).is_some_and(|old| {
-                old != color || tracks_coverage || mesh.gradient_faces.contains_key(face)
+                old != color
+                    || tracks_coverage
+                    || (source.is_some() && mesh.projection_faces.contains(face))
+                    || mesh.gradient_faces.contains_key(face)
             })
         })
         .collect();
@@ -46,6 +51,7 @@ fn commit(
     mesh.record_paint_sources(source, &updates);
     let (updated_faces, updated_colors) = updates.into_iter().unzip();
     PaintResult {
+        has_projection_paint: !mesh.projection_faces.is_empty(),
         updated_faces,
         updated_colors,
     }
@@ -66,8 +72,10 @@ fn commit_dabs(
             (face, painted)
         })
         .collect();
-    mesh.record_texture_dabs(color, dabs);
-    commit(mesh, stroke_id, updates, Some(color))
+    let blends = mesh.texture_dab_blends(color, dabs);
+    let result = commit(mesh, stroke_id, updates, Some(color));
+    mesh.texture_paint_blends.extend(blends);
+    result
 }
 
 #[tauri::command]
@@ -206,6 +214,7 @@ fn commit_gradient(
         .map(|(face, _)| (face, mesh.face_colors[face as usize]))
         .unzip();
     PaintResult {
+        has_projection_paint: !mesh.projection_faces.is_empty(),
         updated_faces,
         updated_colors,
     }
@@ -390,16 +399,28 @@ pub fn erase_paint(
 
     let hidden = hidden_snapshot(mesh);
     let hits = cull_hidden(mesh, brush_hit(mesh, center_face, radius), &hidden);
-    // Iteration 21: the eraser restores DEFAULT_FACE_COLOR, not literal white,
-    // so erased faces match never-painted ones on both canvas themes.
-    let updates: Vec<(u32, [u8; 4])> = hits
-        .into_iter()
-        .map(|fid| (fid, DEFAULT_FACE_COLOR))
-        .collect();
-
-    let result = commit(mesh, stroke_id, updates, None);
+    let result = apply_eraser(mesh, stroke_id, hits);
     mesh_guard.commit_if(!result.updated_faces.is_empty());
     Ok(result)
+}
+
+fn apply_eraser(mesh: &mut MeshModel, stroke_id: Option<u64>, hits: Vec<u32>) -> PaintResult {
+    let faces: Vec<_> = hits
+        .into_iter()
+        .filter(|&id| {
+            mesh.face_colors[id as usize] != DEFAULT_FACE_COLOR
+                || mesh.gradient_faces.contains_key(&id)
+                || mesh.projection_faces.contains(&id)
+        })
+        .collect();
+    mesh.apply_eraser(stroke_id, &faces);
+    let updates: Vec<_> = faces.iter().map(|&id| (id, DEFAULT_FACE_COLOR)).collect();
+    mesh.record_paint_sources(None, &updates);
+    PaintResult {
+        updated_colors: vec![DEFAULT_FACE_COLOR; faces.len()],
+        updated_faces: faces,
+        has_projection_paint: !mesh.projection_faces.is_empty(),
+    }
 }
 
 /// Drop faces whose segment label is in `hidden` — the backend half of the
@@ -463,6 +484,7 @@ pub fn apply_fill_segments(
         .collect();
     if updates.is_empty() {
         return PaintResult {
+            has_projection_paint: !mesh.projection_faces.is_empty(),
             updated_faces: Vec::new(),
             updated_colors: Vec::new(),
         };
@@ -550,6 +572,7 @@ pub fn replace_paint_source(
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
     if from == to {
         return Ok(PaintResult {
+            has_projection_paint: !mesh.projection_faces.is_empty(),
             updated_faces: Vec::new(),
             updated_colors: Vec::new(),
         });
@@ -560,8 +583,10 @@ pub fn replace_paint_source(
     let updates = mesh.replace_paint_source(from, to);
     let changed = !updates.is_empty();
     let (updated_faces, updated_colors) = updates.into_iter().unzip();
+    let has_projection_paint = !mesh.projection_faces.is_empty();
     mesh_guard.commit_if(changed);
     Ok(PaintResult {
+        has_projection_paint,
         updated_faces,
         updated_colors,
     })
@@ -591,6 +616,7 @@ fn apply_replace_paint_source_shaped(
 ) -> PaintResult {
     if from == to {
         return PaintResult {
+            has_projection_paint: !mesh.projection_faces.is_empty(),
             updated_faces: Vec::new(),
             updated_colors: Vec::new(),
         };
@@ -598,6 +624,7 @@ fn apply_replace_paint_source_shaped(
     let faces: Vec<u32> = mesh.paint_source_faces(from);
     if faces.is_empty() {
         return PaintResult {
+            has_projection_paint: !mesh.projection_faces.is_empty(),
             updated_faces: Vec::new(),
             updated_colors: Vec::new(),
         };
@@ -622,6 +649,9 @@ fn apply_replace_paint_source_shaped(
         faces
             .into_iter()
             .map(|face| {
+                if mesh.texture_paint_blends.contains_key(&face) {
+                    return (face, mesh.recolour_texture_dab(face, to));
+                }
                 let painted = mesh.face_colors[face as usize];
                 let coverage = if denominator > f32::EPSILON {
                     let numerator: f32 = deltas
@@ -689,7 +719,12 @@ pub async fn used_colors(
 
 fn is_unpainted_colour(mesh: &crate::mesh::model::MeshModel, rgba: [u8; 4]) -> bool {
     // A baked texture can deliberately contain the exact STL placeholder gray.
-    rgba == DEFAULT_FACE_COLOR && !mesh.texture_painting
+    rgba == DEFAULT_FACE_COLOR
+        && !mesh.texture_painting
+        && !mesh
+            .projection_faces
+            .iter()
+            .any(|&id| mesh.face_colors.get(id as usize) == Some(&rgba))
 }
 
 /// Sync the hidden-region view state from the frontend (#24/#29). The set
@@ -706,7 +741,11 @@ pub fn set_hidden_labels(
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
     let index = ws.validate_active(tab_id)?;
     let mesh = ws.tabs[index].mesh.as_mut().ok_or("No mesh loaded")?;
-    mesh.hidden_labels = labels.into_iter().collect();
+    let hidden = labels.into_iter().collect();
+    if mesh.hidden_labels != hidden {
+        mesh.hidden_labels = hidden;
+        ws.bump_revision();
+    }
     Ok(())
 }
 
@@ -731,7 +770,12 @@ fn replace_updates(mesh: &crate::mesh::model::MeshModel, from: [u8; 4]) -> (Vec<
     let mut faces = Vec::new();
     let mut regions = std::collections::HashSet::new();
     for (f, &c) in mesh.face_colors.iter().enumerate() {
-        if c != from {
+        if c != from
+            || (from == DEFAULT_FACE_COLOR
+                && !mesh.texture_painting
+                && !mesh.projection_faces.is_empty()
+                && !mesh.projection_faces.contains(&(f as u32)))
+        {
             continue;
         }
         faces.push(f as u32);
@@ -930,6 +974,121 @@ mod shaped_repaint_tests {
             apply_replace_paint_source_shaped(&mut smart, WHITE, BLACK).updated_colors,
             [BLACK]
         );
+    }
+
+    #[test]
+    fn same_rgb_projection_replaces_brush_provenance_across_history_and_project_saves() {
+        let mut old = textured_face(BLACK);
+        dab(&mut old, WHITE, 0.5);
+        let gray = old.face_colors[0];
+        let mut vertices = old.vertices.clone();
+        vertices.push([0.5, 0.5, 0.]);
+        let mut mesh = old
+            .with_projection(
+                &vertices,
+                &[[0, 1, 3], [0, 3, 2]],
+                &[0, 0],
+                &[gray; 2],
+                &[true, false],
+            )
+            .unwrap();
+        assert_eq!(mesh.paint_source_faces(WHITE), [1]);
+        dab(&mut mesh, WHITE, 0.5);
+        assert_eq!(
+            mesh.recolour_texture_dab(0, BLACK),
+            mix_color(&gray, &BLACK, 0.5)
+        );
+        mesh.seek_edit(2).unwrap();
+        assert_eq!(mesh.paint_source_faces(WHITE), [1]);
+        dab(&mut mesh, gray, 0.5);
+        assert_eq!(mesh.paint_source_faces(gray), [0]);
+        assert_eq!(mesh.face_colors, [gray; 2]);
+        let dir = tempfile::tempdir().unwrap();
+        let save = |mesh: &MeshModel| {
+            let path = dir.path().join("brush-history.3mf");
+            crate::export::threemf::write_project_3mf(
+                &[crate::export::threemf::ProjectPlate {
+                    name: "Brush history".into(),
+                    mesh,
+                }],
+                0,
+                &path,
+                None,
+                None,
+                crate::export::threemf::ProjectWritePurpose::EngineeringSave,
+                &|_, _| {},
+            )
+            .unwrap();
+            let plate = crate::threemf::load_plate(&path, 0, &|_, _| {}).unwrap();
+            assert!(!plate.history_dropped);
+            plate.mesh
+        };
+        let mut mesh = save(&mesh);
+        assert_eq!(mesh.paint_source_faces(WHITE), [1]);
+        assert_eq!(mesh.paint_source_faces(gray), [0]);
+        mesh.seek_edit(2).unwrap();
+        assert_eq!(mesh.paint_source_faces(WHITE), [1]);
+        assert!(mesh.paint_source_faces(gray).is_empty());
+        assert!(!mesh.texture_paint_blends.contains_key(&0));
+        assert!(mesh.projection_faces.contains(&0));
+        mesh.seek_edit(1).unwrap();
+        assert!(mesh.projection_faces.is_empty());
+        let mut mesh = save(&mesh);
+        let mut white_faces = mesh.paint_source_faces(WHITE);
+        white_faces.sort();
+        assert_eq!(white_faces, [0, 1]);
+        assert_eq!(mesh.recolour_texture_dab(0, BLACK), BLACK);
+        mesh.seek_edit(2).unwrap();
+        assert_eq!(mesh.paint_source_faces(WHITE), [1]);
+        assert!(!mesh.texture_paint_blends.contains_key(&0));
+        mesh.seek_edit(3).unwrap();
+        assert_eq!(mesh.paint_source_faces(gray), [0]);
+        let repaint = apply_replace_paint_source_shaped(&mut mesh, gray, WHITE);
+        assert_eq!(repaint.updated_faces, [0]);
+        assert_eq!(repaint.updated_colors, [mix_color(&gray, &WHITE, 0.5)]);
+        assert_eq!(mesh.paint_source_faces(WHITE).len(), 2);
+    }
+
+    #[test]
+    fn same_rgb_brush_keeps_native_and_projection_ownership_separate() {
+        let mut original = textured_face(DEFAULT_FACE_COLOR);
+        original.texture_painting = false;
+        original.source_material_slots = vec![5];
+        original.source_material_colors = vec![Some(DEFAULT_FACE_COLOR); 5];
+        let mut vertices = original.vertices.clone();
+        let [a, b, c] = original.faces[0];
+        let midpoint = vertices.len() as u32;
+        vertices.push(std::array::from_fn(|i| {
+            (vertices[b as usize][i] + vertices[c as usize][i]) / 2.
+        }));
+        let mut mesh = original
+            .with_projection(
+                &vertices,
+                &[[a, b, midpoint], [a, midpoint, c]],
+                &[0, 0],
+                &[DEFAULT_FACE_COLOR; 2],
+                &[true, false],
+            )
+            .unwrap();
+        let paint = commit_dabs(
+            &mut mesh,
+            Some(123),
+            vec![(0, 1.), (1, 1.)],
+            DEFAULT_FACE_COLOR,
+        );
+        assert_eq!(paint.updated_faces, [0]);
+        assert_eq!(mesh.projection_faces, std::collections::HashSet::from([0]));
+        assert_eq!(crate::export::gradient::original_slot(&mesh, 0), None);
+        assert_eq!(crate::export::gradient::original_slot(&mesh, 1), Some(5));
+        let replacement = apply_replace_face_color(&mut mesh, DEFAULT_FACE_COLOR, WHITE);
+        assert_eq!(replacement.updated_faces, [0]);
+        let erase = apply_eraser(&mut mesh, None, vec![0]);
+        assert_eq!(erase.updated_colors, [DEFAULT_FACE_COLOR]);
+        assert!(!erase.has_projection_paint);
+        assert_eq!(crate::export::gradient::original_slot(&mesh, 0), None);
+        mesh.seek_edit(mesh.history.undo_depth() - 1).unwrap();
+        assert_eq!(mesh.face_colors, [WHITE, DEFAULT_FACE_COLOR]);
+        assert_eq!(mesh.projection_faces, std::collections::HashSet::from([0]));
     }
 
     #[test]

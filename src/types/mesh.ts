@@ -39,6 +39,7 @@ export interface MeshData {
    *  (the model opens with an empty stack). A missing part stays false. */
   historyDropped?: boolean;
   texturePainting?: boolean;
+  hasProjectionPaint?: boolean;
   canUndo?: boolean;
   canRedo?: boolean;
   gradientContext?: GradientPaintContext;
@@ -47,6 +48,7 @@ export interface MeshData {
 }
 
 export interface PaintResult {
+  hasProjectionPaint?: boolean;
   updatedFaces: number[];
   updatedColors: number[][];
 }
@@ -163,6 +165,7 @@ export interface ManualPointResult {
 ///   - `full === true`  — replace `segments`/`segmentLabels`/`faceColors` wholesale.
 /// `canUndo`/`canRedo` let the toolbar converge even if a prior response dropped.
 export interface HistoryResult {
+  hasProjectionPaint?: boolean;
   applied: boolean;
   full: boolean;
   faces: number[];
@@ -199,6 +202,7 @@ export type HistoryOpKind =
   | "paint"
   | "gradientBrush"
   | "gradientFill"
+  | "projection"
   | "legacyGradientPaint"
   | "segmentPaint"
   | "region"

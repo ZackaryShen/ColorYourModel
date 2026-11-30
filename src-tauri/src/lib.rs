@@ -22,6 +22,7 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_opener::init())
         .manage(AppState::new())
+        .manage(commands::projection::ProjectionState::default())
         .manage(commands::texture::TextureImportJobs::default())
         .manage(commands::update::UpdateState::new())
         .invoke_handler(tauri::generate_handler![
@@ -32,6 +33,12 @@ pub fn run() {
             commands::mesh::rename_tab,
             commands::mesh::project_tabs,
             commands::mesh::get_face_color,
+            commands::projection::begin_projection,
+            commands::projection::load_projection_source,
+            commands::projection::prepare_projection,
+            commands::projection::cancel_projection,
+            commands::projection::release_projection_source,
+            commands::projection::apply_projection,
             commands::texture::prepare_texture,
             commands::texture::apply_texture,
             commands::texture::cancel_texture,

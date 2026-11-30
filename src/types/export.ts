@@ -17,6 +17,7 @@ export interface MachineSummary {
   slotsByNozzle: Record<string, number>;
   /** Slicer targets this machine can be exported for. */
   targetSlicers: string[];
+  defaultSelection?: ExportSelection;
   processes: ProcessSummary[];
   filaments: FilamentSummary[];
 }
@@ -62,6 +63,7 @@ export interface PersistedExportSelection {
 export type Rgb = [number, number, number];
 
 export interface ExportPalettePreview {
+  activePlateOnly?: boolean;
   flat: string[];
   gradientBySlotCount: Record<number, { colors: string[]; approximated: boolean }>;
 }
@@ -81,9 +83,11 @@ export interface TextureMappingPreview {
   revision: string;
   rows: { rgb: Rgb; faceCount: number }[];
   accepted: TextureSlotMapping | null;
+  sourceProfile?: { selection: ExportSelection; machineName: string; colors: Rgb[] };
+  suggestedSlotColors?: Rgb[];
   grouping?: {
     sourceColorCount: number;
-    /** Zero-based export row index for every triangle, in mesh order. */
+    /** Zero-based export row index in mesh order. 255 retains the original assignment. */
     faceRows: number[];
   };
 }

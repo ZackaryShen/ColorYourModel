@@ -1,0 +1,46 @@
+.toolbar-action[data-unavailable] {
+  cursor: not-allowed;
+}
+
+.toolbar-action > button:disabled {
+  pointer-events: none;
+}
+
+.toolbar-projection-icon {
+  width: 25px;
+  height: 25px;
+  flex-shrink: 0;
+  color: var(--accent-text);
+}
+
+.toolbar-tooltip-anchor {
+  position: fixed;
+  z-index: 1000;
+  transform: translateY(-50%);
+  padding-left: 8px;
+}
+
+.toolbar-tooltip {
+  width: max-content;
+  max-width: 220px;
+  padding: 7px 10px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-panel);
+  color: var(--text-2);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.toolbar-tooltip strong {
+  display: block;
+  margin-bottom: 2px;
+  color: var(--text-1);
+  font-size: 13px;
+}
+
+.toolbar-tooltip-reason {
+  margin-top: 4px;
+  color: var(--text-1);
+}

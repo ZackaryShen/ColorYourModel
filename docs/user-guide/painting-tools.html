@@ -349,6 +349,14 @@ pre.mermaid.mermaid-offline::after {
 </ul>
 <h2 id="undo--redo">Undo / redo</h2>
 <p>One unified timeline covers brush, spray, fill, erase and manual region edits — <code>Ctrl+Z</code> / <code>Ctrl+Y</code> (or the toolbar buttons) walk it back and forth. Backend-enforced, so it stays consistent across tools.</p>
+<h2 id="image-projection">Image projection</h2>
+<p>Open <strong>Image projection</strong> on the toolbar with a plate selected. Choose a PNG, JPEG, or one of the nine built-in materials.</p>
+<ul>
+<li><strong>Local decal</strong> previews the image on the visible surface near the centre of the view. Click the model to reposition it, or drag a material thumbnail onto the desired spot. Drag directly on the model to move or rotate the decal. In <strong>Scale</strong>, drag a corner of the projection frame. The width slider and millimetre input also resize the pattern. Choose <strong>Orbit</strong> to inspect the sides. Hidden regions and surfaces behind the first visible surface keep their colours.</li>
+<li><strong>Tile whole model</strong> wraps all surfaces, including hidden regions. Enter the width of one repeat in millimetres. Local images start with mirror repeat. PNG transparency reveals the existing paint.</li>
+<li>Switch between <strong>Original image</strong> and <strong>Baked colors</strong> at the same camera angle. Set the colour limit (1–16) and inspect the palette and covered face count. Dense meshes bake directly on their existing faces. Subdivision and undo-history budgets may limit fine detail. Enlarge the pattern if the preview loses small features.</li>
+</ul>
+<p>Choose <strong>Apply to plate</strong> from the baked view. To place another decal from the same view, choose <strong>Apply and continue</strong>. Each application adds one undo step and keeps earlier colours outside its coverage. Continue painting or save a project 3MF to keep the result and its history after moving the source image. For print export, confirm the physical filament for each projected colour. Native mixed-filament recipes require compatible source spools in their original order.</p>
 <h2 id="gradient-painting">Gradient painting</h2>
 <p>Select <strong>Brush</strong> or <strong>Fill</strong>, turn on <strong>Gradient</strong>, and arrange two to eight colours in the settings. Both tools use the same ordered colours.</p>
 <ul>
@@ -368,7 +376,7 @@ pre.mermaid.mermaid-offline::after {
 <p>Pick palette colours from the colour panel; the palette slots map to filament slots at export time (see <a href="exporting.html">Exporting</a>).</p>
 
     </article>
-    <details class="toc" open><summary>On this page</summary><ul><li class="toc-h2"><a href="#the-tools">The tools</a></li><li class="toc-h2"><a href="#fill-is-region-authoritative">Fill is region-authoritative</a></li><li class="toc-h2"><a href="#undo--redo">Undo / redo</a></li><li class="toc-h2"><a href="#gradient-painting">Gradient painting</a></li><li class="toc-h2"><a href="#viewing-and-navigating">Viewing and navigating</a></li><li class="toc-h2"><a href="#colours">Colours</a></li></ul></details>
+    <details class="toc" open><summary>On this page</summary><ul><li class="toc-h2"><a href="#the-tools">The tools</a></li><li class="toc-h2"><a href="#fill-is-region-authoritative">Fill is region-authoritative</a></li><li class="toc-h2"><a href="#undo--redo">Undo / redo</a></li><li class="toc-h2"><a href="#image-projection">Image projection</a></li><li class="toc-h2"><a href="#gradient-painting">Gradient painting</a></li><li class="toc-h2"><a href="#viewing-and-navigating">Viewing and navigating</a></li><li class="toc-h2"><a href="#colours">Colours</a></li></ul></details>
   </main>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>

@@ -41,6 +41,7 @@ pub struct Workspace {
     pub tabs: Vec<Tab>,
     pub active: Option<u64>,
     next_id: u64,
+    pub(super) edit_revision: u64,
     pub source_presets: Option<Result<SourcePresets, String>>,
     pub project_path: Option<PathBuf>,
     pub(super) source_layout: Option<crate::threemf::ProjectLayout>,
@@ -52,10 +53,16 @@ impl Workspace {
             tabs: Vec::new(),
             active: None,
             next_id: 1,
+            edit_revision: 0,
             source_presets: None,
             project_path: None,
             source_layout: None,
         }
+    }
+
+    // A workspace-wide generation also invalidates a preview after A → B → A.
+    pub(super) fn bump_revision(&mut self) {
+        self.edit_revision += 1;
     }
 
     pub fn active_id(&self) -> Option<u64> {
@@ -118,6 +125,7 @@ impl Workspace {
             history_dropped: false,
             color_histogram: None,
         });
+        self.bump_revision();
         self.active = Some(id);
         self.evict_clean_inactive();
         Ok(id)
@@ -179,6 +187,7 @@ impl Workspace {
                 color_histogram: None,
             });
         }
+        self.bump_revision();
         self.tabs = tabs;
         self.active = active;
         self.source_presets = presets;
@@ -252,6 +261,7 @@ impl Workspace {
         self.ensure_idle()?;
         let index = self.index(id)?;
         self.ensure_resident_with_progress(index, progress)?;
+        self.bump_revision();
         self.active = Some(id);
         self.evict_clean_inactive();
         Ok(())
@@ -271,6 +281,7 @@ impl Workspace {
         } else if self.tabs.len() == 1 {
             self.active = None;
         }
+        self.bump_revision();
         self.tabs.remove(index);
         if self.tabs.is_empty() {
             self.project_path = None;
@@ -328,6 +339,7 @@ impl<'a> MeshGuard<'a> {
     }
     pub fn commit_if(&mut self, changed: bool) {
         if changed {
+            self.workspace.bump_revision();
             self.workspace.tabs[self.index].dirty = true;
             self.workspace.tabs[self.index].color_histogram = None;
         }
