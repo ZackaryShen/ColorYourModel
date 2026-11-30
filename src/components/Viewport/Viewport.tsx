@@ -77,12 +77,24 @@ function useOverlayColors() {
 
 // Shared controls reference — set by ControlsBridge, read by MeshDisplay
 let _orbitControls: (THREE.EventDispatcher & {
+  object: THREE.Camera;
   enableRotate: boolean;
   enablePan: boolean;
   mouseButtons: { LEFT: number; MIDDLE: number; RIGHT: number };
   target: THREE.Vector3;
   update: () => void;
 }) | null = null;
+
+// The editor displays Z-up model coordinates inside a group rotated -90° about X.
+export function projectionViewAxes() {
+  const camera = _orbitControls?.object;
+  const axis = (x: number, y: number, z: number): [number, number, number] => {
+    const v = new THREE.Vector3(x, y, z);
+    if (camera) v.applyQuaternion(camera.quaternion);
+    return [v.x, -v.z, v.y];
+  };
+  return { right: axis(1, 0, 0), up: axis(0, 1, 0) };
+}
 
 // Is Alt key currently held? When held, left-drag rotates the camera even
 // while a paint/segment/lasso tool is active (see MeshDisplay Alt handler).
@@ -1253,6 +1265,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
       const st = useAppStore.getState();
       st.setHistoryFlags(result.canUndo, result.canRedo);
       if (!result.applied) return;
+      st.syncProjectionOwnership(result.hasProjectionPaint);
       st.restoreHistoryGradient(result.gradientContext, result.hasGradientPaint);
       if (result.full) {
         if (result.segmentLabels && result.segments && result.faceColors) {
@@ -1642,6 +1655,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
         setHoverProbe(`[FILL-RX] opts.hover=${opts?.hoveredSegment ?? "null"} → passed to paintFace`);
         if (result && isCurrentTabResult(result)) {
           const gpu = updateFaceColors(result.updatedFaces, result.updatedColors);
+          useAppStore.getState().syncProjectionOwnership(result.hasProjectionPaint);
           const first5 = result.updatedFaces.slice(0, 5).join(",");
           const state = useAppStore.getState();
           // Diagnostic: compare highlight face count vs actual fill face count.
@@ -1723,6 +1737,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
           if (result.updatedFaces.length > 0) {
             applyGradientResult.current(result.updatedFaces, result.updatedColors);
             const state = useAppStore.getState();
+            state.syncProjectionOwnership(result.hasProjectionPaint);
             state.rememberGradientContext({
               tool, stops: job.stops, radius: job.radius,
               points: job.tool === PaintTool.Brush ? job.points : [job.start, job.end],

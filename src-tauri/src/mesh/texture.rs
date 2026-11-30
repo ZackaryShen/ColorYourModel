@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) const MAX_FACES: usize = 200_000;
 const MAX_FILE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
-const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 4096;
 const MAX_IMAGE_PIXELS: u64 = 8 * 1024 * 1024;
 const MAX_SUBDIVISION_LEVELS: i32 = 6;
@@ -189,7 +189,7 @@ pub fn load_texture(
     })
 }
 
-fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
+pub(super) fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Relaxed) {
         return Err("Texture conversion was cancelled".into());
     }
@@ -705,24 +705,7 @@ fn read_geometry(
 }
 
 fn decode_texture(bytes: &[u8], mime: &str) -> Result<RgbImage, String> {
-    let invalid = |error| format!("Invalid GLB base-color image: {error}");
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_EDGE);
-    limits.max_image_height = Some(MAX_IMAGE_EDGE);
-    limits.max_alloc = Some(MAX_IMAGE_PIXELS * 8);
-    let decoded = if mime == "image/png" {
-        let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits)
-            .map_err(invalid)?;
-        if decoder.is_apng().map_err(invalid)? {
-            return Err("GLB base-color image must be a static PNG or JPEG".into());
-        }
-        decode_bounded_image(decoder)?
-    } else {
-        let mut decoder =
-            image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes)).map_err(invalid)?;
-        decoder.set_limits(limits).map_err(invalid)?;
-        decode_bounded_image(decoder)?
-    };
+    let decoded = decode_limited_image(bytes, mime, ImageCoordinates::Encoded)?;
 
     use DynamicImage::*;
     let translucent = match &decoded {
@@ -738,13 +721,59 @@ fn decode_texture(bytes: &[u8], mime: &str) -> Result<RgbImage, String> {
     Ok(decoded.into_rgb8())
 }
 
-fn decode_bounded_image(decoder: impl ImageDecoder) -> Result<DynamicImage, String> {
+/// UVs in a GLB address the encoded texels; a placed photograph follows its camera orientation.
+#[derive(Clone, Copy)]
+pub(super) enum ImageCoordinates {
+    Encoded,
+    Display,
+}
+
+pub(super) fn decode_limited_image(
+    bytes: &[u8],
+    mime: &str,
+    coordinates: ImageCoordinates,
+) -> Result<DynamicImage, String> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err("Image exceeds the 8 MiB file budget".into());
+    }
+    let invalid = |error| format!("Invalid image: {error}");
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_EDGE);
+    limits.max_image_height = Some(MAX_IMAGE_EDGE);
+    limits.max_alloc = Some(MAX_IMAGE_PIXELS * 8);
+    if mime == "image/png" {
+        let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits)
+            .map_err(invalid)?;
+        if decoder.is_apng().map_err(invalid)? {
+            return Err("Select a static PNG or JPEG".into());
+        }
+        decode_bounded_image(decoder, coordinates)
+    } else {
+        let mut decoder =
+            image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes)).map_err(invalid)?;
+        decoder.set_limits(limits).map_err(invalid)?;
+        decode_bounded_image(decoder, coordinates)
+    }
+}
+
+fn decode_bounded_image(
+    mut decoder: impl ImageDecoder,
+    coordinates: ImageCoordinates,
+) -> Result<DynamicImage, String> {
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS {
-        return Err("GLB base-color image exceeds the decoded pixel budget".into());
+        return Err("Image exceeds the 8,388,608 decoded pixel budget".into());
     }
-    DynamicImage::from_decoder(decoder)
-        .map_err(|error| format!("Invalid GLB base-color image: {error}"))
+    let orientation = match coordinates {
+        ImageCoordinates::Encoded => image::metadata::Orientation::NoTransforms,
+        ImageCoordinates::Display => decoder
+            .orientation()
+            .map_err(|error| format!("Invalid image orientation: {error}"))?,
+    };
+    let mut image =
+        DynamicImage::from_decoder(decoder).map_err(|error| format!("Invalid image: {error}"))?;
+    image.apply_orientation(orientation);
+    Ok(image)
 }
 
 fn longest_texture_edge(triangles: &[Triangle], (width, height): (u32, u32)) -> f64 {
@@ -833,7 +862,7 @@ fn wrap_name(wrap: WrappingMode) -> &'static str {
     }
 }
 
-fn texel_axis(uv: f64, extent: u32, wrap: WrappingMode) -> (u32, u32, f64) {
+pub(super) fn texel_axis(uv: f64, extent: u32, wrap: WrappingMode) -> (u32, u32, f64) {
     let size = i64::from(extent);
     let normalized = match wrap {
         WrappingMode::ClampToEdge => uv.clamp(0.0, 1.0),

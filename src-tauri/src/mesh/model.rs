@@ -1,3 +1,6 @@
+mod projected;
+pub use projected::ProjectionApplyError;
+
 use petgraph::graph::UnGraph;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -114,14 +117,25 @@ fn intern_gradient_ramp(ramps: &mut Vec<Vec<[u8; 4]>>, stops: &[[u8; 4]]) -> u32
     index as u32 + 1
 }
 
-#[derive(Clone, Copy)]
-struct TexturePaintBlend {
-    base: [u8; 4],
-    coverage: f32,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TexturePaintBlend {
+    pub base: [u8; 4],
+    pub coverage: f32,
+}
+
+/// Sparse state underneath the displayed RGB. A native slot participates
+/// in this delta only when a projection replaces its print assignment.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct FaceUnderpaint {
+    pub slot: u8,
+    pub source: Option<([u8; 4], [u8; 4])>,
+    pub blend: Option<TexturePaintBlend>,
 }
 
 /// Main mesh data structure holding geometry, colors, segmentation, and spatial indices
 pub struct MeshModel {
+    /// Faces currently printed via the RGB assignment table.
+    pub projection_faces: HashSet<u32>,
     pub hidden_labels: std::collections::HashSet<u32>,
     pub source_path: Option<std::path::PathBuf>,
     pub source_plate_count: u32,
@@ -158,7 +172,7 @@ pub struct MeshModel {
     /// stale entries instead of needing explicit invalidation.
     pub paint_sources: HashMap<u32, ([u8; 4], [u8; 4])>,
     /// Live texture dabs keep the actual underpaint and coverage for recolouring.
-    texture_paint_blends: HashMap<u32, TexturePaintBlend>,
+    pub(crate) texture_paint_blends: HashMap<u32, TexturePaintBlend>,
 
     /// User-supplied region names, keyed by segment label.
     ///
@@ -304,6 +318,8 @@ pub struct MeshDataDto {
     #[serde(default)]
     pub has_gradient_paint: bool,
     #[serde(default)]
+    pub has_projection_paint: bool,
+    #[serde(default)]
     pub import_warning: Option<String>,
 }
 
@@ -317,6 +333,7 @@ impl MeshModel {
     /// Create a new empty MeshModel
     pub fn new() -> Self {
         Self {
+            projection_faces: HashSet::new(),
             hidden_labels: std::collections::HashSet::new(),
             source_path: None,
             source_plate_count: 1,
@@ -351,6 +368,84 @@ impl MeshModel {
             },
             unit: "millimeter".to_string(),
         }
+    }
+
+    pub(crate) fn tracks_projection_edits(&self) -> bool {
+        !self.projection_faces.is_empty() || self.history.has_underpaint()
+    }
+
+    pub(crate) fn underpaint(&self, face: u32, native: bool) -> FaceUnderpaint {
+        FaceUnderpaint {
+            slot: if native {
+                self.source_material_slots
+                    .get(face as usize)
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            },
+            source: self.paint_sources.get(&face).copied(),
+            blend: self.texture_paint_blends.get(&face).copied(),
+        }
+    }
+
+    pub(crate) fn seek_edit(&mut self, depth: usize) -> Option<crate::mesh::history::JumpOutcome> {
+        let Self {
+            history,
+            face_colors,
+            segment_labels,
+            gradient_faces,
+            projection_faces,
+            source_material_slots,
+            paint_sources,
+            texture_paint_blends,
+            ..
+        } = self;
+        history.jump_to_full(
+            depth,
+            face_colors,
+            segment_labels,
+            gradient_faces,
+            projection_faces,
+            &mut |entry| {
+                let Some(stored) = &mut entry.underpaint else {
+                    return;
+                };
+                let native = entry.kind == OpKind::Projection;
+                let mut next = Vec::new();
+                for &(face, _) in &entry.colors {
+                    let previous = FaceUnderpaint {
+                        slot: if native {
+                            source_material_slots
+                                .get_mut(face as usize)
+                                .map(|s| std::mem::replace(s, 0))
+                                .unwrap_or(0)
+                        } else {
+                            0
+                        },
+                        source: paint_sources.remove(&face),
+                        blend: texture_paint_blends.remove(&face),
+                    };
+                    if previous != FaceUnderpaint::default() {
+                        next.push((face, previous));
+                    }
+                }
+                next.shrink_to_fit();
+                for (face, value) in std::mem::replace(stored, next) {
+                    if native {
+                        if let Some(slot) = source_material_slots.get_mut(face as usize) {
+                            *slot = value.slot;
+                        }
+                    }
+                    if let Some(source) = value.source {
+                        paint_sources.insert(face, source);
+                    }
+                    if let Some(blend) = value.blend {
+                        texture_paint_blends.insert(face, blend);
+                    }
+                }
+            },
+        )
     }
 
     /// Compute face centers for all triangles
@@ -658,6 +753,7 @@ impl MeshModel {
     pub fn init_default_colors(&mut self) {
         self.face_colors = vec![DEFAULT_FACE_COLOR; self.faces.len()];
         self.gradient_faces.clear();
+        self.projection_faces.clear();
         if self.texture_painting {
             self.paint_sources.clear();
             self.texture_paint_blends.clear();
@@ -937,6 +1033,19 @@ impl MeshModel {
         }
     }
 
+    pub fn apply_eraser(&mut self, stroke_id: Option<u64>, faces: &[u32]) {
+        self.record_paint_edit_with_context(
+            OpKind::Paint,
+            stroke_id,
+            faces.iter().copied(),
+            None,
+            true,
+        );
+        for &face in faces {
+            self.face_colors[face as usize] = DEFAULT_FACE_COLOR;
+        }
+    }
+
     pub fn apply_gradient(&mut self, updates: &[(u32, GradientSample)], context: GradientContext) {
         if updates.is_empty() {
             return;
@@ -947,6 +1056,7 @@ impl MeshModel {
             None,
             updates.iter().map(|&(face, _)| face),
             Some(context),
+            true,
         );
         for &(face, sample) in updates {
             self.face_colors[face as usize] = sample.rgba();
@@ -993,7 +1103,7 @@ impl MeshModel {
         stroke_id: Option<u64>,
         faces: impl IntoIterator<Item = u32>,
     ) {
-        self.record_paint_edit_with_context(kind, stroke_id, faces, None);
+        self.record_paint_edit_with_context(kind, stroke_id, faces, None, false);
     }
 
     fn record_paint_edit_with_context(
@@ -1002,6 +1112,7 @@ impl MeshModel {
         stroke_id: Option<u64>,
         faces: impl IntoIterator<Item = u32>,
         gradient_context: Option<GradientContext>,
+        remove_projection: bool,
     ) {
         let prev_colors: Vec<_> = faces
             .into_iter()
@@ -1015,6 +1126,15 @@ impl MeshModel {
         } else {
             Vec::new()
         };
+        let underpaint = self.tracks_projection_edits().then(|| {
+            prev_colors
+                .iter()
+                .filter_map(|&(face, _)| {
+                    let value = self.underpaint(face, false);
+                    (value != FaceUnderpaint::default()).then_some((face, value))
+                })
+                .collect::<HashMap<_, _>>()
+        });
         let prev_gradients: HashMap<_, _> = prev_colors
             .iter()
             .filter_map(|&(face, _)| {
@@ -1023,26 +1143,43 @@ impl MeshModel {
                     .map(|sample| (face, sample))
             })
             .collect();
-        self.history.record_with_gradients(
+        if underpaint.is_some() && (remove_projection || kind.touches_labels()) {
+            for &(face, _) in &prev_colors {
+                self.paint_sources.remove(&face);
+                self.texture_paint_blends.remove(&face);
+            }
+        }
+        let mut toggles = HashSet::new();
+        if remove_projection {
+            for &(face, _) in &prev_colors {
+                if self.projection_faces.remove(&face) {
+                    toggles.insert(face);
+                }
+            }
+        }
+        self.history.record_face_state(
             kind,
             stroke_id,
             &prev_colors,
             &prev_labels,
             &prev_gradients,
             gradient_context,
+            toggles,
+            underpaint.as_ref(),
         );
     }
 
     /// Capture texture underpaint before making the dab visible in `face_colors`.
-    pub(crate) fn record_texture_dabs(
-        &mut self,
+    pub(crate) fn texture_dab_blends(
+        &self,
         source: [u8; 4],
         dabs: impl IntoIterator<Item = (u32, f32)>,
-    ) {
-        if !self.texture_painting {
-            return;
-        }
+    ) -> Vec<(u32, TexturePaintBlend)> {
+        let mut updates = Vec::new();
         for (face, strength) in dabs {
+            if !self.texture_painting && !self.projection_faces.contains(&face) {
+                continue;
+            }
             let current = self.face_colors[face as usize];
             let strength = strength.clamp(0.0, 1.0);
             let mut blend = TexturePaintBlend {
@@ -1056,8 +1193,9 @@ impl MeshModel {
                     blend.coverage = previous.coverage + (1.0 - previous.coverage) * strength;
                 }
             }
-            self.texture_paint_blends.insert(face, blend);
+            updates.push((face, blend));
         }
+        updates
     }
 
     pub(crate) fn recolour_texture_dab(&self, face: u32, target: [u8; 4]) -> [u8; 4] {
@@ -1080,9 +1218,7 @@ impl MeshModel {
                 }
                 None => {
                     self.paint_sources.remove(&face);
-                    if self.texture_painting {
-                        self.texture_paint_blends.remove(&face);
-                    }
+                    self.texture_paint_blends.remove(&face);
                 }
             }
         }
@@ -1144,8 +1280,9 @@ impl MeshModel {
             return Vec::new();
         }
         let updates: Vec<(u32, [u8; 4])> = faces.iter().map(|&f| (f, to)).collect();
-        self.record_texture_dabs(to, faces.iter().map(|&face| (face, 1.0)));
+        let blends = self.texture_dab_blends(to, faces.iter().map(|&face| (face, 1.0)));
         self.apply_paint(None, &updates);
+        self.texture_paint_blends.extend(blends);
         self.record_paint_sources(Some(to), &updates);
         updates
     }
@@ -1218,6 +1355,7 @@ impl MeshModel {
             can_redo: self.history.can_redo(),
             gradient_context: self.history.gradient_context().cloned(),
             has_gradient_paint: !self.gradient_faces.is_empty(),
+            has_projection_paint: !self.projection_faces.is_empty(),
             import_warning: self.texture_state_dropped.then(|| "3mf-texture".into()),
         }
     }

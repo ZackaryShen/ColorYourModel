@@ -14,6 +14,10 @@ struct TextureState {
     mapping: Option<TextureSlotMapping>,
     #[serde(default = "has_segments_by_default")]
     has_segments: bool,
+    #[serde(default = "has_segments_by_default")]
+    texture_painting: bool,
+    #[serde(default)]
+    saved_brush_state: bool,
 }
 
 fn has_segments_by_default() -> bool {
@@ -34,6 +38,8 @@ pub(crate) fn encode_texture_part(
         fingerprint,
         mapping: mapping.cloned(),
         has_segments: !mesh.segments.is_empty(),
+        texture_painting: mesh.texture_painting,
+        saved_brush_state: mesh.tracks_projection_edits(),
     })
     .map_err(|error| format!("Could not save texture assignments: {error}"))?;
     if bytes.len() as u64 > MAX_TEXTURE_STATE_BYTES {
@@ -61,12 +67,14 @@ pub(crate) fn restore_texture_state(
     if saved.format_version != 1 || saved.fingerprint != expected {
         return Err("Texture state version or geometry does not match this 3MF".into());
     }
-    mesh.texture_painting = true;
-    // Texture stroke groups need the session's underpaint to repaint accurately.
-    mesh.paint_sources.clear();
     if let Some(mapping) = &saved.mapping {
         mapping.validate()?;
     }
+    if saved.texture_painting && !saved.saved_brush_state {
+        // GLB stroke groups need session underpaint to recolour accurately.
+        mesh.paint_sources.clear();
+    }
+    mesh.texture_painting = saved.texture_painting;
     mesh.texture_slot_mapping = saved.mapping;
     Ok(saved.has_segments || mesh.segment_labels.iter().any(|&label| label != 0))
 }
@@ -82,7 +90,8 @@ mod tests {
     fn texture_state_cannot_attach_to_mismatching_geometry() {
         use crate::export::project_state::fingerprint_of;
         use crate::threemf::test_support::Fixture;
-        let mesh = MeshModel::new();
+        let mut mesh = MeshModel::new();
+        mesh.texture_painting = true;
         let saved = fingerprint_of(&[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]], &[[0, 1, 2]]);
         let other = fingerprint_of(&[[0., 0., 0.], [2., 0., 0.], [0., 1., 0.]], &[[0, 1, 2]]);
         let bytes = encode_texture_part(&mesh, saved, None).unwrap();

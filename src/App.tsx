@@ -1,7 +1,9 @@
 import { TabBar } from "./components/TabBar";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Viewport } from "./components/Viewport/Viewport";
+import { ProjectionDialog } from "./components/Projection/ProjectionDialog";
+import type { MeshData } from "./types/mesh";
+import { projectionViewAxes, Viewport } from "./components/Viewport/Viewport";
 import { Toolbar } from "./components/Toolbar/Toolbar";
 import { ColorPanel } from "./components/ColorPanel/ColorPanel";
 import { SegmentsPanel } from "./components/SegmentsPanel/SegmentsPanel";
@@ -40,6 +42,26 @@ function App() {
     useImportStl(textureImport.open);
   const { dragOver } = useDropImport(importFromPath);
   const [confirmExit, setConfirmExit] = useState(false);
+  const [projection, setProjection] = useState<{
+    tab: number;
+    mesh: MeshData;
+    axes: ReturnType<typeof projectionViewAxes>;
+  } | null>(null);
+  const projectionOpen = useRef(false);
+  const projectionApplying = useRef(false);
+  const openProjection = () => {
+    const state = useAppStore.getState();
+    if (!state.activeTabId || !state.meshData || state.isLoading || state.importBusy ||
+        state.saveBusy || state.pendingImportPath || state.pendingCloseTabId != null) return;
+    projectionOpen.current = true;
+    useAppStore.setState({ importBusy: true });
+    setProjection({ tab: state.activeTabId, mesh: state.meshData, axes: projectionViewAxes() });
+  };
+  const closeProjection = () => {
+    projectionOpen.current = false;
+    setProjection(null);
+    useAppStore.setState({ importBusy: false });
+  };
   const [prefsOpen, setPrefsOpen] = useState(false);
   const t = useT();
 
@@ -60,10 +82,11 @@ function App() {
     let unlisten: (() => void) | null = null;
     getCurrentWindow()
       .onCloseRequested(async (event) => {
-        if (textureImport.isApplying()) {
+        if (projectionApplying.current || textureImport.isApplying()) {
           event.preventDefault();
           return;
         }
+        if (projectionOpen.current) closeProjection();
         if (textureImport.isOpen()) textureImport.cancel();
         const { meshData, paintDirty, tabs } = useAppStore.getState();
         // Nothing at stake -> fall through to the default close path.
@@ -95,7 +118,7 @@ function App() {
       <div style={styles.main}>
         {/* Left toolbar */}
         <div style={styles.leftPanel}>
-          <Toolbar onImport={importStl} />
+          <Toolbar onImport={importStl} onProjection={openProjection} />
         </div>
 
         {/* Center viewport */}
@@ -140,12 +163,14 @@ function App() {
       {pendingReplacePath && (
         <DropReplaceDialog onCancel={cancelReplace} onConfirm={confirmReplace} />
       )}
+      {projection && <ProjectionDialog {...projection} onClose={closeProjection} applying={projectionApplying} />}
       {textureImport.session && (
         <TexturePreviewDialog
           session={textureImport.session}
           onApply={textureImport.apply}
           onCancel={textureImport.cancel}
           onColorLimit={textureImport.setColorLimit}
+          onFitU1={textureImport.setFitU1}
           onRetry={textureImport.retry}
           onImportGeometry={(path) => {
             textureImport.cancel();

@@ -20,6 +20,9 @@ const COPY = {
     divider: "对比分界",
     canvas: "模型预览，拖动旋转，滚动缩放",
     settings: "转换设置",
+    printSize: "导入尺寸",
+    fitU1: "适配 Snapmaker U1",
+    oversized: "原始尺寸超出 U1 的打印范围。",
     limit: "色板上限",
     result: "结果色板",
     before: "原网格",
@@ -55,6 +58,9 @@ const COPY = {
     divider: "Comparison divider",
     canvas: "Model preview. Drag to rotate or scroll to zoom",
     settings: "Conversion settings",
+    printSize: "Import size",
+    fitU1: "Fit to Snapmaker U1",
+    oversized: "The original size exceeds the U1 build volume.",
     limit: "Palette limit",
     result: "Result palette",
     before: "Original mesh",
@@ -84,11 +90,14 @@ interface PreviewDialogProps {
   onApply: () => void;
   onCancel: () => void;
   onColorLimit: (count: number) => void;
+  onFitU1?: (fit: boolean) => void;
   onRetry: () => void;
   onImportGeometry: (path: string) => void;
 }
 
-export function TexturePreviewDialog({ session, onApply, onCancel, onColorLimit, onRetry, onImportGeometry }: PreviewDialogProps) {
+export function TexturePreviewDialog({
+  session, onApply, onCancel, onColorLimit, onFitU1, onRetry, onImportGeometry,
+}: PreviewDialogProps) {
   const dialog = useRef<HTMLDialogElement>(null);
   const language = useAppStore((state) => state.language);
   const theme = useAppStore((state) => state.theme);
@@ -241,6 +250,23 @@ export function TexturePreviewDialog({ session, onApply, onCancel, onColorLimit,
             <div><dt>{copy.before}</dt><dd>{preview ? copy.faces(preview.original.faces.length / 3) : "—"}</dd></div>
             <div><dt>{copy.after}</dt><dd>{preview ? copy.faces(preview.converted.faceCount) : "—"}</dd></div>
           </dl>
+          {preview?.originalSizeMm && (
+            <dl>
+              <div><dt>{copy.printSize}</dt><dd>
+                {preview.originalSizeMm.map((dim) => (dim * (preview.scale ?? 1)).toFixed(1)).join(" × ")} mm
+                {preview.scale !== undefined && preview.scale < 1 && ` (${(preview.scale * 100).toFixed(1)}%)`}
+              </dd></div>
+            </dl>
+          )}
+          {preview?.exceedsU1 && onFitU1 && (
+            <label>
+              <input type="checkbox" checked={session.fitU1 !== false} disabled={applying}
+                onChange={(event) => onFitU1(event.currentTarget.checked)} /> {copy.fitU1}
+            </label>
+          )}
+          {phase === "ready" && preview?.exceedsU1 && preview.scale === 1 && (
+            <p className="texture-preview-warning" role="status">{copy.oversized}</p>
+          )}
           {phase === "ready" && preview?.warning && (
             <p className="texture-preview-warning" role="status">{copy.warnings[preview.warning]}</p>
           )}

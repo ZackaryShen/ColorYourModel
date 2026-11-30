@@ -35,6 +35,7 @@ export function TextureMappingViewport({ mesh, preview, assigned, slots }: Viewp
     if (preview.grouping) {
       const displays = preview.rows.map(({ rgb }) => displayColors.get(assigned.get(rgbHex(rgb)) ?? 0) ?? rgb);
       preview.grouping.faceRows.forEach((row, face) => {
+        if (!displays[row]) return;
         const [r, g, b] = displays[row];
         const i = face * 4;
         faceColors[i] = r;
@@ -101,7 +102,7 @@ export function TextureMappingTable({ preview, slots, assigned, onAssign, onSugg
   return (
     <section className="texture-export-mapping">
       <h3>{t("export.textureMapping")}</h3>
-      {grouping && <p>{t("export.textureGrouped", grouping.sourceColorCount, rows.length)}</p>}
+      {grouping && grouping.sourceColorCount > rows.length && <p>{t("export.textureGrouped", grouping.sourceColorCount, rows.length)}</p>}
       <p>{rows.length > slots.length
         ? t("export.textureMerge", rows.length, slots.length)
         : t("export.textureSuggestionHint")}</p>

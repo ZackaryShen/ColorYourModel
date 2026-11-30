@@ -67,3 +67,28 @@ it('shows only physical gradient slots for Snapmaker and switches to the flat pa
   await screen.findByTitle('#AA00AA');
   expect(screen.getAllByRole('checkbox', { name: /Select slot/ })).toHaveLength(3);
 });
+
+it('uses the catalogue defaults even when other nozzles, processes and materials are listed first', async () => {
+  const defaults = {
+    machineId: 'snapmaker_u1', nozzleDiameter: '0.4',
+    processName: 'Standard 0.4', filamentNames: ['Snapmaker PLA SnapSpeed @U1'],
+    targetSlicer: 'snapmaker_orca',
+  };
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === 'export_3mf_command') {
+      writtenSelection = (args as { selection: ExportSelection }).selection;
+      return 'Exported to /tmp/presets.3mf';
+    }
+    return command === 'list_export_presets'
+      ? [{ ...machine, id: 'another_printer', name: 'Another printer' },
+         { ...machine, nozzles: ['0.6', '0.4'], processes: [...machine.processes].reverse(),
+          filaments: [...machine.filaments, { name: defaults.filamentNames[0], nozzles: ['0.4'], material: 'PLA', vendor: 'Snapmaker' }],
+          defaultSelection: defaults }]
+      : { flat: ['#FF0000'], gradientBySlotCount: {} };
+  });
+  render(<ExportDialog onClose={() => {}}/>);
+  await screen.findByRole('button', { name: '0.4mm' });
+  expect(screen.getByRole('button', { name: '0.4mm' }).getAttribute('aria-pressed')).toBe('true');
+  fireEvent.click(screen.getByRole('button', { name: 'Choose location & export' }));
+  await waitFor(() => expect(writtenSelection).toEqual(defaults));
+});

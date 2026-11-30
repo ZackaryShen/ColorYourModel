@@ -19,7 +19,7 @@ type Rgb = [u8; 3];
 type Counts = BTreeMap<Rgb, usize>;
 
 // Snapmaker Orca 2.4.2 counts physical and virtual filaments together.
-const SNAPMAKER_SLOT_LIMIT: usize = 64;
+pub(crate) const SNAPMAKER_SLOT_LIMIT: usize = 64;
 // The 2.4.2 parser accepts 1% to 99% and disables gradients below 5 points.
 const ENDPOINT_RANGE: std::ops::RangeInclusive<f64> = 0.01..=0.99;
 const MIN_GRADIENT_SPAN: f64 = 0.06;
@@ -32,6 +32,7 @@ pub(crate) struct GradientColors {
 }
 
 pub(crate) struct ColorHistograms {
+    pub(crate) requires_mapping: bool,
     pub(crate) flat: Vec<(Rgb, usize)>,
     pub(crate) gradient: Option<GradientColors>,
 }
@@ -42,6 +43,7 @@ impl ColorHistograms {
         // per-plate budget as the ordinary palette preview.
         let gradient = (!mesh.gradient_faces.is_empty()).then(|| GradientColors::from_mesh(mesh));
         Self {
+            requires_mapping: super::texture_mapping::requires_mapping(mesh),
             flat: Self::flat_from_mesh(mesh),
             gradient,
         }
@@ -195,7 +197,7 @@ fn collect_groups<'a>(
         .into_iter()
         .flat_map(|((owner, from, to), mut samples)| {
             let pair = [from, to].map(|c| nearest_palette_index(palette, rgb(c)) as u8 + 1);
-            if pair[0] == pair[1] {
+            if from == to {
                 return Vec::new();
             }
             samples.sort_unstable_by_key(|&(face, _)| face);
@@ -333,10 +335,44 @@ impl NativeGradient {
     }
 }
 
+pub(crate) fn original_slot(mesh: &MeshModel, face: usize) -> Option<u8> {
+    let slot = *mesh.source_material_slots.get(face)?;
+    if mesh.projection_faces.contains(&(face as u32))
+        || mesh.gradient_faces.contains_key(&(face as u32))
+    {
+        return None;
+    }
+    let swatch = mesh
+        .source_material_colors
+        .get(usize::from(slot.checked_sub(1)?))?
+        .as_ref()?;
+    (mesh.face_colors.get(face) == Some(swatch)).then_some(slot)
+}
+
+/// Overlay effective source assignments after mapping ordinary face colours.
+pub(crate) fn restore_original_slots(
+    plates: &[ProjectPlate<'_>],
+    limit: usize,
+    mut slots: &mut [u8],
+) {
+    for plate in plates {
+        let (plate_slots, rest) = slots.split_at_mut(plate.mesh.faces.len());
+        for (face, output) in plate_slots.iter_mut().enumerate() {
+            if let Some(slot) =
+                original_slot(plate.mesh, face).filter(|&id| usize::from(id) <= limit)
+            {
+                *output = slot;
+            }
+        }
+        slots = rest;
+    }
+}
+
 pub(crate) struct PrintGradients {
     pub(crate) quantized: Quantized,
     pub(crate) definitions: String,
     pub(crate) omitted_recipes: usize,
+    pub(crate) collapsed_recipes: usize,
 }
 
 impl PrintGradients {
@@ -375,28 +411,13 @@ impl PrintGradients {
         let mut offset = 0;
         for (index, plate) in plates.iter().enumerate() {
             offsets.push(offset);
-            if !native_definitions.is_empty() {
-                for (face, &slot) in plate.mesh.source_material_slots.iter().enumerate() {
-                    if slot == 0
-                        || slot as usize > first_new_slot
-                        || plate.mesh.gradient_faces.contains_key(&(face as u32))
-                    {
-                        continue;
-                    }
-                    let source = plate
-                        .mesh
-                        .source_material_colors
-                        .get(slot as usize - 1)
-                        .copied()
-                        .flatten();
-                    if source.is_some_and(|rgba| plate.mesh.face_colors.get(face) == Some(&rgba)) {
-                        face_slots[offset + face] = slot;
-                    }
-                }
-            }
             groups.extend(collect_groups(index, plate.mesh, &palette));
             offset += plate.mesh.faces.len();
         }
+        let group_count = groups.len();
+        groups.retain(|group| group.pair[0] != group.pair[1]);
+        let collapsed_recipes = group_count - groups.len();
+
         // Keep the largest painted groups when the native slot table is full.
         groups.sort_by_key(|group| std::cmp::Reverse(group.samples.len()));
         let omitted_recipes = groups.len().saturating_sub(budget);
@@ -424,6 +445,7 @@ impl PrintGradients {
             },
             definitions,
             omitted_recipes,
+            collapsed_recipes,
         }
     }
 }

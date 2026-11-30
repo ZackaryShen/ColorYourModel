@@ -10,7 +10,23 @@ export type Lang = "zh" | "en";
 // ─── Translation dictionaries ────────────────────────────────────
 const dict: Record<string, Record<Lang, string>> = {
   // Toolbar — buttons
+  "toolbar.projection": { zh: "图片投影", en: "Image projection" },
+  "toolbar.projectionTip": {
+    zh: "将 PNG、JPEG 或内置材质贴到模型表面，支持局部投影或整件平铺。",
+    en: "Apply a PNG, JPEG, or built-in material as a local decal or tile it over the whole model.",
+  },
   "toolbar.import": { zh: "导入模型", en: "Import model" },
+  "toolbar.importTip": {
+    zh: "打开 STL、3MF、OBJ、PLY、glTF 或 GLB。FBX 和 USD 需要 Blender。",
+    en: "Open STL, 3MF, OBJ, PLY, glTF or GLB. FBX and USD require Blender.",
+  },
+  "toolbar.saveProject": { zh: "保存工程", en: "Save project" },
+  "toolbar.saveProjectTip": {
+    zh: "将当前工程和涂色保存为 3MF（⌘S / Ctrl+S）。",
+    en: "Save the current project and its paint as a 3MF file (⌘S / Ctrl+S).",
+  },
+  "toolbar.modelRequired": { zh: "请先导入模型。", en: "Import a model first." },
+  "toolbar.operationInProgress": { zh: "请等待当前操作完成。", en: "Wait for the current operation to finish." },
   "toolbar.export": { zh: "导出涂装模型为 3MF", en: "Export painted model as 3MF" },
   "toolbar.reSegment": { zh: "重新自动分区（阈值: 30°）", en: "Re-run auto segmentation (threshold: 30°)" },
   "toolbar.smartSegment": { zh: "智能分区（SDF 形态直径）", en: "Smart segment (SDF shape diameter)" },
@@ -392,6 +408,9 @@ const dict: Record<string, Record<Lang, string>> = {
   "menu.nativeModelFileFilter": { zh: "STL / 3MF / OBJ / PLY / glTF / GLB", en: "STL / 3MF / OBJ / PLY / glTF / GLB" },
   "menu.blenderModelFileFilter": { zh: "FBX / USD（需要 Blender）", en: "FBX / USD (requires Blender)" },
   "import.gltfTexture": { zh: "已载入网格和基础颜色。若需烘焙贴图，请使用带内嵌贴图的 GLB。", en: "Loaded the mesh and base colours. Use a GLB with an embedded image to bake its texture." },
+  "export.plainActivePlateScope": { zh: "其他盘有待确认的颜色映射，本次仅导出当前盘。", en: "Other plates use explicit filament assignments. This exports the active plate." },
+  "export.projectionScope": { zh: "仅导出当前盘。为投影颜色指定耗材槽，原有分区和渐变使用各自的耗材分配。", en: "Export the active plate. Assign slots to projected colours. Native regions and gradients keep their own assignments." },
+  "export.sourceProjectionScope": { zh: "盘中有区域使用原生混色配方。机型、喷嘴和耗材沿用源 3MF 的配置，请将投影颜色分配到这些物理槽。", en: "This plate uses native mixed-filament recipes. Assign projected colours to the original 3MF’s physical spools. Its printer, nozzle and filament order are preserved." },
   "export.textureScope": { zh: "仅导出当前纹理盘。使用「保存工程」保存所有盘及各盘的颜色分配。", en: "This exports the active texture plate. Save the project to keep all plates and their assignments." },
   "export.title": { zh: "导出模型", en: "Export Model" },
   "export.format": { zh: "格式", en: "Format" },
@@ -530,6 +549,7 @@ const dict: Record<string, Record<Lang, string>> = {
   "history.pristine": { zh: "初始状态", en: "Original state" },
   "history.op.paint": { zh: "画笔", en: "Brush" },
   "history.op.gradientBrush": { zh: "渐变画笔", en: "Gradient brush" },
+  "history.op.projection": { zh: "图片投影", en: "Image projection" },
   "history.op.gradientFill": { zh: "渐变填充", en: "Gradient fill" },
   "history.op.legacyGradientPaint": { zh: "渐变涂色（旧版）", en: "Gradient paint (legacy)" },
   "history.op.segmentPaint": { zh: "分区画笔", en: "Segment brush" },

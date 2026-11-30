@@ -15,6 +15,7 @@ export interface TextureImportSession {
   jobId: number;
   path: string;
   colorLimit: number;
+  fitU1?: boolean;
   phase: "preparing" | "ready" | "applying" | "prepare-error" | "apply-error";
   preview: TexturePreview | null;
   error: string | null;
@@ -52,12 +53,13 @@ export function useTextureImport() {
     startedJobId.current = null;
   }, []);
 
-  const prepare = (path: string, colorLimit: number, delay: number) => {
+  const prepare = (path: string, colorLimit: number, delay: number, fitU1 = true) => {
     window.clearTimeout(timer.current);
     const next: TextureImportSession = {
       jobId: lastJobId = Math.max(Date.now(), lastJobId + 1),
       path,
       colorLimit,
+      fitU1,
       phase: "preparing",
       preview: current.current?.preview ?? null,
       error: null,
@@ -74,7 +76,7 @@ export function useTextureImport() {
       const { jobId } = next;
       startedJobId.current = jobId;
       try {
-        const preview = await invoke<TexturePreview>("prepare_texture", { path, jobId, colorLimit });
+        const preview = await invoke<TexturePreview>("prepare_texture", { path, jobId, colorLimit, fitU1 });
         if (current.current?.jobId === jobId) update({ ...next, preview, phase: "ready" });
       } catch (error) {
         if (current.current?.jobId === jobId) {
@@ -99,12 +101,18 @@ export function useTextureImport() {
     const active = current.current;
     if (!active || active.phase === "applying" || active.colorLimit === colorLimit) return;
     if (!Number.isInteger(colorLimit) || colorLimit < TEXTURE_COLOR_MIN || colorLimit > TEXTURE_COLOR_MAX) return;
-    prepare(active.path, colorLimit, PALETTE_DEBOUNCE_MS);
+    prepare(active.path, colorLimit, PALETTE_DEBOUNCE_MS, active.fitU1);
+  };
+
+  const setFitU1 = (fitU1: boolean) => {
+    const active = current.current;
+    if (!active || active.phase === "applying" || active.fitU1 === fitU1) return;
+    prepare(active.path, active.colorLimit, 0, fitU1);
   };
 
   const retry = () => {
     const active = current.current;
-    if (active?.error) prepare(active.path, active.colorLimit, 0);
+    if (active?.error) prepare(active.path, active.colorLimit, 0, active.fitU1);
   };
 
   const cancel = () => {
@@ -142,6 +150,7 @@ export function useTextureImport() {
     session,
     open,
     setColorLimit,
+    setFitU1,
     retry,
     apply,
     cancel,

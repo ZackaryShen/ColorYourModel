@@ -171,7 +171,18 @@ pub(crate) fn write_mapped_texture_3mf(
         0,
         output_path,
         None,
-        None,
+        if texture.resolved.is_none() {
+            Some(
+                plate
+                    .mesh
+                    .source_presets
+                    .as_ref()
+                    .and_then(|s| s.as_ref().ok())
+                    .ok_or("Could not preserve the source mixed-filament configuration")?,
+            )
+        } else {
+            None
+        },
         ProjectWritePurpose::PrintExport,
         Some(texture),
         progress,
@@ -191,32 +202,73 @@ fn write_project(
     if plates.is_empty() || active_index >= plates.len() {
         return Err("Project has no valid active plate".into());
     }
+    if purpose == ProjectWritePurpose::PrintExport
+        && texture.is_none()
+        && plates
+            .iter()
+            .any(|p| super::texture_mapping::requires_mapping(p.mesh))
+    {
+        return Err("Export each texture or projection plate individually to confirm its filament slots. Use Save Project to save all plates together.".into());
+    }
+    let use_default_u1 = purpose == ProjectWritePurpose::EngineeringSave
+        && texture.is_none()
+        && selection.is_none()
+        && source.is_none_or(|preset| preset.is_legacy_cym_generic());
+    let default_u1 = use_default_u1.then(super::presets::default_u1);
+    let (source, selection) = if use_default_u1 {
+        (None, default_u1.as_ref())
+    } else {
+        (source, selection)
+    };
     let quantized_project;
     let mut gradients = None;
     let mut preserve_source_slots = false;
     let mut native_definitions_len = 0;
     let resolved_project;
     let (quantized, resolved) = if let Some(texture) = texture {
-        (&texture.quantized, Some(&texture.resolved))
+        preserve_source_slots = source.is_some();
+        native_definitions_len = texture.native_definitions_len;
+        (&texture.quantized, texture.resolved.as_ref())
     } else {
         let colors = project_colors(plates)?;
-        let has_gradient = plates.iter().any(|plate| !plate.mesh.gradient_faces.is_empty());
-        let preserve_native_mix = purpose == ProjectWritePurpose::EngineeringSave || selection.is_none();
-        let source_palette = source
-            .map(|s| s.mixed_project_palette(preserve_native_mix, has_gradient))
-            .transpose()?
-            .flatten();
+        let has_gradient = plates
+            .iter()
+            .any(|plate| !plate.mesh.gradient_faces.is_empty());
+        let preserve_native_mix =
+            purpose == ProjectWritePurpose::EngineeringSave || selection.is_none();
+        let projected = plates.iter().any(|p| {
+            p.mesh.tracks_projection_edits()
+                || p.mesh.texture_slot_mapping.is_some() && !p.mesh.texture_painting
+        });
+        let keep_physical = purpose == ProjectWritePurpose::EngineeringSave
+            && (projected || source.is_some_and(|preset| preset.uses_u1_physical_tools()));
+        let source_palette = if keep_physical {
+            source.map(|s| s.physical_palette()).transpose()?
+        } else {
+            source
+                .map(|s| s.mixed_project_palette(preserve_native_mix, has_gradient))
+                .transpose()?
+                .flatten()
+        };
         if let (Some(source), Some(palette)) = (source, source_palette) {
             preserve_source_slots = true;
             let native_definitions = source.native_definitions();
             native_definitions_len = native_definitions.len();
-            gradients = Some(PrintGradients::with_palette(
+            let native_count = source.native_slot_count()?;
+            let original_limit = palette.len() + native_count;
+            let mut plan = PrintGradients::with_palette(
                 plates,
                 &colors,
                 palette,
                 native_definitions,
-                source.native_slot_count()?,
-            ));
+                native_count,
+            );
+            super::gradient::restore_original_slots(
+                plates,
+                original_limit,
+                &mut plan.quantized.face_slots,
+            );
+            gradients = Some(plan);
         } else if purpose == ProjectWritePurpose::PrintExport
             && source.is_none()
             && has_gradient
@@ -230,10 +282,34 @@ fn write_project(
         let quantized = if let Some(gradient) = &gradients {
             &gradient.quantized
         } else if let Some(source) = source {
-            quantized_project = source.quantize(&colors, colors.len())?;
+            let physical = source.physical_palette()?;
+            let keep_slots = purpose == ProjectWritePurpose::EngineeringSave
+                && physical.len() <= usize::from(MAX_EXTRUDER_SLOT)
+                && plates
+                    .iter()
+                    .any(|p| !p.mesh.source_material_slots.is_empty());
+            let mut flat = source.quantize(&colors, colors.len(), keep_slots)?;
+            if keep_slots {
+                super::gradient::restore_original_slots(
+                    plates,
+                    physical.len(),
+                    &mut flat.face_slots,
+                );
+                preserve_source_slots = flat.palette == physical;
+            }
+            quantized_project = flat;
             &quantized_project
         } else {
-            quantized_project = quantize_project(plates, &colors);
+            if let Some(default) = &default_u1 {
+                let machine = default.resolve(0)?.machine;
+                let slots = machine.extruder_count(&default.nozzle_diameter);
+                let mut flat = quantize_project(plates, &colors, slots);
+                // U1 has four physical toolheads even for a single-colour plate.
+                flat.palette.resize(slots, [200, 200, 200]);
+                quantized_project = flat;
+            } else {
+                quantized_project = quantize_project(plates, &colors, MAX_EXTRUDER_SLOT as usize);
+            }
             &quantized_project
         };
         resolved_project = if source.is_some() {
@@ -327,12 +403,15 @@ fn write_project(
         .unwrap();
     let mut settings: serde_json::Value =
         serde_json::from_slice(&config.1).map_err(|e| format!("project settings: {e}"))?;
-    if let Some(gradient) = &gradients {
-        if gradient.definitions.is_empty() {
+    let definitions = texture
+        .map(|t| t.definitions.as_str())
+        .or_else(|| gradients.as_ref().map(|g| g.definitions.as_str()));
+    if let Some(definitions) = definitions {
+        if definitions.is_empty() {
             settings.as_object_mut().ok_or("Project settings are not an object")?
                 .remove("mixed_filament_definitions");
         } else {
-            settings["mixed_filament_definitions"] = gradient.definitions.as_str().into();
+            settings["mixed_filament_definitions"] = definitions.into();
         }
     }
     let (mut bed_width, mut bed_depth) = crate::threemf::bed_size(&config.1);
@@ -343,10 +422,10 @@ fn write_project(
         bed_depth = 220.0;
         settings["printable_area"] = serde_json::json!(["0x0", "220x0", "220x220", "0x220"]);
     }
-    if gradients.is_some() || bed_fallback {
+    if definitions.is_some() || bed_fallback {
         config.1 = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
     }
-    if gradients.as_ref().is_some_and(|g| g.definitions.len() > native_definitions_len) {
+    if definitions.is_some_and(|d| d.len() > native_definitions_len) {
         let marker = GradientPrintMarker { version: 2, native_definitions_len };
         entries.push((
             GRADIENT_PRINT_PART.into(),
@@ -390,10 +469,8 @@ fn write_project(
             project_state::encode_plate_state(plate.mesh),
         ));
         entries.push((format!("Metadata/cym/history_{}.bin", i + 1), history));
-        if native_definitions_len > 0 {
-            if let Some(entry) = crate::threemf::source_materials_entry(i, plate.mesh, fingerprint) {
-                entries.push(entry);
-            }
+        if let Some(entry) = crate::threemf::source_materials_entry(i, plate.mesh, fingerprint) {
+            entries.push(entry);
         }
         if !plate.mesh.gradient_faces.is_empty() || !plate.mesh.gradient_ramps.is_empty() {
             entries.push((
@@ -407,7 +484,10 @@ fn write_project(
                 project_state::encode_paint_sources(plate.mesh),
             ));
         }
-        if plate.mesh.texture_painting {
+        if plate.mesh.texture_painting
+            || plate.mesh.tracks_projection_edits()
+            || plate.mesh.texture_slot_mapping.is_some()
+        {
             let mapping = texture
                 .map(|snapshot| &snapshot.mapping)
                 .or(plate.mesh.texture_slot_mapping.as_ref());
@@ -438,7 +518,7 @@ fn write_project(
             plates,
             &worlds,
             &quantized.face_slots,
-            gradients.as_ref().is_some_and(|gradient| !gradient.definitions.is_empty()),
+            definitions.is_some_and(|d| !d.is_empty()),
         )?.into_bytes(),
     ));
     entries.push((
@@ -468,7 +548,7 @@ fn write_project(
     Ok(ProjectExportReport { history_truncated, omitted_gradient_recipes })
 }
 
-fn quantize_project(plates: &[ProjectPlate<'_>], colors: &[[u8; 4]]) -> Quantized {
+fn quantize_project(plates: &[ProjectPlate<'_>], colors: &[[u8; 4]], max_slots: usize) -> Quantized {
     let mut merged = std::collections::BTreeMap::new();
     for plate in plates {
         for (rgb, count) in ColorHistograms::flat_from_mesh(plate.mesh) {
@@ -477,7 +557,7 @@ fn quantize_project(plates: &[ProjectPlate<'_>], colors: &[[u8; 4]]) -> Quantize
     }
     let mut palette = quantize_histogram(
         &merged.into_iter().collect::<Vec<_>>(),
-        MAX_EXTRUDER_SLOT as usize,
+        max_slots,
     );
     if palette.is_empty() {
         palette.push([200, 200, 200]);
@@ -1857,7 +1937,7 @@ mod histogram_palette_contract {
             16,
         );
         assert_eq!(
-            quantize_project(&plates, &mesh.face_colors).palette,
+            quantize_project(&plates, &mesh.face_colors, MAX_EXTRUDER_SLOT as usize).palette,
             expected
         );
     }

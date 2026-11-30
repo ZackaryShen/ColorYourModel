@@ -5,7 +5,9 @@
 
 ## Save a 3MF project
 
-Use **File → Save** (Cmd/Ctrl+S) or the disk button to save your CYM project. After importing into a workspace without a saved project, the first save asks where to write a new 3MF. After that, Save updates the CYM file directly. Choose **Save As 3MF** to save a copy. Project files retain exact paint colors, brush color groups, regions and available undo/redo history. Use **Export** to choose printer and filament settings for slicing.
+Use **File → Save** (Cmd/Ctrl+S) or the disk button to save your CYM project. After importing into a workspace without a saved project, the first save asks where to write a new 3MF. After that, Save updates the CYM file directly. Choose **Save As 3MF** to save a copy. Project files retain exact paint colors, brush color groups, regions and available undo/redo history.
+
+New projects save with Snapmaker U1, a 0.4 mm nozzle, the 0.20 mm Standard process, and Snapmaker PLA SnapSpeed in all four tool slots. Use **Export** to confirm printer and filament assignments for slicing.
 
 Saving retains the imported project's printer, process and material settings. Colours used by explicit process material references remain in the palette even when no painted face uses them. If source settings cannot be interpreted safely, saving reports an error and preserves the previous file; use **Export** to choose new settings explicitly. Source materials with identical RGB colours and explicit material references currently require this explicit export path.
 
@@ -42,6 +44,8 @@ flowchart LR
 ```
 
 **Verified end-to-end (2026-08-27)**: a real model exported from CYM imported into Snapmaker Orca (U1) with correct multi-filament colours and the embedded process preset (`0.20 Standard @Snapmaker U1 (0.4 nozzle)`) — see the [verification case](../cases/01-3mf-end-to-end.md).
+
+**Oversized GLB imports:** CYM shows the import dimensions and scales oversized GLB models to fit the U1 build volume by default. Clear **Fit to Snapmaker U1** to use the original GLB dimensions.
 
 **Saving oversized models:** Save / Save As preserves your editing work even when a model exceeds the selected printer's bed. Geometry and printer settings are retained. The explicit 3MF print-export command still checks bed fit; choose a suitable printer before preparing the printable file.
 

@@ -50,6 +50,7 @@ impl Drop for MeshLease<'_> {
                 workspace.tabs[index].dirty =
                     self.was_dirty || self.committed || std::thread::panicking();
                 if self.committed || std::thread::panicking() {
+                    workspace.bump_revision();
                     workspace.tabs[index].color_histogram = None;
                 }
             }

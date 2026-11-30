@@ -28,14 +28,30 @@ fn import_progress(app: tauri::AppHandle) -> impl Fn(f32, &str) {
     }
 }
 
-pub(super) fn mesh_response(mut dto: MeshDataDto) -> Result<Response, String> {
+pub(super) fn mesh_response(dto: MeshDataDto) -> Result<Response, String> {
+    mesh_response_with_details(dto, None::<()>)
+}
+
+pub(super) fn mesh_response_with_details<T: serde::Serialize>(
+    mut dto: MeshDataDto,
+    details: Option<T>,
+) -> Result<Response, String> {
+    #[derive(serde::Serialize)]
+    struct Metadata<T> {
+        #[serde(flatten)]
+        mesh: MeshDataDto,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        details: Option<T>,
+    }
+
     // Five little-endian lengths, then aligned numeric buffers and JSON metadata.
     // Keeping the large arrays binary avoids printing/parsing millions of numbers.
     let vertices = std::mem::take(&mut dto.vertices);
     let faces = std::mem::take(&mut dto.faces);
     let colors = std::mem::take(&mut dto.face_colors);
     let labels = std::mem::take(&mut dto.segment_labels);
-    let metadata = serde_json::to_vec(&dto).map_err(|e| e.to_string())?;
+    let metadata =
+        serde_json::to_vec(&Metadata { mesh: dto, details }).map_err(|e| e.to_string())?;
     let lengths = [
         vertices.len(),
         faces.len(),

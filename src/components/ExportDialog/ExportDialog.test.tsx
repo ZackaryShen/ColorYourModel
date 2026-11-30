@@ -176,6 +176,64 @@ describe("texture mappings in ExportDialog", () => {
     }
   );
 
+  it("maps a projected face without recolouring a native face with the same RGB", async () => {
+    const mesh = useAppStore.getState().meshData!;
+    useAppStore.setState({ meshData: { ...mesh, texturePainting: false, hasProjectionPaint: true,
+      faceColors: [255, 0, 0, 255, 255, 0, 0, 255] } });
+    const fixture = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (command: string, args: unknown) => {
+      const result = await fixture(command, args);
+      return command === "export_palette_preview"
+        ? { ...(await fixture("texture_mapping_preview", args)), rows: [{ rgb: red, faceCount: 1 }], grouping: { sourceColorCount: 1, faceRows: [0, 255] } }
+        : result;
+    });
+    render(<ExportDialog onClose={() => {}} />);
+    fireEvent.change(await screen.findByRole("combobox", { name: "Slot for #FF0000" }), { target: { value: "2" } });
+    await waitFor(() => expect(screen.getByLabelText("Filament assignment preview").textContent)
+      .toBe("0,0,255,255,255,0,0,255"));
+  });
+
+  it("exports the plain active plate of a workspace that also has a projected plate", async () => {
+    const mesh = useAppStore.getState().meshData!;
+    useAppStore.setState({ meshData: { ...mesh, texturePainting: false } });
+    const fixture = invoke.getMockImplementation()!;
+    invoke.mockImplementation(async (command: string, args: unknown) => {
+      const result = await fixture(command, args);
+      return command === "export_palette_preview" ? { ...result, activePlateOnly: true } : result;
+    });
+    render(<ExportDialog onClose={() => {}} />);
+    await screen.findByRole("checkbox", { name: "Select slot 2" });
+    fireEvent.click(screen.getByRole("button", { name: "Choose location & export" }));
+    await waitFor(() => expect(export3mf).toHaveBeenCalledWith(
+      "/tmp/mapped.3mf", expect.objectContaining({ machineId: selection.machineId }), false, undefined, true,
+    ));
+  });
+
+  it("exports native slots after a gradient takes the last projected face", async () => {
+    const mesh = useAppStore.getState().meshData!;
+    useAppStore.setState({ meshData: { ...mesh, texturePainting: false } });
+    const fixture = invoke.getMockImplementation()!;
+    const sourceSelection = { ...selection, machineId: "source-3mf" };
+    const sourceColors = [red, blue, red, blue];
+    invoke.mockImplementation(async (command: string, args: unknown) =>
+      command === "export_palette_preview" ? {
+        revision: "gradient-revision", rows: [], accepted: null,
+        grouping: { sourceColorCount: 0, faceRows: [255, 255] },
+        sourceProfile: { machineName: "Source U1", selection: sourceSelection, colors: sourceColors },
+      } : fixture(command, args),
+    );
+    render(<ExportDialog onClose={() => {}} />);
+    const confirm = await screen.findByRole<HTMLButtonElement>("button", { name: "Confirm and export" });
+    await waitFor(() => expect(confirm.disabled).toBe(false));
+    fireEvent.click(confirm);
+    await waitFor(() => expect(export3mf).toHaveBeenCalledWith(
+      "/tmp/mapped.3mf", sourceSelection, false, {
+        revision: "gradient-revision",
+        mapping: { selection: sourceSelection, nominalColors: sourceColors, assignments: [] },
+      },
+    ));
+  });
+
   it("renders grouped faces from the export preview's row indexes", async () => {
     const fixture = invoke.getMockImplementation()!;
     invoke.mockImplementation(async (command: string, args: unknown) => {

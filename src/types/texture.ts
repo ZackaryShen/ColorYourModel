@@ -20,5 +20,8 @@ export interface TexturePreview {
   original: OriginalTexturePreview;
   converted: MeshData;
   palette: number[][];
+  originalSizeMm?: [number, number, number];
+  exceedsU1?: boolean;
+  scale?: number;
   warning?: "precision" | "budget" | "level-limit";
 }

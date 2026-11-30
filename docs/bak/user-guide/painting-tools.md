@@ -34,6 +34,16 @@ Clicking with Fill paints exactly the region the clicked face belongs to. Two co
 
 One unified timeline covers brush, spray, fill, erase and manual region edits — `Ctrl+Z` / `Ctrl+Y` (or the toolbar buttons) walk it back and forth. Backend-enforced, so it stays consistent across tools.
 
+## Image projection
+
+Open **Image projection** on the toolbar with a plate selected. Choose a PNG, JPEG, or one of the nine built-in materials.
+
+- **Local decal** previews the image on the visible surface near the centre of the view. Click the model to reposition it, or drag a material thumbnail onto the desired spot. Drag directly on the model to move or rotate the decal. In **Scale**, drag a corner of the projection frame. The width slider and millimetre input also resize the pattern. Choose **Orbit** to inspect the sides. Hidden regions and surfaces behind the first visible surface keep their colours.
+- **Tile whole model** wraps all surfaces, including hidden regions. Enter the width of one repeat in millimetres. Local images start with mirror repeat. PNG transparency reveals the existing paint.
+- Switch between **Original image** and **Baked colors** at the same camera angle. Set the colour limit (1–16) and inspect the palette and covered face count. Dense meshes bake directly on their existing faces. Subdivision and undo-history budgets may limit fine detail. Enlarge the pattern if the preview loses small features.
+
+Choose **Apply to plate** from the baked view. To place another decal from the same view, choose **Apply and continue**. Each application adds one undo step and keeps earlier colours outside its coverage. Continue painting or save a project 3MF to keep the result and its history after moving the source image. For print export, confirm the physical filament for each projected colour. Native mixed-filament recipes require compatible source spools in their original order.
+
 ## Gradient painting
 
 Select **Brush** or **Fill**, turn on **Gradient**, and arrange two to eight colours in the settings. Both tools use the same ordered colours.

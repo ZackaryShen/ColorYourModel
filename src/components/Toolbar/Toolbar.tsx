@@ -1,5 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
-import { useEffect } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useAppStore } from "../../store/appStore";
 import { PaintTool } from "../../types/mesh";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
@@ -9,6 +10,7 @@ import { useT } from "../../i18n";
 import { useProjectSave } from "../../hooks/useProjectSave";
 import { isGradientTool } from "../../utils/gradientPaint";
 import { hintKeyForTool } from "../../utils/controlsHint";
+import "./toolbar.css";
 
 const TOOL_KEYS: { tool: PaintTool; icon: string; i18nKey: string }[] = [
   { tool: PaintTool.View, icon: "🖐️", i18nKey: "tool.view" },
@@ -23,7 +25,7 @@ const TOOL_KEYS: { tool: PaintTool; icon: string; i18nKey: string }[] = [
   { tool: PaintTool.Seed, icon: "🌱", i18nKey: "tool.seed" },
 ];
 
-export function Toolbar({ onImport }: { onImport: () => Promise<void> }) {
+export function Toolbar({ onImport, onProjection }: { onImport: () => Promise<void>; onProjection?: () => void }) {
   const t = useT();
   const activeTool = useAppStore((s) => s.activeTool);
   const setActiveTool = useAppStore((s) => s.setActiveTool);
@@ -46,6 +48,8 @@ export function Toolbar({ onImport }: { onImport: () => Promise<void> }) {
   const { saveProject } = useProjectSave();
   const saveBusy = useAppStore((s) => s.saveBusy);
   const importBusy = useAppStore((s) => s.importBusy);
+  const busyReason = isLoading || importBusy || saveBusy ? t("toolbar.operationInProgress") : undefined;
+  const modelActionReason = busyReason ?? (!isLoaded ? t("toolbar.modelRequired") : undefined);
   // Register progress listeners at mount time (avoids race condition + leak)
   useEffect(() => {
     const unlistenImport = listen<{ progress: number; stage: string }>(
@@ -73,18 +77,34 @@ export function Toolbar({ onImport }: { onImport: () => Promise<void> }) {
   return (
     <div style={styles.container}>
       <div style={styles.section}>
-        <button onClick={onImport} disabled={isLoading || importBusy || saveBusy} className="cym-btn" style={styles.button} title={t("toolbar.import")}>
-          {isLoading ? "..." : "📂"}
-        </button>
-        <button
-          onClick={() => void saveProject()}
-          disabled={!isLoaded || isLoading || importBusy || saveBusy}
-          className="cym-btn"
-          style={styles.button}
-          title={t("menu.save")}
+        <ToolbarAction
+          label={t("toolbar.import")}
+          description={t("toolbar.importTip")}
+          unavailable={busyReason}
+          onClick={onImport}
         >
-          💾
-        </button>
+          <span aria-hidden="true">{isLoading ? "..." : "📂"}</span>
+        </ToolbarAction>
+        <ToolbarAction
+          label={t("toolbar.projection")}
+          description={t("toolbar.projectionTip")}
+          unavailable={modelActionReason}
+          onClick={onProjection}
+        >
+          <svg className="toolbar-projection-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="2" y="3" width="20" height="18" rx="3" fill="none" stroke="currentColor" strokeWidth="2" />
+            <circle cx="16.5" cy="8.5" r="2" fill="currentColor" />
+            <path d="m4 17 5-6 4.5 4.5 2.5-2.5 4 4v2H4z" fill="currentColor" />
+          </svg>
+        </ToolbarAction>
+        <ToolbarAction
+          label={t("toolbar.saveProject")}
+          description={t("toolbar.saveProjectTip")}
+          unavailable={modelActionReason}
+          onClick={() => void saveProject()}
+        >
+          <span aria-hidden="true">💾</span>
+        </ToolbarAction>
       </div>
 
       <div style={styles.divider} />
@@ -161,6 +181,78 @@ export function Toolbar({ onImport }: { onImport: () => Promise<void> }) {
           🕘
         </button>
       </div>
+    </div>
+  );
+}
+
+function ToolbarAction({
+  label,
+  description,
+  unavailable,
+  onClick,
+  children,
+}: {
+  label: string;
+  description: string;
+  unavailable?: string;
+  onClick?: () => void;
+  children: ReactNode;
+}) {
+  const id = useId();
+  const [anchor, setAnchor] = useState<{ left: number; top: number } | null>(null);
+  const show = (element: HTMLElement) => {
+    const rect = element.getBoundingClientRect();
+    setAnchor({ left: rect.right, top: rect.top + rect.height / 2 });
+  };
+  const hide = () => setAnchor(null);
+  const visible = anchor !== null;
+  useEffect(() => {
+    if (!visible) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") hide();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", hide);
+    window.addEventListener("scroll", hide, true);
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", hide);
+      window.removeEventListener("scroll", hide, true);
+    };
+  }, [visible]);
+
+  return (
+    <div
+      className="toolbar-action"
+      data-unavailable={unavailable ? "" : undefined}
+      onPointerEnter={(event) => show(event.currentTarget)}
+      onPointerLeave={hide}
+    >
+      <button
+        className="cym-btn"
+        style={styles.button}
+        aria-label={label}
+        aria-describedby={id}
+        disabled={!!unavailable}
+        onFocus={(event) => show(event.currentTarget)}
+        onBlur={hide}
+        onClick={() => {
+          hide();
+          onClick?.();
+        }}
+      >
+        {children}
+      </button>
+      {createPortal(
+        <div className="toolbar-tooltip-anchor" style={anchor ?? undefined} hidden={!visible}>
+          <div className="toolbar-tooltip" role="tooltip" id={id}>
+            <strong aria-hidden="true">{label}</strong>
+            <div>{description}</div>
+            {unavailable && <div className="toolbar-tooltip-reason">{unavailable}</div>}
+          </div>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }
