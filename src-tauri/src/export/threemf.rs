@@ -1,4 +1,4 @@
-//! 3MF writer targeting the BambuStudio / OrcaSlicer / Snapmaker Orca family.
+//! 3MF writer for Orca-based slicers, including Anycubic Slicer Next.
 //!
 //! The previous revision emitted the 3MF core `basematerials` resource with
 //! `displaycolor` entries and referenced them from each triangle through
@@ -16,10 +16,10 @@
 //! together or the colours fall back to whatever preset the user has loaded.
 
 use super::paint_color::{encode_paint_color, MAX_EXTRUDER_SLOT};
-use super::presets::{ExportSelection, ResolvedSelection};
+use super::presets::{ExportSelection, ResolvedSelection, ANYCUBIC_SLICER_NEXT};
 use super::project_config::{
-    build_filament_profile_config, build_machine_profile_config, build_process_profile_config,
-    build_project_settings_config, build_selected_filament_config,
+    build_anycubic_filament_config, build_filament_profile_config, build_machine_profile_config,
+    build_process_profile_config, build_project_settings_config, build_selected_filament_config,
     build_selected_machine_config, build_selected_process_config, filament_preset_path,
     MACHINE_PRESET_PATH, PROCESS_PRESET_PATH,
 };
@@ -85,7 +85,18 @@ pub fn export_3mf(
         None => None,
     };
 
-    let model_xml = build_model_xml(mesh, &quantized.face_slots)?;
+    let anycubic = resolved
+        .as_ref()
+        .is_some_and(|sel| sel.target_slicer == ANYCUBIC_SLICER_NEXT);
+    let placement = anycubic.then(|| {
+        // The Kobra S1 profiles use a 250 × 250 mm bed with the origin at a
+        // corner. Anycubic keeps project placements, including negative XY.
+        let center = |axis: usize| {
+            (f64::from(mesh.bbox.min[axis]) + f64::from(mesh.bbox.max[axis])) / 2.0
+        };
+        [125.0 - center(0), 125.0 - center(1), -f64::from(mesh.bbox.min[2])]
+    });
+    let model_xml = build_model_xml(mesh, &quantized.face_slots, placement)?;
     progress(0.55, "3mf:model");
     let project_config =
         build_project_settings_config(&quantized.palette, resolved.as_ref());
@@ -108,12 +119,8 @@ pub fn export_3mf(
     ];
 
     match &resolved {
-        // Selected path: the machine + process presets are embedded so Orca's
-        // dropdown can show the full vendor name ("Snapmaker U1 (0.4 nozzle)")
-        // even when the vendor profile is not installed. Filament presets are
-        // deliberately NOT embedded — the project file's N-length arrays carry
-        // everything the spool card needs, and Orca itself writes zero
-        // filament files for "stock filament, custom colours" (REFUTE-7).
+        // Embed the chosen presets so the slicer can resolve the project even
+        // when the vendor presets are not installed.
         Some(sel) => {
             entries.push((MACHINE_PRESET_PATH.to_string(), build_selected_machine_config(sel)));
             entries.push((PROCESS_PRESET_PATH.to_string(), build_selected_process_config(sel)));
@@ -128,10 +135,12 @@ pub fn export_3mf(
                 .enumerate()
             {
                 let slot = (i + 1) as u8;
-                entries.push((
-                    filament_preset_path(slot),
-                    build_selected_filament_config(f, slot, [rgb[0], rgb[1], rgb[2]]),
-                ));
+                let config = if anycubic {
+                    build_anycubic_filament_config(f, &sel.variant.preset_name, *rgb)
+                } else {
+                    build_selected_filament_config(f, slot, *rgb)
+                };
+                entries.push((filament_preset_path(slot), config));
             }
         }
         // Generic path: keep the original 1 + N layout (machine + process +
@@ -173,7 +182,11 @@ pub fn export_3mf(
 /// Every face gets an explicit `paint_color`, including slot 1: leaving it off
 /// would make the face inherit the volume's default extruder, and nothing in
 /// this writer guarantees that default is 1.
-fn build_model_xml(mesh: &MeshModel, face_slots: &[u8]) -> Result<String, String> {
+fn build_model_xml(
+    mesh: &MeshModel,
+    face_slots: &[u8],
+    anycubic_placement: Option<[f64; 3]>,
+) -> Result<String, String> {
     let mut writer = Writer::new(Cursor::new(Vec::new()));
 
     writer
@@ -188,6 +201,21 @@ fn build_model_xml(mesh: &MeshModel, face_slots: &[u8]) -> Result<String, String
     writer
         .write_event(Event::Start(model_elem))
         .map_err(|e| e.to_string())?;
+
+    if anycubic_placement.is_some() {
+        // Anycubic gates project settings on the Orca/Bambu Application tag.
+        // Orca 2.2.0 is the project dialect used by Anycubic Slicer Next 1.3.
+        writer
+            .create_element("metadata")
+            .with_attribute(("name", "Application"))
+            .write_text_content(quick_xml::events::BytesText::new("OrcaSlicer-2.2.0"))
+            .map_err(|e| e.to_string())?;
+        writer
+            .create_element("metadata")
+            .with_attribute(("name", "BambuStudio:3mfVersion"))
+            .write_text_content(quick_xml::events::BytesText::new("1"))
+            .map_err(|e| e.to_string())?;
+    }
 
     writer
         .write_event(Event::Start(BytesStart::new("resources")))
@@ -257,6 +285,11 @@ fn build_model_xml(mesh: &MeshModel, face_slots: &[u8]) -> Result<String, String
         .map_err(|e| e.to_string())?;
     let mut item_elem = BytesStart::new("item");
     item_elem.push_attribute(("objectid", "1"));
+    let transform;
+    if let Some([x, y, z]) = anycubic_placement {
+        transform = format!("1 0 0 0 1 0 0 0 1 {x:.6} {y:.6} {z:.6}");
+        item_elem.push_attribute(("transform", transform.as_str()));
+    }
     writer
         .write_event(Event::Empty(item_elem))
         .map_err(|e| e.to_string())?;
@@ -315,10 +348,124 @@ mod tests {
         mesh
     }
 
+    fn kobra_s1_selection() -> ExportSelection {
+        ExportSelection {
+            machine_id: "anycubic_kobra_s1".into(),
+            nozzle_diameter: "0.4".into(),
+            process_name: "0.20mm Standard @Anycubic Kobra S1 0.4 nozzle".into(),
+            filament_names: ["PLA", "PLA High Speed", "PLA Matte", "PLA Silk"]
+                .map(|material| format!("Anycubic {material} @Anycubic Kobra S1 0.4 nozzle"))
+                .into(),
+            target_slicer: "anycubic_slicer_next".into(),
+        }
+    }
+
+    #[test]
+    fn anycubic_project_keeps_palette_and_filaments_in_paint_slot_order() {
+        use std::io::Read;
+
+        let mut mesh = two_face_mesh(vec![[255, 0, 0, 255], [0, 0, 255, 255]]);
+        for vertex in &mut mesh.vertices {
+            vertex[0] += 4.0;
+            vertex[1] -= 2.0;
+            vertex[2] -= 3.0;
+        }
+        mesh.compute_bbox();
+        let selection = kobra_s1_selection();
+        let path = std::env::temp_dir().join(format!("cym-anycubic-{}.3mf", std::process::id()));
+        export_3mf(&mesh, &path, Some(&selection), &|_, _| {}).expect("export Kobra S1 project");
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut read = |name: &str| {
+            let mut body = String::new();
+            zip.by_name(name).unwrap().read_to_string(&mut body).unwrap();
+            body
+        };
+        let model = read(MODEL_PATH);
+        let config: serde_json::Value = serde_json::from_str(&read(PROJECT_CONFIG_PATH)).unwrap();
+        drop(zip);
+        std::fs::remove_file(path).unwrap();
+
+        assert!(model.contains(r#"<metadata name="Application">OrcaSlicer-2.2.0</metadata>"#));
+        assert!(model.contains(r#"<metadata name="BambuStudio:3mfVersion">1</metadata>"#));
+        assert!(model.contains(r#"transform="1 0 0 0 1 0 0 0 1 120.500000 126.500000 3.000000""#));
+        assert!(model.contains(r#"v1="0" v2="1" v3="2" paint_color="8""#));
+        assert!(model.contains(r#"v1="1" v2="3" v3="2" paint_color="4""#));
+        assert_eq!(config["printer_model"], "Anycubic Kobra S1");
+        assert_eq!(config["nozzle_diameter"], serde_json::json!(["0.4"]));
+        assert_eq!(config["single_extruder_multi_material"], "1");
+        assert_eq!(config["enable_prime_tower"], "1");
+        assert_eq!(config["filament_colour"], serde_json::json!(["#0000FF", "#FF0000"]));
+        assert_eq!(config["filament_settings_id"], serde_json::json!(selection.filament_names[..2]));
+    }
+
+    #[test]
+    fn anycubic_single_ace_rejects_a_fifth_colour_before_creating_a_file() {
+        let mut mesh = two_face_mesh(vec![[0, 0, 0, 255], [1, 0, 0, 255]]);
+        mesh.faces.extend([[0, 1, 2]; 3]);
+        mesh.face_colors.extend([[2, 0, 0, 255], [3, 0, 0, 255], [4, 0, 0, 255]]);
+        let path = std::env::temp_dir().join(format!("cym-anycubic-limit-{}.3mf", std::process::id()));
+        let error = export_3mf(&mesh, &path, Some(&kobra_s1_selection()), &|_, _| {}).unwrap_err();
+        assert!(error.contains("supports up to 4 filament slots"), "{error}");
+        assert!(!path.exists());
+    }
+
+    /// Generate a closed curved sample with four horizontal paint regions.
+    /// CYM_ANYCUBIC_DENSE_SAMPLE optionally captures the same shape at 1.49M faces.
+    #[test]
+    #[ignore = "writes a sample file for external slicer verification"]
+    fn emit_anycubic_sample() {
+        fn banded_model(segments: u32, intervals: u32) -> MeshModel {
+            let mut mesh = MeshModel::new();
+            let palette = [
+                [54, 94, 227, 255],
+                [240, 69, 67, 255],
+                [70, 185, 100, 255],
+                [242, 197, 72, 255],
+            ];
+            for ring in 0..=intervals {
+                let height = ring as f32 / intervals as f32;
+                let radius = 9.0 + 2.0 * (std::f32::consts::PI * height).sin();
+                for i in 0..segments {
+                    let angle = std::f32::consts::TAU * i as f32 / segments as f32;
+                    mesh.vertices.push([radius * angle.cos(), radius * angle.sin(), 16.0 * height]);
+                }
+            }
+            for ring in 0..intervals {
+                let colour = palette[(ring * 4 / intervals) as usize];
+                for i in 0..segments {
+                    let a = ring * segments + i;
+                    let b = ring * segments + (i + 1) % segments;
+                    mesh.faces.extend([[a, b, a + segments], [b, b + segments, a + segments]]);
+                    mesh.face_colors.extend([colour; 2]);
+                }
+            }
+            let top_ring = intervals * segments;
+            let bottom = top_ring + segments;
+            let top = bottom + 1;
+            mesh.vertices.extend([[0.0, 0.0, 0.0], [0.0, 0.0, 16.0]]);
+            for i in 0..segments {
+                let next = (i + 1) % segments;
+                mesh.faces.extend([[bottom, next, i], [top, top_ring + i, top_ring + next]]);
+                mesh.face_colors.extend([palette[0], palette[3]]);
+            }
+            mesh.compute_bbox();
+            mesh
+        }
+
+        let selection = kobra_s1_selection();
+        let sample = std::path::Path::new("../examples/anycubic_kobra_s1_four_colour.3mf");
+        export_3mf(&banded_model(32, 16), sample, Some(&selection), &|_, _| {}).unwrap();
+        if let Some(path) = std::env::var_os("CYM_ANYCUBIC_DENSE_SAMPLE") {
+            let dense = banded_model(1000, 744);
+            assert_eq!(dense.faces.len(), 1_490_000);
+            export_3mf(&dense, Path::new(&path), Some(&selection), &|_, _| {}).unwrap();
+        }
+    }
+
     fn model_xml_of(colors: Vec<[u8; 4]>) -> String {
         let mesh = two_face_mesh(colors);
         let quantized = quantize_face_colors(&mesh.face_colors, MAX_EXTRUDER_SLOT as usize);
-        build_model_xml(&mesh, &quantized.face_slots).expect("model xml must build")
+        build_model_xml(&mesh, &quantized.face_slots, None).expect("model xml must build")
     }
 
     #[test]
@@ -366,7 +513,7 @@ mod tests {
     fn triangle_order_matches_face_order() {
         let mesh = two_face_mesh(vec![[255, 0, 0, 255], [0, 0, 255, 255]]);
         let quantized = quantize_face_colors(&mesh.face_colors, MAX_EXTRUDER_SLOT as usize);
-        let xml = build_model_xml(&mesh, &quantized.face_slots).unwrap();
+        let xml = build_model_xml(&mesh, &quantized.face_slots, None).unwrap();
         let first = xml.find("v1=\"0\"").expect("face 0 must be present");
         let second = xml.find("v1=\"1\"").expect("face 1 must be present");
         assert!(

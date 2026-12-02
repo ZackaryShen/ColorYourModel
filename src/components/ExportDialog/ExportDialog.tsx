@@ -12,6 +12,12 @@ import {
 } from "../../types/export";
 import { log } from "../../utils/logger";
 
+const targetLabels: Record<string, string> = {
+  snapmaker_orca: "export.targetSnapmaker",
+  orcaslicer: "export.targetOrca",
+  anycubic_slicer_next: "export.targetAnycubic",
+};
+
 /**
  * Modal "pick the machine / nozzle / process / filament" dialog shown before
  * the 3MF save dialog. Lets the user tell the slicer what hardware the file
@@ -37,9 +43,9 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
   const [palette, setPalette] = useState<string[]>([]);
   const [machineId, setMachineId] = useState("");
   const [nozzle, setNozzle] = useState("");
-  const [processName, setProcessName] = useState("");
-  const [filamentNames, setFilamentNames] = useState<string[]>([]);
-  const [targetSlicer, setTargetSlicer] = useState("snapmaker_orca");
+  const [selectedProcess, setSelectedProcess] = useState("");
+  const [selectedFilaments, setSelectedFilaments] = useState<string[]>([]);
+  const [selectedTarget, setSelectedTarget] = useState("");
   const [exporting, setExporting] = useState(false);
 
   // Multi-select for batch filament assignment: tick the slots you want to
@@ -82,22 +88,16 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
         if (cancelled) return;
         setMachines(ms);
         setPalette(pal.length ? pal : ["#8A8A8A"]);
-        if (ms.length > 0) {
-          // Prefer the persisted selection when it still matches a known
-          // machine; otherwise fall back to the first machine's defaults.
-          const persisted = lastSelection;
-          const known = persisted
-            ? ms.find((m) => m.id === persisted.machineId)
-            : undefined;
-          setMachineId(known ? known.id : ms[0].id);
-          setTargetSlicer(
-            known && persisted && persisted.targetSlicer
-              ? persisted.targetSlicer
-              : ms[0].targetSlicers.includes("snapmaker_orca")
-                ? "snapmaker_orca"
-                : ms[0].targetSlicers[0] ?? "orcaslicer"
-          );
-        }
+        const known = ms.find((m) => m.id === lastSelection?.machineId);
+        const initialMachine = known ?? ms[0];
+        if (initialMachine) setMachineId(initialMachine.id);
+        const saved = known ? lastSelection : null;
+        setNozzle(saved && known?.nozzles.includes(saved.nozzleDiameter)
+          ? saved.nozzleDiameter
+          : initialMachine?.nozzles[0] ?? "");
+        setSelectedProcess(saved?.processName ?? "");
+        setSelectedFilaments(saved?.filamentNames ?? []);
+        setSelectedTarget(saved?.targetSlicer ?? "");
       } catch (e) {
         log.error("ExportDialog", "failed to load presets", { error: String(e) });
         setStatusMessage(t("export.presetLoadFailed", String(e)));
@@ -114,19 +114,22 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
   );
 
   const nozzles = machine?.nozzles ?? [];
+  const targets = machine?.targetSlicers ?? [];
+  const defaultTarget = targets.includes("snapmaker_orca") ? "snapmaker_orca" : targets[0] ?? "";
+  const targetSlicer = targets.includes(selectedTarget) ? selectedTarget : defaultTarget;
+  const maxColorSlots = machine?.maxColorSlots;
+  const exceedsSlotLimit = maxColorSlots !== undefined && palette.length > maxColorSlots;
 
-  // Reset nozzle / process / filament whenever the machine changes. When a
-  // persisted selection matches, restore its nozzle / process / filaments.
-  useEffect(() => {
-    const persisted = lastSelection;
-    const matches = persisted && persisted.machineId === machineId;
-    setNozzle(matches ? persisted!.nozzleDiameter : (nozzles[0] ?? ""));
-    setProcessName(matches ? persisted!.processName : "");
-    if (matches) {
-      const names = persisted!.filamentNames;
-      if (names.length > 0) setFilamentNames(names.slice(0, palette.length || 1));
-    }
-  }, [machineId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const changeMachine = (id: string) => {
+    const next = machines.find((m) => m.id === id);
+    setMachineId(id);
+    setNozzle(next?.nozzles[0] ?? "");
+    setSelectedProcess("");
+    setSelectedFilaments([]);
+    setSelectedTarget("");
+    setSelectedSlots(new Set());
+    setBulkFilament("");
+  };
 
   const processes = useMemo(
     () => (machine?.processes ?? []).filter((p) => p.nozzles.includes(nozzle)),
@@ -138,51 +141,31 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
       (machine?.filaments ?? []).filter((f) => f.nozzles.includes(nozzle)),
     [machine, nozzle]
   );
+  const processName = processes.some((p) => p.name === selectedProcess)
+    ? selectedProcess
+    : processes[0]?.name ?? "";
+  const filamentNames = palette.map((_, i) => {
+    const selected = selectedFilaments[i];
+    return filaments.some((f) => f.name === selected) ? selected : filaments[0]?.name ?? "";
+  });
+  const canExport3mf = Boolean(
+    machine && processName && targetSlicer && filaments.length && !exceedsSlotLimit
+  );
 
   // The filament the bulk control will apply; falls back to the first available
   // one so "one-click switch" always has a target.
-  const bulkTarget = bulkFilament || filaments[0]?.name || "";
+  const bulkTarget = filaments.some((f) => f.name === bulkFilament)
+    ? bulkFilament
+    : filaments[0]?.name ?? "";
   const applyBulk = () => {
     if (!bulkTarget) return;
-    setFilamentNames((prev) => {
-      const next = [...prev];
-      // No slot ticked → apply to every slot (true one-click switch).
-      const targets =
-        selectedSlots.size > 0
-          ? selectedSlots
-          : new Set(palette.map((_c, i) => i));
-      targets.forEach((i) => {
-        if (i < next.length) next[i] = bulkTarget;
-      });
-      return next;
-    });
+    setSelectedFilaments(filamentNames.map((name, slot) =>
+      selectedSlots.size === 0 || selectedSlots.has(slot) ? bulkTarget : name
+    ));
   };
 
-  // Reset process when nozzle changes (a process may not exist for the new nozzle).
-  useEffect(() => {
-    const first = processes[0];
-    setProcessName(first ? first.name : "");
-  }, [nozzle, processes.length]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Keep one filament picker per palette slot; shorter arrays repeat the last
-  // entry on the backend, so a single choice covers every slot. An EMPTY slot
-  // (not just a missing one) must fall back to the first filament, otherwise a
-  // blank entry survives the `??` and the backend rejects an empty preset name.
-  useEffect(() => {
-    const fill = filaments[0]?.name ?? "";
-    setFilamentNames((prev) => {
-      const next: string[] = [];
-      for (let i = 0; i < palette.length; i++) {
-        const existing = prev[i];
-        const chosen = existing && existing.length > 0 ? existing : fill;
-        next.push(chosen);
-      }
-      return next;
-    });
-  }, [palette.length, filaments]); // eslint-disable-line react-hooks/exhaustive-deps
-
   const doExport = async () => {
-    if (format === "3mf" && (!machine || !processName)) return;
+    if (format === "3mf" && !canExport3mf) return;
     const selection: ExportSelection = {
       machineId,
       nozzleDiameter: nozzle,
@@ -216,13 +199,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
         await exportObj(outPath);
       } else {
         await export3mf(outPath, selection);
-        setLastExportSelection({
-          machineId,
-          nozzleDiameter: nozzle,
-          processName,
-          filamentNames,
-          targetSlicer,
-        });
+        setLastExportSelection(selection);
       }
       onClose();
     } catch (e) {
@@ -309,7 +286,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
             <select
               style={styles.select}
               value={machineId}
-              onChange={(e) => setMachineId(e.target.value)}
+              onChange={(e) => changeMachine(e.target.value)}
             >
               {machines.map((m) => (
                 <option key={m.id} value={m.id}>
@@ -345,7 +322,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
             <select
               style={styles.select}
               value={processName}
-              onChange={(e) => setProcessName(e.target.value)}
+              onChange={(e) => setSelectedProcess(e.target.value)}
               disabled={processes.length === 0}
             >
               {processes.map((p) => (
@@ -401,8 +378,12 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
               </button>
             </div>
 
+            {exceedsSlotLimit && (
+              <div role="alert" style={styles.note}>
+                {t("export.aceSlotLimit", palette.length, maxColorSlots)}
+              </div>
+            )}
             {palette.map((colour, i) => {
-              const slotFilament = filamentNames[i] ?? filaments[0]?.name ?? "";
               const checked = selectedSlots.has(i);
               return (
                 <div key={i} style={styles.slotRow}>
@@ -419,13 +400,11 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
                   />
                   <select
                     style={styles.select}
-                    value={slotFilament}
+                    value={filamentNames[i]}
                     onChange={(e) => {
-                      setFilamentNames((prev) => {
-                        const next = [...prev];
-                        next[i] = e.target.value;
-                        return next;
-                      });
+                      const next = [...filamentNames];
+                      next[i] = e.target.value;
+                      setSelectedFilaments(next);
                     }}
                   >
                     {filaments.map((f) => (
@@ -443,10 +422,11 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
             <select
               style={styles.select}
               value={targetSlicer}
-              onChange={(e) => setTargetSlicer(e.target.value)}
+              onChange={(e) => setSelectedTarget(e.target.value)}
             >
-              <option value="snapmaker_orca">{t("export.targetSnapmaker")}</option>
-              <option value="orcaslicer">{t("export.targetOrca")}</option>
+              {targets.map((target) => (
+                <option key={target} value={target}>{t(targetLabels[target] ?? target)}</option>
+              ))}
             </select>
           </>
         ) : (
@@ -470,7 +450,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
             className="cym-btn"
             style={{ ...styles.btn, ...styles.btnPrimary }}
             onClick={doExport}
-            disabled={exporting || (format === "3mf" && (!machine || !processName))}
+            disabled={exporting || (format === "3mf" && !canExport3mf)}
           >
             {exporting ? t("export.exporting") : t("export.confirm")}
           </button>

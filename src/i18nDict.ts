@@ -341,6 +341,8 @@ const dict: Record<string, Record<Lang, string>> = {
   "export.target": { zh: "目标切片器", en: "Target slicer" },
   "export.targetSnapmaker": { zh: "Snapmaker Orca", en: "Snapmaker Orca" },
   "export.targetOrca": { zh: "OrcaSlicer（通用）", en: "OrcaSlicer (generic)" },
+  "export.targetAnycubic": { zh: "Anycubic Slicer Next", en: "Anycubic Slicer Next" },
+  "export.aceSlotLimit": { zh: "导出需要 {0} 个耗材槽位，单台 ACE Pro 最多支持 {1} 个。请减少模型颜色后再导出。", en: "This export needs {0} filament slots. One ACE Pro supports up to {1}. Reduce the model colours before exporting." },
   "export.cancel": { zh: "取消", en: "Cancel" },
   "export.confirm": { zh: "选择保存位置并导出", en: "Choose location & export" },
   "export.exporting": { zh: "导出中…", en: "Exporting…" },

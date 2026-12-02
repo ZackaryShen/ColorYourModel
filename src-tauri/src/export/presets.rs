@@ -34,6 +34,8 @@ use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
 const SNAPMAKER_U1: &str = include_str!("../../resources/presets/snapmaker_u1.json");
+const ANYCUBIC_KOBRA_S1: &str = include_str!("../../resources/presets/anycubic_kobra_s1.json");
+pub(super) const ANYCUBIC_SLICER_NEXT: &str = "anycubic_slicer_next";
 
 /// One printer model, with every nozzle variant / process / filament the
 /// vendor profile declares compatible with it.
@@ -49,6 +51,8 @@ pub struct MachinePreset {
     /// OrcaSlicer as a numeric id.
     #[serde(default)]
     pub model_ids: Map<String, Value>,
+    #[serde(default)]
+    pub max_color_slots: Option<usize>,
     pub variants: Vec<MachineVariant>,
     pub processes: Vec<ProcessPreset>,
     pub filaments: Vec<FilamentPreset>,
@@ -144,8 +148,7 @@ pub struct ExportSelection {
     /// the common "same material, different colours" case.
     #[serde(default)]
     pub filament_names: Vec<String>,
-    /// `orcaslicer` | `snapmaker_orca`. Decides which `printer_model_id` goes
-    /// into the model metadata.
+    /// Selects the slicer project format supported by the machine.
     #[serde(default = "default_target")]
     pub target_slicer: String,
 }
@@ -174,6 +177,20 @@ impl ExportSelection {
             .iter()
             .find(|m| m.id == self.machine_id)
             .ok_or_else(|| format!("unknown machine preset {:?}", self.machine_id))?;
+        if !machine.model_ids.contains_key(&self.target_slicer) {
+            return Err(format!(
+                "{} does not support target {:?}",
+                machine.name, self.target_slicer
+            ));
+        }
+        if let Some(max_slots) = machine.max_color_slots {
+            if slot_count > max_slots {
+                return Err(format!(
+                    "{} supports up to {} filament slots with one ACE Pro, but export requires {}",
+                    machine.name, max_slots, slot_count
+                ));
+            }
+        }
         let variant = machine.variant(&self.nozzle_diameter).ok_or_else(|| {
             format!(
                 "{} has no {} mm nozzle variant",
@@ -182,6 +199,7 @@ impl ExportSelection {
         })?;
         let process = machine
             .process(&self.process_name)
+            .filter(|p| p.nozzles.contains(&self.nozzle_diameter))
             .ok_or_else(|| format!("unknown process preset {:?}", self.process_name))?;
 
         let mut filaments = Vec::with_capacity(slot_count);
@@ -204,6 +222,7 @@ impl ExportSelection {
             let preset = match name {
                 Some(n) => machine
                     .filament(n)
+                    .filter(|f| f.nozzles.contains(&self.nozzle_diameter))
                     .ok_or_else(|| format!("unknown filament preset {:?}", n))?,
                 None => machine
                     .filaments
@@ -237,6 +256,8 @@ pub fn library() -> &'static [MachinePreset] {
         vec![
             serde_json::from_str(SNAPMAKER_U1)
                 .expect("resources/presets/snapmaker_u1.json is malformed"),
+            serde_json::from_str(ANYCUBIC_KOBRA_S1)
+                .expect("resources/presets/anycubic_kobra_s1.json is malformed"),
         ]
     })
 }
@@ -256,6 +277,8 @@ pub struct MachineSummary {
     pub name: String,
     pub nozzles: Vec<String>,
     pub target_slicers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_color_slots: Option<usize>,
     pub processes: Vec<ProcessSummary>,
     pub filaments: Vec<FilamentSummary>,
 }
@@ -286,6 +309,7 @@ pub fn summary() -> Vec<MachineSummary> {
             name: m.name.clone(),
             nozzles: m.variants.iter().map(|v| v.nozzle_diameter.clone()).collect(),
             target_slicers: m.model_ids.keys().cloned().collect(),
+            max_color_slots: m.max_color_slots,
             processes: m
                 .processes
                 .iter()

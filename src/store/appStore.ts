@@ -460,7 +460,9 @@ function mergePrefs(persisted: unknown, current: AppStore): AppStore {
       Array.isArray(s.filamentNames) &&
       s.filamentNames.every((f) => typeof f === "string") &&
       typeof s.targetSlicer === "string" &&
-      (s.targetSlicer === "snapmaker_orca" || s.targetSlicer === "orcaslicer")
+      (s.targetSlicer === "snapmaker_orca" ||
+        s.targetSlicer === "orcaslicer" ||
+        s.targetSlicer === "anycubic_slicer_next")
     ) {
       next.lastExportSelection = {
         machineId: s.machineId,

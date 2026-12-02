@@ -15,6 +15,8 @@ export interface MachineSummary {
   nozzles: string[];
   /** Slicer targets this machine can be exported for. */
   targetSlicers: string[];
+  /** Hardware limit for targets that require exact colour-to-slot mapping. */
+  maxColorSlots?: number;
   processes: ProcessSummary[];
   filaments: FilamentSummary[];
 }
@@ -44,7 +46,7 @@ export interface ExportSelection {
   processName: string;
   /** One filament preset name per extruder slot, in slot order. */
   filamentNames: string[];
-  /** `snapmaker_orca` | `orcaslicer` — decides which model id is written. */
+  /** The target slicer must be supported by the selected machine. */
   targetSlicer: string;
 }
 

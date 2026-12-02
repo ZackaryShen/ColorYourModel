@@ -445,6 +445,24 @@ pub fn build_selected_filament_config(
     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
 }
 
+pub fn build_anycubic_filament_config(
+    filament: &FilamentPreset,
+    printer: &str,
+    rgb: [u8; 3],
+) -> String {
+    let mut cfg = filament.config.clone();
+    cfg.insert("name".into(), filament.name.clone().into());
+    cfg.insert("from".into(), "project".into());
+    cfg.insert("version".into(), PROJECT_VERSION.into());
+    cfg.insert("filament_settings_id".into(), serde_json::json!([filament.name]));
+    cfg.insert("filament_colour".into(), serde_json::json!([format_hex(rgb)]));
+    cfg.insert("compatible_printers".into(), serde_json::json!([printer]));
+    if let Some(id) = &filament.filament_id {
+        cfg.insert("filament_ids".into(), serde_json::json!([id]));
+    }
+    to_pretty(cfg)
+}
+
 /// `Metadata/machine_settings_<n>.config` (1-based).
 pub const MACHINE_PRESET_PATH: &str = "Metadata/machine_settings_1.config";
 
