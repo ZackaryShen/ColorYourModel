@@ -26,13 +26,22 @@ import {
 } from "./TextureMappingPanel";
 
 const DEFAULT_TARGET = "snapmaker_orca";
+const ANYCUBIC_TARGET = "anycubic_slicer_next";
+const TARGET_LABELS = {
+  snapmaker_orca: "export.targetSnapmaker",
+  orcaslicer: "export.targetOrca",
+  anycubic_slicer_next: "export.targetAnycubic",
+} as const;
 
 function gradientPalette(
   preview: ExportPalettePreview | null,
   machine: MachineSummary | undefined,
   profile: ExportSelection | null,
 ) {
-  if (profile?.targetSlicer !== DEFAULT_TARGET || !machine) return undefined;
+  if (!profile || !machine
+    || (profile.targetSlicer !== DEFAULT_TARGET && profile.targetSlicer !== ANYCUBIC_TARGET)) {
+    return undefined;
+  }
   return preview?.gradientBySlotCount[machine.slotsByNozzle[profile.nozzleDiameter]];
 }
 
@@ -41,7 +50,9 @@ function exportColors(
   machine: MachineSummary | undefined,
   profile: ExportSelection | null,
 ) {
-  return gradientPalette(preview, machine, profile)?.colors ?? preview?.flat ?? [];
+  return gradientPalette(preview, machine, profile)?.colors
+    ?? (profile?.targetSlicer === ANYCUBIC_TARGET ? preview?.anycubicFlat : preview?.flat)
+    ?? [];
 }
 
 function selectProfile(
@@ -184,12 +195,36 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
   const processes = machine?.processes.filter((process) => process.nozzles.includes(nozzle)) ?? [];
   const filaments = machine?.filaments.filter((filament) => filament.nozzles.includes(nozzle)) ?? [];
   const slotCount = isTexture ? machine?.slotsByNozzle[nozzle] ?? 0 : palette.length;
+  const mappingTargetMatches = mappingPreview !== null
+    && Boolean(mappingPreview.anycubicRows) === (selection?.targetSlicer === ANYCUBIC_TARGET);
+  const mappingTarget = selection?.targetSlicer;
+
+  useEffect(() => {
+    if (!mappingPreview || !mappingTarget || mappingTargetMatches) return;
+    let cancelled = false;
+    void invokeTab<TextureMappingPreview>("texture_mapping_preview", {
+      targetSlicer: mappingTarget,
+    }, owner.tabId).then((next) => {
+      if (cancelled) return;
+      setMappingPreview(next);
+      setNominalColors((previous) =>
+        previous.map((color, index) => color ?? next.suggestedSlotColors?.[index] ?? null));
+      setLoadError(null);
+    }).catch((error: unknown) => {
+      if (!cancelled) setLoadError(String(error));
+    });
+    return () => { cancelled = true; };
+  }, [mappingPreview, mappingTarget, mappingTargetMatches, owner.tabId]);
+
+  const physicalLimit = machine?.slotsByNozzle[nozzle] ?? 0;
+  const exceedsAnycubicSlots = selection?.targetSlicer === ANYCUBIC_TARGET && slotCount > physicalLimit;
   const validProfile = !!selection?.processName
+    && !exceedsAnycubicSlots
     && slotCount > 0
     && (!isTexture || (!!selection.targetSlicer && selection.filamentNames.every(Boolean)));
 
   useEffect(() => {
-    if (!mappingPreview || !selection || !validProfile) return;
+    if (!mappingPreview || !mappingTargetMatches || !selection || !validProfile) return;
     let cancelled = false;
     void invoke<TextureMappingSuggestions>("suggest_texture_mapping", {
       selection,
@@ -201,7 +236,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
       if (!cancelled) setSuggestions({ selection, nominalColors, error: String(error) });
     });
     return () => { cancelled = true; };
-  }, [mappingPreview, selection, nominalColors, validProfile, suggestionAttempt]);
+  }, [mappingPreview, mappingTargetMatches, selection, nominalColors, validProfile, suggestionAttempt]);
 
   // A delayed response belongs to the spool settings that produced it.
   const currentSuggestions = suggestions?.selection === selection && suggestions.nominalColors === nominalColors
@@ -211,7 +246,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
   [currentSuggestions, nominalColors]);
   const sourceReplaced = !sourceMesh || !meshData || owner.tabId !== activeTabId || owner.epoch !== tabEpoch
     || meshData.vertices !== sourceMesh.vertices || meshData.faces !== sourceMesh.faces;
-  const textureReady = !!mappingPreview && !!currentSuggestions?.data
+  const textureReady = !!mappingPreview && mappingTargetMatches && !!currentSuggestions?.data
     && mappingPreview.rows.every(({ rgb }) => assigned.has(rgbHex(rgb)));
   const canExport = !exporting && !sourceReplaced && (format !== "3mf" || (!!validProfile && (!isTexture || textureReady)));
 
@@ -230,7 +265,8 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
     setSelectedSlots(new Set());
     setBulkFilament("");
     if (isTexture) {
-      setNominalColors((previous) => Array.from({ length: count }, (_, i) => sameMachine ? previous[i] ?? null : null));
+      setNominalColors((previous) => Array.from({ length: count }, (_, i) =>
+        sameMachine ? previous[i] ?? null : mappingPreview?.suggestedSlotColors?.[i] ?? null));
       setAssigned((previous) => new Map(sameMachine ? [...previous].filter(([, slot]) => slot <= count) : []));
     }
   };
@@ -287,7 +323,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
     });
   };
 
-  const suggestedAssignments = currentSuggestions?.data?.assignments;
+  const suggestedAssignments = mappingTargetMatches ? currentSuggestions?.data?.assignments : undefined;
   const applySuggestions = () => {
     if (!suggestedAssignments) return;
     setAssigned((previous) => {
@@ -560,6 +596,9 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
                   ) : (
                     <>
                       <div style={styles.label}>{t("export.filament")} ({palette.length}{t("export.slots")})</div>
+                      {exceedsAnycubicSlots && <p role="alert" className="texture-export-feedback">
+                        {t("export.anycubicSlotsExceeded", physicalLimit)}
+                      </p>}
                       {gradient && <p style={styles.note} role="status">{t(
                         gradient.approximated ? "export.gradientApproximation" : "export.gradientRecipes"
                       )}</p>}
@@ -615,12 +654,10 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
                       value={selection?.targetSlicer ?? ""}
                       onChange={(e) => chooseTarget(e.target.value)}
                     >
-                      {(!isTexture || machine?.targetSlicers.includes("snapmaker_orca")) && (
-                        <option value="snapmaker_orca">{t("export.targetSnapmaker")}</option>
-                      )}
-                      {(!isTexture || machine?.targetSlicers.includes("orcaslicer")) && (
-                        <option value="orcaslicer">{t("export.targetOrca")}</option>
-                      )}
+                      {machine?.targetSlicers.map((target) => {
+                        const key = TARGET_LABELS[target as keyof typeof TARGET_LABELS];
+                        return <option key={target} value={target}>{key ? t(key) : target}</option>;
+                      })}
                     </select>
                   </label>
                 </div>

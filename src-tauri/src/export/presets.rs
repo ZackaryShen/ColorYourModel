@@ -33,6 +33,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
+pub const ANYCUBIC_SLICER_NEXT: &str = "anycubic_slicer_next";
+// Kobra X supports 19 physical spool positions.
+pub const ANYCUBIC_MAX_PHYSICAL_SLOTS: usize = 19;
+const ANYCUBIC: &str = include_str!("../../resources/presets/anycubic.json");
 const SNAPMAKER_U1: &str = include_str!("../../resources/presets/snapmaker_u1.json");
 
 /// One printer model, with every nozzle variant / process / filament the
@@ -49,6 +53,8 @@ pub struct MachinePreset {
     /// OrcaSlicer as a numeric id.
     #[serde(default)]
     pub model_ids: Map<String, Value>,
+    #[serde(default)]
+    pub max_color_slots: Option<usize>,
     pub variants: Vec<MachineVariant>,
     pub processes: Vec<ProcessPreset>,
     pub filaments: Vec<FilamentPreset>,
@@ -63,6 +69,8 @@ pub struct MachineVariant {
     pub preset_name: String,
     #[serde(default)]
     pub setting_id: Option<String>,
+    #[serde(default)]
+    pub bed_center: Option<[f64; 2]>,
     pub config: Map<String, Value>,
 }
 
@@ -96,6 +104,13 @@ pub struct FilamentPreset {
 }
 
 impl MachinePreset {
+    pub fn filament_slot_count(&self, nozzle: &str) -> usize {
+        self.max_color_slots.unwrap_or_else(|| {
+            self.extruder_count(nozzle)
+                .min(usize::from(super::paint_color::MAX_EXTRUDER_SLOT))
+        })
+    }
+
     pub fn variant(&self, nozzle: &str) -> Option<&MachineVariant> {
         self.variants.iter().find(|v| v.nozzle_diameter == nozzle)
     }
@@ -144,8 +159,7 @@ pub struct ExportSelection {
     /// the common "same material, different colours" case.
     #[serde(default)]
     pub filament_names: Vec<String>,
-    /// `orcaslicer` | `snapmaker_orca`. Decides which `printer_model_id` goes
-    /// into the model metadata.
+    /// Selects the slicer project format supported by the machine.
     #[serde(default = "default_target")]
     pub target_slicer: String,
 }
@@ -180,8 +194,24 @@ impl ExportSelection {
                 machine.name, self.nozzle_diameter
             )
         })?;
+        let anycubic = self.target_slicer == ANYCUBIC_SLICER_NEXT;
+        if anycubic != machine.max_color_slots.is_some() {
+            return Err(format!(
+                "{} does not support target {:?}",
+                machine.name, self.target_slicer
+            ));
+        }
+        if let Some(limit) = machine.max_color_slots {
+            if slot_count > limit {
+                return Err(format!(
+                    "{} supports up to {limit} filament slots, but export requires at least {slot_count}",
+                    machine.name
+                ));
+            }
+        }
         let process = machine
             .process(&self.process_name)
+            .filter(|p| !anycubic || p.nozzles.contains(&self.nozzle_diameter))
             .ok_or_else(|| format!("unknown process preset {:?}", self.process_name))?;
 
         let mut filaments = Vec::with_capacity(slot_count);
@@ -204,17 +234,28 @@ impl ExportSelection {
             let preset = match name {
                 Some(n) => machine
                     .filament(n)
+                    .filter(|f| !anycubic || f.nozzles.contains(&self.nozzle_diameter))
                     .ok_or_else(|| format!("unknown filament preset {:?}", n))?,
-                None => machine
-                    .filaments
-                    .iter()
-                    .find(|f| f.nozzles.iter().any(|n| n == &self.nozzle_diameter))
-                    .ok_or_else(|| {
-                        format!(
-                            "{} ships no filament preset for the {} mm nozzle",
-                            machine.name, self.nozzle_diameter
-                        )
-                    })?,
+                None => (if anycubic {
+                    variant.config["default_filament_profile"][0]
+                        .as_str()
+                        .and_then(|name| machine.filament(name))
+                        .filter(|f| f.nozzles.contains(&self.nozzle_diameter))
+                } else {
+                    None
+                })
+                .or_else(|| {
+                    machine
+                        .filaments
+                        .iter()
+                        .find(|f| f.nozzles.iter().any(|n| n == &self.nozzle_diameter))
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "{} ships no filament preset for the {} mm nozzle",
+                        machine.name, self.nozzle_diameter
+                    )
+                })?,
             };
             filaments.push(preset);
         }
@@ -275,17 +316,36 @@ pub(crate) fn u1_build_volume() -> Result<[f64; 3], String> {
 /// The embedded library. Parsed once; a parse failure is a build-time data
 /// error, so it panics rather than degrading at runtime.
 pub fn library() -> &'static [MachinePreset] {
-    static LIB: OnceLock<Vec<MachinePreset>> = OnceLock::new();
+    &preset_library().machines
+}
+
+#[derive(Deserialize)]
+struct PresetLibrary {
+    machines: Vec<MachinePreset>,
+    filament_defaults: Map<String, Value>,
+}
+
+fn preset_library() -> &'static PresetLibrary {
+    static LIB: OnceLock<PresetLibrary> = OnceLock::new();
     LIB.get_or_init(|| {
-        vec![serde_json::from_str(SNAPMAKER_U1)
-            .expect("resources/presets/snapmaker_u1.json is malformed")]
+        let mut catalogue: PresetLibrary =
+            serde_json::from_str(ANYCUBIC).expect("bundled Anycubic presets are malformed");
+        catalogue.machines.insert(
+            0,
+            serde_json::from_str(SNAPMAKER_U1).expect("bundled Snapmaker presets are malformed"),
+        );
+        catalogue
     })
+}
+
+pub(super) fn anycubic_filament_defaults() -> &'static Map<String, Value> {
+    &preset_library().filament_defaults
 }
 
 // ---------------------------------------------------------------------------
 // UI-facing summary
 // ---------------------------------------------------------------------------
-// The full library carries every preset's flattened config, ~200 KB. The
+// The full library carries every preset's flattened config. The
 // dialog only needs names, so it gets a stripped view instead of paying that
 // on every open.
 
@@ -339,14 +399,30 @@ pub fn summary() -> Vec<MachineSummary> {
                 .iter()
                 .map(|variant| {
                     let nozzle = &variant.nozzle_diameter;
-                    let slots = m
-                        .extruder_count(nozzle)
-                        .min(usize::from(super::paint_color::MAX_EXTRUDER_SLOT));
+                    let slots = m.filament_slot_count(nozzle);
                     (nozzle.clone(), slots)
                 })
                 .collect(),
             target_slicers: m.model_ids.keys().cloned().collect(),
-            default_selection: (m.id == default.machine_id).then(|| default.clone()),
+            default_selection: if m.id == default.machine_id {
+                Some(default.clone())
+            } else {
+                m.max_color_slots.and_then(|_| {
+                    let variant = m.variant("0.4").or_else(|| m.variants.first())?;
+                    let selection = ExportSelection {
+                        machine_id: m.id.clone(),
+                        nozzle_diameter: variant.nozzle_diameter.clone(),
+                        process_name: variant.config["default_print_profile"].as_str()?.into(),
+                        filament_names: vec![],
+                        target_slicer: ANYCUBIC_SLICER_NEXT.into(),
+                    };
+                    let resolved = selection.resolve(1).ok()?;
+                    Some(ExportSelection {
+                        filament_names: vec![resolved.filaments[0].name.clone()],
+                        ..selection
+                    })
+                })
+            },
             processes: m
                 .processes
                 .iter()
@@ -373,6 +449,31 @@ pub fn summary() -> Vec<MachineSummary> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anycubic_catalog_has_every_v2_0_0_7_fdm_preset() {
+        use std::collections::BTreeSet;
+        let machines: Vec<_> = library()
+            .iter()
+            .filter(|machine| machine.model_ids.contains_key(ANYCUBIC_SLICER_NEXT))
+            .collect();
+        assert_eq!(machines.len(), 16);
+        assert_eq!(machines.iter().map(|m| m.variants.len()).sum::<usize>(), 39);
+        let processes: BTreeSet<_> = machines
+            .iter()
+            .flat_map(|m| m.processes.iter().map(|p| &p.name))
+            .collect();
+        let filaments: BTreeSet<_> = machines
+            .iter()
+            .flat_map(|m| m.filaments.iter().map(|p| &p.name))
+            .collect();
+        assert_eq!(processes.len(), 208);
+        assert_eq!(filaments.len(), 399);
+        assert_eq!(
+            machines.iter().map(|m| m.max_color_slots.unwrap()).max(),
+            Some(ANYCUBIC_MAX_PHYSICAL_SLOTS),
+        );
+    }
 
     fn u1() -> &'static MachinePreset {
         library().iter().find(|m| m.id == "snapmaker_u1").unwrap()
@@ -519,7 +620,7 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("printable_area"));
         assert!(
-            json.len() < SNAPMAKER_U1.len() / 4,
+            json.len() < (ANYCUBIC.len() + SNAPMAKER_U1.len()) / 10,
             "summary must be far smaller"
         );
     }

@@ -80,6 +80,7 @@ flowchart TD
 **导出**
 
 - **3MF 导出**——已端到端验证（2026-08）：多耗材颜色正确导入 Snapmaker Orca；内嵌机型预设让切片器开箱即显示 *Snapmaker U1 (0.4 nozzle)*。导出对话框：机型 → 喷嘴 → 工艺 → 耗材槽位 → 目标切片器，支持多分区选择 + 一键套用
+- **Anycubic Slicer Next 2.0.0.7**——选择 Anycubic 机型后，可导出对应的官方喷嘴、工艺和耗材预设。3MF 支持多盘涂色及原生高度渐变。纹理和投影颜色需确认耗材槽后逐盘导出。[Kobra S1 四色样例](examples/anycubic_kobra_s1_four_colour.3mf)
 - **OBJ 导出**——经 MTL 材质分组实现逐面颜色，最多量化到 256 色
 
 **视口与交互**

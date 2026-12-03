@@ -264,4 +264,51 @@ describe("texture mappings in ExportDialog", () => {
     expect(screen.getByLabelText("Filament assignment preview")).toBe(preview);
     expect(invoke.mock.calls.filter(([command]) => command === "texture_mapping_preview")).toHaveLength(1);
   });
+
+  it("shows the Anycubic slot limit and exports all 19 Kobra X spools", async () => {
+    const existingMesh = useAppStore.getState().meshData!;
+    useAppStore.setState({ meshData: { ...existingMesh, texturePainting: false } });
+    const preview = Array.from({ length: 19 }, (_, i) =>
+      `#${i.toString(16).padStart(2, "0").toUpperCase()}0020`);
+    const machine = (id: string, name: string, slots: number) => ({
+      id,
+      vendor: "Anycubic",
+      name,
+      nozzles: ["0.4"],
+      slotsByNozzle: { "0.4": slots },
+      targetSlicers: ["anycubic_slicer_next"],
+      processes: [{ name: "Standard", nozzles: ["0.4"], layerHeight: "0.20" }],
+      filaments: [{ name: "Anycubic PLA", nozzles: ["0.4"], material: "PLA", vendor: "Anycubic" }],
+    });
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "list_export_presets") {
+        return [machine("anycubic_kobra_s1", "Kobra S1", 8), machine("anycubic_kobra_x", "Kobra X", 19)];
+      }
+      if (command === "export_palette_preview") {
+        return { flat: preview.slice(0, 16), anycubicFlat: preview, gradientBySlotCount: {} };
+      }
+      throw new Error(`Unexpected command ${command}`);
+    });
+    render(<ExportDialog onClose={() => {}} />);
+    const picker = await screen.findByRole("combobox", { name: "Vendor / Machine" });
+    await screen.findByText(/This printer supports up to 8 filament slots/);
+    const confirm = screen.getByRole<HTMLButtonElement>("button", { name: "Choose location & export" });
+    expect(confirm.disabled).toBe(true);
+    await userEvent.selectOptions(picker, "anycubic_kobra_x");
+    expect(screen.getByRole<HTMLSelectElement>("combobox", { name: "Target slicer" }).value)
+      .toBe("anycubic_slicer_next");
+    expect(confirm.disabled).toBe(false);
+    await userEvent.click(confirm);
+    await waitFor(() => expect(export3mf).toHaveBeenCalledWith(
+      "/tmp/mapped.3mf",
+      {
+        machineId: "anycubic_kobra_x",
+        nozzleDiameter: "0.4",
+        processName: "Standard",
+        filamentNames: Array(19).fill("Anycubic PLA"),
+        targetSlicer: "anycubic_slicer_next",
+      },
+    ));
+  });
+
 });

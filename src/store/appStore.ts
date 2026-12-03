@@ -495,13 +495,13 @@ function mergePrefs(persisted: unknown, current: AppStore): AppStore {
       Array.isArray(s.filamentNames) &&
       s.filamentNames.every((f) => typeof f === "string") &&
       typeof s.targetSlicer === "string" &&
-      (s.targetSlicer === "snapmaker_orca" || s.targetSlicer === "orcaslicer")
+      (["snapmaker_orca", "orcaslicer", "anycubic_slicer_next"].includes(s.targetSlicer))
     ) {
       next.lastExportSelection = {
         machineId: s.machineId,
         nozzleDiameter: s.nozzleDiameter,
         processName: s.processName,
-        filamentNames: s.filamentNames.slice(0, 8),
+        filamentNames: s.filamentNames.slice(0, s.targetSlicer === "anycubic_slicer_next" ? 19 : 8),
         targetSlicer: s.targetSlicer,
       };
     }

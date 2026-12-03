@@ -17,11 +17,12 @@
 
 use super::gradient::{ColorHistograms, PrintGradients};
 use super::paint_color::{encode_paint_color, encode_snapmaker_paint_color, MAX_EXTRUDER_SLOT};
-use super::presets::ExportSelection;
+use super::presets::{ExportSelection, ANYCUBIC_MAX_PHYSICAL_SLOTS, ANYCUBIC_SLICER_NEXT};
 use super::project_config::{
-    build_filament_profile_config, build_machine_profile_config, build_process_profile_config,
-    build_project_settings_config, build_selected_filament_config, build_selected_machine_config,
-    build_selected_process_config, filament_preset_path, MACHINE_PRESET_PATH, PROCESS_PRESET_PATH,
+    build_anycubic_filament_config, build_anycubic_mixed_settings, build_filament_profile_config,
+    build_machine_profile_config, build_process_profile_config, build_project_settings_config,
+    build_selected_filament_config, build_selected_machine_config, build_selected_process_config,
+    filament_preset_path, MACHINE_PRESET_PATH, PROCESS_PRESET_PATH,
 };
 use super::project_state;
 use super::quantize::{
@@ -210,16 +211,27 @@ fn write_project(
     {
         return Err("Export each texture or projection plate individually to confirm its filament slots. Use Save Project to save all plates together.".into());
     }
+    let restored_anycubic = if selection.is_none() && texture.is_none() {
+        source.and_then(|preset| {
+            let (profile, palette) = preset.anycubic_export_profile()?;
+            Some((preset, profile, palette))
+        })
+    } else {
+        None
+    };
     let use_default_u1 = purpose == ProjectWritePurpose::EngineeringSave
         && texture.is_none()
         && selection.is_none()
         && source.is_none_or(|preset| preset.is_legacy_cym_generic());
     let default_u1 = use_default_u1.then(super::presets::default_u1);
-    let (source, selection) = if use_default_u1 {
+    let (source, selection) = if let Some((_, selection, _)) = &restored_anycubic {
+        (None, Some(selection))
+    } else if use_default_u1 {
         (None, default_u1.as_ref())
     } else {
         (source, selection)
     };
+    let anycubic_selection = selection.filter(|s| s.target_slicer == ANYCUBIC_SLICER_NEXT);
     let quantized_project;
     let mut gradients = None;
     let mut preserve_source_slots = false;
@@ -250,7 +262,42 @@ fn write_project(
                 .transpose()?
                 .flatten()
         };
-        if let (Some(source), Some(palette)) = (source, source_palette) {
+        if let Some((_, profile, original_palette)) = &restored_anycubic {
+            let mut palette = original_palette.clone();
+            let limit = profile
+                .resolve(0)?
+                .machine
+                .filament_slot_count(&profile.nozzle_diameter);
+            if palette.len() < limit && !colors.is_empty() {
+                let current = PrintGradients::physical_palette(plates, limit)
+                    .unwrap_or_else(|| quantize_project(plates, &colors, limit).palette);
+                for color in current {
+                    if palette.len() < limit && !palette.contains(&color) {
+                        palette.push(color);
+                    }
+                }
+            }
+            let mut plan = PrintGradients::anycubic(
+                plates,
+                &colors,
+                palette,
+                purpose == ProjectWritePurpose::PrintExport,
+            )?;
+            let mut slots = plan.quantized.face_slots.as_mut_slice();
+            for plate in plates {
+                let (current, rest) = slots.split_at_mut(plate.mesh.faces.len());
+                super::gradient::restore_matching_slots(
+                    plate.mesh,
+                    &plan.quantized.palette,
+                    current,
+                );
+                if purpose == ProjectWritePurpose::EngineeringSave {
+                    super::texture_mapping::restore_confirmed_slots(plate.mesh, profile, current);
+                }
+                slots = rest;
+            }
+            gradients = Some(plan);
+        } else if let (Some(source), Some(palette)) = (source, source_palette) {
             preserve_source_slots = true;
             let native_definitions = source.native_definitions();
             native_definitions_len = native_definitions.len();
@@ -273,8 +320,22 @@ fn write_project(
             && source.is_none()
             && has_gradient
         {
-            if let Some(selection) = selection.filter(|s| s.target_slicer == "snapmaker_orca") {
-                let resolved = selection.resolve(0).map_err(|e| format!("export selection: {e}"))?;
+            if let Some(selection) = anycubic_selection {
+                let resolved = selection
+                    .resolve(0)
+                    .map_err(|e| format!("export selection: {e}"))?;
+                let limit = resolved
+                    .machine
+                    .filament_slot_count(&selection.nozzle_diameter);
+                if let Some(palette) = PrintGradients::physical_palette(plates, limit) {
+                    gradients = Some(PrintGradients::anycubic(plates, &colors, palette, true)?);
+                }
+            } else if let Some(selection) =
+                selection.filter(|s| s.target_slicer == "snapmaker_orca")
+            {
+                let resolved = selection
+                    .resolve(0)
+                    .map_err(|e| format!("export selection: {e}"))?;
                 let physical_limit = resolved.machine.extruder_count(&selection.nozzle_diameter);
                 gradients = PrintGradients::build(plates, &colors, physical_limit);
             }
@@ -308,7 +369,12 @@ fn write_project(
                 flat.palette.resize(slots, [200, 200, 200]);
                 quantized_project = flat;
             } else {
-                quantized_project = quantize_project(plates, &colors, MAX_EXTRUDER_SLOT as usize);
+                let limit = if anycubic_selection.is_some() {
+                    ANYCUBIC_MAX_PHYSICAL_SLOTS + 1
+                } else {
+                    usize::from(MAX_EXTRUDER_SLOT)
+                };
+                quantized_project = quantize_project(plates, &colors, limit);
             }
             &quantized_project
         };
@@ -322,6 +388,18 @@ fn write_project(
         };
         (quantized, resolved_project.as_ref())
     };
+    let anycubic = resolved.filter(|sel| sel.target_slicer == ANYCUBIC_SLICER_NEXT);
+    let anycubic_recipes = texture
+        .map(|t| t.anycubic_recipes.as_slice())
+        .or_else(|| gradients.as_ref().map(|g| g.anycubic_recipes.as_slice()))
+        .unwrap_or_default();
+    let project_config = if let Some(sel) =
+        anycubic.filter(|_| restored_anycubic.is_none() && !anycubic_recipes.is_empty())
+    {
+        build_anycubic_mixed_settings(&quantized.palette, sel, anycubic_recipes)?
+    } else {
+        build_project_settings_config(&quantized.palette, resolved).into_bytes()
+    };
     let omitted_gradient_recipes = gradients.as_ref().map_or(0, |g| g.omitted_recipes);
     if omitted_gradient_recipes > 0 && purpose == ProjectWritePurpose::PrintExport {
         return Err(format!(
@@ -329,10 +407,7 @@ fn write_project(
         ));
     }
     let mut entries = vec![
-        (
-            PROJECT_CONFIG_PATH.to_string(),
-            build_project_settings_config(&quantized.palette, resolved).into_bytes(),
-        ),
+        (PROJECT_CONFIG_PATH.to_string(), project_config),
         (
             "[Content_Types].xml".to_string(),
             build_content_types().into_bytes(),
@@ -368,7 +443,12 @@ fn write_project(
                 let slot = (i + 1) as u8;
                 entries.push((
                     filament_preset_path(slot),
-                    build_selected_filament_config(f, slot, [rgb[0], rgb[1], rgb[2]]).into_bytes(),
+                    if anycubic.is_some() {
+                        build_anycubic_filament_config(f, &sel.variant.preset_name, *rgb)
+                    } else {
+                        build_selected_filament_config(f, slot, *rgb)
+                    }
+                    .into_bytes(),
                 ));
             }
         }
@@ -390,7 +470,14 @@ fn write_project(
         }
     }
 
-    if let Some(source) = source {
+    if let Some((source, _, original_palette)) = &restored_anycubic {
+        source.apply_anycubic_recipes(
+            original_palette,
+            &quantized.palette,
+            anycubic_recipes,
+            &mut entries,
+        )?;
+    } else if let Some(source) = source {
         if preserve_source_slots {
             source.apply_unchanged(&mut entries)?;
         } else {
@@ -436,7 +523,13 @@ fn write_project(
     let mut headers = Vec::with_capacity(plates.len());
     for (i, plate) in plates.iter().enumerate() {
         let origin = crate::threemf::plate_origin(i as u32 + 1, plates.len(), bed_width, bed_depth);
-        let placement = placement_offset(plate.mesh, bed_width, bed_depth, purpose)?;
+        let placement = placement_offset(
+            plate.mesh,
+            bed_width,
+            bed_depth,
+            purpose,
+            anycubic.and_then(|sel| sel.variant.bed_center),
+        )?;
         let world: Vec<_> = plate
             .mesh
             .vertices
@@ -519,11 +612,17 @@ fn write_project(
             &worlds,
             &quantized.face_slots,
             definitions.is_some_and(|d| !d.is_empty()),
+            anycubic.is_some(),
         )?.into_bytes(),
     ));
     entries.push((
         "Metadata/model_settings.config".into(),
-        build_model_settings(plates, quantized.palette.len()).into_bytes(),
+        build_model_settings(
+            plates,
+            quantized.palette.len() + anycubic_recipes.len(),
+            anycubic.is_some(),
+        )
+        .into_bytes(),
     ));
     progress(0.7, "3mf:zip");
     let (file, temporary) = TemporaryOutput::create(output_path)?;
@@ -592,6 +691,7 @@ fn placement_offset(
     width: f32,
     depth: f32,
     purpose: ProjectWritePurpose,
+    bed_center: Option<[f64; 2]>,
 ) -> Result<[f32; 3], String> {
     if mesh.vertices.is_empty() {
         return Ok([0.0; 3]);
@@ -615,6 +715,13 @@ fn placement_offset(
     {
         return Err("Model does not fit the selected print bed; choose a larger printer".into());
     }
+    if let Some([x, y]) = bed_center {
+        return Ok([
+            (x - (f64::from(min[0]) + f64::from(max[0])) * 0.5) as f32,
+            (y - (f64::from(min[1]) + f64::from(max[1])) * 0.5) as f32,
+            -min[2],
+        ]);
+    }
     let mut shift = [0.0; 3];
     for (axis, size) in [(0, width), (1, depth)] {
         if min[axis] < 0.0 || max[axis] > size {
@@ -632,12 +739,21 @@ fn build_project_model_xml(
     worlds: &[Vec<[f32; 3]>],
     slots: &[u8],
     has_native_slots: bool,
+    anycubic: bool,
 ) -> Result<String, String> {
     use std::fmt::Write;
-    let encode_slot = if has_native_slots { encode_snapmaker_paint_color } else { encode_paint_color };
+    let encode_slot = if has_native_slots || anycubic {
+        encode_snapmaker_paint_color
+    } else {
+        encode_paint_color
+    };
     let mut xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xml:lang="en-US" xmlns="{NS_CORE}" xmlns:BambuStudio="{NS_BAMBU}"><resources>"#
+        r#"<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xml:lang="en-US" xmlns="{NS_CORE}" xmlns:BambuStudio="{NS_BAMBU}">"#
     );
+    if anycubic {
+        xml.push_str(r#"<metadata name="Application">OrcaSlicer-2.2.0</metadata><metadata name="BambuStudio:3mfVersion">1</metadata>"#);
+    }
+    xml.push_str("<resources>");
     let mut offset = 0;
     for (i, plate) in plates.iter().enumerate() {
         write!(
@@ -681,7 +797,7 @@ fn build_project_model_xml(
     Ok(xml)
 }
 
-fn build_model_settings(plates: &[ProjectPlate<'_>], slots: usize) -> String {
+fn build_model_settings(plates: &[ProjectPlate<'_>], slots: usize, anycubic: bool) -> String {
     use std::fmt::Write;
     let mut xml = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><config>"#);
     for (i, plate) in plates.iter().enumerate() {
@@ -690,8 +806,19 @@ fn build_model_settings(plates: &[ProjectPlate<'_>], slots: usize) -> String {
     }
     let maps = vec!["1"; slots].join(" ");
     for (i, plate) in plates.iter().enumerate() {
-        let name = quick_xml::escape::escape(&plate.name);
-        write!(xml,r#"<plate><metadata key="plater_id" value="{}"/><metadata key="plater_name" value="{}"/><metadata key="locked" value="false"/><metadata key="filament_map_mode" value="Auto For Flush"/><metadata key="filament_maps" value="{}"/><model_instance><metadata key="object_id" value="{}"/><metadata key="instance_id" value="0"/><metadata key="identify_id" value="{}"/></model_instance></plate>"#,i+1,name,maps,i+1,i+1).unwrap();
+        write!(
+            xml,
+            r#"<plate><metadata key="plater_id" value="{}"/>"#,
+            i + 1
+        )
+        .unwrap();
+        // Anycubic 2.0.0.7 renders custom plate labels using OpenGL even in
+        // its CLI. Keep the name on the object and in CYM's plate state.
+        if !anycubic {
+            let name = quick_xml::escape::escape(&plate.name);
+            write!(xml, r#"<metadata key="plater_name" value="{name}"/>"#).unwrap();
+        }
+        write!(xml,r#"<metadata key="locked" value="false"/><metadata key="filament_map_mode" value="Auto For Flush"/><metadata key="filament_maps" value="{}"/><model_instance><metadata key="object_id" value="{}"/><metadata key="instance_id" value="0"/><metadata key="identify_id" value="{}"/></model_instance></plate>"#,maps,i+1,i+1).unwrap();
     }
     xml.push_str("<assemble>");
     for i in 0..plates.len() {
@@ -1610,7 +1737,7 @@ mod tests {
         );
         let expected = canonical(&mesh.vertices);
         let shift =
-            placement_offset(&mesh, 220.0, 220.0, ProjectWritePurpose::PrintExport).unwrap();
+            placement_offset(&mesh, 220.0, 220.0, ProjectWritePurpose::PrintExport, None).unwrap();
         let world_scale = mesh
             .vertices
             .iter()
@@ -1720,6 +1847,180 @@ mod multi_plate_tests {
         assert_eq!(loaded.face_colors, mesh.face_colors);
         assert_eq!(loaded.paint_source_groups(), vec![(purple, 1)]);
         assert_eq!(loaded.used_colors()[0].color, purple);
+    }
+
+    fn anycubic_s1() -> ExportSelection {
+        ExportSelection {
+            machine_id: "anycubic_kobra_s1".into(),
+            nozzle_diameter: "0.4".into(),
+            process_name: "0.20mm Standard @Anycubic Kobra S1 0.4 nozzle".into(),
+            filament_names: vec![],
+            target_slicer: "anycubic_slicer_next".into(),
+        }
+    }
+
+    #[test]
+    fn anycubic_multiplate_project_keeps_editable_gradients_and_native_paint() {
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let mut first = triangle([128, 0, 127, 255]);
+        let mut second = triangle(blue);
+        second.source_material_slots = vec![2];
+        second.source_material_colors = vec![Some(red), Some(blue)];
+        let sample = crate::paint::gradient::GradientSample {
+            from: red,
+            to: blue,
+            mix: 32768,
+            ramp_id: 0,
+        };
+        first.face_colors[0] = sample.rgba();
+        first.gradient_faces.insert(0, sample);
+        let plates = [
+            ProjectPlate {
+                name: "Gradient".into(),
+                mesh: &first,
+            },
+            ProjectPlate {
+                name: "Solid".into(),
+                mesh: &second,
+            },
+        ];
+        let selection = anycubic_s1();
+        let path =
+            std::env::temp_dir().join(format!("cym-anycubic-multi-{}.3mf", std::process::id()));
+        export_project_3mf(&plates, 1, &path, Some(&selection), None, &|_, _| {}).unwrap();
+        let mut package = crate::threemf::opc::Package::open_with_limit(&path, 1_000_000).unwrap();
+        let model = String::from_utf8(package.read(MODEL_PATH).unwrap()).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_slice(&package.read(PROJECT_CONFIG_PATH).unwrap()).unwrap();
+        drop(package);
+        assert!(model.contains(r#"name="Application">OrcaSlicer-2.2.0</metadata>"#));
+        assert!(model.contains(r#"paint_color="0C""#));
+        assert_eq!(
+            settings["filament_mixed_components"],
+            serde_json::json!(["", "", "2,1"])
+        );
+        assert_eq!(
+            settings["filament_is_mixed"],
+            serde_json::json!(["0", "0", "1"])
+        );
+        let index = crate::threemf::load_plates(&path).unwrap();
+        assert_eq!(index.active_index, 1);
+        assert_eq!(index.plates.len(), 2);
+        let loaded = crate::threemf::load_plate(&path, 0, &|_, _| {}).unwrap();
+        assert_eq!(loaded.mesh.face_colors, first.face_colors);
+        assert_eq!(loaded.mesh.gradient_faces.get(&0).unwrap().mix, 32768);
+        let mut input = crate::threemf::opc::Package::open_with_limit(&path, 1_000_000).unwrap();
+        let mut custom = settings.clone();
+        custom["travel_speed"] = "211".into();
+        custom["nozzle_temperature"] = serde_json::json!(["203", "209", "217"]);
+        let parts: Vec<_> = input
+            .part_names()
+            .iter()
+            .map(|name| {
+                let bytes = if name == PROJECT_CONFIG_PATH {
+                    serde_json::to_vec(&custom).unwrap()
+                } else {
+                    input.read(name).unwrap()
+                };
+                (name.clone(), bytes)
+            })
+            .collect();
+        drop(input);
+        crate::threemf::test_support::write_3mf(
+            &path,
+            &parts
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.clone()))
+                .collect::<Vec<_>>(),
+        );
+
+        let restored = crate::threemf::read_project(&path, &|_, _| {}).unwrap();
+        let source = crate::export::source_presets::SourcePresets::read(&path).unwrap();
+        let plates: Vec<_> = restored
+            .plates
+            .iter()
+            .map(|plate| ProjectPlate {
+                name: plate.name.clone(),
+                mesh: &plate.mesh,
+            })
+            .collect();
+        write_project_3mf(
+            &plates,
+            1,
+            &path,
+            None,
+            source.as_ref(),
+            ProjectWritePurpose::EngineeringSave,
+            &|_, _| {},
+        )
+        .unwrap();
+        let mut package = crate::threemf::opc::Package::open_with_limit(&path, 1_000_000).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&package.read(PROJECT_CONFIG_PATH).unwrap()).unwrap();
+        assert_eq!(saved["filament_colour"], settings["filament_colour"]);
+        assert_eq!(
+            saved["filament_mixed_components"],
+            settings["filament_mixed_components"]
+        );
+        assert_eq!(
+            saved["printer_settings_id"],
+            settings["printer_settings_id"]
+        );
+        assert_eq!(saved["travel_speed"], custom["travel_speed"]);
+        assert_eq!(saved["nozzle_temperature"], custom["nozzle_temperature"]);
+        assert_eq!(
+            String::from_utf8(package.read(MODEL_PATH).unwrap()).unwrap(),
+            model,
+            "Save must keep blue in slot one even though its original source used slot two"
+        );
+        drop(package);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn saving_new_solid_paint_adds_an_anycubic_spool() {
+        let red = [255, 0, 0, 255];
+        let blue = [0, 0, 255, 255];
+        let mesh = triangle(red);
+        let path =
+            std::env::temp_dir().join(format!("cym-anycubic-solid-{}.3mf", std::process::id()));
+        export_3mf(&mesh, &path, Some(&anycubic_s1()), &|_, _| {}).unwrap();
+
+        let source = crate::export::source_presets::SourcePresets::read(&path).unwrap();
+        let mut plate = crate::threemf::load_plate(&path, 0, &|_, _| {}).unwrap();
+        plate.mesh.face_colors[0] = blue;
+        let plates = [ProjectPlate {
+            name: plate.name,
+            mesh: &plate.mesh,
+        }];
+        write_project_3mf(
+            &plates,
+            0,
+            &path,
+            None,
+            source.as_ref(),
+            ProjectWritePurpose::EngineeringSave,
+            &|_, _| {},
+        )
+        .unwrap();
+
+        let mut package = crate::threemf::opc::Package::open_with_limit(&path, 1_000_000).unwrap();
+        let settings: serde_json::Value =
+            serde_json::from_slice(&package.read(PROJECT_CONFIG_PATH).unwrap()).unwrap();
+        assert_eq!(
+            settings["filament_colour"],
+            serde_json::json!(["#FF0000", "#0000FF"])
+        );
+        assert_eq!(
+            settings["filament_settings_id"][0],
+            settings["filament_settings_id"][1]
+        );
+        assert!(package.read(&filament_preset_path(2)).is_ok());
+        let model = String::from_utf8(package.read(MODEL_PATH).unwrap()).unwrap();
+        assert!(model.contains(r#"paint_color="8""#));
+        drop(package);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -208,11 +208,11 @@ The lasso (📍) is the last mile of refinement — where geometry offers no bou
 Click **💾** in the toolbar (a model must be loaded) to open the export dialog:
 
 1. Choose 3MF (for slicers, default) or a mesh format from **Format**. The following machine and filament settings apply to 3MF.
-2. **Vendor / Machine**: currently the embedded **Snapmaker U1** preset (nothing to install).
+2. **Vendor / Machine**: select a Snapmaker U1 or Anycubic printer from the embedded catalogue.
 3. **Nozzle diameter**: 0.2 / 0.4 / 0.6 / 0.8 — the process list filters automatically.
 4. **Process**: the print profiles available for that machine + nozzle (0.20 Standard etc.).
 5. **Filament (per slot)**: one filament per palette slot; tick several slots and **Apply to selected**, or **Apply to all**. A slot colour preview renders before export.
-6. **Target slicer**: Snapmaker Orca (default) or OrcaSlicer (generic) — decides the machine id written into the file.
+6. **Target slicer**: choose the project format for your printer. See [Anycubic Slicer Next export](exporting.md#anycubic-slicer-next) for multi-plate, texture and gradient settings.
 7. **Choose location & export**. Machine/nozzle/process/filaments/slicer are remembered for next time (the format switch is not — it resets to 3MF).
 
 ![Export dialog: machine, nozzle, process and per-slot filaments](../../../samples/manual/04-export-dialog.png)
