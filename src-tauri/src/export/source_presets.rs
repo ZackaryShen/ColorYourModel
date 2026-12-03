@@ -1,6 +1,6 @@
 //! Source-owned printer/process/material settings for project saves.
 use super::paint_color::MAX_EXTRUDER_SLOT;
-use super::presets::library;
+use super::presets::{library, ExportSelection, ANYCUBIC_SLICER_NEXT};
 use super::quantize::{quantize_face_colors, Quantized};
 use crate::threemf::opc::Package;
 use serde_json::Value;
@@ -165,6 +165,161 @@ impl SourcePresets {
             && self.project["filament_settings_id"].as_array().is_some_and(|ids|
                 !ids.is_empty() && ids.iter().all(|id| id == GENERIC_FILAMENT_NAME))
             && self.native_definitions().is_empty()
+    }
+
+    /// Recover the physical spool table of our own Anycubic projects.
+    /// Native virtual rows follow the physical presets in the same arrays.
+    pub(crate) fn anycubic_export_profile(&self) -> Option<(ExportSelection, Vec<[u8; 3]>)> {
+        if !self.cym_project {
+            return None;
+        }
+        let printer = self.project["printer_settings_id"].as_str()?;
+        let (machine, variant) = library()
+            .iter()
+            .filter(|machine| machine.model_ids.contains_key(ANYCUBIC_SLICER_NEXT))
+            .find_map(|machine| {
+                machine
+                    .variants
+                    .iter()
+                    .find(|variant| variant.preset_name == printer)
+                    .map(|variant| (machine, variant))
+            })?;
+        let colors = self.physical_palette().ok()?;
+        let physical_count = self.project["filament_is_mixed"]
+            .as_array()
+            .and_then(|flags| flags.iter().position(|flag| flag == "1" || flag == true))
+            .unwrap_or(colors.len());
+        if !(1..=machine.filament_slot_count(&variant.nozzle_diameter)).contains(&physical_count)
+            || physical_count > colors.len()
+        {
+            return None;
+        }
+        let names = self.project["filament_settings_id"]
+            .as_array()?
+            .get(..physical_count)?;
+        let selection = ExportSelection {
+            machine_id: machine.id.clone(),
+            nozzle_diameter: variant.nozzle_diameter.clone(),
+            process_name: self.project["print_settings_id"].as_str()?.into(),
+            filament_names: names
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?,
+            target_slicer: ANYCUBIC_SLICER_NEXT.into(),
+        };
+        selection.resolve(physical_count).ok()?;
+        Some((selection, colors[..physical_count].to_vec()))
+    }
+
+    pub(crate) fn apply_anycubic_recipes(
+        &self,
+        original: &[[u8; 3]],
+        physical: &[[u8; 3]],
+        recipes: &[super::gradient::NativeGradient],
+        entries: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<(), String> {
+        use super::project_config::{anycubic_recipe_colour, format_hex, set_anycubic_recipes};
+
+        let mut config = self.project.clone();
+        let old_count = self.project["filament_colour"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let base: Vec<_> = (0..original.len())
+            .chain(
+                physical[original.len()..]
+                    .iter()
+                    .map(|&color| super::quantize::nearest_palette_index(original, color)),
+            )
+            .collect();
+        let rows: Vec<_> = base.iter().copied().chain(
+            recipes.iter().enumerate().map(|(index, recipe)| {
+                let previous = original.len() + index;
+                let [a, b] = recipe.pair;
+                let (low, high) = (recipe.low_a, recipe.high_a);
+                // An unchanged recipe keeps its own material settings.
+                if previous < old_count
+                    && self.project["filament_mixed_components"][previous] == format!("{a},{b}")
+                    && self.project["filament_mixed_gradient_range"][previous] == format!("{low:.4},{high:.4}")
+                {
+                    previous
+                } else {
+                    base[usize::from(a - 1)]
+                }
+            }),
+        ).collect();
+        let (material_keys, machine_keys) = setting_keys();
+        for (key, value) in config.as_object_mut().unwrap() {
+            let Some(values) = value.as_array() else {
+                continue;
+            };
+            let updated = match key.as_str() {
+                "flush_volumes_matrix" if values.len() == old_count * old_count => rows
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, &row)| {
+                        rows.iter().enumerate().map(move |(j, &column)| {
+                            if i != j && row == column {
+                                Value::from("280")
+                            } else {
+                                values[row * old_count + column].clone()
+                            }
+                        })
+                    })
+                    .collect(),
+                "flush_volumes_vector" if values.len() == old_count * 2 => rows
+                    .iter()
+                    .flat_map(|&i| values[i * 2..i * 2 + 2].iter().cloned())
+                    .collect(),
+                "inherits_group" if values.len() == old_count + 2 => {
+                    std::iter::once(values[0].clone())
+                        .chain(rows.iter().map(|&index| values[index + 1].clone()))
+                        .chain(std::iter::once(values[old_count + 1].clone()))
+                        .collect()
+                }
+                "filament_map" | "flush_volumes_chan_multipliers" if values.len() == old_count => {
+                    rows.iter().map(|&index| values[index].clone()).collect()
+                }
+                _ if values.len() == old_count
+                    && !machine_keys.contains(key)
+                    && (material_keys.contains(key) || key.starts_with("filament_")) =>
+                {
+                    rows.iter().map(|&index| values[index].clone()).collect()
+                }
+                _ => continue,
+            };
+            *value = Value::Array(updated);
+        }
+        config["filament_colour"] = Value::Array(
+            physical
+                .iter()
+                .map(|&color| format_hex(color).into())
+                .chain(
+                    recipes
+                        .iter()
+                        .map(|recipe| format_hex(anycubic_recipe_colour(physical, recipe)).into()),
+                )
+                .collect(),
+        );
+        set_anycubic_recipes(&mut config, physical.len(), recipes);
+        entries.retain(|(name, _)| name != PROJECT && !is_preset_part(name));
+        entries.push((
+            PROJECT.into(),
+            serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
+        ));
+        entries.extend(self.files.iter().cloned());
+        for new_slot in original.len()..physical.len() {
+            let template = super::project_config::filament_preset_path((base[new_slot] + 1) as u8);
+            if let Some((_, bytes)) = self.files.iter().find(|(name, _)| *name == template) {
+                let mut filament: Value =
+                    serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+                filament["filament_colour"] = serde_json::json!([format_hex(physical[new_slot])]);
+                entries.push((
+                    super::project_config::filament_preset_path((new_slot + 1) as u8),
+                    serde_json::to_vec_pretty(&filament).map_err(|e| e.to_string())?,
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn uses_u1_physical_tools(&self) -> bool {

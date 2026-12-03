@@ -5,9 +5,12 @@ use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
-use super::gradient::PrintGradients;
+use super::gradient::{NativeGradient, PrintGradients};
 use super::paint_color::MAX_EXTRUDER_SLOT;
-use super::presets::{library, ExportSelection, FilamentPreset, ProcessPreset, ResolvedSelection};
+use super::presets::{
+    library, ExportSelection, FilamentPreset, ProcessPreset, ResolvedSelection,
+    ANYCUBIC_MAX_PHYSICAL_SLOTS, ANYCUBIC_SLICER_NEXT,
+};
 use super::quantize::{quantize_face_colors, Quantized};
 use super::source_presets::{SourceMappingProfile, SOURCE_MACHINE_ID};
 use super::threemf::ProjectPlate;
@@ -60,6 +63,7 @@ pub struct TextureMappingRow {
 pub struct TextureMappingPreview {
     pub revision: String,
     pub rows: Vec<TextureMappingRow>,
+    pub anycubic_rows: bool,
     pub accepted: Option<TextureSlotMapping>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grouping: Option<TextureColorGrouping>,
@@ -129,9 +133,24 @@ fn rgb([r, g, b, _]: [u8; 4]) -> Rgb {
     [r, g, b]
 }
 
+#[cfg(test)]
 pub fn preview(mesh: &MeshModel) -> Result<TextureMappingPreview, String> {
+    preview_for_target(mesh, None)
+}
+
+fn row_limit(target: &str) -> usize {
+    if target == ANYCUBIC_SLICER_NEXT {
+        ANYCUBIC_MAX_PHYSICAL_SLOTS
+    } else {
+        MAX_EXPORT_ROWS
+    }
+}
+
+pub fn preview_for_target(
+    mesh: &MeshModel,
+    target: Option<&str>,
+) -> Result<TextureMappingPreview, String> {
     check_texture_mesh(mesh)?;
-    let (rows, grouping) = export_rows(mesh)?;
     let source_profile = SourceMappingProfile::for_mesh(mesh)?;
     let mut accepted = mesh
         .texture_slot_mapping
@@ -140,6 +159,19 @@ pub fn preview(mesh: &MeshModel) -> Result<TextureMappingPreview, String> {
             Some(source) => source.matches(mapping),
             None => mapping.selection.machine_id != SOURCE_MACHINE_ID,
         });
+    let target = source_profile
+        .as_ref()
+        .map(|profile| profile.selection.target_slicer.as_str())
+        .or(target)
+        .or_else(|| {
+            accepted
+                .as_ref()
+                .map(|mapping| mapping.selection.target_slicer.as_str())
+        })
+        .unwrap_or_default();
+    let anycubic_rows = target == ANYCUBIC_SLICER_NEXT;
+    let max_rows = row_limit(target);
+    let (rows, grouping) = export_rows(mesh, max_rows)?;
     if let Some(accepted) = &mut accepted {
         accepted
             .assignments
@@ -148,22 +180,26 @@ pub fn preview(mesh: &MeshModel) -> Result<TextureMappingPreview, String> {
     Ok(TextureMappingPreview {
         revision: revision(mesh),
         rows,
+        anycubic_rows,
         accepted,
         grouping,
         source_profile,
         suggested_slot_colors: if !mesh.texture_painting {
             if let Some(source) = mesh.source_presets.as_ref().and_then(|s| s.as_ref().ok()) {
-                source.physical_palette().unwrap_or_default()
+                source
+                    .anycubic_export_profile()
+                    .map(|(_, physical)| physical)
+                    .unwrap_or_else(|| source.physical_palette().unwrap_or_default())
             } else {
                 let histogram = super::gradient::ColorHistograms::from_mesh(mesh);
                 let mut colors = super::gradient::GradientColors::default();
                 colors.absorb(&histogram);
-                // Ordered endpoints remain usable on machines with fewer than 16 tools.
+                // Ordered endpoints remain usable on machines with fewer tools.
                 colors
-                    .palette(MAX_EXPORT_ROWS)
+                    .palette(max_rows)
                     .map(|p| p.colors)
                     .unwrap_or_else(|| {
-                        super::quantize::quantize_histogram(&histogram.flat, MAX_EXPORT_ROWS)
+                        super::quantize::quantize_histogram(&histogram.flat, max_rows)
                     })
             }
         } else {
@@ -174,6 +210,7 @@ pub fn preview(mesh: &MeshModel) -> Result<TextureMappingPreview, String> {
 
 fn export_rows(
     mesh: &MeshModel,
+    max_rows: usize,
 ) -> Result<(Vec<TextureMappingRow>, Option<TextureColorGrouping>), String> {
     let exceeds_grouping_budget = mesh.faces.len() > MAX_FACES;
     let mut tally = BTreeMap::new();
@@ -185,13 +222,13 @@ fn export_rows(
     };
     for face in mapped() {
         *tally.entry(rgb(face)).or_insert(0) += 1;
-        if exceeds_grouping_budget && tally.len() > MAX_EXPORT_ROWS {
+        if exceeds_grouping_budget && tally.len() > max_rows {
             return Err(format!(
                 "Grouped texture export supports up to {MAX_FACES} triangles"
             ));
         }
     }
-    if tally.len() <= MAX_EXPORT_ROWS {
+    if tally.len() <= max_rows {
         let rows: Vec<_> = tally
             .iter()
             .map(|(&rgb, &face_count)| TextureMappingRow { rgb, face_count })
@@ -216,14 +253,13 @@ fn export_rows(
         .flat_map(|mapping| &mapping.assignments)
         .map(|assignment| assignment.rgb)
         .filter(|color| tally.contains_key(color))
-        .take(MAX_EXPORT_ROWS)
+        .take(max_rows)
         .collect();
-    if representatives.len() < MAX_EXPORT_ROWS {
+    if representatives.len() < max_rows {
         let unassigned_faces: Vec<_> = mapped()
             .filter(|&face| !representatives.contains(&rgb(face)))
             .collect();
-        let quantized =
-            quantize_face_colors(&unassigned_faces, MAX_EXPORT_ROWS - representatives.len());
+        let quantized = quantize_face_colors(&unassigned_faces, max_rows - representatives.len());
         // Use a distinct source RGB near each centroid so reopening preserves its anchor.
         for center in quantized.palette {
             if let Some(&nearest) = tally
@@ -262,7 +298,7 @@ fn export_rows(
     ))
 }
 
-// 0..15 index a mapping row. Uncovered faces retain their native/gradient assignment.
+// Row indexes use the low values. Uncovered faces retain their native/gradient assignment.
 const UNMAPPED_FACE: u8 = u8::MAX;
 
 fn face_rows(mesh: &MeshModel, indices: &HashMap<Rgb, u8>) -> Vec<u8> {
@@ -412,6 +448,7 @@ pub struct TextureExportSnapshot {
     pub(crate) quantized: Quantized,
     pub(crate) resolved: Option<ResolvedSelection<'static>>,
     pub(crate) definitions: String,
+    pub(crate) anycubic_recipes: Vec<NativeGradient>,
     pub(crate) native_definitions_len: usize,
 }
 
@@ -456,16 +493,20 @@ impl TextureExportSnapshot {
                 resolved.filaments.iter().map(|f| f.name.clone()).collect();
             (palette, Some(resolved), "", 0)
         };
-        if !mesh.gradient_faces.is_empty() && mapping.selection.target_slicer != "snapmaker_orca" {
+        let anycubic = mapping.selection.target_slicer == ANYCUBIC_SLICER_NEXT;
+        if !mesh.gradient_faces.is_empty()
+            && mapping.selection.target_slicer != "snapmaker_orca"
+            && !anycubic
+        {
             return Err(
-                "Choose Snapmaker Orca to preserve this plate’s gradient filament recipes".into(),
+                "Choose Snapmaker Orca or Anycubic Slicer Next to preserve this plate’s gradient filament recipes".into(),
             );
         }
         let slot_count = palette.len();
         if slot_count + native_count > super::gradient::SNAPMAKER_SLOT_LIMIT {
             return Err("The source physical spools and mixed-filament recipes exceed Snapmaker Orca's 64-slot limit.".into());
         }
-        let (rows, grouping) = export_rows(mesh)?;
+        let (rows, grouping) = export_rows(mesh, row_limit(&mapping.selection.target_slicer))?;
         let plans = [ProjectPlate {
             name: String::new(),
             mesh,
@@ -478,13 +519,17 @@ impl TextureExportSnapshot {
                 "The physical filament configuration cannot preserve source slot {slot}."
             ));
         }
-        let mut base = PrintGradients::with_palette(
-            &plans,
-            &mesh.face_colors,
-            palette,
-            definitions,
-            native_count,
-        );
+        let mut base = if anycubic {
+            PrintGradients::anycubic(&plans, &mesh.face_colors, palette, true)?
+        } else {
+            PrintGradients::with_palette(
+                &plans,
+                &mesh.face_colors,
+                palette,
+                definitions,
+                native_count,
+            )
+        };
         if base.collapsed_recipes > 0 {
             return Err("The selected physical spool colours map both ends of a painted gradient to one filament. Choose distinct spool colours or change the gradient endpoints.".into());
         }
@@ -536,7 +581,11 @@ impl TextureExportSnapshot {
                         (1..=slot_count).contains(&usize::from(assignment.slot))
                             && !rows.iter().any(|row| row.rgb == assignment.rgb)
                     })
-                    .take(MAX_INACTIVE_ASSIGNMENTS)
+                    .take(if anycubic {
+                        ANYCUBIC_MAX_PHYSICAL_SLOTS
+                    } else {
+                        MAX_INACTIVE_ASSIGNMENTS
+                    })
                     .cloned(),
             );
         }
@@ -547,8 +596,45 @@ impl TextureExportSnapshot {
             quantized: base.quantized,
             resolved,
             definitions: base.definitions,
+            anycubic_recipes: base.anycubic_recipes,
             native_definitions_len: definitions.len(),
         })
+    }
+}
+
+/// Keep valid manual assignments when saving a previously exported project.
+pub(crate) fn restore_confirmed_slots(
+    mesh: &MeshModel,
+    selection: &ExportSelection,
+    face_slots: &mut [u8],
+) {
+    let Some(mapping) = mesh
+        .texture_slot_mapping
+        .as_ref()
+        .filter(|mapping| &mapping.selection == selection && requires_mapping(mesh))
+    else {
+        return;
+    };
+    let slot_count = selection.filament_names.len();
+    let Ok((rows, grouping)) = export_rows(mesh, row_limit(&selection.target_slicer)) else {
+        return;
+    };
+    let assignments: HashMap<_, _> = mapping
+        .assignments
+        .iter()
+        .filter(|assignment| (1..=slot_count).contains(&usize::from(assignment.slot)))
+        .map(|assignment| (assignment.rgb, assignment.slot))
+        .collect();
+    for (face, output) in face_slots.iter_mut().enumerate() {
+        if maps_rgb(mesh, face) {
+            let color = grouping.as_ref().map_or_else(
+                || rgb(mesh.face_colors[face]),
+                |group| rows[usize::from(group.face_rows[face])].rgb,
+            );
+            if let Some(slot) = assignments.get(&color) {
+                *output = *slot;
+            }
+        }
     }
 }
 
@@ -560,9 +646,7 @@ fn resolve_slots(
         .iter()
         .find(|machine| machine.id == selection.machine_id)
         .ok_or_else(|| format!("Unknown machine preset {:?}", selection.machine_id))?;
-    let slot_count = machine
-        .extruder_count(&selection.nozzle_diameter)
-        .min(usize::from(MAX_EXTRUDER_SLOT));
+    let slot_count = machine.filament_slot_count(&selection.nozzle_diameter);
     if nominal_colors.len() > slot_count || selection.filament_names.len() > slot_count {
         return Err(format!(
             "{} has {slot_count} available filament slots",

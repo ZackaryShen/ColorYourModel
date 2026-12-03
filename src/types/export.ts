@@ -47,7 +47,7 @@ export interface ExportSelection {
   processName: string;
   /** One filament preset name per extruder slot, in slot order. */
   filamentNames: string[];
-  /** `snapmaker_orca` | `orcaslicer` — decides which model id is written. */
+  /** The selected slicer project format. */
   targetSlicer: string;
 }
 
@@ -65,6 +65,7 @@ export type Rgb = [number, number, number];
 export interface ExportPalettePreview {
   activePlateOnly?: boolean;
   flat: string[];
+  anycubicFlat: string[];
   gradientBySlotCount: Record<number, { colors: string[]; approximated: boolean }>;
 }
 
@@ -82,6 +83,7 @@ export interface TextureSlotMapping {
 export interface TextureMappingPreview {
   revision: string;
   rows: { rgb: Rgb; faceCount: number }[];
+  anycubicRows?: boolean;
   accepted: TextureSlotMapping | null;
   sourceProfile?: { selection: ExportSelection; machineName: string; colors: Rgb[] };
   suggestedSlotColors?: Rgb[];

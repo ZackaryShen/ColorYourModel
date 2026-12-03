@@ -1,5 +1,5 @@
-//! Snapmaker Orca native Gradient recipes use the painted height span in
-//! each object. CYM's surface samples stay exact in the project archive.
+//! Native gradient recipes use the painted height span in each object.
+//! CYM keeps the exact surface samples in the project archive.
 use std::collections::{BTreeMap, HashMap};
 
 use nalgebra::Vector3;
@@ -20,6 +20,8 @@ type Counts = BTreeMap<Rgb, usize>;
 
 // Snapmaker Orca 2.4.2 counts physical and virtual filaments together.
 pub(crate) const SNAPMAKER_SLOT_LIMIT: usize = 64;
+// Anycubic Slicer Next 2.0.0.7 resolves paint to real tools with 32 indexed slots.
+pub(crate) const ANYCUBIC_MIXED_SLOT_LIMIT: usize = 32;
 // The 2.4.2 parser accepts 1% to 99% and disables gradients below 5 points.
 const ENDPOINT_RANGE: std::ops::RangeInclusive<f64> = 0.01..=0.99;
 const MIN_GRADIENT_SPAN: f64 = 0.06;
@@ -262,14 +264,14 @@ fn connected_groups<'a>(mesh: &MeshModel, group: GradientGroup<'a>) -> Vec<Gradi
     groups
 }
 
-struct NativeGradient {
-    pair: [u8; 2],
-    low_a: f64,
-    high_a: f64,
+pub(crate) struct NativeGradient {
+    pub(crate) pair: [u8; 2],
+    pub(crate) low_a: f64,
+    pub(crate) high_a: f64,
 }
 
 impl NativeGradient {
-    fn fit(mesh: &MeshModel, group: &GradientGroup<'_>) -> Self {
+    fn fit(mesh: &MeshModel, group: &GradientGroup<'_>, snapmaker: bool) -> Self {
         let mut min_z = f64::INFINITY;
         let mut max_z = f64::NEG_INFINITY;
         let mut area_sum = 0.0;
@@ -314,7 +316,7 @@ impl NativeGradient {
             result.low_a = 1.0 - result.low_a;
             result.high_a = 1.0 - result.high_a;
         }
-        if result.low_a - result.high_a < MIN_GRADIENT_SPAN {
+        if snapmaker && result.low_a - result.high_a < MIN_GRADIENT_SPAN {
             let half = MIN_GRADIENT_SPAN / 2.0;
             let middle = (0.5 * (result.low_a + result.high_a))
                 .clamp(*ENDPOINT_RANGE.start() + half, *ENDPOINT_RANGE.end() - half);
@@ -368,9 +370,37 @@ pub(crate) fn restore_original_slots(
     }
 }
 
+/// A saved file can carry original slot IDs from an entirely different source
+/// project. Restore an ID only if the saved physical spool has its swatch.
+pub(crate) fn restore_matching_slots(mesh: &MeshModel, palette: &[Rgb], face_slots: &mut [u8]) {
+    for (face, output) in face_slots.iter_mut().enumerate() {
+        if let Some(slot) = original_slot(mesh, face) {
+            if palette.get(usize::from(slot - 1)) == Some(&rgb(mesh.face_colors[face])) {
+                *output = slot;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GradientTarget {
+    Snapmaker,
+    Anycubic,
+}
+
+impl GradientTarget {
+    fn slot_limit(self) -> usize {
+        match self {
+            Self::Snapmaker => SNAPMAKER_SLOT_LIMIT,
+            Self::Anycubic => ANYCUBIC_MIXED_SLOT_LIMIT,
+        }
+    }
+}
+
 pub(crate) struct PrintGradients {
     pub(crate) quantized: Quantized,
     pub(crate) definitions: String,
+    pub(crate) anycubic_recipes: Vec<NativeGradient>,
     pub(crate) omitted_recipes: usize,
     pub(crate) collapsed_recipes: usize,
 }
@@ -387,13 +417,36 @@ impl PrintGradients {
         {
             return None;
         }
+        let palette = Self::physical_palette(plates, limit.min(usize::from(MAX_EXTRUDER_SLOT)))?;
+        Some(Self::with_palette(plates, colors, palette, "", 0))
+    }
+
+    pub(crate) fn physical_palette(plates: &[ProjectPlate<'_>], limit: usize) -> Option<Vec<Rgb>> {
         let mut gradient_colors = GradientColors::default();
         for plate in plates {
             gradient_colors.absorb(&ColorHistograms::from_mesh(plate.mesh));
         }
-        let limit = limit.min(usize::from(MAX_EXTRUDER_SLOT));
-        let palette = gradient_colors.palette(limit)?.colors;
-        Some(Self::with_palette(plates, colors, palette, "", 0))
+        Some(gradient_colors.palette(limit)?.colors)
+    }
+
+    pub(crate) fn anycubic(
+        plates: &[ProjectPlate<'_>],
+        colors: &[[u8; 4]],
+        palette: Vec<Rgb>,
+        require_printable: bool,
+    ) -> Result<Self, String> {
+        let mut plan = Self::plan(plates, colors, palette, "", 0, GradientTarget::Anycubic);
+        if require_printable && plan.collapsed_recipes > 0 {
+            return Err("The selected physical spool colours map both ends of a painted gradient to one filament. Choose distinct spools or change the gradient endpoints.".into());
+        }
+        if require_printable && plan.omitted_recipes > 0 {
+            return Err(format!(
+                "Anycubic exports can use up to {ANYCUBIC_MIXED_SLOT_LIMIT} total physical and mixed slots. Reduce the number of gradient recipes by at least {}, or split the project.",
+                plan.omitted_recipes
+            ));
+        }
+        plan.omitted_recipes += plan.collapsed_recipes;
+        Ok(plan)
     }
 
     pub(crate) fn with_palette(
@@ -403,8 +456,27 @@ impl PrintGradients {
         native_definitions: &str,
         native_count: usize,
     ) -> Self {
+        Self::plan(
+            plates,
+            colors,
+            palette,
+            native_definitions,
+            native_count,
+            GradientTarget::Snapmaker,
+        )
+    }
+
+    fn plan(
+        plates: &[ProjectPlate<'_>],
+        colors: &[[u8; 4]],
+        palette: Vec<Rgb>,
+        native_definitions: &str,
+        native_count: usize,
+        target: GradientTarget,
+    ) -> Self {
+        let snapmaker = matches!(target, GradientTarget::Snapmaker);
         let first_new_slot = palette.len() + native_count;
-        let budget = SNAPMAKER_SLOT_LIMIT.saturating_sub(first_new_slot);
+        let budget = target.slot_limit().saturating_sub(first_new_slot);
         let mut face_slots = map_colors_to_palette(colors, &palette);
         let mut offsets = Vec::with_capacity(plates.len());
         let mut groups = Vec::new();
@@ -427,12 +499,17 @@ impl PrintGradients {
             .collect::<std::collections::HashSet<_>>();
         let mut next_id = (1..).filter(|id| !occupied_ids.contains(id));
         let mut definitions = native_definitions.to_owned();
+        let mut anycubic_recipes = Vec::new();
         for (index, group) in groups.into_iter().take(budget).enumerate() {
-            if !definitions.is_empty() && !definitions.ends_with(';') {
-                definitions.push(';');
+            let gradient = NativeGradient::fit(plates[group.plate].mesh, &group, snapmaker);
+            if snapmaker {
+                if !definitions.is_empty() && !definitions.ends_with(';') {
+                    definitions.push(';');
+                }
+                definitions.push_str(&gradient.serialize(next_id.next().unwrap()));
+            } else {
+                anycubic_recipes.push(gradient);
             }
-            let gradient = NativeGradient::fit(plates[group.plate].mesh, &group);
-            definitions.push_str(&gradient.serialize(next_id.next().unwrap()));
             let slot = (first_new_slot + index + 1) as u8;
             for (face, _) in group.samples {
                 face_slots[offsets[group.plate] + face as usize] = slot;
@@ -444,6 +521,7 @@ impl PrintGradients {
                 face_slots,
             },
             definitions,
+            anycubic_recipes,
             omitted_recipes,
             collapsed_recipes,
         }

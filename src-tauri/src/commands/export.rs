@@ -8,12 +8,15 @@ use crate::commands::workspace::{SourcePlate, Workspace};
 use crate::export::gradient::{ColorHistograms, GradientColors};
 use crate::export::obj::export_obj;
 use crate::export::paint_color::MAX_EXTRUDER_SLOT;
-use crate::export::presets::{library, summary, ExportSelection, MachineSummary};
+use crate::export::presets::{
+    library, summary, ExportSelection, MachineSummary, ANYCUBIC_MAX_PHYSICAL_SLOTS,
+    ANYCUBIC_SLICER_NEXT,
+};
 use crate::export::quantize::quantize_histogram;
 use crate::export::source_presets::SourcePresets;
 use crate::export::texture_mapping::{
-    preview, suggestions, NominalColorPredictor, Rgb, TextureExportSnapshot, TextureMappingPreview,
-    TextureMappingSuggestions, TextureSlotMapping,
+    preview_for_target, suggestions, NominalColorPredictor, Rgb, TextureExportSnapshot,
+    TextureMappingPreview, TextureMappingSuggestions, TextureSlotMapping,
 };
 use crate::export::threemf::{
     write_mapped_texture_3mf, write_project_3mf, ProjectPlate, ProjectWritePurpose,
@@ -36,6 +39,7 @@ pub fn list_export_presets() -> Vec<MachineSummary> {
 pub struct ExportPalettePreview {
     active_plate_only: bool,
     flat: Vec<String>,
+    anycubic_flat: Vec<String>,
     gradient_by_slot_count: std::collections::BTreeMap<usize, GradientPalettePreview>,
 }
 
@@ -69,7 +73,7 @@ pub fn export_palette_preview(
     if mapping_aware == Some(true) {
         let mesh = ws.tabs[index].mesh.as_ref().ok_or("No mesh loaded")?;
         if crate::export::texture_mapping::requires_mapping(mesh) {
-            return preview(mesh).map(PlateExportPreview::Mapping);
+            return preview_for_target(mesh, None).map(PlateExportPreview::Mapping);
         }
     }
     workspace_palette_preview(&mut ws, &mut |_| {}).map(PlateExportPreview::Paint)
@@ -78,10 +82,14 @@ pub fn export_palette_preview(
 #[tauri::command]
 pub fn texture_mapping_preview(
     tab_id: u64,
+    target_slicer: Option<String>,
     state: State<AppState>,
 ) -> Result<TextureMappingPreview, String> {
     let mesh = state.lock_mesh(tab_id)?;
-    preview(mesh.as_ref().ok_or("No mesh loaded")?)
+    preview_for_target(
+        mesh.as_ref().ok_or("No mesh loaded")?,
+        target_slicer.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -138,11 +146,22 @@ fn workspace_palette_preview(
     if palette.is_empty() && !ws.tabs.is_empty() {
         palette.push([200, 200, 200]);
     }
-    let limits = library().iter()
-        .filter(|machine| machine.model_ids.contains_key("snapmaker_orca"))
-        .flat_map(|machine| machine.variants.iter().map(move |v| {
-            machine.extruder_count(&v.nozzle_diameter).min(usize::from(MAX_EXTRUDER_SLOT))
-        }))
+    let mut anycubic_palette = quantize_histogram(&histogram, ANYCUBIC_MAX_PHYSICAL_SLOTS + 1);
+    if anycubic_palette.is_empty() && !ws.tabs.is_empty() {
+        anycubic_palette.push([200, 200, 200]);
+    }
+    let limits = library()
+        .iter()
+        .filter(|machine| {
+            machine.model_ids.contains_key("snapmaker_orca")
+                || machine.model_ids.contains_key(ANYCUBIC_SLICER_NEXT)
+        })
+        .flat_map(|machine| {
+            machine
+                .variants
+                .iter()
+                .map(move |v| machine.filament_slot_count(&v.nozzle_diameter))
+        })
         .collect::<std::collections::BTreeSet<_>>();
     let gradient_by_slot_count = limits.into_iter().filter_map(|limit| {
         let palette = gradients.palette(limit)?;
@@ -154,6 +173,7 @@ fn workspace_palette_preview(
     Ok(ExportPalettePreview {
         active_plate_only,
         flat: palette.into_iter().map(hex).collect(),
+        anycubic_flat: anycubic_palette.into_iter().map(hex).collect(),
         gradient_by_slot_count,
     })
 }
@@ -539,7 +559,7 @@ mod tests {
         let mut mapping = mesh.texture_slot_mapping.as_ref().unwrap().clone();
         mapping.assignments[0].slot = 4;
         let request = TextureMappingRequest {
-            revision: preview(mesh).unwrap().revision,
+            revision: preview_for_target(mesh, None).unwrap().revision,
             mapping,
         };
         assert!(

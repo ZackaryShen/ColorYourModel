@@ -11,3 +11,6 @@ pub mod texture_mapping;
 
 #[cfg(test)]
 mod projection_tests;
+
+#[cfg(test)]
+mod anycubic_acceptance;

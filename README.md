@@ -80,6 +80,7 @@ Ready-to-run installers live on the [**releases**](https://github.com/ZackaryShe
 **Export**
 
 - **Export 3MF** — verified end-to-end (2026-08): multi-filament colours import correctly into Snapmaker Orca; embedded machine preset makes the slicer show *Snapmaker U1 (0.4 nozzle)* out of the box. Export dialog: machine → nozzle → process → filament slots → target slicer, with multi-region selection and apply-all
+- **Anycubic Slicer Next 2.0.0.7** — choose an Anycubic printer to export its official nozzle, process and filament presets. A 3MF can carry multiple painted plates and native height-based gradients. Confirm filament slots and export the active plate for texture and projection colours. [Four-colour Kobra S1 sample](examples/anycubic_kobra_s1_four_colour.3mf)
 - **Export OBJ** — per-face colours via MTL material groups, quantized to at most 256 colours
 
 **Viewport & ergonomics**
