@@ -71,7 +71,9 @@
 //! embedded preset and the spool is complete even with no vendor profile
 //! installed. Colours still come from `filament_colour`, not from these files.
 
-use super::presets::{FilamentPreset, ResolvedSelection};
+use super::presets::{
+    anycubic_filament_defaults, FilamentPreset, ResolvedSelection, ANYCUBIC_SLICER_NEXT,
+};
 use serde_json::{Map, Value};
 use std::fmt::Write;
 
@@ -112,6 +114,7 @@ pub fn build_project_settings_config(
 fn fill_from_selection(cfg: &mut Map<String, Value>, sel: &ResolvedSelection<'_>, slots: usize) {
     let printer = &sel.variant.preset_name;
     let process = &sel.process.name;
+    let anycubic = sel.target_slicer == ANYCUBIC_SLICER_NEXT;
 
     // Process settings are scalars and apply to the whole plate.
     for (k, v) in &sel.process.config {
@@ -132,11 +135,38 @@ fn fill_from_selection(cfg: &mut Map<String, Value>, sel: &ResolvedSelection<'_>
         .collect();
     keys.sort();
     keys.dedup();
+    let default_filament = sel
+        .variant
+        .config
+        .get("default_filament_profile")
+        .and_then(Value::as_array)
+        .and_then(|names| names.first())
+        .and_then(Value::as_str)
+        .and_then(|name| sel.machine.filament(name));
     for key in keys {
+        let base_key = key
+            .strip_suffix("_BRASS")
+            .or_else(|| key.strip_suffix("_HS"));
+        // Some Anycubic material profiles omit overrides. Keep the native
+        // default where available and avoid invalid empty numeric entries.
         let per_slot: Vec<Value> = (0..slots)
             .map(|i| {
                 let preset = sel.filaments[i.min(sel.filaments.len() - 1)];
-                scalarise(preset.config.get(key))
+                if !anycubic {
+                    return scalarise(preset.config.get(key));
+                }
+                preset
+                    .config
+                    .get(key)
+                    .or_else(|| base_key.and_then(|base| preset.config.get(base)))
+                    .map(|v| scalarise(Some(v)))
+                    .or_else(|| anycubic_filament_defaults().get(key).cloned())
+                    .or_else(|| {
+                        default_filament
+                            .and_then(|f| f.config.get(key))
+                            .map(|v| scalarise(Some(v)))
+                    })
+                    .unwrap_or_else(|| scalarise(sel.filaments.iter().find_map(|f| f.config.get(key))))
             })
             .collect();
         cfg.insert(key.clone(), Value::Array(per_slot));
@@ -172,6 +202,51 @@ fn fill_from_selection(cfg: &mut Map<String, Value>, sel: &ResolvedSelection<'_>
         "inherits_group".into(),
         inherits_group(process, &filament_names, printer),
     );
+    if anycubic {
+        if sel.machine.id == "anycubic_kobra_s1"
+            && cfg.get("enable_long_retraction_when_cut").and_then(Value::as_str) == Some("0")
+            && cfg.get("long_retractions_when_cut") == Some(&serde_json::json!(["0"]))
+            && cfg.get("retraction_distances_when_cut") == Some(&serde_json::json!(["0"]))
+        {
+            // Older Anycubic validates the inactive zero distance against
+            // its nonzero range. Let it use its own default for this setting.
+            cfg.remove("retraction_distances_when_cut");
+        }
+        // Anycubic's unset purge values are sized for four filaments. Expand
+        // its stock 140 mm³ load/unload defaults for the selected slot count.
+        let matrix = (0..slots)
+            .flat_map(|from| (0..slots).map(move |to| Value::from(if from == to { "0" } else { "280" })))
+            .collect();
+        cfg.insert("flush_volumes_matrix".into(), Value::Array(matrix));
+        cfg.insert(
+            "flush_volumes_vector".into(),
+            Value::Array(vec![Value::from("140"); slots * 2]),
+        );
+        cfg.insert(
+            "flush_volumes_chan_multipliers".into(),
+            Value::Array(vec![Value::from("1"); slots]),
+        );
+        cfg.insert(
+            "filament_map".into(),
+            Value::Array(vec![Value::from("1"); slots]),
+        );
+        if let Some(multiplier) = sel.variant.config.get("printer_flush_multiplier") {
+            cfg.insert("flush_multiplier".into(), multiplier.clone());
+        }
+        let has_exclusion = sel
+            .variant
+            .config
+            .get("bed_exclude_area")
+            .and_then(Value::as_array)
+            .is_some_and(|points| points.len() >= 4);
+        if slots > 1 && has_exclusion {
+            // On beds with exclusion strips, the stock rear tower can cross
+            // the Y limit as its depth grows. Keep it along the left side.
+            if let Some([_, bed_y]) = sel.variant.bed_center {
+                cfg.insert("wipe_tower_y".into(), serde_json::json!([bed_y.to_string()]));
+            }
+        }
+    }
 }
 
 fn fill_generic(cfg: &mut Map<String, Value>, slots: usize) {

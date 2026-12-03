@@ -40,7 +40,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
   const [progress, setProgress] = useState(0);
 
   const [machines, setMachines] = useState<MachineSummary[]>([]);
-  const [palette, setPalette] = useState<string[]>([]);
+  const [paletteResult, setPaletteResult] = useState<{ target: string; colors: string[] }>();
   const [machineId, setMachineId] = useState("");
   const [nozzle, setNozzle] = useState("");
   const [selectedProcess, setSelectedProcess] = useState("");
@@ -81,13 +81,9 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
     let cancelled = false;
     (async () => {
       try {
-        const [ms, pal] = await Promise.all([
-          invoke<MachineSummary[]>("list_export_presets"),
-          invoke<string[]>("export_palette_preview"),
-        ]);
+        const ms = await invoke<MachineSummary[]>("list_export_presets");
         if (cancelled) return;
         setMachines(ms);
-        setPalette(pal.length ? pal : ["#8A8A8A"]);
         const known = ms.find((m) => m.id === lastSelection?.machineId);
         const initialMachine = known ?? ms[0];
         if (initialMachine) setMachineId(initialMachine.id);
@@ -117,6 +113,21 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
   const targets = machine?.targetSlicers ?? [];
   const defaultTarget = targets.includes("snapmaker_orca") ? "snapmaker_orca" : targets[0] ?? "";
   const targetSlicer = targets.includes(selectedTarget) ? selectedTarget : defaultTarget;
+  const paletteTarget = targetSlicer === "anycubic_slicer_next" ? targetSlicer : "";
+  const hasTarget = targetSlicer !== "";
+  useEffect(() => {
+    if (!hasTarget) return;
+    let cancelled = false;
+    invoke<string[]>("export_palette_preview", { targetSlicer: paletteTarget || null })
+      .then((colors) => {
+        if (!cancelled) setPaletteResult({ target: paletteTarget, colors });
+      })
+      .catch((e) => {
+        if (!cancelled) setStatusMessage(t("export.presetLoadFailed", String(e)));
+      });
+    return () => { cancelled = true; };
+  }, [paletteTarget, hasTarget, setStatusMessage]); // eslint-disable-line react-hooks/exhaustive-deps
+  const palette = paletteResult?.target === paletteTarget ? paletteResult.colors : [];
   const maxColorSlots = machine?.maxColorSlots;
   const exceedsSlotLimit = maxColorSlots !== undefined && palette.length > maxColorSlots;
 
@@ -149,7 +160,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
     return filaments.some((f) => f.name === selected) ? selected : filaments[0]?.name ?? "";
   });
   const canExport3mf = Boolean(
-    machine && processName && targetSlicer && filaments.length && !exceedsSlotLimit
+    machine && processName && targetSlicer && filaments.length && palette.length && !exceedsSlotLimit
   );
 
   // The filament the bulk control will apply; falls back to the first available

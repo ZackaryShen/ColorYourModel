@@ -15,7 +15,7 @@
 //! `Metadata/project_settings.config`, so both pieces have to be written
 //! together or the colours fall back to whatever preset the user has loaded.
 
-use super::paint_color::{encode_paint_color, MAX_EXTRUDER_SLOT};
+use super::paint_color::{encode_paint_color, MAX_ANYCUBIC_EXTRUDER_SLOT, MAX_EXTRUDER_SLOT};
 use super::presets::{ExportSelection, ResolvedSelection, ANYCUBIC_SLICER_NEXT};
 use super::project_config::{
     build_anycubic_filament_config, build_filament_profile_config, build_machine_profile_config,
@@ -41,6 +41,23 @@ const NS_BAMBU: &str = "http://schemas.bambulab.com/package/2021";
 const MODEL_PATH: &str = "3D/3dmodel.model";
 const PROJECT_CONFIG_PATH: &str = "Metadata/project_settings.config";
 
+pub fn palette_for_3mf(mesh: &MeshModel, target: Option<&str>) -> Quantized {
+    if mesh.face_colors.is_empty() {
+        return Quantized {
+            palette: vec![[200, 200, 200]],
+            face_slots: vec![1u8; mesh.faces.len()],
+        };
+    }
+    let limit = if target == Some(ANYCUBIC_SLICER_NEXT) {
+        // Above the device's maximum, the extra entry makes the selection
+        // fail instead of silently merging colours to fit an Anycubic printer.
+        MAX_ANYCUBIC_EXTRUDER_SLOT + 1
+    } else {
+        MAX_EXTRUDER_SLOT
+    };
+    quantize_face_colors(&mesh.face_colors, usize::from(limit))
+}
+
 /// Export mesh with per-face colours to a 3MF file readable by OrcaSlicer and
 /// Snapmaker Orca.
 ///
@@ -54,17 +71,7 @@ pub fn export_3mf(
     selection: Option<&ExportSelection>,
     progress: &dyn Fn(f32, &str),
 ) -> Result<(), String> {
-    // An unpainted mesh (face_colors empty) still deserves to export — emit a
-    // single neutral slot for every face instead of hard-erroring. A painted
-    // mesh always has face_colors sized to faces (init_default_colors on load).
-    let quantized = if mesh.face_colors.is_empty() {
-        Quantized {
-            palette: vec![[200, 200, 200]],
-            face_slots: vec![1u8; mesh.faces.len()],
-        }
-    } else {
-        quantize_face_colors(&mesh.face_colors, MAX_EXTRUDER_SLOT as usize)
-    };
+    let quantized = palette_for_3mf(mesh, selection.map(|s| s.target_slicer.as_str()));
 
     if quantized.face_slots.len() != mesh.faces.len() {
         return Err(format!(
@@ -87,15 +94,18 @@ pub fn export_3mf(
 
     let anycubic = resolved
         .as_ref()
-        .is_some_and(|sel| sel.target_slicer == ANYCUBIC_SLICER_NEXT);
-    let placement = anycubic.then(|| {
-        // The Kobra S1 profiles use a 250 × 250 mm bed with the origin at a
-        // corner. Anycubic keeps project placements, including negative XY.
+        .filter(|sel| sel.target_slicer == ANYCUBIC_SLICER_NEXT);
+    let placement = if let Some(sel) = anycubic {
+        // Project import keeps the build transform. Place the mesh at this
+        // variant's bed center and put its lowest point on the build surface.
+        let [bed_x, bed_y] = sel.variant.bed_center.ok_or("Anycubic preset has no printable area")?;
         let center = |axis: usize| {
             (f64::from(mesh.bbox.min[axis]) + f64::from(mesh.bbox.max[axis])) / 2.0
         };
-        [125.0 - center(0), 125.0 - center(1), -f64::from(mesh.bbox.min[2])]
-    });
+        Some([bed_x - center(0), bed_y - center(1), -f64::from(mesh.bbox.min[2])])
+    } else {
+        None
+    };
     let model_xml = build_model_xml(mesh, &quantized.face_slots, placement)?;
     progress(0.55, "3mf:model");
     let project_config =
@@ -135,7 +145,7 @@ pub fn export_3mf(
                 .enumerate()
             {
                 let slot = (i + 1) as u8;
-                let config = if anycubic {
+                let config = if anycubic.is_some() {
                     build_anycubic_filament_config(f, &sel.variant.preset_name, *rgb)
                 } else {
                     build_selected_filament_config(f, slot, *rgb)
@@ -394,18 +404,19 @@ mod tests {
         assert_eq!(config["nozzle_diameter"], serde_json::json!(["0.4"]));
         assert_eq!(config["single_extruder_multi_material"], "1");
         assert_eq!(config["enable_prime_tower"], "1");
+        assert!(config.get("retraction_distances_when_cut").is_none());
         assert_eq!(config["filament_colour"], serde_json::json!(["#0000FF", "#FF0000"]));
         assert_eq!(config["filament_settings_id"], serde_json::json!(selection.filament_names[..2]));
     }
 
     #[test]
-    fn anycubic_single_ace_rejects_a_fifth_colour_before_creating_a_file() {
+    fn anycubic_rejects_colours_exceeding_the_machine_limit_before_creating_a_file() {
         let mut mesh = two_face_mesh(vec![[0, 0, 0, 255], [1, 0, 0, 255]]);
-        mesh.faces.extend([[0, 1, 2]; 3]);
-        mesh.face_colors.extend([[2, 0, 0, 255], [3, 0, 0, 255], [4, 0, 0, 255]]);
+        mesh.faces.extend([[0, 1, 2]; 7]);
+        mesh.face_colors.extend((2..9).map(|i| [i, 0, 0, 255]));
         let path = std::env::temp_dir().join(format!("cym-anycubic-limit-{}.3mf", std::process::id()));
         let error = export_3mf(&mesh, &path, Some(&kobra_s1_selection()), &|_, _| {}).unwrap_err();
-        assert!(error.contains("supports up to 4 filament slots"), "{error}");
+        assert!(error.contains("supports up to 8 filament slots"), "{error}");
         assert!(!path.exists());
     }
 

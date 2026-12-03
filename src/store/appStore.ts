@@ -468,7 +468,7 @@ function mergePrefs(persisted: unknown, current: AppStore): AppStore {
         machineId: s.machineId,
         nozzleDiameter: s.nozzleDiameter,
         processName: s.processName,
-        filamentNames: s.filamentNames.slice(0, 8),
+        filamentNames: s.filamentNames.slice(0, s.targetSlicer === "anycubic_slicer_next" ? 19 : 8),
         targetSlicer: s.targetSlicer,
       };
     }

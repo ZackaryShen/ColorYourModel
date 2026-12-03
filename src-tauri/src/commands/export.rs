@@ -4,16 +4,12 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::commands::mesh::AppState;
 use crate::export::obj::export_obj;
-use crate::export::paint_color::MAX_EXTRUDER_SLOT;
 use crate::export::presets::{summary, ExportSelection, MachineSummary};
-use crate::export::quantize::quantize_face_colors;
-use crate::export::threemf::export_3mf;
+use crate::export::threemf::{export_3mf, palette_for_3mf};
 
 /// The printer / process / filament catalogue the export dialog renders.
 ///
-/// Returns the stripped summary rather than the full library: the flattened
-/// preset configs are ~200 KB and the dialog only needs names, nozzle
-/// compatibility and material labels.
+/// Returns names, nozzle compatibility and material labels for the dialog.
 #[tauri::command]
 pub fn list_export_presets() -> Vec<MachineSummary> {
     summary()
@@ -26,10 +22,13 @@ pub fn list_export_presets() -> Vec<MachineSummary> {
 /// written, and re-deriving them in TypeScript would mean two quantisers that
 /// can drift apart.
 #[tauri::command]
-pub fn export_palette_preview(state: State<AppState>) -> Result<Vec<String>, String> {
+pub fn export_palette_preview(
+    state: State<AppState>,
+    target_slicer: Option<String>,
+) -> Result<Vec<String>, String> {
     let mesh_guard = state.mesh.lock().map_err(|e| e.to_string())?;
     let mesh = mesh_guard.as_ref().ok_or("No mesh loaded")?;
-    let quantized = quantize_face_colors(&mesh.face_colors, MAX_EXTRUDER_SLOT as usize);
+    let quantized = palette_for_3mf(mesh, target_slicer.as_deref());
     Ok(quantized
         .palette
         .iter()

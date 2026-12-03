@@ -249,10 +249,7 @@ def main() -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--model-id-override", default=None,
                     help="Second slicer target's model_id, e.g. the upstream numeric id")
-    ap.add_argument("--target-slicer", default="snapmaker_orca",
-                    choices=["snapmaker_orca", "anycubic_slicer_next"])
     args = ap.parse_args()
-    anycubic = args.target_slicer == "anycubic_slicer_next"
 
     vendor_file = args.profiles_dir / f"{args.vendor}.json"
     with vendor_file.open(encoding="utf-8") as fh:
@@ -291,14 +288,7 @@ def main() -> int:
                 "nozzle_diameter": nozzle,
                 "preset_name": name,
                 "setting_id": machines.raw[name].get("setting_id"),
-                "config": pick(flat, MACHINE_FIELDS + ([
-                    "default_print_profile", "default_filament_profile",
-                    "time_lapse_gcode", "use_relative_e_distances",
-                    "high_current_on_filament_swap", "enable_long_retraction_when_cut",
-                    "extra_loading_move", "parking_pos_retraction", "cooling_tube_length",
-                    "cooling_tube_retraction", "emit_machine_limits_to_gcode",
-                    "support_multi_bed_types",
-                ] if anycubic else [])),
+                "config": pick(flat, MACHINE_FIELDS),
             }
         )
     variants.sort(key=lambda v: float(v["nozzle_diameter"] or 0))
@@ -316,12 +306,7 @@ def main() -> int:
                 "setting_id": processes.raw[name].get("setting_id"),
                 "nozzles": nozzles,
                 "layer_height": flat.get("layer_height"),
-                "config": {
-                    k: v for k, v in flat.items()
-                    if k not in META_FIELDS and k not in {
-                        "version", "print_settings_id", "compatible_printers_condition", "post_process",
-                    }
-                } if anycubic else pick(flat, PROCESS_FIELDS),
+                "config": pick(flat, PROCESS_FIELDS),
             }
         )
     out_processes.sort(key=lambda p: (p["nozzles"], float(p.get("layer_height") or 0)))
@@ -333,13 +318,7 @@ def main() -> int:
         nozzles = nozzle_of(flat.get("compatible_printers"), variant_names)
         if not nozzles:
             continue
-        if anycubic:
-            # Only per-slot options belong in the project arrays. Compatibility
-            # lists describe a preset, independent of the number of ACE slots.
-            cfg = {k: v for k, v in flat.items() if isinstance(v, list) and len(v) == 1
-                   and k not in {"compatible_printers", "compatible_prints", "filament_settings_id"}}
-        else:
-            cfg = pick(flat, FILAMENT_FIELDS)
+        cfg = pick(flat, FILAMENT_FIELDS)
         out_filaments.append(
             {
                 "name": name,
@@ -357,15 +336,7 @@ def main() -> int:
         )
     out_filaments.sort(key=lambda f: (f["nozzles"], f["vendor"] or "", f["name"]))
 
-    if anycubic:
-        default_processes = {v["config"].get("default_print_profile") for v in variants}
-        default_filaments = {
-            name for v in variants for name in v["config"].get("default_filament_profile", [])
-        }
-        out_processes.sort(key=lambda p: p["name"] not in default_processes)
-        out_filaments.sort(key=lambda f: f["name"] not in default_filaments)
-
-    model_ids = {args.target_slicer: model.get("model_id")}
+    model_ids = {"snapmaker_orca": model.get("model_id")}
     if args.model_id_override:
         model_ids["orcaslicer"] = args.model_id_override
 
@@ -382,9 +353,6 @@ def main() -> int:
         "processes": out_processes,
         "filaments": out_filaments,
     }
-    if anycubic:
-        # This Kobra S1 Combo target describes one four-slot ACE Pro.
-        payload["max_color_slots"] = 4
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", encoding="utf-8", newline="\n") as fh:

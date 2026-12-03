@@ -31,13 +31,19 @@ const s1 = {
     { name: "S1 0.6 PLA", nozzles: ["0.6"], material: "PLA", vendor: "Anycubic" },
   ],
 };
+const kobraX = {
+  ...s1,
+  id: "anycubic_kobra_x",
+  name: "Kobra X",
+  maxColorSlots: 19,
+};
 
 let palette: string[];
 
 beforeEach(() => {
   palette = ["#FF0000", "#0000FF"];
   invoke.mockReset().mockImplementation(async (command: string) => {
-    if (command === "list_export_presets") return [u1, s1];
+    if (command === "list_export_presets") return [u1, s1, kobraX];
     if (command === "export_palette_preview") return palette;
     if (command === "export_3mf_command") return "Exported to sample.3mf";
     throw new Error(command);
@@ -96,9 +102,27 @@ it("blocks a fifth ACE colour without opening the save dialog", async () => {
   render(<ExportDialog onClose={() => {}} />);
   const machine = (await screen.findByRole("option", { name: "Anycubic — Kobra S1" })).closest("select")!;
   await user.selectOptions(machine, s1.id);
-  expect(screen.getByRole("alert").textContent).toMatch(/5 filament slots.*up to 4/);
+  expect((await screen.findByRole("alert")).textContent).toMatch(/5 filament slots.*up to 4/);
   const confirm = screen.getByRole<HTMLButtonElement>("button", { name: "Choose location & export" });
   expect(confirm.disabled).toBe(true);
   await user.click(confirm);
   expect(save).not.toHaveBeenCalled();
+});
+
+it("requests an Anycubic palette and exports all nineteen Kobra X slots", async () => {
+  palette = Array.from({ length: 19 }, (_, index) => `#${index.toString(16).padStart(6, "0")}`);
+  const user = userEvent.setup();
+  render(<ExportDialog onClose={() => {}} />);
+  const machine = (await screen.findByRole("option", { name: "Anycubic — Kobra X" })).closest("select")!;
+  await user.selectOptions(machine, kobraX.id);
+  await screen.findByRole("checkbox", { name: "Select slot 19" });
+  expect(invoke).toHaveBeenCalledWith("export_palette_preview", { targetSlicer: "anycubic_slicer_next" });
+  await user.click(screen.getByRole("button", { name: "Choose location & export" }));
+  await waitFor(() => expect(invoke).toHaveBeenCalledWith("export_3mf_command", {
+    path: "sample.3mf",
+    selection: {
+      machineId: kobraX.id, nozzleDiameter: "0.4", processName: "S1 Standard",
+      filamentNames: Array(19).fill("S1 PLA"), targetSlicer: "anycubic_slicer_next",
+    },
+  }));
 });

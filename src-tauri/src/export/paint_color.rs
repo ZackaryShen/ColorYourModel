@@ -34,14 +34,16 @@
 /// `int16_t`. Sixteen is the intersection, so a file produced here loads
 /// correctly in both.
 pub const MAX_EXTRUDER_SLOT: u8 = 16;
+/// Anycubic Slicer Next 2.0.0.7 reads the extended states on Kobra X.
+pub const MAX_ANYCUBIC_EXTRUDER_SLOT: u8 = 19;
 
 /// Encode a 1-based extruder slot into a `paint_color` attribute value.
 ///
 /// Returns `None` for slot 0 (which means "unpainted" and must be written as
 /// an absent attribute, not an empty string) and for slots above
-/// [`MAX_EXTRUDER_SLOT`].
+/// [`MAX_ANYCUBIC_EXTRUDER_SLOT`]. The caller selects the slicer's slot limit.
 pub fn encode_paint_color(slot: u8) -> Option<String> {
-    if slot == 0 || slot > MAX_EXTRUDER_SLOT {
+    if slot == 0 || slot > MAX_ANYCUBIC_EXTRUDER_SLOT {
         return None;
     }
 
@@ -106,6 +108,9 @@ mod tests {
         assert_eq!(encode_paint_color(4).as_deref(), Some("1C"));
         assert_eq!(encode_paint_color(5).as_deref(), Some("2C"));
         assert_eq!(encode_paint_color(16).as_deref(), Some("DC"));
+        assert_eq!(encode_paint_color(17).as_deref(), Some("EC"));
+        assert_eq!(encode_paint_color(18).as_deref(), Some("0FC"));
+        assert_eq!(encode_paint_color(19).as_deref(), Some("1FC"));
     }
 
     #[test]
@@ -114,14 +119,14 @@ mod tests {
     }
 
     #[test]
-    fn slots_above_the_intersection_ceiling_are_rejected() {
-        assert_eq!(encode_paint_color(17), None);
+    fn slots_above_the_anycubic_ceiling_are_rejected() {
+        assert_eq!(encode_paint_color(20), None);
         assert_eq!(encode_paint_color(255), None);
     }
 
     #[test]
     fn every_valid_slot_encodes_and_uses_upper_case_hex() {
-        for slot in 1..=MAX_EXTRUDER_SLOT {
+        for slot in 1..=MAX_ANYCUBIC_EXTRUDER_SLOT {
             let encoded = encode_paint_color(slot)
                 .unwrap_or_else(|| panic!("slot {} failed to encode", slot));
             assert!(!encoded.is_empty(), "slot {} produced an empty string", slot);
@@ -137,7 +142,7 @@ mod tests {
     #[test]
     fn encoding_is_injective_across_the_whole_range() {
         let mut seen = std::collections::BTreeSet::new();
-        for slot in 1..=MAX_EXTRUDER_SLOT {
+        for slot in 1..=MAX_ANYCUBIC_EXTRUDER_SLOT {
             let encoded = encode_paint_color(slot).unwrap();
             assert!(
                 seen.insert(encoded.clone()),
