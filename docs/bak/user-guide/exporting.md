@@ -31,7 +31,7 @@ The export dialog walks you through:
 2. **Nozzle diameter** — 0.2 / 0.4 / 0.6 / 0.8
 3. **Process** — quality presets filtered for the machine + nozzle
 4. **Filament slots** — one filament preset per palette slot, slot order preserved
-5. **Target slicer** — Snapmaker Orca or OrcaSlicer (decides the model id written into the file)
+5. **Target slicer** — choose a project format supported by the selected printer.
 
 Extras: palette slot preview before export, multi-region selection with **apply-all**, and your last selection is remembered (validated) between sessions.
 
@@ -49,6 +49,14 @@ flowchart LR
 
 **Saving oversized models:** Save / Save As preserves your editing work even when a model exceeds the selected printer's bed. Geometry and printer settings are retained. The explicit 3MF print-export command still checks bed fit; choose a suitable printer before preparing the printable file.
 
+### Anycubic Slicer Next
+
+Choose an **Anycubic** printer, select its nozzle, process and filament presets, then open the exported 3MF as a project in **Anycubic Slicer Next 2.0.0.7**. The number of available printing slots depends on the printer and connected feeders.
+
+Painted plates can share one export and one physical filament palette. Anycubic shows default plate labels and the original object names. CYM retains the editable plate names. For texture or projection colours, confirm the physical slot for each displayed colour and export the active plate. Anycubic's mapping preview retains up to 19 colour rows.
+
+Native Anycubic recipes blend two physical filaments across the painted height. Same-layer colour changes are approximated. Exports support up to 32 physical and virtual slots combined. Save the CYM project to retain the original editable gradient samples.
+
 ### Gradient paint to Snapmaker Orca
 
 Choose **Snapmaker Orca** as the target for a project with gradient brush or fill paint. The filament list shows the physical spool colours used by the export. CYM assigns native, editable Gradient recipes to the painted surfaces. Each recipe uses a pair of physical filaments. If the model uses more colours than the printer has slots, the dialog shows that some colours will be approximated.
@@ -59,7 +67,7 @@ Snapmaker Orca 2.4.2 changes the mix from the lowest to the highest layer painte
 
 ### Models converted from textures
 
-On the active texture plate, select the printer and assign the model colours to its physical filament slots. Several model colours may share a slot. Above 16 edited colours, the preview groups them into a palette of up to 16 rows for confirmation.
+On the active texture plate, select the printer and assign the model colours to its physical filament slots. Several model colours may share a slot. The preview groups extra colours into the target format’s available mapping rows.
 
 Mapped print export writes the active plate as a separate 3MF with its confirmed slot assignments. Use **Save** or **Save As 3MF** to preserve the entire workspace, including each plate's exact editable colours and confirmed texture mapping. You can reopen either file without the source GLB.
 
