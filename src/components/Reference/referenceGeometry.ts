@@ -251,6 +251,7 @@ export function selectVisible(
   excluded: Set<number>,
   hole: Point[] = [],
   cache?: FaceProjectionCache,
+  start = 0, end = ids.length,
 ): number[] {
   if (!isSimple(polygon)) return [];
   const positions = geometry.getAttribute("position"),
@@ -267,7 +268,7 @@ export function selectVisible(
     center = new Vector3(),
     screen = new Vector3();
   const visible: number[] = [];
-  for (let i = 0; i < ids.length; i++) {
+  for (let i = start; i < end; i++) {
     if (excluded.has(ids[i])) continue;
     let x = cache?.centers[i * 2] ?? NaN;
     let y = cache?.centers[i * 2 + 1] ?? NaN;

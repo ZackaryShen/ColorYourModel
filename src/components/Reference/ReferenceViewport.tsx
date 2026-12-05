@@ -22,6 +22,8 @@ import {
   type FaceProjectionCache,
 } from "./referenceGeometry";
 
+import { fitIsolatedMarking, type MarkingFit } from "./isolatedMarking";
+
 export type Axes = {
   right: [number, number, number];
   up: [number, number, number];
@@ -38,6 +40,7 @@ export interface LockedView {
     hole?: Point[],
     includeGlobe?: boolean,
   ) => number[];
+  fitMarking?: (contour: Point[], faces: number[], eye: Point, excluded: Set<number>, hole: Point[], active: () => boolean) => Promise<MarkingFit | null>;
   hasEyeRelief?: (center: Point, spacing: number) => boolean;
   globeRadius?: (center: Point, extent: number) => number;
 }
@@ -234,6 +237,33 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
             },
             hasEyeRelief: (center, spacing) => hasEyeRelief(center, spacing, depth),
             globeRadius: (center, range) => estimateGlobeRadius(center, range, depth),
+            fitMarking: (contour, faces, eye, excluded, hole, active) => fitIsolatedMarking(
+              contour, faces, eye,
+              async (window, seed) => {
+                const visible: number[] = [];
+                let lastPaint = performance.now();
+                for (let start = 0; start < ids.length; start += 4096) {
+                  if (!active()) return [];
+                  visible.push(...selectVisible(geometry, tree, ids, locked, window, excluded, hole,
+                    cache, start, Math.min(start + 4096, ids.length)));
+                  if (performance.now() - lastPaint > 12) {
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                    lastPaint = performance.now();
+                  }
+                }
+                return active() ? connectedSurface(mesh, visible, seed) : [];
+              },
+              (face) => {
+                const center = new T.Vector3();
+                for (let i = 0; i < 3; i++) {
+                  const k = 3 * mesh.faces[3 * face + i];
+                  center.x += mesh.vertices[k];
+                  center.y += mesh.vertices[k + 1];
+                  center.z += mesh.vertices[k + 2];
+                }
+                return project(center.multiplyScalar(1 / 3), locked);
+              },
+            ),
             select: (contour, excluded, anchor, hole, includeGlobe = false) => {
               cache ??= {
                 centers: new Float64Array(ids.length * 2).fill(NaN),

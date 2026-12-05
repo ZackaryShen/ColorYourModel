@@ -36,6 +36,7 @@ import { captureReference } from "./referenceBinding";
 import {
   placePair,
   placeWithTip,
+  fitInitialMarkings,
   seedCandidates,
   selectCandidates,
   validSource,
@@ -268,7 +269,9 @@ export function ReferenceDialog({
       if (request !== serial.current) return;
       const patches = ai ? refineVisionOutlines(result.patches, source.pixels) : result.patches;
       const seeded = seedCandidates(patches, eyes, frame, !ai);
-      const placed = selectCandidates(placePair(seeded, aspect), frame);
+      const mapped = selectCandidates(placePair(seeded, aspect), frame);
+      const placed = ai ? await fitInitialMarkings(mapped, frame, aspect, () => request === serial.current) : mapped;
+      if (request !== serial.current) return;
       setView(frame);
       setItems(placed);
       setActive(

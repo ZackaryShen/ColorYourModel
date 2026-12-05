@@ -164,3 +164,36 @@ export function selectCandidates(
     };
   });
 }
+
+
+// Only the initial suggestion may fit an existing mesh island. Hand-drawn
+// boundaries and subsequent edits always select the user's exact contour.
+export async function fitInitialMarkings(
+  items: Candidate[], view: LockedView, aspect: number, active = () => true,
+): Promise<Candidate[]> {
+  if (!view.fitMarking || items.length !== 2) return items;
+  const left = items.find(c => c.source.side === "left")?.source.targetAnchor;
+  const right = items.find(c => c.source.side === "right")?.source.targetAnchor;
+  if (!left || !right || left[0] - right[0] < 0.025 ||
+      Math.abs(left[1] - right[1]) >= (left[0] - right[0]) * 0.5 ||
+      view.pickFace(left) === null || view.pickFace(right) === null) return items;
+  const provisional = items.some(c => !c.target);
+  const placed = provisional ? selectCandidates(placePair(items.map(c => ({
+    ...c, target: c.target ?? c.source.targetAnchor,
+  })), aspect), view) : items;
+  const fitted: (Candidate | null)[] = [];
+  for (const c of placed) {
+    if (!active()) return items;
+    const fit = c.target && c.contour.length
+      ? await view.fitMarking(c.contour, c.faceIndices, c.target, c.excluded, c.inner, active)
+      : null;
+    fitted.push(fit ? { ...c, ...fit } : null);
+  }
+  // Both independent islands must corroborate a pair rejected by the relief test.
+  if (provisional && fitted.some(c => !c)) return items;
+  if (fitted[0] && fitted[1]) {
+    const first = new Set(fitted[0].faceIndices);
+    if (fitted[1].faceIndices.some(face => first.has(face))) return items;
+  }
+  return fitted.map((c, i) => c ?? items[i]);
+}
