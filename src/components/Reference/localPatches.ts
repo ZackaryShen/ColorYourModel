@@ -1,4 +1,5 @@
 import { inside, isSimple } from "./referenceGeometry";
+import { traceFurEdge } from "./traceFurEdge";
 import type { VisionAnalysis, VisionPatch, VisionPoint } from "./vision";
 
 // Otsu separates the two luminance populations; limit it to dark markings so a
@@ -25,9 +26,7 @@ function darkThreshold(histogram: Uint32Array, sampleCount: number): number {
   return Math.min(150, Math.max(85, threshold));
 }
 
-// A local preview for near-frontal, light-background references. It finds dark
-// components only; semantic identity and target placement require the user or provider.
-export function extractLocalPatches(image: ImageData): VisionAnalysis {
+function sampleLuminance(image: ImageData) {
   const scale = Math.min(1, 256 / Math.max(image.width, image.height));
   const w = Math.max(1, Math.round(image.width * scale));
   const h = Math.max(1, Math.round(image.height * scale));
@@ -51,6 +50,13 @@ export function extractLocalPatches(image: ImageData): VisionAnalysis {
       histogram[luminance]++;
     }
   const threshold = darkThreshold(histogram, w * h);
+  return { luminanceValues, w, h, threshold };
+}
+
+// A local preview for near-frontal, light-background references. It finds dark
+// components only; semantic identity and target placement require the user or provider.
+export function extractLocalPatches(image: ImageData): VisionAnalysis {
+  const { luminanceValues, w, h, threshold } = sampleLuminance(image);
   const bestBySide = new Map<VisionPatch["side"], VisionPatch>();
   // Lower the threshold when a shadow joins one eye to the nose.
   for (const level of new Set([threshold, Math.min(threshold, 110), Math.min(threshold, 95), Math.min(threshold, 85), Math.min(threshold, 75)])) {
@@ -63,7 +69,7 @@ export function extractLocalPatches(image: ImageData): VisionAnalysis {
   return localResult([...bestBySide.values()]);
 }
 
-function extractAtThreshold(luminance: Uint8Array, w: number, h: number, threshold: number): VisionPatch[] {
+function extractAtThreshold(luminance: Uint8Array, w: number, h: number, threshold: number, hint?: VisionPatch): VisionPatch[] {
   const mask = luminance.map((value) => Number(value <= threshold));
   const queue = new Int32Array(w * h);
   const candidates: { score: number; patch: VisionPatch }[] = [];
@@ -112,15 +118,18 @@ function extractAtThreshold(luminance: Uint8Array, w: number, h: number, thresho
       minY === 0 ||
       maxX === w - 1 ||
       maxY === h - 1 ||
-      cy < 0.2 ||
+      (!hint && (cy < 0.2 ||
       cy > 0.7 ||
       Math.abs(0.5 - cx) < 0.055 ||
-      Math.abs(0.5 - cx) > 0.37
+      Math.abs(0.5 - cx) > 0.37))
     )
       continue;
     // A marking can reach the centreline. A component crossing to the
     // opposite cheek is likely joined to cast shadow around the nose.
-    if (cx > 0.5 ? minX / w < 0.48 : maxX / w > 0.52) continue;
+    if (!hint && (cx > 0.5 ? minX / w < 0.48 : maxX / w > 0.52)) continue;
+    const anchor = hint?.referenceAnchor;
+    if (anchor && (anchor[0] < minX / w || anchor[0] > (maxX + 1) / w ||
+        anchor[1] < minY / h || anchor[1] > (maxY + 1) / h)) continue;
     const sectors = 24;
     const ring: (VisionPoint | undefined)[] = Array(sectors);
     const maxRadius = new Float64Array(sectors);
@@ -141,7 +150,8 @@ function extractAtThreshold(luminance: Uint8Array, w: number, h: number, thresho
     }
     const contour = ring.filter((v): v is VisionPoint => !!v);
     if (contour.length < 6) continue;
-    const side = cx > 0.5 ? "left" : "right";
+    if (anchor && !inside(anchor, contour)) continue;
+    const side = hint?.side ?? (cx > 0.5 ? "left" : "right");
     const score =
       Math.sqrt(area) /
       (1 + 8 * Math.abs(cy - 0.43) + 5 * Math.abs(Math.abs(0.5 - cx) - 0.18));
@@ -179,29 +189,39 @@ function localResult(patches: VisionPatch[]): VisionAnalysis {
 // same eye and agree with its footprint; a second view cannot supply this edge.
 export function refineVisionOutlines(patches: VisionPatch[], image: ImageData): VisionPatch[] {
   if (!patches.some(p => p.contour.length && p.referenceAnchor)) return patches;
-  const local = extractLocalPatches(image).patches;
+  const { luminanceValues, w, h, threshold } = sampleLuminance(image);
   return patches.map(patch => {
     const anchor = patch.referenceAnchor;
-    const outline = local.find(p => p.side === patch.side)?.contour;
-    if (!anchor || !patch.contour.length || !outline || !isSimple(outline) ||
-        !inside(anchor, outline) || patch.innerContour?.some(p => !inside(p, outline))) return patch;
-    const both = [...patch.contour, ...outline];
-    const xs = both.map(p => p[0]), ys = both.map(p => p[1]);
-    const x0 = Math.min(...xs), y0 = Math.min(...ys);
-    const width = Math.max(...xs) - x0, height = Math.max(...ys) - y0;
-    let union = 0, intersection = 0;
-    // Compare the two silhouettes on a patch-relative grid so full-body shots
-    // get the same agreement check as head closeups.
-    const resolution = 32;
-    for (let y = 0; y < resolution; y++) {
-      for (let x = 0; x < resolution; x++) {
-        const point: VisionPoint = [x0 + (x + 0.5) * width / resolution, y0 + (y + 0.5) * height / resolution];
-        const semantic = inside(point, patch.contour), dark = inside(point, outline);
-        if (semantic || dark) union++;
-        if (semantic && dark) intersection++;
-      }
+    if (!anchor || !patch.contour.length) return patch;
+    // A recognized eye may be anywhere in a full-body or multi-subject photograph.
+    for (const level of new Set([threshold, 95, 75])) {
+      const outline = extractAtThreshold(luminanceValues, w, h, Math.min(threshold, level), patch)[0]?.contour;
+      if (!outline || !isSimple(outline) || patch.innerContour?.some(p => !inside(p, outline))) continue;
+      if (agreesWithPatch(patch.contour, outline)) return { ...patch, contour: outline };
     }
-    // A majority of the combined footprint must belong to both outlines.
-    return union && intersection / union > 0.5 ? { ...patch, contour: outline } : patch;
+    const outline = traceFurEdge(patch.contour, image);
+    return outline && inside(anchor, outline) && patch.innerContour?.some(p => !inside(p, outline)) !== true &&
+      agreesWithPatch(patch.contour, outline) ? { ...patch, contour: outline } : patch;
   });
+}
+
+function agreesWithPatch(semanticOutline: VisionPoint[], outline: VisionPoint[]): boolean {
+  const both = [...semanticOutline, ...outline];
+  const xs = both.map(p => p[0]), ys = both.map(p => p[1]);
+  const x0 = Math.min(...xs), y0 = Math.min(...ys);
+  const width = Math.max(...xs) - x0, height = Math.max(...ys) - y0;
+  let union = 0, intersection = 0;
+  // Compare the two silhouettes on a patch-relative grid so full-body shots
+  // get the same agreement check as head closeups.
+  const resolution = 32;
+  for (let y = 0; y < resolution; y++) {
+    for (let x = 0; x < resolution; x++) {
+      const point: VisionPoint = [x0 + (x + 0.5) * width / resolution, y0 + (y + 0.5) * height / resolution];
+      const semantic = inside(point, semanticOutline), dark = inside(point, outline);
+      if (semantic || dark) union++;
+      if (semantic && dark) intersection++;
+    }
+  }
+  // A majority of the combined footprint must belong to both outlines.
+  return union > 0 && intersection / union > 0.5;
 }

@@ -283,3 +283,30 @@ it("refines a corroborated fur outline while preserving anchors and a missing si
   data.fill(255);
   expect(refineVisionOutlines([side], image)).toEqual([side]);
 });
+
+it("follows a recognized eye near the bottom of a photo even when a shadow reaches the frame", () => {
+  const width = 120, height = 160;
+  const data = new Uint8ClampedArray(width * height * 4).fill(245);
+  const cx = 37, cy = 133, rx = 16, ry = 11;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const fur = ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 < 1;
+      if (fur || (Math.abs(x - cx) < 1.5 && y > cy))
+        data.fill(30, 4 * (y * width + x), 4 * (y * width + x) + 3);
+    }
+  }
+  const contour = Array.from({ length: 16 }, (_, i) => {
+    const a = i * Math.PI / 8;
+    return [(cx + 2 + 1.2 * rx * Math.cos(a)) / width,
+      (cy + 1.2 * ry * Math.sin(a)) / height];
+  });
+  const eye = parseVisionAnalysis({ patches: [{
+    ...patch, side: "right", referenceAnchor: [cx / width, cy / height], contour,
+  }], message: "" }).patches[0];
+  const [result] = refineVisionOutlines([eye], { width, height, data } as ImageData);
+  const error = (points: readonly number[][]) => points.reduce((sum, [x, y]) =>
+    sum + Math.abs(Math.hypot((x * width - cx) / rx, (y * height - cy) / ry) - 1), 0) / points.length;
+  expect(error(result.contour)).toBeLessThan(error(eye.contour) / 2);
+  expect(result.referenceAnchor).toEqual(eye.referenceAnchor);
+  expect(result.targetAnchor).toEqual(eye.targetAnchor);
+});
