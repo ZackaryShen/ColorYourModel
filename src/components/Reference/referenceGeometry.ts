@@ -9,6 +9,33 @@ import type { MeshBVH } from "three-mesh-bvh";
 
 export type Point = [number, number];
 
+/** Opposite samples cancel a sloping cheek. An eye bump or socket should bend
+ * consistently in several directions at both an inner and an outer scale. */
+export function hasEyeRelief(center: Point, eyeSpacing: number, depth: (p: Point) => number | null) {
+  const middle = depth(center);
+  if (middle === null || eyeSpacing <= 0) return false;
+  // The annotated test meshes span eye diameters of roughly 1/6 to 1/3 of the eye spacing.
+  let polarity = 0;
+  for (const fraction of [0.08, 0.15]) {
+    const radius = eyeSpacing * fraction;
+    let raised = 0, recessed = 0;
+    for (let i = 0; i < 8; i++) {
+      const dx = radius * Math.cos(i * Math.PI / 8), dy = radius * Math.sin(i * Math.PI / 8);
+      const a = depth([center[0] + dx, center[1] + dy]);
+      const b = depth([center[0] - dx, center[1] - dy]);
+      if (a === null || b === null) continue;
+      const relief = (middle - (a + b) / 2) / radius;
+      // A 1:10 rise over run excludes shallow cheeks. Six diameters tolerate two occluded ones.
+      if (relief > 0.1) raised++;
+      if (relief < -0.1) recessed++;
+    }
+    const sign = raised >= 6 ? 1 : recessed >= 6 ? -1 : 0;
+    if (!sign || (polarity && polarity !== sign)) return false;
+    polarity = sign;
+  }
+  return true;
+}
+
 /** Estimate a circular protrusion only when a depth-slope break agrees around the anchor. */
 export function estimateGlobeRadius(
   center: Point,
@@ -59,6 +86,7 @@ export function connectedSurface(
   mesh: { vertices: ArrayLike<number>; faces: ArrayLike<number> },
   faces: number[],
   anchor: number | null,
+  includeLargest = false,
 ): number[] {
   if (faces.length < 2) return faces;
   const parent = faces.map((_, i) => i);
@@ -118,11 +146,9 @@ export function connectedSurface(
   // An eye anchor can be inside an excluded eyeball. In that case prefer area
   // rather than triangle count so a small finely tessellated accessory cannot dominate.
   const anchorIndex = anchor === null ? -1 : faces.indexOf(anchor);
-  const keep =
-    anchorIndex >= 0
-      ? root(anchorIndex)
-      : Array.from(areas).sort((x, y) => y[1] - x[1])[0][0];
-  return faces.filter((_, i) => root(i) === keep);
+  const largest = Array.from(areas).sort((x, y) => y[1] - x[1])[0][0];
+  const keep = anchorIndex >= 0 ? root(anchorIndex) : largest;
+  return faces.filter((_, i) => root(i) === keep || (includeLargest && root(i) === largest));
 }
 
 export function inside([x, y]: Point, polygon: Point[]): boolean {

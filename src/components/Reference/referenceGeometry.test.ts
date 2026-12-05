@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import {
+  hasEyeRelief,
   inside,
   transfer,
   isSimple,
@@ -37,6 +38,7 @@ describe("reference patch", () => {
     };
     expect(connectedSurface(mesh, [0, 1, 2], 0).sort()).toEqual([0, 1]);
     expect(connectedSurface(mesh, [0, 1, 2], null).sort()).toEqual([0, 1]);
+    expect(connectedSurface(mesh, [0, 1, 2], 2, true).sort()).toEqual([0, 1, 2]);
   });
   it("keeps shuffled BVH triangles mapped to the original model face IDs", () => {
     const geometry = new BufferGeometry(),
@@ -160,4 +162,13 @@ describe("reference patch", () => {
       ),
     ).toBeDefined();
   });
+});
+
+it("requires two-scale relief around the eye and rejects a cheek or a single crease", () => {
+  const center: [number, number] = [0.45, 0.35];
+  const plane = ([x,y]: [number, number]) => 0.8*x - 0.2*y;
+  const bump = ([x,y]: [number, number]) => Math.sqrt(Math.max(0, 0.025**2 - (x-center[0])**2 - (y-center[1])**2));
+  for (const sign of [-1,1]) expect(hasEyeRelief(center, 0.3, p => plane(p) + sign*bump(p))).toBe(true);
+  expect(hasEyeRelief(center, 0.3, plane)).toBe(false);
+  expect(hasEyeRelief(center, 0.3, ([x,y]) => (x-center[0])**2 - (y-center[1])**2)).toBe(false);
 });

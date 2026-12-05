@@ -86,3 +86,18 @@ it("retains a coherent visible AI pair when geometric evidence points to the for
   expect(right.target).toEqual([0.35, 0.4]);
   expect(left.excluded.size).toBe(0);
 });
+
+it("asks for placement when anatomical anchors on the near-frontal target cross", () => {
+  const result = seedCandidates([patch("left", 0.7, 0.3), patch("right", 0.3, 0.7)], [], view);
+  expect(result.map(c => c.target)).toEqual([null, null]);
+  expect(result.every(c => c.accepted)).toBe(true);
+});
+
+it("keeps outlines editable when a plausible visual pair lands on smooth cheeks", () => {
+  const items = seedCandidates([patch("left", 0.65, 0.62), patch("right", 0.35, 0.38)],
+    [], { ...view, hasEyeRelief: () => false }, false);
+  expect(items.map(c => c.target)).toEqual([null, null]);
+  expect(items.every(c => c.accepted)).toBe(true);
+  const manual = items.map(c => ({ ...c, target: c.source.referenceAnchor }));
+  expect(placePair(manual, 1).every(c => c.contour.length >= 3)).toBe(true);
+});

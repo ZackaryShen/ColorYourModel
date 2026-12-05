@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { refineVisionOutlines } from "./localPatches";
 import { invoke } from "@tauri-apps/api/core";
 import {
   analyzeVision,
@@ -258,4 +259,27 @@ it("keeps the frontal eye patch separate from the connected nose shadow", () => 
   const patches = extractLocalPatches({ width, height, data } as ImageData).patches;
   expect(patches).toHaveLength(2);
   expect(patches.find((patch) => patch.side === "left")?.contour.every(([x]) => x >= 0.58)).toBe(true);
+});
+
+it("drops a misplaced reference anchor without losing the usable opposite eye", () => {
+  const other = { ...patch, side: "left", referenceAnchor: [0.85, 0.65] };
+  expect(parseVisionAnalysis({ patches: [other, patch], message: "" }).patches).toEqual([patch]);
+});
+
+it("refines a corroborated fur outline while preserving anchors and a missing side", () => {
+  const data = new Uint8ClampedArray(100 * 100 * 4).fill(255);
+  for (let y = 35; y < 55; y++)
+    for (let x = 20; x < 36; x++)
+      data.fill(30, 4 * (y * 100 + x), 4 * (y * 100 + x) + 3);
+  const image = { width: 100, height: 100, data } as ImageData;
+  const side = parseVisionAnalysis({ patches: [{ ...patch,
+    contour: [[0.19,0.34],[0.37,0.34],[0.37,0.56],[0.19,0.56]],
+    referenceAnchor: [0.28,0.45],
+  }], message: "" }).patches[0];
+  const [refined] = refineVisionOutlines([side], image);
+  expect(refined.contour).not.toEqual(side.contour);
+  expect(refined.referenceAnchor).toEqual(side.referenceAnchor);
+  expect(refineVisionOutlines([], image)).toEqual([]);
+  data.fill(255);
+  expect(refineVisionOutlines([side], image)).toEqual([side]);
 });

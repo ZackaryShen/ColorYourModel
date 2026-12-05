@@ -27,6 +27,7 @@ import {
   wasVisionVerified,
   type VisionConfig,
 } from "./vision";
+import { refineVisionOutlines } from "./localPatches";
 import { ReferenceImages, loadReferenceImages, type ReferenceImage } from "./ReferenceImages";
 import { editProvider, loadProvider, loadProviderId, restoreSavedProvider, saveProvider } from "./visionProviders";
 import { afterPaint, ReferenceProgress } from "./ReferenceProgress";
@@ -265,7 +266,8 @@ export function ReferenceDialog({
       if (request !== serial.current) return;
       const eyes = await eyesPromise;
       if (request !== serial.current) return;
-      const seeded = seedCandidates(result.patches, eyes, frame);
+      const patches = ai ? refineVisionOutlines(result.patches, source.pixels) : result.patches;
+      const seeded = seedCandidates(patches, eyes, frame, !ai);
       const placed = selectCandidates(placePair(seeded, aspect), frame);
       setView(frame);
       setItems(placed);
@@ -276,7 +278,11 @@ export function ReferenceDialog({
         )?.source.side ?? "left",
       );
       setEdit(placed.some((c) => c.accepted));
-      setNote(result.message);
+      const needsGeometryCheck = ai && placed.some(c => c.accepted && c.source.targetAnchor && !c.target);
+      setNote(needsGeometryCheck
+        ? l("眼位与白模表面特征不吻合。请在白模上点选待定位的眼球中心。",
+            "The predicted eye positions disagree with the model surface. Pick the unresolved eye centres.")
+        : result.message);
       const proposedCount = placed.filter((c) => c.accepted).length;
       if (ai && proposedCount > 0) {
         setVisionResult({ count: proposedCount, seconds: Math.round((performance.now() - startedAt) / 1000) });
@@ -329,6 +335,7 @@ export function ReferenceDialog({
             : {
                 ...c,
                 inner,
+                includeGlobe: false,
                 excluded,
                 faceIndices: view.select(c.contour, excluded, c.target, inner),
               },
@@ -386,7 +393,7 @@ export function ReferenceDialog({
           target,
           inner,
           excluded,
-          faceIndices: view.select(contour, excluded, target, inner),
+          faceIndices: view.select(contour, excluded, target, inner, c.includeGlobe),
         };
       }),
     );
@@ -713,11 +720,14 @@ export function ReferenceDialog({
                           : {
                               ...c,
                               inner: [],
+                              includeGlobe: true,
                               excluded,
                               faceIndices: view.select(
                                 c.contour,
                                 excluded,
                                 c.target,
+                                [],
+                                true,
                               ),
                             },
                       ),
@@ -738,6 +748,7 @@ export function ReferenceDialog({
                         : {
                             ...c,
                             target: null,
+                            includeGlobe: false,
                             contour: [],
                             inner: [],
                             faceIndices: [],

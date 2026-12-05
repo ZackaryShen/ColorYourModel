@@ -14,6 +14,7 @@ import { createPreviewGeometry } from "../TexturePreview/previewGeometry";
 import {
   connectedSurface,
   estimateGlobeRadius,
+  hasEyeRelief,
   pick,
   project,
   selectVisible,
@@ -35,7 +36,9 @@ export interface LockedView {
     excluded: Set<number>,
     anchor?: Point | null,
     hole?: Point[],
+    includeGlobe?: boolean,
   ) => number[];
+  hasEyeRelief?: (center: Point, spacing: number) => boolean;
   globeRadius?: (center: Point, extent: number) => number;
 }
 export interface ReferenceViewportHandle {
@@ -218,6 +221,10 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
             }
           });
           let cache: FaceProjectionCache | undefined;
+          const depth = (p: Point) => {
+            const hit = pick(tree, locked, p);
+            return hit ? (-hit.distance * locked.zoom) / (locked.right - locked.left) : null;
+          };
           return {
             image,
             project: (p) => project(new T.Vector3(...p), locked),
@@ -225,19 +232,16 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
               const i = pick(tree, locked, p)?.faceIndex;
               return i == null ? null : ids[i];
             },
-            globeRadius: (center, range) =>
-              estimateGlobeRadius(center, range, (p) => {
-                const hit = pick(tree, locked, p);
-                return hit
-                  ? (-hit.distance * locked.zoom) / (locked.right - locked.left)
-                  : null;
-              }),
-            select: (contour, excluded, anchor, hole) => {
+            hasEyeRelief: (center, spacing) => hasEyeRelief(center, spacing, depth),
+            globeRadius: (center, range) => estimateGlobeRadius(center, range, depth),
+            select: (contour, excluded, anchor, hole, includeGlobe = false) => {
               cache ??= {
                 centers: new Float64Array(ids.length * 2).fill(NaN),
                 visibility: new Uint8Array(ids.length),
               };
-              const hit = anchor ? pick(tree, locked, anchor)?.faceIndex : null;
+              // A centre ray often hits a separate eyeball. The surrounding cheek
+              // supplies the patch; add the eyeball island only on explicit inclusion.
+              const hit = includeGlobe && anchor ? pick(tree, locked, anchor)?.faceIndex : null;
               return connectedSurface(
                 mesh,
                 selectVisible(
@@ -251,6 +255,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
                   cache,
                 ),
                 hit == null ? null : ids[hit],
+                includeGlobe,
               );
             },
           };

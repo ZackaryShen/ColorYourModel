@@ -105,7 +105,7 @@ beforeEach(() => {
     fillRect() {},
     drawImage() {},
     getImageData() {
-      return { width: 100, height: 100, data: [] };
+      return { width: 100, height: 100, data: new Uint8ClampedArray(100 * 100 * 4).fill(255) };
     },
   } as any);
   vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(

@@ -140,6 +140,9 @@ function parsePatch(
   const vertices = contour.map(point);
   if (vertices.length && !isSimple(vertices))
     throw Error("Degenerate contour / 轮廓面积为零");
+  const center = referenceAnchor === null ? null : point(referenceAnchor);
+  if (vertices.length && center && !inside(center, vertices))
+    throw Error("Eye centre outside its marking / 眼位在对应眼圈之外");
   let inner: VisionPoint[] = [];
   if (raw.innerContour != null) {
     if (!Array.isArray(raw.innerContour) || raw.innerContour.length > 128)
@@ -157,7 +160,7 @@ function parsePatch(
     contour: vertices,
     ...(inner.length ? { innerContour: inner } : {}),
     reason: caption(reason),
-    referenceAnchor: referenceAnchor === null ? null : point(referenceAnchor),
+    referenceAnchor: center,
     targetAnchor: targetAnchor === null ? null : point(targetAnchor),
   };
 }

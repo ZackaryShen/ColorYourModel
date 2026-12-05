@@ -9,6 +9,7 @@ export interface Candidate {
   contour: Point[];
   accepted: boolean;
   excluded: Set<number>;
+  includeGlobe?: boolean;
   faceIndices: number[];
   inner: Point[];
 }
@@ -48,9 +49,12 @@ export function seedCandidates(
   const visualLeft = patches.find((p) => p.side === "left")?.targetAnchor;
   const visualRight = patches.find((p) => p.side === "right")?.targetAnchor;
   const horizontalGap = visualLeft && visualRight ? visualLeft[0] - visualRight[0] : 0;
-  const coherentVisualPair = !!visualLeft && !!visualRight &&
-    horizontalGap > 0.025 && Math.abs(visualLeft[1] - visualRight[1]) < horizontalGap * 0.5 &&
+  const hasVisualPair = visualLeft != null && visualRight != null;
+  const conflictingLayout = hasVisualPair &&
+    (horizontalGap <= 0.025 || Math.abs(visualLeft[1] - visualRight[1]) >= horizontalGap * 0.5);
+  const coherentVisualPair = hasVisualPair && !conflictingLayout &&
     view.pickFace(visualLeft) !== null && view.pickFace(visualRight) !== null;
+  const visualSpacing = coherentVisualPair ? distance(visualLeft, visualRight) : 0;
   return patches.map((source) => {
     const eye =
       pairs.length === 1 ? pairs[0][source.side === "left" ? 1 : 0] : undefined;
@@ -70,6 +74,8 @@ export function seedCandidates(
       if (!coherentVisualPair && eye && distance(eye.uv, source.targetAnchor) > 0.09)
         target = null;
     } else if (eye && allowGeometryAnchor) target = eye.uv;
+    if (conflictingLayout || (visualSpacing && target && !matched &&
+        view.hasEyeRelief?.(target, visualSpacing) === false)) target = null;
     return {
       source,
       target,
@@ -147,14 +153,14 @@ export function selectCandidates(
   return items.map((c) => {
     if (!c.target || !c.contour.length) return c;
     const extent = Math.min(...c.contour.map((p) => distance(p, c.target!)));
-    const radius = c.inner.length
+    const radius = c.includeGlobe || c.inner.length
       ? 0
       : (view.globeRadius?.(c.target, extent) ?? 0);
     const inner = radius ? circle(c.target, radius) : c.inner;
     return {
       ...c,
       inner,
-      faceIndices: view.select(c.contour, c.excluded, c.target, inner),
+      faceIndices: view.select(c.contour, c.excluded, c.target, inner, c.includeGlobe),
     };
   });
 }

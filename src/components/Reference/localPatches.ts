@@ -1,3 +1,4 @@
+import { inside, isSimple } from "./referenceGeometry";
 import type { VisionAnalysis, VisionPatch, VisionPoint } from "./vision";
 
 // Otsu separates the two luminance populations; limit it to dark markings so a
@@ -172,4 +173,35 @@ function localResult(patches: VisionPatch[]): VisionAnalysis {
       ? "本地暗色提取 · 请核对轮廓 / Local dark-region extraction · check contours"
       : "没有可用暗色区域 / No usable dark region",
   };
+}
+
+// Refine only a side the model traced. The image component must enclose the
+// same eye and agree with its footprint; a second view cannot supply this edge.
+export function refineVisionOutlines(patches: VisionPatch[], image: ImageData): VisionPatch[] {
+  if (!patches.some(p => p.contour.length && p.referenceAnchor)) return patches;
+  const local = extractLocalPatches(image).patches;
+  return patches.map(patch => {
+    const anchor = patch.referenceAnchor;
+    const outline = local.find(p => p.side === patch.side)?.contour;
+    if (!anchor || !patch.contour.length || !outline || !isSimple(outline) ||
+        !inside(anchor, outline) || patch.innerContour?.some(p => !inside(p, outline))) return patch;
+    const both = [...patch.contour, ...outline];
+    const xs = both.map(p => p[0]), ys = both.map(p => p[1]);
+    const x0 = Math.min(...xs), y0 = Math.min(...ys);
+    const width = Math.max(...xs) - x0, height = Math.max(...ys) - y0;
+    let union = 0, intersection = 0;
+    // Compare the two silhouettes on a patch-relative grid so full-body shots
+    // get the same agreement check as head closeups.
+    const resolution = 32;
+    for (let y = 0; y < resolution; y++) {
+      for (let x = 0; x < resolution; x++) {
+        const point: VisionPoint = [x0 + (x + 0.5) * width / resolution, y0 + (y + 0.5) * height / resolution];
+        const semantic = inside(point, patch.contour), dark = inside(point, outline);
+        if (semantic || dark) union++;
+        if (semantic && dark) intersection++;
+      }
+    }
+    // A majority of the combined footprint must belong to both outlines.
+    return union && intersection / union > 0.5 ? { ...patch, contour: outline } : patch;
+  });
 }
