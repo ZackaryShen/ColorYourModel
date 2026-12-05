@@ -348,6 +348,10 @@ const dict: Record<string, Record<Lang, string>> = {
     en: "Experimental features, hidden by default. Tick to enable — changes apply immediately and persist across sessions; switching one off also clears its generated temp data.",
   },
   "exp.seedEyeDetect": { zh: "智能分区：眼睛区域识别", en: "Smart partition: eye-region detection" },
+  "exp.referenceRegions": { zh: "参考图辅助分区", en: "Reference-guided regions" },
+  "exp.referenceRegionsHint": { zh: "根据熊猫参考图生成、微调和采纳眼圈分区。", en: "Suggest, adjust and accept panda eye patches from a reference image." },
+  "exp.scadBand": { zh: "OpenSCAD 杯口色带", en: "OpenSCAD rim band" },
+  "exp.scadBandHint": { zh: "用圆形杯口和毫米尺寸创建带缺口的外壁分区。", en: "Create a notched outer-wall region from a circular rim and dimensions in millimetres." },
   "exp.seedEyeDetectHint": {
     zh: "Layer 5 眼睛语义识别（自动识别 / 点选分区 / 眼睛识别及其图层显隐）；隐藏时融合生成的眼睛保护仍然生效。",
     en: "Layer 5 eye-region semantics (auto detect / pick a partition / eye detect and its layer toggles); the fuse eye protection still applies when hidden.",

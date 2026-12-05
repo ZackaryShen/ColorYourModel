@@ -775,19 +775,20 @@ pub fn detect_eye_regions(
 /// `EyeRegion` structure as the ROI-based path so the frontend can render and
 /// fuse them uniformly.
 #[tauri::command]
-pub fn detect_eye_regions_auto(
+pub async fn detect_eye_regions_auto(
     tab_id: u64,
     state: State<'_, AppState>,
 ) -> Result<Vec<EyeRegion>, String> {
-    log::info!("[cmd:detect_eye_regions_auto] start");
-    let mesh_guard = state.lock_mesh(tab_id)?;
-    let mesh = mesh_guard.as_ref().ok_or("No mesh loaded")?;
-    let regions = backend_detect_eyes_global(mesh, &TemplateParams::default());
-    log::info!(
-        "[cmd:detect_eye_regions_auto] done: {} eye regions",
-        regions.len()
-    );
-    Ok(regions)
+    let state = AppState {
+        workspace: std::sync::Arc::clone(&state.workspace),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let mesh_guard = state.lock_mesh(tab_id)?;
+        let mesh = mesh_guard.as_ref().ok_or("No mesh loaded")?;
+        Ok(backend_detect_eyes_global(mesh, &TemplateParams::default()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Layer 3 of the planar-region fusion study (`docs/09`): the **machine-vision

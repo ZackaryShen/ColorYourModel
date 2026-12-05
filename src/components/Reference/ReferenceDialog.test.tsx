@@ -1,0 +1,274 @@
+import React from "react";
+import { act, render, fireEvent, screen, waitFor } from "@testing-library/react";
+import { beforeEach, expect, it, vi } from "vitest";
+import { ReferenceDialog } from "./ReferenceDialog";
+import { useAppStore } from "../../store/appStore";
+import { editProvider } from "./visionProviders";
+import type { MeshData } from "../../types/mesh";
+
+const stubs = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  analyze: vi.fn(),
+  local: vi.fn(),
+}));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: stubs.invoke }));
+vi.mock("./referenceBinding", () => ({
+  captureReference: async () => ({ mesh, revision: 11, hidden: [] }),
+}));
+vi.mock("./vision", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./vision")>(),
+  analyzeVision: stubs.analyze,
+  extractLocalPatches: stubs.local,
+  loadVisionConfig: () => ({ endpoint: "", model: "", apiKey: "" }),
+  wasVisionVerified: () => false,
+  rememberVisionConfig: () => {},
+}));
+vi.mock("./VisionSettings", () => ({
+  VisionSettings: ({ onChange }: any) => (
+    <button onClick={() => onChange({endpoint: "https://example.test/v1", model: "vision", apiKey: ""})}>test provider</button>
+  ),
+}));
+vi.mock("./ReferenceViewport", async () => {
+  const R = await import("react");
+  return {
+    ReferenceViewport: R.forwardRef((p: any, ref: any) => {
+      R.useImperativeHandle(ref, () => ({
+        capture: () => ({
+          image: "data:image/png;base64,xx",
+          pickFace: () => 1,
+          project: (p: number[]) => p.slice(0, 2),
+          select: (poly: number[][]) => (poly[0][0] > 0.5 ? [2] : [0]),
+        }),
+      }));
+      return (
+        <div>
+          Visible faces {p.regions.flatMap((r: any) => r.faceIndices).join(",")}
+        </div>
+      );
+    }),
+  };
+});
+const mesh: MeshData = {
+  tabId: 5,
+  faceCount: 3,
+  bbox: { min: [0, 0, 0], max: [1, 1, 1] },
+  vertices: [],
+  faces: [],
+  faceColors: [],
+  segmentLabels: [],
+  segments: [],
+};
+const axes = { right: [1, 0, 0], up: [0, 0, 1] } as const;
+const response = {
+  message: "Two patches",
+  patches: [0.7, 0.3].map((x, i) => ({
+    side: i ? "right" : "left",
+    contour: [
+      [x - 0.05, 0.45],
+      [x + 0.05, 0.45],
+      [x, 0.55],
+    ],
+    referenceAnchor: [x, 0.5],
+    targetAnchor: [x, 0.5],
+    reason: "",
+  })),
+};
+function start() {
+  const close = vi.fn();
+  const { container } = render(
+    <ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={close} />,
+  );
+  fireEvent.change(container.querySelector("input[type=file]")!, {
+    target: { files: [new File(["a"], "panda.png", { type: "image/png" })] },
+  });
+  return close;
+}
+beforeEach(() => {
+  vi.clearAllMocks();
+  localStorage.clear();
+  editProvider("custom", { endpoint: "", model: "", apiKey: "" });
+  useAppStore.setState({ activeTabId: 5, language: "en", meshData: mesh });
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+  };
+  URL.createObjectURL = () => "blob:preview";
+  URL.revokeObjectURL = () => {};
+  HTMLImageElement.prototype.decode = () => Promise.resolve();
+  Object.defineProperties(HTMLImageElement.prototype, {
+    naturalWidth: { configurable: true, get: () => 100 },
+    naturalHeight: { configurable: true, get: () => 100 },
+  });
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+    fillRect() {},
+    drawImage() {},
+    getImageData() {
+      return { width: 100, height: 100, data: [] };
+    },
+  } as any);
+  vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue(
+    "data:image/png;base64,abc",
+  );
+  stubs.invoke.mockImplementation(async (cmd) => {
+    if (cmd === "begin_reference") return 11;
+    if (cmd === "detect_eye_regions_auto") return [];
+    if (cmd === "apply_reference_regions") return mesh;
+    throw Error(cmd);
+  });
+  stubs.local.mockReturnValue(response);
+});
+it("applies only selected visible face IDs as one transaction", async () => {
+  const close = start();
+  const local = screen.getByText("Extract dark contours locally");
+  await waitFor(() =>
+    expect((local as HTMLButtonElement).disabled).toBe(false),
+  );
+  fireEvent.click(local);
+  await screen.findByText("Two patches");
+  fireEvent.click(screen.getByRole("checkbox", { name: "Right eye patch" }));
+  fireEvent.click(screen.getByText("Inspect selected faces · orbit"));
+  expect(screen.getByText("Visible faces 2")).toBeTruthy();
+  fireEvent.click(screen.getByText("Confirm selected regions"));
+  await waitFor(() => expect(close).toHaveBeenCalledOnce());
+  expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
+    tabId: 5,
+    revision: 11,
+    regions: [{ name: "Left eye patch", faceIndices: [2] }],
+  });
+});
+it("drops a late vision result after adding another reference", async () => {
+  const close = start();
+  let resolve!: (v: any) => void;
+  stubs.analyze.mockImplementation(
+    () =>
+      new Promise((r) => {
+        resolve = r;
+      }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: /vision providers/i }));
+  fireEvent.click(screen.getByText("test provider"));
+  fireEvent.click(screen.getByRole("button", { name: /vision providers/i }));
+  const ai = screen.getByText("Suggest with vision AI");
+  await waitFor(() => expect((ai as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(ai);
+  await waitFor(() => expect(stubs.analyze).toHaveBeenCalledOnce());
+  const input = document.querySelector("input[type=file]")!;
+  fireEvent.change(input, {
+    target: { files: [new File(["b"], "other.png", { type: "image/png" })] },
+  });
+  resolve(response);
+  await screen.findByAltText("other.png");
+  expect(screen.queryByText("Two patches")).toBeNull();
+  expect(
+    (screen.getByText("Confirm selected regions") as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+  expect(close).not.toHaveBeenCalled();
+});
+
+it("appends a side view and sends it together with the chosen primary", async () => {
+  start();
+  await screen.findByAltText("panda.png");
+  expect(screen.queryByText("test provider")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Add reference images"), {
+    target: { files: [new File(["b"], "side.png", { type: "image/png" })] },
+  });
+  await screen.findByAltText("side.png");
+  fireEvent.change(screen.getByLabelText("View for side.png"), { target: { value: "side" } });
+  fireEvent.click(screen.getByRole("button", { name: /vision providers/i }));
+  fireEvent.click(screen.getByText("test provider"));
+  fireEvent.click(screen.getByRole("button", { name: /vision providers/i }));
+  stubs.analyze.mockResolvedValue(response);
+  const ai = screen.getByText("Suggest with vision AI");
+  await waitFor(() => expect((ai as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(ai);
+  await screen.findByText("Two patches");
+  expect(stubs.analyze.mock.calls[0][1]).toEqual([
+    { dataUrl: "data:image/png;base64,abc", view: "unknown" },
+    { dataUrl: "data:image/png;base64,abc", view: "side" },
+  ]);
+});
+
+it("keeps the remaining view usable when the primary image is removed", async () => {
+  start();
+  await screen.findByAltText("panda.png");
+  const files = ["quarter.png", "profile.png"].map((name) =>
+    new File(["b"], name, { type: "image/png" }),
+  );
+  fireEvent.change(screen.getByLabelText("Add reference images"), { target: { files } });
+  await screen.findByAltText("profile.png");
+  const view = screen.getByAltText("profile.png").closest("li")!;
+  fireEvent.click(view.querySelector<HTMLButtonElement>("button[aria-pressed]")!);
+  expect(view.querySelector("[aria-pressed=true]")?.textContent).toBe("Primary");
+  fireEvent.click(screen.getByRole("button", { name: "Remove profile.png" }));
+  expect(screen.queryByAltText("profile.png")).toBeNull();
+  expect(screen.getByAltText("panda.png").closest("li")?.querySelector("[aria-pressed=true]")).toBeTruthy();
+  expect((screen.getByText("Extract dark contours locally") as HTMLButtonElement).disabled).toBe(false);
+});
+
+it("offers settings when AI is unavailable instead of leaving a disabled button", async () => {
+  start();
+  await screen.findByAltText("panda.png");
+  fireEvent.click(screen.getByRole("button", { name: "Set up vision provider" }));
+  expect(screen.getByText("test provider")).toBeTruthy();
+  expect(stubs.analyze).not.toHaveBeenCalled();
+});
+
+it("prefers a labelled front view over an earlier oblique image", async () => {
+  start();
+  await screen.findByAltText("panda.png");
+  const input = screen.getByLabelText("Add reference images");
+  fireEvent.change(input, {
+    target: { files: ["熊猫斜侧.png", "熊猫正面.png"].map(
+      (name) => new File(["new"], name, { type: "image/png" }),
+    ) },
+  });
+  const front = await screen.findByAltText("熊猫正面.png");
+  expect(front.closest("li")?.querySelector("[aria-pressed=true]")).toBeTruthy();
+});
+
+it("marks the first eye, advances to the other side, and makes two candidates confirmable", async () => {
+  start();
+  stubs.local.mockReturnValue({
+    ...response,
+    patches: response.patches.map((patch) => ({ ...patch, targetAnchor: null })),
+  });
+  await screen.findByAltText("panda.png");
+  fireEvent.click(screen.getByRole("button", { name: "Extract dark contours locally" }));
+  const overlay = await screen.findByRole("img", { name: "Eye patch contour editor" });
+  const bounds = vi.spyOn(overlay, "getBoundingClientRect").mockReturnValue({
+    left: 0, top: 0, width: 1000, height: 1000,
+  } as DOMRect);
+  const pick = (x: number, y: number) => fireEvent(overlay, new MouseEvent("pointerdown", {
+    bubbles: true, clientX: x, clientY: y, button: 0,
+  }));
+  pick(700, 500);
+  expect(screen.getByText("Eye centre selected")).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toMatch(/Right eye patch/);
+  pick(700, 500);
+  expect(screen.getByRole("alert").textContent).toMatch(/too close/);
+  pick(300, 500);
+  expect((screen.getByRole("button", { name: "Confirm selected regions" }) as HTMLButtonElement).disabled).toBe(false);
+  bounds.mockRestore();
+});
+
+it("shows elapsed time during AI inference and lets local analysis replace a late reply", async () => {
+  editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "" });
+  let resolveVision!: (value: unknown) => void;
+  stubs.analyze.mockImplementationOnce(() => new Promise((resolve) => {
+    resolveVision = resolve;
+  }));
+  start();
+  await screen.findByAltText("panda.png");
+  fireEvent.click(screen.getByRole("button", { name: "Suggest with vision AI" }));
+  await screen.findByRole("progressbar", { name: /waiting for the vision model/i });
+  expect(screen.getByText(/^Elapsed.*seconds$/)).toBeTruthy();
+  await waitFor(() => expect(stubs.analyze).toHaveBeenCalledOnce());
+  fireEvent.click(screen.getByRole("button", { name: "Stop waiting" }));
+  fireEvent.click(screen.getByRole("button", { name: "Extract dark contours locally" }));
+  await screen.findByText("Two patches");
+  await act(async () => resolveVision({ ...response, message: "Late vision response" }));
+  expect(screen.queryByText("Late vision response")).toBeNull();
+});

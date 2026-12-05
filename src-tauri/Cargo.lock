@@ -666,6 +666,7 @@ dependencies = [
  "quick-xml 0.36.2",
  "rayon",
  "reqwest",
+ "security-framework",
  "semver",
  "serde",
  "serde_json",

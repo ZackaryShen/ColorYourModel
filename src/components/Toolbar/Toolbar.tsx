@@ -25,7 +25,13 @@ const TOOL_KEYS: { tool: PaintTool; icon: string; i18nKey: string }[] = [
   { tool: PaintTool.Seed, icon: "🌱", i18nKey: "tool.seed" },
 ];
 
-export function Toolbar({ onImport, onProjection }: { onImport: () => Promise<void>; onProjection?: () => void }) {
+export function Toolbar({ onImport, onProjection, onReference, onBand }: {
+  onImport: () => Promise<void>;
+  onProjection?: () => void;
+  onReference?: () => void;
+  onBand?: () => void;
+}) {
+  const features = useAppStore(s => s.experimentalFeatures);
   const t = useT();
   const activeTool = useAppStore((s) => s.activeTool);
   const setActiveTool = useAppStore((s) => s.setActiveTool);
@@ -97,6 +103,8 @@ export function Toolbar({ onImport, onProjection }: { onImport: () => Promise<vo
             <path d="m4 17 5-6 4.5 4.5 2.5-2.5 4 4v2H4z" fill="currentColor" />
           </svg>
         </ToolbarAction>
+        {features.referenceRegions && <ToolbarAction label={t("exp.referenceRegions")} description={t("exp.referenceRegionsHint")} unavailable={modelActionReason} onClick={onReference}><span aria-hidden="true">◉</span></ToolbarAction>}
+        {features.scadBand && <ToolbarAction label={t("exp.scadBand")} description={t("exp.scadBandHint")} unavailable={modelActionReason} onClick={onBand}><span aria-hidden="true">◒</span></ToolbarAction>}
         <ToolbarAction
           label={t("toolbar.saveProject")}
           description={t("toolbar.saveProjectTip")}

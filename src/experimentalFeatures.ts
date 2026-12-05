@@ -18,7 +18,9 @@ export type ExperimentalFeatureId =
   | "seedDetectMultiview"
   | "seedDetectCrossSection"
   | "seedWeightSliders"
-  | "seedEyeDetect";
+  | "seedEyeDetect"
+  | "referenceRegions"
+  | "scadBand";
 
 export interface ExperimentalFeatureDef {
   id: ExperimentalFeatureId;
@@ -54,6 +56,8 @@ export const EXPERIMENTAL_FEATURES: readonly ExperimentalFeatureDef[] = [
     labelKey: "exp.seedEyeDetect",
     hintKey: "exp.seedEyeDetectHint",
   },
+  { id: "referenceRegions", labelKey: "exp.referenceRegions", hintKey: "exp.referenceRegionsHint" },
+  { id: "scadBand", labelKey: "exp.scadBand", hintKey: "exp.scadBandHint" },
 ];
 
 /** In-code defaults: every experimental feature starts hidden. */
@@ -63,6 +67,8 @@ export const DEFAULT_EXPERIMENTAL_FEATURES: Record<ExperimentalFeatureId, boolea
   seedDetectCrossSection: false,
   seedWeightSliders: false,
   seedEyeDetect: false,
+  referenceRegions: false,
+  scadBand: false,
 };
 
 export function isExperimentalFeatureId(v: unknown): v is ExperimentalFeatureId {
@@ -71,7 +77,7 @@ export function isExperimentalFeatureId(v: unknown): v is ExperimentalFeatureId 
     v === "seedDetectMultiview" ||
     v === "seedDetectCrossSection" ||
     v === "seedWeightSliders" ||
-    v === "seedEyeDetect"
+    v === "seedEyeDetect" || v === "referenceRegions" || v === "scadBand"
   );
 }
 

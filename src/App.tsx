@@ -2,6 +2,8 @@ import { TabBar } from "./components/TabBar";
 import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { ProjectionDialog } from "./components/Projection/ProjectionDialog";
+import { ReferenceDialog } from "./components/Reference/ReferenceDialog";
+import { BandDialog } from "./components/Reference/BandDialog";
 import type { MeshData } from "./types/mesh";
 import { projectionViewAxes, Viewport } from "./components/Viewport/Viewport";
 import { Toolbar } from "./components/Toolbar/Toolbar";
@@ -43,19 +45,20 @@ function App() {
   const { dragOver } = useDropImport(importFromPath);
   const [confirmExit, setConfirmExit] = useState(false);
   const [projection, setProjection] = useState<{
+    kind: "projection" | "reference" | "band";
     tab: number;
     mesh: MeshData;
     axes: ReturnType<typeof projectionViewAxes>;
   } | null>(null);
   const projectionOpen = useRef(false);
   const projectionApplying = useRef(false);
-  const openProjection = () => {
+  const openModelDialog = (kind: "projection" | "reference" | "band") => {
     const state = useAppStore.getState();
     if (!state.activeTabId || !state.meshData || state.isLoading || state.importBusy ||
         state.saveBusy || state.pendingImportPath || state.pendingCloseTabId != null) return;
     projectionOpen.current = true;
     useAppStore.setState({ importBusy: true });
-    setProjection({ tab: state.activeTabId, mesh: state.meshData, axes: projectionViewAxes() });
+    setProjection({ kind, tab: state.activeTabId, mesh: state.meshData, axes: projectionViewAxes() });
   };
   const closeProjection = () => {
     projectionOpen.current = false;
@@ -118,7 +121,8 @@ function App() {
       <div style={styles.main}>
         {/* Left toolbar */}
         <div style={styles.leftPanel}>
-          <Toolbar onImport={importStl} onProjection={openProjection} />
+          <Toolbar onImport={importStl} onProjection={() => openModelDialog("projection")}
+            onReference={() => openModelDialog("reference")} onBand={() => openModelDialog("band")} />
         </div>
 
         {/* Center viewport */}
@@ -163,7 +167,9 @@ function App() {
       {pendingReplacePath && (
         <DropReplaceDialog onCancel={cancelReplace} onConfirm={confirmReplace} />
       )}
-      {projection && <ProjectionDialog {...projection} onClose={closeProjection} applying={projectionApplying} />}
+      {projection?.kind === "projection" && <ProjectionDialog {...projection} onClose={closeProjection} applying={projectionApplying} />}
+      {projection?.kind === "reference" && <ReferenceDialog {...projection} onClose={closeProjection} applying={projectionApplying} />}
+      {projection?.kind === "band" && <BandDialog {...projection} onClose={closeProjection} applying={projectionApplying} />}
       {textureImport.session && (
         <TexturePreviewDialog
           session={textureImport.session}

@@ -1,0 +1,322 @@
+import {
+  forwardRef,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+} from "react";
+import * as T from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { MeshBVH } from "three-mesh-bvh";
+import type { MeshData } from "../../types/mesh";
+import "./reference.css";
+import { useAppStore } from "../../store/appStore";
+import { createPreviewGeometry } from "../TexturePreview/previewGeometry";
+import {
+  connectedSurface,
+  estimateGlobeRadius,
+  pick,
+  project,
+  selectVisible,
+  type Point,
+  type FaceProjectionCache,
+} from "./referenceGeometry";
+
+export type Axes = {
+  right: [number, number, number];
+  up: [number, number, number];
+};
+export type Highlight = { faceIndices: number[]; color: string };
+export interface LockedView {
+  image: string;
+  project: (point: [number, number, number]) => Point;
+  pickFace: (point: Point) => number | null;
+  select: (
+    contour: Point[],
+    excluded: Set<number>,
+    anchor?: Point | null,
+    hole?: Point[],
+  ) => number[];
+  globeRadius?: (center: Point, extent: number) => number;
+}
+export interface ReferenceViewportHandle {
+  capture: () => Promise<LockedView>;
+}
+interface Props {
+  mesh: MeshData;
+  axes: Axes;
+  regions?: Highlight[];
+  orbit?: boolean;
+  hidden?: Set<number>;
+  onPick?: (faceIndex: number, point: [number, number, number]) => void;
+  onError?: (message: string) => void;
+}
+const neutral = new T.Color("#dcdfdf");
+
+export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
+  function ReferenceViewport(props, ref) {
+    const host = useRef<HTMLDivElement>(null);
+    const latest = useRef(props);
+    latest.current = props;
+    const api = useRef<{
+      capture: () => Promise<LockedView>;
+      paint: (regions: Highlight[]) => void;
+      orbit: (enabled: boolean) => void;
+    } | null>(null);
+    const localHidden = useAppStore((s) => s.hiddenSegments);
+    const hidden = props.hidden ?? localHidden;
+    useImperativeHandle(
+      ref,
+      () => ({
+        capture() {
+          if (!api.current) throw Error("3D view is unavailable");
+          return api.current.capture();
+        },
+      }),
+      [],
+    );
+    useLayoutEffect(() => {
+      const el = host.current!;
+      let renderer: T.WebGLRenderer;
+      try {
+        renderer = new T.WebGLRenderer({
+          antialias: true,
+          preserveDrawingBuffer: true,
+        });
+      } catch (e) {
+        latest.current.onError?.(String(e));
+        return;
+      }
+      const canvas = renderer.domElement;
+      el.appendChild(canvas);
+      const { mesh, axes } = props;
+      const ids: number[] = [],
+        indices: number[] = [];
+      for (let i = 0; i < mesh.faceCount; i++) {
+        if (hidden.has(mesh.segmentLabels[i])) continue;
+        ids.push(i);
+        indices.push(
+          mesh.faces[i * 3],
+          mesh.faces[i * 3 + 1],
+          mesh.faces[i * 3 + 2],
+        );
+      }
+      if (!ids.length) {
+        latest.current.onError?.("No visible faces");
+        renderer.dispose();
+        canvas.remove();
+        return;
+      }
+      const geometry = createPreviewGeometry(mesh.vertices, indices);
+      // Indirect traversal preserves the original face order for editing and undo.
+      const bvhOptions = { indirect: true, maxLeafTris: 10 };
+      const tree = new MeshBVH(geometry, bvhOptions);
+      const color = new T.BufferAttribute(new Float32Array(ids.length * 9), 3);
+      geometry.setAttribute("color", color);
+      const material = new T.MeshStandardMaterial({
+        vertexColors: true,
+        roughness: 1,
+        side: T.DoubleSide,
+      });
+      const neutralMaterial = new T.MeshStandardMaterial({
+        color: neutral,
+        roughness: 1,
+        side: T.DoubleSide,
+      });
+      const object = new T.Mesh(geometry, material);
+      const scene = new T.Scene();
+      scene.background = new T.Color("#343c46");
+      scene.add(object, new T.HemisphereLight(0xffffff, 0x747e91, 1.55));
+      const light = new T.DirectionalLight(0xffffff, 1.9);
+      scene.add(light);
+      const sphere = geometry.boundingSphere!;
+      const extent = Math.max(sphere.radius * 1.1, 0.001);
+      const camera = new T.OrthographicCamera(
+        -extent,
+        extent,
+        extent,
+        -extent,
+        extent * 0.01,
+        extent * 50,
+      );
+      const direction = new T.Vector3(...axes.right)
+        .cross(new T.Vector3(...axes.up))
+        .normalize();
+      camera.up.fromArray(axes.up);
+      camera.position
+        .copy(sphere.center)
+        .addScaledVector(direction, extent * 4);
+      const controls = new OrbitControls(camera, canvas);
+      controls.target.copy(sphere.center);
+      controls.enabled = props.orbit ?? true;
+      controls.update();
+      const draw = () => {
+        light.position
+          .copy(camera.position)
+          .addScaledVector(camera.up, extent * 2);
+        light.target.position.copy(controls.target);
+        light.target.updateMatrixWorld();
+        renderer.render(scene, camera);
+      };
+      const resize = () => {
+        const side = Math.min(
+          900,
+          Math.max(
+            32,
+            Math.round(
+              Math.min(el.clientWidth, el.clientHeight) *
+                Math.min(window.devicePixelRatio || 1, 2),
+            ),
+          ),
+        );
+        renderer.setSize(side, side, false);
+        draw();
+      };
+      const observer = new ResizeObserver(resize);
+      observer.observe(el);
+      controls.addEventListener("change", draw);
+      const reverse = new Map(ids.map((id, i) => [id, i]));
+      function paint(regions: Highlight[]) {
+        for (let i = 0; i < color.count; i++)
+          color.setXYZ(i, neutral.r, neutral.g, neutral.b);
+        for (const region of regions) {
+          const c = new T.Color(region.color);
+          for (const face of region.faceIndices) {
+            const local = reverse.get(face);
+            if (local === undefined) continue;
+            for (let j = 0; j < 3; j++)
+              color.setXYZ(local * 3 + j, c.r, c.g, c.b);
+          }
+        }
+        color.needsUpdate = true;
+        draw();
+      }
+      api.current = {
+        orbit: (enabled) => {
+          controls.enabled = enabled;
+        },
+        paint,
+        async capture() {
+          const locked = camera.clone();
+          locked.updateMatrixWorld();
+          const image = await new Promise<string>((resolve, reject) => {
+            object.material = neutralMaterial;
+            draw();
+            try {
+              canvas.toBlob((blob) => {
+                if (!blob) {
+                  reject(Error("Could not capture the model view"));
+                  return;
+                }
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result));
+                reader.onerror = () => reject(Error("Could not read the model view"));
+                reader.readAsDataURL(blob);
+              }, "image/jpeg", 0.9);
+            } finally {
+              object.material = material;
+              if (latest.current.regions?.length) draw();
+            }
+          });
+          let cache: FaceProjectionCache | undefined;
+          return {
+            image,
+            project: (p) => project(new T.Vector3(...p), locked),
+            pickFace: (p) => {
+              const i = pick(tree, locked, p)?.faceIndex;
+              return i == null ? null : ids[i];
+            },
+            globeRadius: (center, range) =>
+              estimateGlobeRadius(center, range, (p) => {
+                const hit = pick(tree, locked, p);
+                return hit
+                  ? (-hit.distance * locked.zoom) / (locked.right - locked.left)
+                  : null;
+              }),
+            select: (contour, excluded, anchor, hole) => {
+              cache ??= {
+                centers: new Float64Array(ids.length * 2).fill(NaN),
+                visibility: new Uint8Array(ids.length),
+              };
+              const hit = anchor ? pick(tree, locked, anchor)?.faceIndex : null;
+              return connectedSurface(
+                mesh,
+                selectVisible(
+                  geometry,
+                  tree,
+                  ids,
+                  locked,
+                  contour,
+                  excluded,
+                  hole,
+                  cache,
+                ),
+                hit == null ? null : ids[hit],
+              );
+            },
+          };
+        },
+      };
+      let start: [number, number] = [0, 0];
+      const down = (e: PointerEvent) => {
+        start = [e.clientX, e.clientY];
+      };
+      const up = (e: PointerEvent) => {
+        if (
+          !latest.current.onPick ||
+          e.button !== 0 ||
+          Math.hypot(start[0] - e.clientX, start[1] - e.clientY) > 4
+        )
+          return;
+        const box = canvas.getBoundingClientRect();
+        const hit = pick(tree, camera, [
+          (e.clientX - box.left) / box.width,
+          (e.clientY - box.top) / box.height,
+        ]);
+        if (hit?.faceIndex != null)
+          latest.current.onPick(
+            ids[hit.faceIndex],
+            hit.point.toArray() as [number, number, number],
+          );
+      };
+      canvas.addEventListener("pointerdown", down);
+      canvas.addEventListener("pointerup", up);
+      resize();
+      paint(latest.current.regions ?? []);
+      return () => {
+        api.current = null;
+        observer.disconnect();
+        controls.dispose();
+        canvas.removeEventListener("pointerdown", down);
+        canvas.removeEventListener("pointerup", up);
+        geometry.dispose();
+        material.dispose();
+        neutralMaterial.dispose();
+        renderer.dispose();
+        renderer.forceContextLoss();
+        canvas.remove();
+      };
+    }, [props.mesh, props.axes, hidden]);
+    useLayoutEffect(
+      () => api.current?.paint(props.regions ?? []),
+      [props.regions],
+    );
+    useLayoutEffect(
+      () => api.current?.orbit(props.orbit ?? true),
+      [props.orbit],
+    );
+    return (
+      <div
+        ref={host}
+        className="reference-viewport"
+        style={{
+          width: "100%",
+          height: "100%",
+          minHeight: 180,
+          display: "grid",
+          placeItems: "center",
+          overflow: "hidden",
+        }}
+      />
+    );
+  },
+);

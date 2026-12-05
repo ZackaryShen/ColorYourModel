@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ColorYourModel · 参考图辅助分区 / Reference-guided segmentation</title>
+<style>*{box-sizing:border-box}body{--bg:#fff;--fg:#202934;--mut:#536170;--line:#ced8e2;--panel:#f4f7fa;--accent:#09615d;background:var(--bg);color:var(--fg);font:16px/1.9 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;margin:0}body:has(#dark:checked){--bg:#0d1117;--fg:#e4eaf0;--mut:#aabaca;--line:#384351;--panel:#161d26;--accent:#7ed9c9}main{max-width:1080px;margin:auto;padding:24px clamp(16px,4vw,52px) 70px}nav{text-align:right;color:var(--mut)}label{cursor:pointer;margin-right:12px}header{border-bottom:3px solid var(--accent);padding:28px 0 12px}small,a{color:var(--accent)}h1{font-size:clamp(28px,5vw,44px);line-height:1.25;margin:12px 0}h2{margin:34px 0 12px;line-height:1.4}h3{font-size:17px;margin:18px 0 0}p{margin:6px 0 14px}table{width:100%;border-collapse:collapse;min-width:575px}.scroll{overflow-x:auto}td,th{text-align:left;vertical-align:top;padding:10px 14px;border:1px solid var(--line)}th,tr:nth-child(even){background:var(--panel)}td:first-child{min-width:148px;font-weight:600}body span[lang=en],body:has(#english:checked) span[lang=zh-CN]{display:none}body:has(#english:checked) span[lang=en]{display:inline}.src{display:inline-block;max-width:100%;overflow-wrap:anywhere;margin-right:12px;font-size:13px}</style>
+<body>
+<main>
+<nav>
+<input id="english" type="checkbox">
+<label for="english">English / 中文</label>
+<input id="dark" type="checkbox">
+<label for="dark">
+<span lang="zh-CN">深色</span>
+<span lang="en">Dark</span>
+</label>
+</nav>
+<header>
+<small>ColorYourModel · <span lang="zh-CN">实验功能设计草案</span>
+<span lang="en">Experimental feature design</span> · 2026-12-04</small>
+<h1>
+<span lang="zh-CN">参考图辅助分区</span>
+<span lang="en">Reference-guided segmentation</span>
+</h1>
+<p>
+<span lang="zh-CN">用 A 款熊猫的照片，在 B 款白模上得到左右两个眼圈。用户旋转模型检查覆盖面，拖动眼圈或修一段眼尾，确认后便可分别上色。</span>
+<span lang="en">Use a photo of panda A to suggest two eye patches on an unpainted model of panda B. Rotate the model to inspect coverage, move a patch or reshape its tip, then confirm and colour each region separately.</span>
+</p>
+</header>
+<h2>
+<span lang="zh-CN">范围与交付顺序</span>
+<span lang="en">Scope and delivery order</span>
+</h2>
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>
+<span lang="zh-CN">阶段</span>
+<span lang="en">Stage</span>
+</th>
+<th>
+<span lang="zh-CN">能力与边界</span>
+<span lang="en">Capabilities and limits</span>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<span lang="zh-CN">现有基线 · 9b98056</span>
+<span lang="en">Existing baseline · 9b98056</span>
+</td>
+<td>
+<span lang="zh-CN">CYM 已有实验开关、几何眼部检测、种子生长、手工闭合分区和图片投影。本分支仍需接入视觉服务、跨款轮廓迁移、候选编辑与 OpenSCAD。</span>
+<span lang="en">CYM already has opt-in experiments, geometry-based eye detection, seeded growth, manual closed regions and image projection. Vision integration, cross-model contour transfer, candidate editing and OpenSCAD integration are proposed work.</span>
+</td>
+</tr>
+<tr>
+<td>
+<span lang="zh-CN">首个用户实验 · 熊猫眼圈</span>
+<span lang="en">First user experiment · panda eye patches</span>
+</td>
+<td>
+<span lang="zh-CN">默认关闭。一次处理当前盘上的一个目标和一张近正面参考图。允许款式、脸宽、眼距不同。先自动建议，定位不清的一侧由用户点选。交付可编辑分区；自动配色、任意动物、多图融合、背面补全暂缓。</span>
+<span lang="en">Off by default. One target on the current plate and one near-frontal reference. Different designs, face widths and eye spacing are in scope. Suggest automatically and ask for a point on an uncertain side. Deliver editable regions. Automatic colouring, arbitrary species, multi-image fusion and back-side inference are deferred.</span>
+</td>
+</tr>
+<tr>
+<td>
+<span lang="zh-CN">独立几何实验 · 缺口色带</span>
+<span lang="en">Separate geometry experiment · notched band</span>
+</td>
+<td>
+<span lang="zh-CN">用一个参数模板验证 OpenSCAD 到同一套候选预览的通路。眼圈实验可独立交付。任意 SCAD 脚本、自然语言通用建模器和修改实体外形在本轮范围之外。</span>
+<span lang="en">Validate one parameterised template through the same preview workflow. The eye-patch experiment can ship independently. Arbitrary SCAD programs, general text-to-CAD and solid reshaping are outside this iteration.</span>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<h2>
+<span lang="zh-CN">三方如何配合</span>
+<span lang="en">How the three components cooperate</span>
+</h2>
+<p>
+<span lang="zh-CN">视觉路线用图像回答“这个花纹长什么样、应该落在哪里”。规则路线用尺寸和布尔运算回答“哪些空间位置满足条件”。两者都把候选交给本地 CYM，只有 CYM 可以将确认结果写入模型。</span>
+<span lang="en">The vision path estimates appearance and placement. The rule path describes spatial membership with dimensions and Boolean operations. Both feed a local CYM candidate. Only CYM commits confirmed regions to a model.</span>
+</p>
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>
+<span lang="zh-CN">职责</span>
+<span lang="en">Owner</span>
+</th>
+<th>
+<span lang="zh-CN">输入 → 输出</span>
+<span lang="en">Input → output</span>
+</th>
+<th>
+<span lang="zh-CN">约束</span>
+<span lang="en">Constraints</span>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<span lang="zh-CN">AI 与 provider 适配</span>
+<span lang="en">AI and provider adapter</span>
+</td>
+<td>
+<span lang="zh-CN">参考图及带固定相机标识的白模渲染图 → 逐侧可见性、参考轮廓线索、目标锚点与不确定原因。</span>
+<span lang="en">Reference and identified model views → per-side visibility, contour cues, target anchors and reasons for uncertainty.</span>
+</td>
+<td>
+<span lang="zh-CN">按端点和模型记录视觉能力。未知时用内置测试图实测才启用；文本模型只参与文字约束。用户发起分析时标明发送的图像与目的端，网格和凭据留在本地。</span>
+<span lang="en">Track vision support per endpoint and model. Verify unknown configurations with a bundled test image. Text-only models handle text constraints. Show the images and destination when analysis is requested. Mesh and stored credentials remain local; credentials are used only to authenticate the configured service.</span>
+</td>
+</tr>
+<tr>
+<td>
+<span lang="zh-CN">CYM 分区与几何</span>
+<span lang="en">CYM segmentation and geometry</span>
+</td>
+<td>
+<span lang="zh-CN">候选轮廓或空间约束、目标表面 → 局部面集、可编辑边界、最终分区标签。</span>
+<span lang="en">Contour or spatial constraint plus target surface → local face set, editable boundary and final region labels.</span>
+</td>
+<td>
+<span lang="zh-CN">用固定视角的深度和面 ID 找可见表面；用眼部几何证据辅助定位，用邻接关系限制到选定表面。参考轮廓决定光滑脸上的花纹边界。</span>
+<span lang="en">Use depth and face IDs from a fixed view to find visible surfaces. Geometric eye evidence helps placement. Adjacency restricts the result to the chosen surface. Reference contours define markings on smooth cheeks.</span>
+</td>
+</tr>
+<tr>
+<td>
+<span lang="zh-CN">OpenSCAD 规则模板</span>
+<span lang="en">OpenSCAD rule template</span>
+</td>
+<td>
+<span lang="zh-CN">已校验的模板参数、局部坐标系与毫米尺寸 → 一个表示作用范围的封闭几何体。</span>
+<span lang="en">Validated parameters, local frame and millimetre dimensions → a closed selection volume.</span>
+</td>
+<td>
+<span lang="zh-CN">CYM 将几何体覆盖范围映射到原表面，只改分区。预览的截面、本体内外侧及遮挡由 CYM 裁决。模板运行失败只影响规则路线。</span>
+<span lang="en">CYM maps the volume onto the source surface and edits its segmentation. CYM resolves coverage, inner versus outer walls and occlusion as applicable. Template failures affect only the rule path.</span>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<h2>
+<span lang="zh-CN">熊猫眼圈怎样从照片落到曲面</span>
+<span lang="en">Transferring a patch from a photo to a curved face</span>
+</h2>
+<p><span lang="zh-CN">初始取当前视图。若画面中脸部朝向或目标不明确，先请用户把白模转到近正面并选中目标，再锁定相机和渲染尺寸。之后转动模型只用于检查。白模任意姿态下自动找正放到后续实验。</span><span lang="en">Start from the current view. If target or pose is ambiguous, ask the user to select the target and orient its face near frontal. Lock the camera and render dimensions for generation. Subsequent orbiting is for inspection. Fully automatic pose recovery is deferred.</span></p>
+<p><span lang="zh-CN">两种交互中，预先点双眼能直接给出位置，但每个模型都要操作。首版选择自动生成，几何与视觉定位相互冲突或落在目标之外时，才提示用户补点。参考图和模型姿态不同，故直接贴整张照片只能用作对照。</span><span lang="en">Mandatory eye picks give explicit positions but cost two clicks on every model. The selected workflow starts automatically and requests a point when visual and geometric placement conflict or a proposed anchor misses the target. A whole-image decal serves as a comparison for cases with matching pose.</span></p>
+<h3>
+<span lang="zh-CN">1　判断每一侧能提供什么</span>
+<span lang="en">1　Assess each side separately</span>
+</h3>
+<p>
+<span lang="zh-CN">先识别目标、眼睛和黑色花纹，排除背景、鼻子和阴影。能辨认轮廓的侧进入定位；只能认出是熊猫、单侧被挡或严重侧脸时说明缺失信息。清晰的一侧可单独继续。</span>
+<span lang="en">Identify the subject, eyes and dark markings; exclude the background, nose and shadows. Proceed on sides with a usable contour. Explain missing evidence for category-only images, occlusion or strong side views. A clear side can proceed alone.</span>
+</p>
+<h3>
+<span lang="zh-CN">2　提取轮廓并对齐款式</span>
+<span lang="en">2　Extract contours and align the two designs</span>
+</h3>
+<p><span lang="zh-CN">单侧花纹被挡但两眼中心可辨时仍用眼距。若另一眼中心也不可见，用户在目标上点出清晰侧的中心与期望眼尾，两个点给出其位置、朝向和尺度，仅生成该侧。两种遮挡分别验收。</span><span lang="en">If one marking is hidden but both eye centres are visible, use eye spacing. If the second eye centre is also obscured, ask for the visible side’s centre and intended patch tip on the target. The two picks establish position, orientation and scale for that side alone. Test these occlusions separately.</span></p>
+<p>
+<span lang="zh-CN">建议由视觉模型给出眼圈区域及眼中心，局部图像分割提取闭合轮廓。接口允许模型直接返回有效掩膜；仅有文字描述时不足以生成边界。左右以目标自身为准，图像坐标附视图标识。按双眼间距估计初始尺度，按目标眼位分别放置；眼位有歧义时只点该侧，参考轮廓缺失时提示补图。</span>
+<span lang="en">Use the vision model to localise the patch and eye centre, then extract a closed contour with local image segmentation. A validated model mask is also acceptable. Text alone cannot define a boundary. Side labels are anatomical; image coordinates carry a view ID. Estimate initial scale from inter-eye spacing, place each patch independently, request a point only for uncertain placement, and request another image for a missing contour.</span>
+</p>
+<h3>
+<span lang="zh-CN">3　在白模上微调</span>
+<span lang="en">3　Edit on the target surface</span>
+</h3>
+<p>
+<span lang="zh-CN">绑定目标、相机和当前编辑版本，沿生成视图投到最近可见表面。用户可旋转检查、整块移位，或拖动局部轮廓点；每次只重算该侧局部区域。检查只落在脸部、边界闭合、左右互不重叠。眼圈跨大三角面时，建议在副本上局部细分并记录父面，直到预览与提交能使用同一份面集。</span>
+<span lang="en">Bind target, camera and edit revision; project to the nearest visible surface in the generation view. Allow orbiting, whole-patch translation and local contour edits. Recompute only the edited side. Check face coverage, closed contours and disjoint sides. For coarse triangles, refine locally on a scratch mesh with parent-face mapping so preview and commit use the same face set.</span>
+</p>
+<h3>
+<span lang="zh-CN">4　确认成为分区</span>
+<span lang="en">4　Commit as regions</span>
+</h3>
+<p><span lang="zh-CN">若目标有可辨认的眼球，优先从花纹中扣除眼球范围，预览同时显示内外边界；花纹与眼球分界不清时标为待修。点击锚点不会把眼球自动并入花纹。</span><span lang="en">When the target has a distinguishable eyeball, exclude it from the patch and display both the inner and outer edges. Flag ambiguous boundaries for correction. An anchor click does not select the eyeball as part of the marking.</span></p>
+<p>
+<span lang="zh-CN">允许仅采纳一侧。预览标出受影响的既有可见分区，确认后覆盖被选面的标签；所选两侧同时确认算一次编辑。候选外的标签及手绘数据按父面继承。撤销同时恢复标签与细分前网格；取消、失败和旧请求返回均不写模型。</span>
+<span lang="en">Either side may be accepted alone. Highlight affected existing visible regions, then replace labels on accepted faces. Accepting both is one edit. Outside the candidate, inherit labels and paint through parent-face mapping. Undo restores labels and the previous mesh. Cancellation, failure and stale results perform no write.</span>
+</p>
+<h2>
+<span lang="zh-CN">OpenSCAD 的验证样例</span>
+<span lang="en">OpenSCAD validation case</span>
+</h2>
+<p><span lang="zh-CN">实验限定可拟合的平整圆形杯口。选中杯口边缘后，CYM 用多处边缘点拟合圆心、平面和轴线，显示轴向与起始平面供确认；外壁点指定侧别。拟合失败或杯口不规则时说明模板不适用。</span><span lang="en">Limit the experiment to a planar circular rim. After a rim pick, fit the centre, plane and axis using multiple rim-edge samples. Display the axis and start plane for confirmation. An outer-wall pick specifies the side. Report an unsuitable template when fitting fails or the rim is irregular.</span></p>
+<p>
+<span lang="zh-CN">选择杯口外壁，沿杯口轴线向下取 5 mm，在手柄方向留一个缺口。CYM 用杯口和外壁上的点定义轴线、起始平面和目标连通面；缺口方向由手柄上的点或角度界定。模板用圆柱壳与高度范围求交，再扣除缺口扇形。CYM 依据几何体和已选外壁计算候选，转到背面仍可检查环带，杯内壁应留白。</span>
+<span lang="en">Select the outer rim wall, extend 5 mm along the rim axis and leave a notch towards the handle. CYM derives an axis, start plane and connected target surface from rim and wall picks. A handle point or angle defines the notch direction. Intersect an annular shell with the height interval and subtract a wedge. CYM computes the candidate on the selected outer wall. The band should continue around the back while the inner wall stays clear.</span>
+</p>
+<p>
+<span lang="zh-CN">同一只杯子把 5 mm 改成 8 mm，检查带宽、缺口和内外壁。普通色带用 CYM 原生高度约束作对照，记录两种路线的预览耗时及误选面积。OpenSCAD 的预期收益是组合规则的表达力，速度和精度收益要通过样例验证。</span>
+<span lang="en">Change 5 mm to 8 mm on the same cup and inspect width, notch and wall selection. Compare a plain band against a native CYM height constraint, recording preview time and false-positive area. OpenSCAD is intended to express compound rules; speed and accuracy gains require measurement.</span>
+</p>
+<h2>
+<span lang="zh-CN">候选数据与失败处理</span>
+<span lang="en">Candidate data and failure handling</span>
+</h2>
+<p><span lang="zh-CN">建议首个适配器覆盖支持图像输入的兼容端点，自定义地址、模型和密钥由用户配置。视觉能力按“已验证／不支持／未验证”缓存，配置变更后重新检测。能力探测只证明能处理图片；真实轮廓质量单独验收。远端只接收本次选择的参考图、所需白模视图及任务描述。</span><span lang="en">Start with one configurable vision-compatible endpoint adapter. Users choose endpoint, model and credentials. Cache verified, unsupported or unknown per configuration and recheck after changes. Passing the image probe establishes image handling only; evaluate real contour quality separately. The remote service receives the selected reference, necessary rendered views and task description.</span></p>
+<p>
+<span lang="zh-CN">一份候选包含来源、目标盘/对象、网格版本、视图或局部坐标系、每侧锚点与轮廓、选中的面、可用状态及原因。旋转观察只改视图；重新选图、改模型或切换目标后，旧结果不得应用。确认前校验版本和编辑后的面集，整批成功才写入历史。</span>
+<span lang="en">A candidate carries source, target plate/object, mesh revision, view or local frame, anchors, contours, selected faces, status and reason. Orbiting changes only the viewing camera. Replacing the image, editing geometry or switching targets invalidates the old apply action. Recheck revision and edited faces at commit, then record a single successful transaction.</span>
+</p>
+<p>
+<span lang="zh-CN">视觉端点超时、拒图或返回越界坐标时，保留参考图并说明可重试的步骤。轮廓自交、左右重叠、投到遮挡物或细分超过资源预算时，标出有问题的一侧，允许修正或丢弃。几何模板缺失、参数无效或输出为空时返回该规则的失败原因。</span>
+<span lang="en">On timeout, image rejection or invalid coordinates, retain the reference and identify the retryable step. Flag the affected side for self-intersection, overlap, occlusion or refinement-budget failure; allow correction or dismissal. Missing templates, invalid parameters and empty geometry produce a rule-specific failure.</span>
+</p>
+<h2>
+<span lang="zh-CN">怎样判断实验有用</span>
+<span lang="en">How to evaluate the experiment</span>
+</h2>
+<div class="scroll">
+<table>
+<thead>
+<tr>
+<th>
+<span lang="zh-CN">样例</span>
+<span lang="en">Case</span>
+</th>
+<th>
+<span lang="zh-CN">可复验的判据</span>
+<span lang="en">Observable result</span>
+</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<span lang="zh-CN">跨款与光滑脸</span>
+<span lang="en">Different designs and smooth cheeks</span>
+</td>
+<td>
+<span lang="zh-CN">窄脸参考配宽脸白模，检查双眼位置、左右朝向、眼尾特征和后脑漏选。分别记录自动可用、点选后可用和需要重描的侧数。</span>
+<span lang="en">Pair a narrow-faced reference with a broad-faced model. Check placement, orientation, patch tips and leakage onto the back. Count sides usable directly, after a point, or only after redrawing.</span>
+</td>
+</tr>
+<tr>
+<td>
+<span lang="zh-CN">遮挡与错误输入</span>
+<span lang="en">Occlusion and wrong inputs</span>
+</td>
+<td>
+<span lang="zh-CN">一侧被遮、无关图片、纯文本端点分别复验。仅能定位的一侧不得生成凭空轮廓；点选仅修正目标位置。</span>
+<span lang="en">Test an occluded side, unrelated image and text-only endpoint. A location alone cannot produce an invented contour; pointing corrects target placement only.</span>
+</td>
+</tr>
+<tr>
+<td>
+<span lang="zh-CN">微调与保存</span>
+<span lang="en">Editing and persistence</span>
+</td>
+<td>
+<span lang="zh-CN">移动右眼后左眼不动；粗网格上确认结果与最后预览相同。逐侧上色，撤销、重做、保存并重开，核对标签、颜色及候选外的原有编辑。切盘或取消时旧结果不得写回。</span>
+<span lang="en">Move the right patch and verify the left is stable. On a coarse mesh the committed result matches the last preview. Colour each side; undo, redo, save and reopen. Verify labels, colour and previous edits elsewhere. Switching plates or cancelling prevents stale writes.</span>
+</td>
+</tr>
+<tr>
+<td>
+<span lang="zh-CN">使用成本</span>
+<span lang="en">Effort</span>
+</td>
+<td>
+<span lang="zh-CN">同一参考图和白模分别用现有手工圈选及实验功能完成。记录完成时间、补点次数、局部修边和整侧重描情况；用首轮实测决定支持范围与质量阈值。</span>
+<span lang="en">Complete the same reference/model pair using manual selection and the experiment. Record time, fallback clicks, local edits and full redraws. Use the first measurements to set support limits and quality thresholds.</span>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+<h2>
+<span lang="zh-CN">实现入口与待验证项</span>
+<span lang="en">Implementation references and open tests</span>
+</h2>
+<p>
+<span lang="zh-CN">源码基线为 feature/vision-reference-segmentation 的 9b98056。现有眼部检测基于几何，图片投影已有候选版本校验与局部细分。把细分结果写成可撤销的分区、保留颜色和旧编辑历史，以及模型对跨款参考图的定位质量，均需实测。</span>
+<span lang="en">Source baseline is 9b98056 on feature/vision-reference-segmentation. Geometry-based eye detection, version-checked projection and local refinement already exist. Undoable segmentation with refinement, preservation of colour and edit history, and localisation across designs all require verification.</span>
+</p>
+<a class="src" href="../../../src/experimentalFeatures.ts">
+<code>src/experimentalFeatures.ts</code>
+</a> <a class="src" href="../../../src-tauri/src/segment/eye.rs">
+<code>src-tauri/src/segment/eye.rs</code>
+</a> <a class="src" href="../../../src-tauri/src/segment/seeded.rs">
+<code>src-tauri/src/segment/seeded.rs</code>
+</a> <a class="src" href="../../../src-tauri/src/segment/manual.rs">
+<code>src-tauri/src/segment/manual.rs</code>
+</a> <a class="src" href="../../../src-tauri/src/commands/projection.rs">
+<code>src-tauri/src/commands/projection.rs</code>
+</a> <a class="src" href="../../../src-tauri/src/mesh/projection_refine.rs">
+<code>src-tauri/src/mesh/projection_refine.rs</code>
+</a> </main>
+</body>
+</html>

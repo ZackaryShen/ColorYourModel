@@ -962,6 +962,47 @@ impl History {
         self.undo.push_back(entry);
     }
 
+    /// A confirmed candidate changes membership only. Keep the existing paint
+    /// and timeline intact, including the redo branch if the new entry cannot fit.
+    pub(crate) fn try_record_region_labels(
+        &mut self,
+        mut labels: Vec<(u32, u32)>,
+    ) -> Result<(), String> {
+        use crate::export::project_state::{entry_wire_len, MAX_PERSISTED_HISTORY_BYTES};
+        labels.shrink_to_fit();
+        let entry = HistoryEntry {
+            kind: OpKind::ManualRegion,
+            stroke_id: None,
+            colors: Vec::new(),
+            labels,
+            gradients: Vec::new(),
+            projection_toggles: Vec::new(),
+            underpaint: None,
+            gradient_context: None,
+        };
+        let used: usize = self.undo.iter().map(HistoryEntry::bytes).sum();
+        let total_memory = used.saturating_add(entry.bytes());
+        if self.undo.len() >= self.max_depth || total_memory > self.byte_budget {
+            return Err("The new regions exceed the remaining undo history budget".into());
+        }
+        // In-memory entries bound the smaller binary records. Near the project
+        // limit, measure the exact encoding so reopening keeps the full timeline.
+        if total_memory.saturating_add(8) > MAX_PERSISTED_HISTORY_BYTES {
+            let mut wire = 8 + entry_wire_len(&entry.as_raw());
+            for existing in &self.undo {
+                wire += entry_wire_len(&existing.as_raw());
+            }
+            if wire > MAX_PERSISTED_HISTORY_BYTES {
+                return Err("The new regions exceed the project's undo storage budget".into());
+            }
+        }
+        self.drop_redo();
+        self.open_stroke = None;
+        self.open_faces.clear();
+        self.push_entry(entry);
+        Ok(())
+    }
+
     fn drop_redo(&mut self) {
         for entry in self.redo.drain(..) {
             self.bytes = self.bytes.saturating_sub(entry.bytes());

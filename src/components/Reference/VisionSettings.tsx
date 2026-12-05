@@ -1,0 +1,202 @@
+import { useEffect, useRef, useState } from "react";
+import { useAppStore } from "../../store/appStore";
+import { needsHttpOptIn, probeVision, type VisionConfig } from "./vision";
+import { visionPresets } from "./visionProviders";
+import { ReferenceProgress } from "./ReferenceProgress";
+
+interface Props {
+  config: VisionConfig;
+  onChange: (config: VisionConfig) => void;
+  verified: boolean;
+  onVerify: (verified: boolean) => void;
+  disabled?: boolean;
+  providerId?: string;
+  onProvider?: (id: string) => void;
+  onSave?: () => Promise<void>;
+}
+
+export function VisionSettings({
+  config,
+  onChange,
+  verified,
+  onVerify,
+  disabled,
+  providerId,
+  onProvider,
+  onSave,
+}: Props) {
+  const zh = useAppStore((state) => state.language === "zh");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [saving, setSaving] = useState(false);
+  const epoch = useRef(0);
+  const needsOptIn = needsHttpOptIn(config.endpoint);
+  const canVerify = !!config.endpoint.trim() && !!config.model.trim() &&
+    (!needsOptIn || !!config.allowPlainHttp);
+  useEffect(
+    () => () => {
+      epoch.current++;
+    },
+    [],
+  );
+  function update(next: VisionConfig) {
+    epoch.current++;
+    setBusy(false);
+    setMessage("");
+    onVerify(false);
+    if (next.endpoint.trim() !== config.endpoint.trim()) {
+      next = { ...next, apiKey: "", allowPlainHttp: false };
+    }
+    onChange(next);
+  }
+  async function check() {
+    if (!canVerify) return;
+    const id = ++epoch.current;
+    setBusy(true);
+    setMessage("");
+    try {
+      const ok = await probeVision(config);
+      if (id !== epoch.current) return;
+      onVerify(ok);
+      if (!ok)
+        setMessage(
+          zh
+            ? "模型未正确识别测试图，请检查模型或重试。"
+            : "The model could not identify the test image. Check the model ID or retry.",
+        );
+    } catch (error) {
+      if (id !== epoch.current) return;
+      onVerify(false);
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (id === epoch.current) setBusy(false);
+    }
+  }
+  async function save() {
+    if (!onSave || saving) return;
+    const id = ++epoch.current;
+    setSaving(true);
+    setMessage("");
+    try {
+      await onSave();
+      if (id === epoch.current) setMessage(zh ? "已保存视觉服务" : "Vision provider saved");
+    } catch (error) {
+      if (id === epoch.current) setMessage(
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      if (id === epoch.current) setSaving(false);
+    }
+  }
+  return (
+    <fieldset
+      className="ref-provider"
+      disabled={disabled || saving}
+    >
+      <legend>{zh ? "视觉服务" : "Vision provider"}</legend>
+      {onProvider && (
+        <label>
+          {zh ? "服务商预设" : "Provider preset"}
+          <select value={providerId} onChange={(event) => onProvider(event.target.value)}>
+            {([
+              ["global", zh ? "海外服务" : "International"],
+              ["china", zh ? "国内服务" : "Chinese providers"],
+              ["custom", zh ? "本地与自定义" : "Local and custom"],
+            ] as const).map(([group, label]) => (
+              <optgroup key={group} label={label}>
+                {visionPresets.filter((preset) => preset.group === group).map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {zh && preset.id === "custom" ? "自定义（OpenAI 兼容）" : preset.name}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+          </select>
+        </label>
+      )}
+      <label>
+        {zh ? "兼容端点（含 API 前缀）" : "Endpoint with API prefix"}
+        <input
+          type="url"
+          autoComplete="off"
+          spellCheck={false}
+          placeholder="http://localhost:1234/v1"
+          value={config.endpoint}
+          onChange={(event) => update({ ...config, endpoint: event.target.value })}
+        />
+      </label>
+      <label>
+        {zh ? "模型 ID" : "Model ID"}
+        <input
+          autoComplete="off"
+          spellCheck={false}
+          value={config.model}
+          onChange={(event) => update({ ...config, model: event.target.value })}
+        />
+      </label>
+      <label>
+        {zh ? "API 密钥" : "API key"}
+        <input
+          type="password"
+          autoComplete="off"
+          spellCheck={false}
+          value={config.apiKey}
+          onChange={(event) => update({ ...config, apiKey: event.target.value })}
+        />
+      </label>
+      {needsOptIn && (
+        <div className="reference-http-opt-in">
+          <label>
+            <input
+              type="checkbox"
+              checked={!!config.allowPlainHttp}
+              onChange={(event) => update({ ...config, allowPlainHttp: event.target.checked })}
+            />
+            {zh ? "允许此端点使用 HTTP" : "Allow HTTP for this endpoint"}
+          </label>
+          <small>{zh
+            ? "仅用于受信任的网络。API 密钥和图片将以明文传输。"
+            : "Use only on a trusted network. The API key and images will be sent unencrypted."}</small>
+        </div>
+      )}
+      <small>{zh
+        ? "模型 ID 可编辑。自定义服务需支持 OpenAI Chat Completions 的图片输入。"
+        : "Model IDs are editable. Custom endpoints must support images in OpenAI Chat Completions."
+      }</small>
+      <button
+        type="button"
+        className="cym-btn"
+        disabled={
+          busy || !canVerify
+        }
+        onClick={check}
+      >
+        {busy
+          ? zh
+            ? "检测中…"
+            : "Checking…"
+          : verified
+            ? zh
+              ? "视觉已验证 · 重新检测"
+              : "Vision verified · Check again"
+            : zh
+              ? "发送色块测试图，验证视觉"
+              : "Verify vision with a colour test image"}
+      </button>
+      {busy && <ReferenceProgress label={zh ? "等待模型识别色块…" : "Waiting for the model to read the colour tiles…"} />}
+      {saving && <ReferenceProgress label={zh ? "正在保存视觉服务…" : "Saving vision provider…"} />}
+      {onSave && (
+        <>
+          <button type="button" className="cym-btn" disabled={busy || !config.endpoint.trim() || !config.model.trim()} onClick={() => void save()}>
+            {zh ? "保存配置" : "Save configuration"}
+          </button>
+          <small>{zh
+            ? "密钥保存到 macOS 钥匙串。清空密钥后再次保存可移除。"
+            : "The API key is saved in macOS Keychain. Clear the key and save again to remove it."}
+          </small>
+        </>
+      )}
+      {message && <div role="status">{message}</div>}
+    </fieldset>
+  );
+}

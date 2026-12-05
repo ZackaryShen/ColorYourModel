@@ -52,6 +52,7 @@ describe("sanitizeExperimentalFeatures (rehydrate whitelist)", () => {
       seedDetectCrossSection: 1, // wrong type → dropped
     });
     expect(result).toEqual({
+      ...DEFAULT_EXPERIMENTAL_FEATURES,
       seedDetectPlanar: true,
       seedDetectMultiview: false,
       seedDetectCrossSection: false,
@@ -64,6 +65,8 @@ describe("sanitizeExperimentalFeatures (rehydrate whitelist)", () => {
     // An empty object (e.g. a future build removed the field) must not
     // suddenly enable features: everything stays false.
     expect(sanitizeExperimentalFeatures({})).toEqual({
+      referenceRegions: false,
+      scadBand: false,
       seedDetectPlanar: false,
       seedDetectMultiview: false,
       seedDetectCrossSection: false,
