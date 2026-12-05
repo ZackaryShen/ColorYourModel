@@ -205,6 +205,16 @@ Output only {"patches":[{"side":"left","contour":[[x,y],...],"referenceAnchor":[
 
 fn parse_analysis(text: &str) -> Result<Value, String> {
     let input = text.trim();
+    // Some providers explain their answer before the JSON. Only accept a standalone
+    // final payload; never salvage a nested object from a broken or conflicting answer.
+    let input = match input.find(['{', '[', '`']) {
+        Some(start)
+            if start > 0 && input[..start].trim_end_matches([' ', '\t']).ends_with('\n') =>
+        {
+            &input[start..]
+        }
+        _ => input,
+    };
     let bare = input
         .strip_prefix("```json")
         .or_else(|| input.strip_prefix("```"))

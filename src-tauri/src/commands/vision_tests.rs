@@ -171,3 +171,24 @@ fn accepts_structured_json_inside_a_markdown_fence() {
     );
     assert!(parse_analysis("I see two eyes").is_err());
 }
+
+#[test]
+fn accepts_a_complete_contour_answer_after_model_commentary() {
+    let answer = r#"{"patches":[],"message":"no visible eye {left}"}"#;
+    for suffix in [answer.to_owned(), format!("```json\n{answer}\n```")] {
+        assert_eq!(
+            parse_analysis(&format!("The near eye is covered.\n\n{suffix}")).unwrap()["message"],
+            "no visible eye {left}"
+        );
+    }
+    for bad in [
+        format!("{answer}\n{answer}"),
+        format!("Partial answer: {{\n{answer}"),
+        format!("[\n{answer}\n]"),
+        format!("Explanation only mentions {answer}"),
+        format!("The near eye is covered.\n{answer}\n{answer}"),
+        "The near eye is covered.\n{\"patches\":[]}".into(),
+    ] {
+        assert!(parse_analysis(&bad).is_err());
+    }
+}
