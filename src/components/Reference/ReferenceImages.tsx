@@ -23,12 +23,15 @@ async function loadReference(file: File): Promise<Omit<ReferenceImage, "id" | "v
     canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
     canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
     const ctx = canvas.getContext("2d")!;
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    // Keep the source alpha for local edge tracing. The provider receives a white-backed JPEG.
+    ctx.globalCompositeOperation = "destination-over";
     ctx.fillStyle = "#fff";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
     return {
       url: canvas.toDataURL("image/jpeg", 0.9),
-      pixels: ctx.getImageData(0, 0, canvas.width, canvas.height),
+      pixels,
       name: file.name,
     };
   } finally {

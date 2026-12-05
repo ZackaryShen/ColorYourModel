@@ -119,6 +119,29 @@ beforeEach(() => {
   });
   stubs.local.mockReturnValue(response);
 });
+it("keeps cutout opacity for local tracing while sending a white-backed preview", async () => {
+  let flattened = false;
+  const pixel = new Uint8ClampedArray(4);
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue({
+    drawImage() {},
+    fillRect() { flattened = true; },
+    getImageData() {
+      pixel[3] = flattened ? 255 : 0;
+      return { width: 1, height: 1, data: pixel };
+    },
+  } as any);
+  vi.mocked(HTMLCanvasElement.prototype.toDataURL).mockImplementation(() => {
+    expect(flattened).toBe(true);
+    return "data:image/jpeg;base64,abc";
+  });
+  start();
+  const button = screen.getByText("Extract dark contours locally") as HTMLButtonElement;
+  await waitFor(() => expect(button.disabled).toBe(false));
+  fireEvent.click(button);
+  await waitFor(() => expect(stubs.local).toHaveBeenCalled());
+  expect(stubs.local.mock.calls[0][0].data[3]).toBe(0);
+});
+
 it("applies only selected visible face IDs as one transaction", async () => {
   const close = start();
   const local = screen.getByText("Extract dark contours locally");
