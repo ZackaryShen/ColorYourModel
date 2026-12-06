@@ -6,10 +6,20 @@ fn test_endpoint(
     count: usize,
     reply: impl Fn(usize, &Value) -> (&'static str, String) + Send + 'static,
 ) -> (VisionConfig, std::thread::JoinHandle<()>) {
+    test_endpoint_for("local-test", count, move |i, request| {
+        reply(i, &request["messages"][0]["content"])
+    })
+}
+
+fn test_endpoint_for(
+    model: &'static str,
+    count: usize,
+    reply: impl Fn(usize, &Value) -> (&'static str, String) + Send + 'static,
+) -> (VisionConfig, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let config = VisionConfig {
         endpoint: format!("http://{}/test/v1", listener.local_addr().unwrap()),
-        model: "local-test".into(),
+        model: model.into(),
         api_key: "sample-test-key".into(),
         allow_plain_http: false,
     };
@@ -44,8 +54,8 @@ fn test_endpoint(
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
             let request: Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(request["model"], "local-test");
-            let (status, body) = reply(i, &request["messages"][0]["content"]);
+            assert_eq!(request["model"], model);
+            let (status, body) = reply(i, &request);
             write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         }
     });
@@ -414,12 +424,12 @@ fn semantic_review_uses_target_ids_and_keeps_only_grounded_regions() {
             assert_eq!(parts[index + 1]["image_url"]["url"], *data_url);
         }
         let part = json!({
-            "name":"黄色盒盖", "kind":"part", "color":"#E9B530",
+            "name":"黄色盒盖", "kind":"part", "color":null,
             "evidence":{"image":1,"point":[0.48,0.25]},
             "partIds":[2], "contour":[], "anchor":null
         });
         let outline = json!({
-            "name":"黑色面罩", "kind":"material", "color":"#1A1A1A",
+            "name":"黑色面罩", "kind":"material", "color":null,
             "evidence":{"image":2,"point":[0.43,0.52]},
             "partIds":[7],
             "contour":[[0.15,0.3],[0.7,0.3],[0.7,0.9],[0.15,0.9]],
@@ -461,6 +471,8 @@ fn semantic_review_uses_target_ids_and_keeps_only_grounded_regions() {
             "zh".into(),
             "盒盖和面罩".into(),
             None,
+            None,
+            None,
         ))
         .unwrap();
     assert_eq!(answer["subject"], "纸巾盒");
@@ -469,6 +481,137 @@ fn semantic_review_uses_target_ids_and_keeps_only_grounded_regions() {
     assert_eq!(regions.len(), 2);
     assert_eq!(regions[0]["partIds"], json!([2]));
     assert_eq!(regions[1]["anchor"], json!([0.4, 0.5]));
+    server.join().unwrap();
+}
+
+#[test]
+fn authored_review_skips_occluded_whole_candidate_and_keeps_its_local_detail() {
+    let (photo, _) = probe_image(14).unwrap();
+    let (target, _) = probe_image(15).unwrap();
+    let (config, server) = test_endpoint(2, |step, parts| {
+        let prompt = parts[0]["text"].as_str().unwrap();
+        let reply = if step == 0 {
+            assert!(prompt.contains("whole-part suggestion in this view: [2]"));
+            json!({"subject":"object","category":"part","message":"","regions":[
+                {"name":"hidden cap","kind":"part","color":null,"partIds":[1],
+                 "contour":[],"anchor":null,"evidence":{"image":1,"point":[0.4,0.6]}},
+                {"name":"panel edge","kind":"detail","color":null,"partIds":[1],
+                 "contour":[[0.1,0.1],[0.5,0.1],[0.5,0.5],[0.1,0.5]],"anchor":[0.2,0.2],
+                 "evidence":{"image":1,"point":[0.4,0.6]}}
+            ]})
+        } else {
+            assert!(prompt.contains("Verify the painted detail"));
+            json!({"match":true,"referencePoint":[0.4,0.6],"verifiedName":"panel edge"})
+        };
+        ("200 OK", completion(&reply.to_string()))
+    });
+    let result = tokio::runtime::Runtime::new().unwrap().block_on(
+        super::super::vision_semantic::analyze_semantic_reference(
+            config,
+            vec![VisionReference { data_url: photo, view: ReferenceView::Front }],
+            target,
+            vec![1, 2],
+            "en".into(),
+            String::new(),
+            None,
+            Some(true),
+            Some(vec![2]),
+        ),
+    ).unwrap();
+    assert_eq!(result["rejected"], 1);
+    assert_eq!(result["regions"].as_array().unwrap().len(), 1);
+    assert_eq!(result["regions"][0]["name"], "panel edge");
+    server.join().unwrap();
+}
+
+#[test]
+fn authored_review_rejects_the_enclosing_part_when_a_requested_detail_is_absent() {
+    let (photo, _) = probe_image(16).unwrap();
+    let (target, _) = probe_image(17).unwrap();
+    let (config, server) = test_endpoint(3, |step, parts| {
+        let reply = if step == 0 {
+            assert_eq!(parts.as_array().unwrap().len(), 2);
+            json!({"observations":[{"image":1,"point":[0.4,0.6]}]})
+        } else if step == 1 {
+            json!({"subject":"case","category":"product","message":"","regions":[
+                {"name":"white shell","kind":"part","color":null,"partIds":[1],
+                 "contour":[],"anchor":null,"evidence":{"image":1,"point":[0.4,0.6]}}
+            ]})
+        } else {
+            assert!(parts[0]["text"].as_str().unwrap().contains("triangular recess"));
+            json!({"match":true,"matchesRequestedFeature":false,"referencePoint":[0.4,0.6],
+                   "verifiedName":"white shell"})
+        };
+        ("200 OK", completion(&reply.to_string()))
+    });
+    let result = tokio::runtime::Runtime::new().unwrap().block_on(
+        super::super::vision_semantic::analyze_semantic_reference(
+            config,
+            vec![VisionReference { data_url: photo, view: ReferenceView::Front }],
+            target,
+            vec![1],
+            "en".into(),
+            "Find the triangular recess on the rear shell".into(),
+            None,
+            Some(true),
+            Some(vec![1]),
+        ),
+    ).unwrap();
+    assert_eq!(result["rejected"], 1);
+    assert_eq!(result["regions"], json!([]));
+    server.join().unwrap();
+}
+
+#[test]
+fn authored_focus_with_no_visible_photo_surface_stops_before_model_matching() {
+    let (photo, _) = probe_image(18).unwrap();
+    let (target, _) = probe_image(19).unwrap();
+    let photo_copy = photo.clone();
+    let (config, server) = test_endpoint(1, move |_, parts| {
+        assert_eq!(parts.as_array().unwrap().len(), 2);
+        assert_eq!(parts[1]["image_url"]["url"], photo_copy);
+        ("200 OK", completion("{\"observations\":[]}"))
+    });
+    let result = tokio::runtime::Runtime::new().unwrap().block_on(
+        super::super::vision_semantic::analyze_semantic_reference(
+            config,
+            vec![VisionReference { data_url: photo, view: ReferenceView::Front }],
+            target,
+            vec![1],
+            "en".into(),
+            "Find the empty center of the opening".into(),
+            None,
+            Some(true),
+            Some(vec![1]),
+        ),
+    ).unwrap();
+    assert_eq!(result["regions"], json!([]));
+    server.join().unwrap();
+}
+
+#[test]
+fn relief_photo_observation_cannot_use_the_model_to_invent_a_source_feature() {
+    let (photo, _) = probe_image(22).unwrap();
+    let (target, _) = probe_image(23).unwrap();
+    let photo_copy = photo.clone();
+    let (config, server) = test_endpoint(1, move |_, parts| {
+        assert_eq!(parts.as_array().unwrap().len(), 2);
+        assert_eq!(parts[1]["image_url"]["url"], photo_copy);
+        ("200 OK", completion(r#"{"observations":[
+            {"name":"Air through the opening","profile":"recess","image":1,"point":[0.5,0.5],"surface":"void"},
+            {"name":"Unsupported solid claim","profile":"recess","image":1,"point":[0.51,0.51]}
+        ]}"#))
+    });
+    let observations = tokio::runtime::Runtime::new().unwrap().block_on(
+        super::super::vision_relief::observe_semantic_reliefs(
+            config,
+            vec![VisionReference { data_url: photo, view: ReferenceView::Front }],
+            target,
+            "The recess on the unseen rear cover".into(),
+            "en".into(),
+        ),
+    ).unwrap();
+    assert!(observations.is_empty());
     server.join().unwrap();
 }
 
@@ -516,6 +659,8 @@ fn semantic_shape_guide_is_neither_reference_evidence_nor_the_locked_model_view(
             "en".into(),
             "find the inner stripe".into(),
             Some(guide),
+            None,
+            None,
         ))
         .unwrap();
     assert_eq!(result["regions"], json!([]));
@@ -542,11 +687,14 @@ fn guided_part_requires_a_shape_match_and_color_at_the_reviewed_point() {
     let (target, _) = probe_image(32).unwrap();
     for (verification, expected_point) in [
         (
-            json!({"match":true,"referencePoint":[0.75,0.5],"alternatePoints":[[0.25,0.5]]}),
+            json!({"match":true,"referencePoint":[0.75,0.5],"alternatePoints":[[0.25,0.5]],"verifiedName":"dark ribbed top cover"}),
             Some([0.25, 0.5]),
         ),
         (json!({"match":false,"referencePoint":[0.25,0.5]}), None),
-        (json!({"match":true,"referencePoint":[0.75,0.5]}), None),
+        (
+            json!({"match":true,"referencePoint":[0.75,0.5],"verifiedName":"dark ribbed top cover"}),
+            None,
+        ),
     ] {
         let photo_copy = photo.clone();
         let guide_copy = guide.clone();
@@ -569,6 +717,9 @@ fn guided_part_requires_a_shape_match_and_color_at_the_reviewed_point() {
             } else {
                 assert_eq!(parts[1]["image_url"]["url"], photo_copy);
                 assert_eq!(parts[2]["image_url"]["url"], guide_copy);
+                let prompt = parts[0]["text"].as_str().unwrap();
+                assert!(!prompt.contains("faceplate"));
+                assert!(!prompt.contains("#181818"));
                 verification.clone()
             };
             ("200 OK", completion(&reply.to_string()))
@@ -586,6 +737,8 @@ fn guided_part_requires_a_shape_match_and_color_at_the_reviewed_point() {
                 "en".into(),
                 String::new(),
                 Some(guide.clone()),
+                None,
+                None,
             ))
             .unwrap();
         assert_eq!(
@@ -596,7 +749,350 @@ fn guided_part_requires_a_shape_match_and_color_at_the_reviewed_point() {
         if expected_point.is_some() {
             assert_eq!(result["regions"][0]["kind"], "part");
             assert_eq!(result["regions"][0]["partIds"], json!([1]));
+            assert_eq!(result["regions"][0]["name"], "dark ribbed top cover");
         }
         server.join().unwrap();
     }
+}
+
+#[test]
+fn raised_part_outline_rejects_a_different_shape_with_the_same_paint() {
+    let guide = image::RgbImage::from_fn(128, 128, |x, y| {
+        let inside = (7..57).contains(&(x % 64)) && (20..44).contains(&(y % 64));
+        image::Rgb(if inside { [215; 3] } else { [52, 60, 70] })
+    });
+    let image = image::RgbImage::from_fn(160, 100, |x, y| {
+        let lid = (5..75).contains(&x) && (35..65).contains(&y);
+        let pointed_shell = x.abs_diff(120) + y.abs_diff(50) * 2 < 33;
+        image::Rgb(if lid || pointed_shell {
+            [232, 189, 24]
+        } else {
+            [31, 29, 32]
+        })
+    });
+    let shape = super::super::vision_shape::GuideOutlines::from_image(&guide).unwrap();
+    assert_eq!(shape.matching_witness(&image, [0.25, 0.5], None), Some([0.25, 0.5]));
+    assert!(shape.matching_witness(&image, [0.75, 0.5], None).is_none());
+}
+
+#[test]
+fn assembled_part_moves_an_edge_witness_inside_its_verified_color_region() {
+    let guide = image::RgbImage::from_fn(128, 128, |x, y| {
+        let inside = (7..57).contains(&(x % 64)) && (20..44).contains(&(y % 64));
+        image::Rgb(if inside { [215; 3] } else { [52, 60, 70] })
+    });
+    let photo = image::RgbImage::from_fn(160, 100, |x, y| {
+        let part = (5..75).contains(&x) && (35..65).contains(&y);
+        image::Rgb(if part { [232, 189, 24] } else { [31, 29, 32] })
+    });
+    let encode = |image: &image::RgbImage| {
+        let mut png = Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png.into_inner()))
+    };
+    let edge = [0.2, 0.36];
+    let (config, server) = test_endpoint(2, move |index, _| {
+        let reply = if index == 0 {
+            json!({"subject":"object","category":"part","message":"","regions":[{
+                "name":"top panel","kind":"part","color":"#E8BD18",
+                "partIds":[1],"contour":[],"anchor":null,"evidence":{"image":1,"point":edge}
+            }]})
+        } else {
+            json!({"match":true,"referencePoint":edge,"verifiedName":"yellow top cover"})
+        };
+        ("200 OK", completion(&reply.to_string()))
+    });
+    let (target, _) = probe_image(32).unwrap();
+    let result = tokio::runtime::Runtime::new().unwrap().block_on(
+        super::super::vision_semantic::analyze_semantic_reference(
+            config,
+            vec![VisionReference { data_url: encode(&photo), view: ReferenceView::Back }],
+            target,
+            vec![1],
+            "en".into(),
+            String::new(),
+            Some(encode(&guide)),
+            Some(true),
+            None,
+        ),
+    ).unwrap();
+    server.join().unwrap();
+    assert_eq!(result["rejected"], 0);
+    let [x, y] = unit_point(&result["regions"][0]["evidence"]["point"]).unwrap();
+    assert!((x - edge[0]).abs() < 0.02 && y > edge[1] && y < 0.42, "edge witness was not moved locally into the verified material: {x}, {y}");
+}
+
+#[test]
+fn whole_part_witness_prefers_nearby_base_color_over_a_cast_shadow() {
+    let guide = image::RgbImage::from_fn(128, 128, |x, y| {
+        let inside = (7..57).contains(&(x % 64)) && (20..44).contains(&(y % 64));
+        image::Rgb(if inside { [215; 3] } else { [52, 60, 70] })
+    });
+    let photo = image::RgbImage::from_fn(160, 100, |x, y| {
+        let color = if !(5..75).contains(&x) || !(35..65).contains(&y) {
+            [31, 29, 32]
+        } else if (49..52).contains(&y) {
+            [162, 94, 0]
+        } else {
+            [219, 155, 20]
+        };
+        image::Rgb(color)
+    });
+    let outlines = super::super::vision_shape::GuideOutlines::from_image(&guide).unwrap();
+    let [x, y] = outlines.matching_witness(&photo, [0.25, 0.5], Some([212, 160, 23])).unwrap();
+    assert_eq!(photo.get_pixel((x * 159.0).round() as u32, (y * 99.0).round() as u32).0, [219, 155, 20]);
+    assert!((0.47..=0.54).contains(&y));
+}
+
+#[test]
+fn semantic_deepseek_retries_without_the_optional_setting_when_rejected() {
+    let (config, server) = test_endpoint_for("deepseek-flash", 3, |index, request| {
+        if index == 0 {
+            assert_eq!(request["thinking"], json!({"type":"disabled"}));
+            ("400 Bad Request", String::new())
+        } else {
+            assert!(request.get("thinking").is_none());
+            ("200 OK", completion("ok"))
+        }
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        assert_eq!(complete_semantic(&config, "test", &[]).await.unwrap(), "ok");
+        assert_eq!(complete(&config, "test", &[]).await.unwrap(), "ok");
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn detached_part_tries_a_different_photo_after_the_primary_match_is_rejected() {
+    let (rear, _) = probe_image(51).unwrap();
+    let (front, _) = probe_image(52).unwrap();
+    let (guide, _) = probe_image(53).unwrap();
+    let ordered = [rear.clone(), front.clone(), guide.clone()];
+    let (config, server) = test_endpoint(4, move |index, request| {
+        let proposal = |name| {
+            json!({
+                "subject":"object", "category":"part", "message":"",
+                "regions":[{"name":name,"color":null,"evidence":{"image":1,"point":[0.4,0.6]}}]
+            })
+        };
+        let reply = match index {
+            0 => {
+                assert_eq!(request.as_array().unwrap().len(), 4);
+                assert_eq!(request[1]["image_url"]["url"], ordered[0]);
+                assert_eq!(request[2]["image_url"]["url"], ordered[1]);
+                assert_eq!(request[3]["image_url"]["url"], ordered[2]);
+                proposal("white rear panel")
+            }
+            1 => {
+                assert_eq!(request[1]["image_url"]["url"], ordered[0]);
+                json!({"match":false})
+            }
+            2 => {
+                assert_eq!(request.as_array().unwrap().len(), 3);
+                assert_eq!(request[1]["image_url"]["url"], ordered[1]);
+                proposal("ribbed plate")
+            }
+            _ => {
+                assert_eq!(request[1]["image_url"]["url"], ordered[1]);
+                json!({"match":true,"verifiedName":"ribbed top cover","referencePoint":[0.4,0.6]})
+            }
+        };
+        ("200 OK", completion(&reply.to_string()))
+    });
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(super::super::vision_semantic::analyze_semantic_reference(
+            config,
+            vec![
+                VisionReference {
+                    data_url: rear,
+                    view: ReferenceView::Back,
+                },
+                VisionReference {
+                    data_url: front,
+                    view: ReferenceView::Front,
+                },
+            ],
+            guide.clone(),
+            vec![1],
+            "en".into(),
+            String::new(),
+            Some(guide),
+            None,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(result["regions"][0]["evidence"]["image"], 2);
+    assert_eq!(result["regions"][0]["name"], "ribbed top cover");
+    assert_eq!(result["regions"][0]["partIds"], json!([1]));
+    server.join().unwrap();
+}
+
+#[test]
+fn unguided_analysis_rejects_color_mismatches_and_whole_component_details() {
+    let pixels = image::RgbImage::from_fn(64, 48, |x, _| {
+        image::Rgb(if x < 32 {
+            [0, 140, 45]
+        } else {
+            [230, 225, 218]
+        })
+    });
+    let mut png = Cursor::new(Vec::new());
+    pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let photo = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    );
+    let (target, _) = probe_image(41).unwrap();
+    let (config, server) = test_endpoint(1, |_, _| {
+        let proposal = |name, kind, color, part, x| {
+            json!({
+                "name":name,"kind":kind,"color":color,"partIds":[part],"contour":[],"anchor":null,
+                "evidence":{"image":1,"point":[x,0.5]}
+            })
+        };
+        let answer = json!({
+            "subject":"object","category":"part","message":"",
+            "regions":[
+                proposal("Green badge", "part", "#008C2D", 1, 0.25),
+                proposal("White shell", "part", "#E6E1DA", 2, 0.75),
+                proposal("Black mask", "part", "#171717", 3, 0.25),
+                proposal("Green etching", "detail", "#008C2D", 1, 0.25)
+            ]
+        });
+        ("200 OK", completion(&answer.to_string()))
+    });
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(super::super::vision_semantic::analyze_semantic_reference(
+            config,
+            vec![VisionReference {
+                data_url: photo,
+                view: ReferenceView::Front,
+            }],
+            target,
+            vec![1, 2, 3],
+            "en".into(),
+            String::new(),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(result["regions"].as_array().unwrap().len(), 2);
+    assert_eq!(result["regions"][0]["name"], "Green badge");
+    assert_eq!(result["regions"][1]["name"], "White shell");
+    assert_eq!(result["rejected"], 2);
+    server.join().unwrap();
+}
+
+#[test]
+fn isolated_detail_returns_source_evidence_for_geometry_registration() {
+    let (photo, _) = probe_image(61).unwrap();
+    let (guide, _) = probe_image(62).unwrap();
+    let (target, _) = probe_image(63).unwrap();
+    let (config, server) = test_endpoint(1, |_, content| {
+        let prompt = content[0]["text"].as_str().unwrap();
+        assert!(prompt
+            .contains("The software aligns the reference material to the locked target relief"));
+        (
+            "200 OK",
+            completion(
+                &json!({
+                    "subject":"visor","category":"part","message":"",
+                    "regions":[{
+                        "name":"Orange rim","kind":"detail","color":"#F0871D","partIds":[1],
+                        "evidence":{"image":1,"point":[0.35,0.55]},"contour":[],"anchor":null
+                    },{
+                        "name":"Unknown pigment","kind":"detail","color":null,"partIds":[1],
+                        "evidence":{"image":1,"point":[0.8,0.4]},"contour":[],"anchor":null
+                    }]
+                })
+                .to_string(),
+            ),
+        )
+    });
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(super::super::vision_semantic::analyze_semantic_reference(
+            config,
+            vec![VisionReference {
+                data_url: photo,
+                view: ReferenceView::Front,
+            }],
+            target,
+            vec![1],
+            "en".into(),
+            "Find the orange rim".into(),
+            Some(guide),
+            None,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(result["rejected"], 1);
+    assert_eq!(result["regions"][0]["projection"], "registered-detail");
+    assert_eq!(
+        result["regions"][0]["evidence"]["point"],
+        json!([0.35, 0.55])
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn authored_layout_rejects_a_proposal_for_the_neighboring_part() {
+    let white = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(30, 30, |x, _| {
+        if x < 15 {
+            image::Rgb([25, 25, 25])
+        } else {
+            image::Rgb([250, 250, 250])
+        }
+    }));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    white.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let photo = format!(
+        "data:image/png;base64,{}",
+        base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            bytes.into_inner()
+        )
+    );
+    let (target, _) = probe_image(74).unwrap();
+    let (config, server) = test_endpoint(2, |index, content| {
+        let reply = match index {
+            0 => json!({
+                "subject":"Assembled model","category":"object","message":"",
+                "regions":[{
+                    "name":"Black front mask","kind":"part","color":"#191919","partIds":[1],
+                    "evidence":{"image":1,"point":[0.4,0.4]},"contour":[],"anchor":null
+                }]
+            }),
+            _ => {
+                let prompt = content[0]["text"].as_str().unwrap();
+                assert!(prompt.contains("independently identify"));
+                assert!(!prompt.contains("Black front mask"));
+                json!({"match":true,"verifiedName":"White shell","referencePoint":[0.6,0.5],"alternatePoints":[]})
+            }
+        };
+        ("200 OK", completion(&reply.to_string()))
+    });
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(super::super::vision_semantic::analyze_semantic_reference(
+            config,
+            vec![VisionReference {
+                data_url: photo,
+                view: ReferenceView::Front,
+            }],
+            target,
+            vec![1],
+            "en".into(),
+            String::new(),
+            None,
+            Some(true),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(result["regions"], json!([]));
+    assert_eq!(result["rejected"], 1);
+    server.join().unwrap();
 }

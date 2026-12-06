@@ -18,3 +18,13 @@ it("rejects obsolete numeric bindings and responses for another plate", async ()
   await expect(captureReference(7)).rejects.toThrow();
   await expect(captureReference(7)).rejects.toThrow();
 });
+
+it("keeps registration transforms bound to the editable face ranges and revision", async () => {
+  const authoredAssembly = [
+    { objectId: 12, firstFace: 0, endFace: 1, toAssembly: [1, 0, 0, 0, 1, 0, 0, 0, 1, -36, -1, 0] },
+    { objectId: 14, firstFace: 1, endFace: 2, toAssembly: [1, 0, 0, 0, 1, 0, 0, 0, 1, 6, -1, 0] },
+  ];
+  const mesh = { tabId: 7, faceCount: 2, details: { revision: 32, hiddenLabels: [], authoredAssembly } };
+  vi.mocked(invoke).mockResolvedValue(mesh);
+  await expect(captureReference(7)).resolves.toEqual({ mesh, revision: 32, hidden: [], authoredAssembly });
+});

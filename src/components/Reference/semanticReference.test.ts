@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { bindSemanticRegions, parseSemanticAnalysis } from "./semanticReference";
+import { bindSemanticRegions, parseSemanticAnalysis, partitionSemanticCandidates, mergeRegisteredAssembly } from "./semanticReference";
 import type { Point } from "./referenceGeometry";
 
 const contour: Point[] = [[.2,.2],[.7,.2],[.7,.7],[.2,.7]];
@@ -53,4 +53,89 @@ it("keeps unmatched outlines unchecked and abandons a stale mapping", async () =
     selectContour: async () => { active=false; return [8]; },
   }, () => active);
   expect(cancelled).toEqual([]);
+});
+
+it("binds a visible local patch without exposing the occluded whole component", async () => {
+  const parts = new Map([[1,[8,9]], [2,[11]]]);
+  const parsed = parseSemanticAnalysis(result(
+    proposal("Occluded cap", [1]),
+    proposal("Mixed whole parts", [1,2]),
+    proposal("Exposed badge", [2]),
+    proposal("Exposed edge", [1], contour),
+  ), new Set(parts.keys()), 1);
+  const target = { parts, wholePartIds: new Set([2]), selectContour: async () => [8] };
+  expect((await bindSemanticRegions(parsed.regions, target)).map(item => item.faceIndices))
+    .toEqual([[], [], [11], [8]]);
+});
+
+it("gives selected local details their own faces while keeping the rest of their part", async () => {
+  const parts = new Map([[1, [8, 9, 10]], [2, [20, 21]]]);
+  const parsed = parseSemanticAnalysis(result(
+    proposal("Black faceplate", [1]),
+    proposal("Orange ring", [1], contour),
+    proposal("White eye", [], contour),
+    proposal("Yellow lid", [2]),
+  ), new Set(parts.keys()), 1);
+  const items = await bindSemanticRegions(parsed.regions, {
+    parts,
+    selectContour: vi.fn().mockResolvedValueOnce([8]).mockResolvedValueOnce([9]),
+  });
+  expect(partitionSemanticCandidates(items).map(item => item.faceIndices))
+    .toEqual([[10], [8], [9], [20, 21]]);
+  expect(partitionSemanticCandidates(items.map(item =>
+    item.name === "Orange ring" ? { ...item, accepted: false } : item,
+  )).map(item => item.faceIndices)).toEqual([[8, 10], [8], [9], [20, 21]]);
+  expect(items[0].faceIndices).toEqual([8, 9, 10]);
+});
+
+it("keeps conflicts between details and contours that cross their parent visible", async () => {
+  const parts = new Map([[1, [8, 9, 10]], [2, [20, 21]]]);
+  const parsed = parseSemanticAnalysis(result(
+    proposal("Black faceplate", [1]),
+    proposal("Orange ring", [1], contour),
+    proposal("White eye", [1], contour),
+    proposal("Ambiguous border", [], contour),
+  ), new Set(parts.keys()), 1);
+  const items = await bindSemanticRegions(parsed.regions, {
+    parts,
+    selectContour: vi.fn().mockResolvedValueOnce([8]).mockResolvedValueOnce([8, 9])
+      .mockResolvedValueOnce([10, 20]),
+  });
+  expect(partitionSemanticCandidates(items).map(item => item.faceIndices))
+    .toEqual([[10], [8], [8, 9], [10, 20]]);
+});
+
+it("accepts a result containing all the parts and details of a multi-part model", () => {
+  const parts = new Set([1]);
+  const regions = Array.from({ length: 15 }, (_, i) => proposal("Region " + i, [1]));
+  expect(parseSemanticAnalysis(result(...regions), parts, 1).regions).toHaveLength(15);
+});
+
+it("never binds an unfinished photo detail to its whole component", async () => {
+  const parts = new Map([[1, [8, 9]]]);
+  const detail = {
+    ...proposal("Orange ring", [1]),
+    kind: "detail",
+    projection: "registered-detail",
+  };
+  const parsed = parseSemanticAnalysis(result(detail), new Set(parts.keys()), 1);
+  expect(parsed.regions[0].projection).toEqual("registered-detail");
+  expect(await bindSemanticRegions(parsed.regions, { parts, selectContour: vi.fn() }))
+    .toMatchObject([{ accepted: false, faceIndices: [] }]);
+  expect(parseSemanticAnalysis(result({ ...detail, projection: null }), new Set(parts.keys()), 1)
+    .regions).toEqual([]);
+});
+
+it("uses an assembly witness only when it names an entire visible part in the locked view", () => {
+  const existing = parseSemanticAnalysis(result(proposal("Rear cover", [8])), new Set([8, 9, 10]), 2).regions;
+  const witness = { start: 4, end: 6, image: 2, point: [.74,.62] as Point, color: "#CC9205", confidence: .43 };
+  const locked = { parts: new Map([[8,[4,5]], [9,[6,7,8]], [10,[9,10]]]), wholePartIds: new Set([8,9]) };
+  const matches = [witness, { ...witness, start: 6, end: 8 }, { ...witness, start: 9, end: 11 }];
+  expect(mergeRegisteredAssembly(existing, matches, locked, id => "Assembly part " + id, 2)).toEqual([
+    { ...existing[0], evidence: { image: 2, point: [.74,.62] }, color: "#CC9205" },
+  ]);
+  expect(mergeRegisteredAssembly([], [witness], locked, id => "Assembly part " + id, 2)[0]?.partIds).toEqual([8]);
+  const colored = { ...existing[0], kind: "material" as const };
+  expect(mergeRegisteredAssembly([colored], [witness], locked, id => "Assembly part " + id, 2))
+    .toEqual([{ ...colored, evidence: { image: 2, point: [.74,.62] }, color: "#CC9205" }]);
 });

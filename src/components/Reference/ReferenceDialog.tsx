@@ -29,15 +29,18 @@ import {
 } from "./vision";
 import { refineVisionOutlines } from "./localPatches";
 import {
-  analyzeSemanticReference, bindSemanticRegions, semanticHighlight, wholePartFaces,
+  analyzeSemanticReference, bindSemanticRegions, mergeRegisteredAssembly, partitionSemanticCandidates,
+  readRegisteredAssembly, semanticHighlight, wholePartFaces,
   type SemanticAnalysis, type SemanticCandidate,
 } from "./semanticReference";
 import { SemanticCandidates } from "./SemanticCandidates";
+import { suggestSemanticReliefs } from "./semanticRelief";
+import { bindRegisteredDetails } from "./referenceDetailBinding";
 import { ReferenceImages, loadReferenceImages, type ReferenceImage } from "./ReferenceImages";
 import { editProvider, loadProvider, loadProviderId, restoreSavedProvider, saveProvider } from "./visionProviders";
 import { afterPaint, ReferenceProgress } from "./ReferenceProgress";
 import { VisionSettings } from "./VisionSettings";
-import { captureReference } from "./referenceBinding";
+import { captureAssemblyReference, captureReference, readAssemblyPhotoParity } from "./referenceBinding";
 import {
   placePair,
   placeWithTip,
@@ -75,6 +78,7 @@ export function ReferenceDialog({
     viewport = useRef<ReferenceViewportHandle>(null);
   const serial = useRef(0),
     live = useRef(false);
+  const appendingView = useRef(false);
   const [mode, setMode] = useState<"semantic" | "panda">("semantic");
   const isSemantic = mode === "semantic";
   const [focus, setFocus] = useState("");
@@ -94,6 +98,8 @@ export function ReferenceDialog({
       ReturnType<typeof captureReference>
     > | null>(null);
   const revision = bound?.revision ?? null;
+  const [assembly, setAssembly] = useState<{ revision: number; mesh: MeshData; shapeGuide?: string } | null>(null);
+  const assemblyMesh = isSemantic && assembly?.revision === revision ? assembly.mesh : undefined;
   const hidden = useMemo(() => new Set(bound?.hidden ?? []), [bound]);
   const [view, setView] = useState<LockedView | null>(null),
     [items, setItems] = useState<Candidate[]>([]);
@@ -122,16 +128,17 @@ export function ReferenceDialog({
   const accepted = useMemo(() => items.filter((c) => c.accepted), [items]);
   const pairPending = accepted.length === 2 && accepted.some((item) => !item.target);
   const semanticChosen = semanticItems.find(item => item.id === semanticActive);
+  const partitioned = useMemo(() => partitionSemanticCandidates(semanticItems), [semanticItems]);
   const selected = useMemo(() => isSemantic
-    ? semanticItems.filter(c => c.accepted).map((c) => ({ name: c.name, faceIndices: c.faceIndices }))
+    ? partitioned.filter(c => c.accepted && c.faceIndices.length).map((c) => ({ name: c.name, faceIndices: c.faceIndices }))
     : accepted.map(c => ({
         name: c.source.side === "left" ? (language === "zh" ? "左眼圈" : "Left eye patch") : (language === "zh" ? "右眼圈" : "Right eye patch"),
         faceIndices: c.faceIndices,
-      })), [accepted, isSemantic, language, semanticItems]);
+      })), [accepted, isSemantic, language, partitioned]);
   const highlights = useMemo(() => isSemantic
-    ? semanticItems.flatMap((c, i) => c.accepted ? [{ faceIndices: c.faceIndices, color: semanticHighlight(i) }] : [])
+    ? partitioned.flatMap((c, i) => c.accepted && c.faceIndices.length ? [{ faceIndices: c.faceIndices, color: semanticHighlight(i) }] : [])
     : accepted.map(c => ({ faceIndices: c.faceIndices, color: sideColor(c.source.side) })),
-  [accepted, isSemantic, semanticItems]);
+  [accepted, isSemantic, partitioned]);
   const overlap = useMemo(() => {
     const seen = new Set<number>();
     for (const region of selected) for (const face of region.faceIndices) {
@@ -144,6 +151,9 @@ export function ReferenceDialog({
     selected.every(c => c.faceIndices.length > 0) && !overlap && activeTab === tab &&
     (isSemantic || accepted.every(c => isSimple(c.contour)));
   const hasCandidates = isSemantic ? semanticItems.length > 0 : items.length > 0;
+  const selectedSemanticItems = semanticItems.filter(item => item.accepted && item.faceIndices.length);
+  const canAppendView = !!assemblyMesh && !overlap && selectedSemanticItems.length > 0 &&
+    selectedSemanticItems.every(item => !item.contour.length && !item.projection && !item.geometryRelief);
   const aspect = source ? source.pixels.width / source.pixels.height : 1;
   useLayoutEffect(() => {
     const el = dialog.current!;
@@ -189,6 +199,7 @@ export function ReferenceDialog({
 
   function clearResult() {
     serial.current++;
+    appendingView.current = false;
     setItems([]);
     setSemanticItems([]);
     setSemanticSubject(null);
@@ -203,6 +214,27 @@ export function ReferenceDialog({
     setVisionResult(undefined);
     setBusy(false);
   }
+  async function toggleAssemblyView() {
+    if (!bound || busy || saving) return;
+    clearResult();
+    if (assemblyMesh) {
+      setAssembly(null);
+      return;
+    }
+    const request = serial.current;
+    setBusy(true);
+    setAnalysisStatus(l("正在读取原始装配…", "Loading the authored assembly…"));
+    try {
+      const shapeGuide = bound.authoredAssembly?.length === 1 ? viewport.current?.shapeGuide?.() : undefined;
+      const mesh = await captureAssemblyReference(tab, bound.revision, bound.mesh.faceCount);
+      if (request === serial.current) setAssembly({ revision: bound.revision, mesh, shapeGuide });
+    } catch (failure) {
+      if (request === serial.current) setError(String(failure));
+    } finally {
+      if (request === serial.current) setBusy(false);
+    }
+  }
+
   async function addImages(files: File[]) {
     if (!files.length || loadingRef.current) return;
     clearResult();
@@ -240,7 +272,7 @@ export function ReferenceDialog({
     setProviderOpen(false);
     providerButton.current?.focus();
   }
-  async function analyze(ai: boolean) {
+  async function analyze(ai: boolean, strategy: "replace" | "append" | "relief" = "replace") {
     if (
       !source ||
       (ai && !providerConfigured) ||
@@ -251,7 +283,19 @@ export function ReferenceDialog({
       busy
     )
       return;
-    clearResult();
+    const previousView = strategy === "append" && canAppendView ? view : null;
+    const retained = previousView ? selectedSemanticItems : [];
+    if (retained.length) {
+      serial.current++;
+      appendingView.current = true;
+      setError("");
+      setNote("");
+      setEdit(false);
+      setPickParts(false);
+      setVisionResult(undefined);
+    } else {
+      clearResult();
+    }
     const request = serial.current;
     setBusy(true);
     const startedAt = performance.now();
@@ -271,22 +315,94 @@ export function ReferenceDialog({
       const references = orderedReferences.map(({ url, view }) => ({ dataUrl: url, view }));
       if (isSemantic) {
         if (!frame.semantic) throw Error(l("无法准备白模零件视图。", "Could not prepare the numbered model view."));
-        const result = await analyzeSemanticReference(config, references, frame.semantic.image,
-          Array.from(frame.semantic.parts.keys()), language, focus.trim(), frame.semantic.shapeGuide);
+        const parity = assemblyMesh && revision !== null
+          ? await readAssemblyPhotoParity(tab, revision, references.map(reference => reference.dataUrl))
+              .catch(() => undefined)
+          : undefined;
+        if (!stillCurrent()) return;
+        const sourceSlots = references.flatMap((_, index) => parity?.[index] === "reflected" ? [] : [index]);
+        const reflected = references.length - sourceSlots.length;
+        if (!sourceSlots.length) {
+          setError(l("参考图与原始工程照片左右相反。请使用同向照片。", "The reference is a mirror of the original project photo. Use the original orientation."));
+          return;
+        }
+        const sources = sourceSlots.map(index => references[index]);
+        const registration = assemblyMesh && revision !== null && (strategy === "relief" || !focus.trim()) &&
+          (sources.length > 1 || sourceSlots.some(index => parity?.[index] === "direct"))
+          ? readRegisteredAssembly(tab, revision, sources.map(source => source.dataUrl)).catch(() => undefined)
+          : Promise.resolve(undefined);
+        if (strategy === "relief") {
+          setAnalysisStatus(l("正在核对参考图并匹配局部表面…", "Checking photos and matching local surfaces…"));
+          const viewpoints = (await registration)?.viewpoints;
+          if (!stillCurrent()) return;
+          const matched = await suggestSemanticReliefs({
+            config, references: sources, viewpoints,
+            targetDataUrl: frame.semantic.image, focus: focus.trim(), language,
+            partIds: frame.semantic.parts, reliefModel: frame.semantic.reliefModel,
+          }, stillCurrent);
+          if (!stillCurrent()) return;
+          const candidates = matched.map(region => ({ ...region, evidence: {
+            ...region.evidence, image: sourceSlots[region.evidence.image - 1] + 1,
+          } }));
+          setView(frame);
+          setSemanticItems(candidates);
+          setSemanticActive(candidates[0]?.id ?? "");
+          if (candidates.length) {
+            setVisionResult({ count: candidates.length, seconds: Math.round((performance.now() - startedAt) / 1000) });
+          } else {
+            setError(l("没有核对到与参考图相符的局部表面。可以旋转白模后重试。",
+              "No local surface matched the photos. Reorient the model and try again."));
+          }
+          if (reflected) setNote(l(`已跳过 ${reflected} 张左右镜像参考图。`, `Skipped ${reflected} mirrored reference images.`));
+          return;
+        }
+        const [result, registered] = await Promise.all([
+          analyzeSemanticReference(config, sources, frame.semantic.image,
+            Array.from(frame.semantic.parts.keys()), language, focus.trim(),
+            assemblyMesh && frame.semantic.parts.size === 1 ? assembly?.shapeGuide : frame.semantic.shapeGuide,
+            !!assemblyMesh, frame.semantic.wholePartIds),
+          registration,
+        ]);
         if (!stillCurrent()) return;
         setAnalysisStatus(l("正在匹配白模部件和表面…", "Matching model parts and surfaces…"));
         await afterPaint();
         if (!stillCurrent()) return;
-        const candidates = await bindSemanticRegions(result.regions, frame.semantic, stillCurrent);
+        const grounded = frame.semantic.shapeGuide
+          ? await bindRegisteredDetails(result.regions, frame.image, sourceSlots.map(index => orderedReferences[index]))
+              .catch(() => result.regions.filter(region => !region.projection))
+          : result.regions;
         if (!stillCurrent()) return;
-        setView(frame);
-        setSemanticSubject({ subject: result.subject, category: result.category });
-        setSemanticItems(candidates);
-        setSemanticActive(candidates[0]?.id ?? "");
-        setNote([result.message, result.rejected > 0
-          ? l(`已略过 ${result.rejected} 个无法核对的候选。`, `Skipped ${result.rejected} unverified suggestions.`)
+        const observed = mergeRegisteredAssembly(grounded, registered?.witnesses ?? [], frame.semantic,
+          id => l("装配零件 " + id, "Assembly part " + id), sources.length);
+        const mapped = observed.map(region => ({
+          ...region,
+          evidence: { ...region.evidence, image: sourceSlots[region.evidence.image - 1] + 1 },
+        }));
+        const candidates = await bindSemanticRegions(mapped, frame.semantic, stillCurrent);
+        if (!stillCurrent()) return;
+        const rejected = result.rejected + result.regions.length - grounded.length;
+        const retainedFaces = new Set(retained.flatMap(candidate => candidate.faceIndices));
+        const additions = retained.length ? candidates
+          .filter(candidate => candidate.accepted && (candidate.contour.length > 0 ||
+             !candidate.faceIndices.some(face => retainedFaces.has(face))))
+          .map(candidate => ({ ...candidate, id: `${request}-${candidate.id}` })) : candidates;
+        const combined = [...retained, ...additions];
+        const earlierParts = previousView?.semantic?.parts;
+        setView(earlierParts ? { ...frame, semantic: {
+          ...frame.semantic, parts: new Map([...earlierParts, ...frame.semantic.parts]),
+        } } : frame);
+        if (!retained.length || additions.length) {
+          setSemanticSubject({ subject: result.subject, category: result.category });
+        }
+        setSemanticItems(combined);
+        setSemanticActive(additions[0]?.id ?? retained[0]?.id ?? "");
+        setNote([result.message, reflected > 0
+          ? l(`已跳过 ${reflected} 张左右镜像参考图。`, `Skipped ${reflected} mirrored reference images.`) : "",
+        rejected > 0
+          ? l(`已略过 ${rejected} 个无法核对的候选。`, `Skipped ${rejected} unverified suggestions.`)
           : ""].filter(Boolean).join(" "));
-        const count = candidates.filter(c => c.accepted).length;
+        const count = combined.filter(c => c.accepted).length;
+        if (retained.length && !additions.length) setNote(l("当前视角没有新增候选。", "This view added no new candidates."));
         if (!count) setError(l("没有匹配到可用的白模分区。可以旋转白模或填写想找的部位。",
           "No matching model regions. Reorient the model or specify which parts to find."));
         else setVisionResult({ count, seconds: Math.round((performance.now() - startedAt) / 1000) });
@@ -350,7 +466,10 @@ export function ReferenceDialog({
             : message);
       }
     } finally {
-      if (request === serial.current) setBusy(false);
+      if (request === serial.current) {
+        appendingView.current = false;
+        setBusy(false);
+      }
     }
   }
   function locate(p: Point) {
@@ -594,6 +713,12 @@ export function ReferenceDialog({
                 ? isSemantic ? l("语义分区修边", "Edit semantic outlines") : l("眼圈定位与修边", "Patch placement")
                 : l("模型预览", "Model preview")}
             </strong>
+            {isSemantic && bound?.authoredAssembly && (
+              <button className="cym-btn" type="button" onClick={toggleAssemblyView}
+                disabled={busy || saving} aria-pressed={!!assemblyMesh}>
+                {assemblyMesh ? l("返回打印盘", "Back to print layout") : l("查看装配位置", "Show assembly placement")}
+              </button>
+            )}
             {view && hasCandidates && (!isSemantic || semanticItems.some(c => c.contour.length > 0)) && (
               <button
                 className="cym-btn"
@@ -622,7 +747,8 @@ export function ReferenceDialog({
               {bound && (
                 <ReferenceViewport
                   ref={viewport}
-                  mesh={bound.mesh}
+                  mesh={assemblyMesh ?? bound.mesh}
+                  editableFaceCount={assemblyMesh ? bound.mesh.faceCount : undefined}
                   hidden={hidden}
                   axes={axes}
                   orbit={!busy && !saving}
@@ -742,6 +868,20 @@ export function ReferenceDialog({
                 : l("用视觉 AI 建议眼圈", "Suggest with vision AI")
               : l("配置视觉服务", "Set up vision provider")}
           </button>
+          {providerConfigured && isSemantic && focus.trim() && (
+            <button type="button" className="cym-btn"
+              disabled={loading || providerOpen || busy || !source || revision === null || !!viewError}
+              onClick={() => void analyze(true, "relief")}>
+              {l("建议浮雕与凹槽分区", "Suggest relief surfaces")}
+            </button>
+          )}
+          {providerConfigured && canAppendView && (
+            <button type="button" className="cym-btn"
+              disabled={loading || providerOpen || busy || !source || revision === null || !!viewError}
+              onClick={() => void analyze(true, "append")}>
+              {l("追加当前视角建议", "Add suggestions from this view")}
+            </button>
+          )}
           {!isSemantic && (
             <button
               className="cym-btn"
@@ -761,7 +901,14 @@ export function ReferenceDialog({
               />
               {visionStartedAt !== undefined && (
                 <button type="button" className="cym-btn" onClick={() => {
-                  clearResult();
+                  if (appendingView.current) {
+                    serial.current++;
+                    appendingView.current = false;
+                    setBusy(false);
+                    setVisionStartedAt(undefined);
+                  } else {
+                    clearResult();
+                  }
                   setNote(isSemantic ? l("已停止等待，可以重试。", "Stopped waiting. You can retry.")
                     : l("已停止等待。可以重试 AI，或改用本地提取。", "Stopped waiting. Retry AI or extract contours locally."));
                 }}>
@@ -789,6 +936,7 @@ export function ReferenceDialog({
           {isSemantic && (
             <SemanticCandidates
               items={semanticItems}
+              faceCounts={partitioned.map(item => item.faceIndices.length)}
               analysis={semanticSubject}
               active={semanticActive}
               editing={edit || pickParts}
@@ -806,7 +954,7 @@ export function ReferenceDialog({
               onEdit={item => {
                 setSemanticActive(item.id);
                 setEdit(item.contour.length > 0);
-                setPickParts(item.contour.length === 0);
+                setPickParts(item.contour.length === 0 && !item.geometryRelief);
                 setError("");
               }}
             />

@@ -11,6 +11,7 @@ export interface SemanticRegion {
   partIds: number[];
   contour: Point[];
   anchor: Point | null;
+  projection?: "registered-detail";
 }
 export interface SemanticAnalysis {
   subject: string;
@@ -23,12 +24,15 @@ export interface SemanticCandidate extends SemanticRegion {
   id: string;
   accepted: boolean;
   faceIndices: number[];
+  geometryRelief?: boolean;
 }
 interface SemanticTarget {
   parts: ReadonlyMap<number, number[]>;
+  wholePartIds?: ReadonlySet<number>;
   selectContour: (contour: Point[], anchor: Point, partIds: number[], active?: () => boolean) => Promise<number[]>;
 }
 
+const MAX_SEMANTIC_REGIONS = 24;
 const kindSet = new Set<unknown>(["part", "material", "detail"]);
 const candidateColors = ["#43b4ff", "#ffab4b", "#ed79c4", "#4ed39e", "#c293ff", "#e8d364"];
 export const semanticHighlight = (index: number) => candidateColors[index % candidateColors.length];
@@ -69,21 +73,24 @@ function parseRegion(value: unknown, partIds: ReadonlySet<number>, referenceCoun
     throw Error("Invalid model contour / 白模轮廓无效");
   const contour = p.contour.map(point);
   const anchor = p.anchor == null ? null : point(p.anchor);
-  if (contour.length ? !anchor || !isSimple(contour) || !inside(anchor, contour) : !p.partIds.length)
+  const registered = p.projection === "registered-detail" && p.kind !== "part" &&
+    color !== null && p.partIds.length === 1 && !contour.length && anchor === null;
+  if (!registered && (contour.length ? !anchor || !isSimple(contour) || !inside(anchor, contour) : !p.partIds.length || p.kind === "detail"))
     throw Error("Unresolved model region / 白模分区无法定位");
 
   return { name, kind: p.kind as SemanticKind, color,
     evidence: { image, point: point(evidence.point) },
-    partIds: [...new Set<number>(p.partIds)], contour, anchor };
+    partIds: [...new Set<number>(p.partIds)], contour, anchor,
+    ...(registered ? { projection: "registered-detail" as const } : {}) };
 }
 
 export function parseSemanticAnalysis(value: unknown, partIds: ReadonlySet<number>, referenceCount: number): SemanticAnalysis {
   const raw = record(value);
-  if (!Array.isArray(raw.regions) || raw.regions.length > 12)
+  if (!Array.isArray(raw.regions) || raw.regions.length > MAX_SEMANTIC_REGIONS)
     throw Error("Invalid number of semantic regions / 语义分区数量无效");
   const nativeRejected = raw.rejected;
   if (nativeRejected !== undefined && (typeof nativeRejected !== "number" || !Number.isInteger(nativeRejected) ||
-      nativeRejected < 0 || nativeRejected + raw.regions.length > 12))
+      nativeRejected < 0 || nativeRejected + raw.regions.length > MAX_SEMANTIC_REGIONS))
     throw Error("Invalid number of discarded regions / 已略过的分区数量无效");
   const regions: SemanticRegion[] = [];
   const names = new Set<string>();
@@ -115,11 +122,76 @@ export async function analyzeSemanticReference(
   language: string,
   focus: string,
   shapeGuide?: string,
+  assemblyContext = false,
+  wholePartIds?: ReadonlySet<number>,
 ): Promise<SemanticAnalysis> {
   const result = await invoke("analyze_semantic_reference", {
     config, references, targetDataUrl, partIds, language, focus, shapeGuide,
+    ...(assemblyContext ? { assemblyContext } : {}),
+    ...(wholePartIds ? { wholePartIds: [...wholePartIds] } : {}),
   });
   return parseSemanticAnalysis(result, new Set(partIds), references.length);
+}
+
+interface RegisteredAssemblyWitness {
+  start: number;
+  end: number;
+  image: number;
+  point: Point;
+  color: string;
+  confidence: number;
+}
+
+export interface RegisteredAssemblyView {
+  image: number;
+  towardCamera: Point;
+}
+
+interface RegisteredAssemblyProof {
+  witnesses: RegisteredAssemblyWitness[];
+  viewpoints: RegisteredAssemblyView[];
+}
+
+export function readRegisteredAssembly(tabId: number, revision: number, images: string[]) {
+  return invoke<RegisteredAssemblyProof>("register_assembly_reference", { tabId, revision, images });
+}
+
+export function mergeRegisteredAssembly(
+  regions: SemanticRegion[],
+  witnesses: readonly RegisteredAssemblyWitness[],
+  target: Pick<SemanticTarget, "parts" | "wholePartIds">,
+  name: (part: number) => string,
+  referenceCount: number,
+): SemanticRegion[] {
+  const { wholePartIds } = target;
+  if (!wholePartIds || !witnesses.length) return regions;
+  const output = [...regions];
+  const seen = new Set<number>();
+  for (const witness of [...witnesses].sort((a, b) => b.confidence - a.confidence)) {
+    const { start, end, image, color } = witness;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start ||
+        !Number.isInteger(image) || image < 1 || image > referenceCount ||
+        !/^#[0-9a-f]{6}$/i.test(color) || !Number.isFinite(witness.confidence) ||
+        witness.point.length !== 2 || witness.point.some(x => !Number.isFinite(x) || x < 0 || x > 1)) continue;
+    // Identity is the entire original range. A partial, occluded, or nearby part cannot inherit the witness.
+    const parts = [...target.parts].filter(([id, faces]) =>
+      wholePartIds.has(id) && faces.length === end - start &&
+      faces.every(face => Number.isInteger(face) && start <= face && face < end) &&
+      new Set(faces).size === faces.length);
+    if (parts.length !== 1 || seen.has(parts[0][0])) continue;
+    const id = parts[0][0];
+    const coversWholePart = (region: SemanticRegion) =>
+      region.kind !== "detail" && !region.projection && !region.contour.length && region.partIds.includes(id);
+    const index = output.findIndex(region => coversWholePart(region) && region.partIds.length === 1);
+    const evidence = { image, point: witness.point };
+    if (index >= 0) {
+      output[index] = { ...output[index], color, evidence };
+    } else if (!output.some(coversWholePart)) {
+      output.push({ name: name(id), kind: "part", color, evidence, partIds: [id], contour: [], anchor: null });
+    }
+    seen.add(id);
+  }
+  return output;
 }
 
 export function wholePartFaces(parts: SemanticTarget["parts"], partIds: number[]): number[] {
@@ -135,13 +207,34 @@ export async function bindSemanticRegions(
   active = () => true,
 ): Promise<SemanticCandidate[]> {
   const result: SemanticCandidate[] = [];
+  const { wholePartIds } = target;
   for (const [index, region] of regions.entries()) {
     if (!active()) return [];
-    const faceIndices = region.contour.length && region.anchor
+    const faceIndices = region.projection ? [] : region.contour.length && region.anchor
       ? await target.selectContour(region.contour, region.anchor, region.partIds, active)
-      : wholePartFaces(target.parts, region.partIds);
+      : wholePartIds && !region.partIds.every(id => wholePartIds.has(id))
+        ? [] : wholePartFaces(target.parts, region.partIds);
     if (!active()) return [];
     result.push({ ...region, id: String(index), accepted: faceIndices.length > 0, faceIndices });
   }
   return result;
+}
+
+export function partitionSemanticCandidates(items: SemanticCandidate[]): SemanticCandidate[] {
+  const details = items.filter(item => item.accepted && (item.contour.length || item.geometryRelief) && item.faceIndices.length);
+  if (!details.length) return items;
+  return items.map(item => {
+    if (!item.accepted || item.kind !== "part" || item.contour.length) return item;
+    const faces = new Set(item.faceIndices);
+    const assigned = new Set<number>();
+    for (const detail of details) {
+      if (detail.partIds.every(id => item.partIds.includes(id)) &&
+          detail.faceIndices.every(face => faces.has(face))) {
+        for (const face of detail.faceIndices) assigned.add(face);
+      }
+    }
+    return assigned.size
+      ? { ...item, faceIndices: item.faceIndices.filter(face => !assigned.has(face)) }
+      : item;
+  });
 }

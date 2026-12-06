@@ -9,9 +9,10 @@ const kindLabel = {
 };
 
 export function SemanticCandidates({
-  items, analysis, active, editing, references, zh, disabled, onToggle, onEdit,
+  items, faceCounts, analysis, active, editing, references, zh, disabled, onToggle, onEdit,
 }: {
   items: SemanticCandidate[];
+  faceCounts: number[];
   analysis: Pick<SemanticAnalysis, "subject" | "category"> | null;
   active: string;
   editing: boolean;
@@ -46,11 +47,12 @@ export function SemanticCandidates({
           <button type="button" className="cym-btn" disabled={disabled} aria-pressed={chosen && editing}
             onClick={() => onEdit(region)}
           >
-            {region.contour.length ? l("修边", "Edit outline") : l("调整零件", "Adjust parts")}
+            {region.contour.length ? l("修边", "Edit outline") : region.geometryRelief
+              ? l("查看证据", "Show evidence") : l("调整零件", "Adjust parts")}
           </button>
           <small>
             {kindLabel[region.kind][zh ? 0 : 1]} · {region.faceIndices.length
-              ? region.faceIndices.length + " " + l("面", "faces")
+              ? faceCounts[index] + " " + l("面", "faces")
               : l("没有落到可选的白模表面", "No selectable model faces")}
             {region.color && <span className="reference-source-color">
               <span className="reference-semantic-swatch" aria-hidden style={{ background: region.color }} />{region.color}

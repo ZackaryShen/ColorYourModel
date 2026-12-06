@@ -139,6 +139,7 @@ pub struct MeshModel {
     pub hidden_labels: std::collections::HashSet<u32>,
     pub source_path: Option<std::path::PathBuf>,
     pub source_plate_count: u32,
+    pub(crate) authored_assembly: Option<crate::threemf::assembly_hints::AssemblyHints>,
     /// Source preset snapshot belongs to this model, never to a prior project.
     pub source_presets: Option<Result<crate::export::source_presets::SourcePresets, String>>,
     /// Effective one-based native material slot per face at import. Zero is unknown.
@@ -337,6 +338,7 @@ impl MeshModel {
             hidden_labels: std::collections::HashSet::new(),
             source_path: None,
             source_plate_count: 1,
+            authored_assembly: None,
             source_presets: None,
             source_material_slots: Vec::new(),
             source_material_colors: Vec::new(),

@@ -10,10 +10,17 @@ const stubs = vi.hoisted(() => ({
   invoke: vi.fn(),
   analyze: vi.fn(),
   local: vi.fn(),
+  binding: vi.fn(),
+  assembly: vi.fn(),
+  parity: vi.fn(),
+  relief: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: stubs.invoke }));
+vi.mock("./semanticRelief", () => ({ suggestSemanticReliefs: stubs.relief }));
 vi.mock("./referenceBinding", () => ({
-  captureReference: async () => ({ mesh, revision: 11, hidden: [] }),
+  captureReference: stubs.binding,
+  captureAssemblyReference: stubs.assembly,
+  readAssemblyPhotoParity: stubs.parity,
 }));
 vi.mock("./vision", async (importOriginal) => ({
   ...await importOriginal<typeof import("./vision")>(),
@@ -124,6 +131,7 @@ beforeEach(() => {
     if (cmd === "apply_reference_regions") return mesh;
     throw Error(cmd);
   });
+  stubs.binding.mockResolvedValue({ mesh, revision: 11, hidden: [] });
   stubs.local.mockReturnValue(response);
 });
 it("keeps cutout opacity for local tracing while sending a white-backed preview", async () => {
@@ -450,4 +458,79 @@ it("invalidates white lower-jaw candidate when the focus changes to black facepl
   fireEvent.change(focus, { target: { value: "black faceplate" } });
   expect(confirm.disabled).toBe(true);
   expect(screen.queryByRole("checkbox", { name: "White lower jaw plate" })).toBeNull();
+});
+
+it("stops a confirmed mirrored project photo from entering the assembly recognition request", async () => {
+  stubs.binding.mockResolvedValue({ mesh, revision: 11, hidden: [], authoredAssembly: [{}] });
+  stubs.assembly.mockResolvedValue({ ...mesh, faceCount: 7 });
+  stubs.parity.mockResolvedValue(["reflected"]);
+  editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "" });
+  start("semantic");
+  fireEvent.click(await screen.findByRole("button", { name: "Show assembly placement" }));
+  await screen.findByRole("button", { name: "Back to print layout" });
+  const analyze = screen.getByRole("button", { name: "Suggest semantic regions" });
+  await waitFor(() => expect((analyze as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(analyze);
+  await screen.findByText("The reference is a mirror of the original project photo. Use the original orientation.");
+  expect(stubs.assembly).toHaveBeenCalledWith(5, 11, 3);
+  expect(stubs.parity).toHaveBeenCalledWith(5, 11, ["data:image/png;base64,abc"]);
+  expect(stubs.invoke).not.toHaveBeenCalledWith("analyze_semantic_reference", expect.anything());
+});
+
+it("adds disjoint whole parts from another assembly view without replacing the first selection", async () => {
+  stubs.binding.mockResolvedValue({ mesh, revision: 11, hidden: [], authoredAssembly: [{}] });
+  stubs.assembly.mockResolvedValue({ ...mesh, faceCount: 7 });
+  stubs.parity.mockResolvedValue(["direct"]);
+  editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "" });
+  const original = stubs.invoke.getMockImplementation()!;
+  const suggestion = (name: string, id: number) => ({ name, kind: "part", color: "#22AA11",
+    evidence: { image: 1, point: [.5,.6] }, partIds: [id], contour: [], anchor: null });
+  const results = [ [suggestion("First strip", 1)],
+    [suggestion("Duplicate strip name", 1), suggestion("Other strip", 2)] ];
+  let finishLate: ((reply: unknown) => void) | undefined;
+  stubs.invoke.mockImplementation((cmd, params) => {
+    if (cmd !== "analyze_semantic_reference") return original(cmd, params);
+    if (results.length) return Promise.resolve({ subject: "box", category: "object", message: "", regions: results.shift() });
+    return new Promise(resolve => { finishLate = resolve; });
+  });
+  start("semantic");
+  fireEvent.click(await screen.findByRole("button", { name: "Show assembly placement" }));
+  await screen.findByRole("button", { name: "Back to print layout" });
+  const analyze = screen.getByRole<HTMLButtonElement>("button", { name: "Suggest semantic regions" });
+  await waitFor(() => expect(analyze.disabled).toBe(false));
+  fireEvent.click(analyze);
+  await screen.findByRole("checkbox", { name: "First strip" });
+  fireEvent.click(screen.getByRole("button", { name: "Add suggestions from this view" }));
+  await screen.findByRole("checkbox", { name: "Other strip" });
+  expect(screen.queryByRole("checkbox", { name: "Duplicate strip name" })).toBeNull();
+  expect(screen.getByRole("checkbox", { name: "First strip" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Add suggestions from this view" }));
+  await waitFor(() => expect(finishLate).toBeDefined());
+  fireEvent.click(screen.getByRole("button", { name: "Stop waiting" }));
+  await act(async () => finishLate?.({ subject: "", category: "", message: "", regions: [] }));
+  expect(screen.getByRole("checkbox", { name: "First strip" })).toBeTruthy();
+  expect(screen.getByRole("checkbox", { name: "Other strip" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Confirm selected regions" }));
+  await waitFor(() => expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", expect.objectContaining({
+    regions: [{ name: "First strip", faceIndices: [0,1] }, { name: "Other strip", faceIndices: [2] }],
+  })));
+});
+
+it("confirms a relief suggestion using only its exact returned mesh faces", async () => {
+  editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "" });
+  stubs.relief.mockResolvedValue([{ id: "0", name: "Central recess", kind: "detail", color: null,
+    evidence: { image: 1, point: [.48,.52] }, partIds: [1], contour: [], anchor: null,
+    geometryRelief: true, faceIndices: [1], accepted: true }]);
+  start("semantic");
+  await screen.findByAltText("panda.png");
+  fireEvent.change(screen.getByLabelText("Parts to look for"), { target: { value: "Central recess" } });
+  fireEvent.click(screen.getByRole("button", { name: "Suggest relief surfaces" }));
+  await screen.findByRole("checkbox", { name: "Central recess" });
+  fireEvent.click(screen.getByRole("button", { name: "Show evidence" }));
+  expect(screen.getByAltText("Reference evidence")).toBeTruthy();
+  expect(stubs.invoke).not.toHaveBeenCalledWith("analyze_semantic_reference", expect.anything());
+  fireEvent.click(screen.getByRole("button", { name: "Confirm selected regions" }));
+  await waitFor(() => expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", expect.objectContaining({
+    regions: [{ name: "Central recess", faceIndices: [1] }],
+  })));
 });

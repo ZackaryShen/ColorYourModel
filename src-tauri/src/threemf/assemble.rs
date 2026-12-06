@@ -20,7 +20,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::model::{RawMesh, Scene, Transform};
+use super::assembly_hints::AuthoredPlacement;
+use super::model::{unit_scale, RawMesh, Scene, Transform};
 use super::plates::{ModelSettings, PlateGroup};
 use super::GeometryBudget;
 
@@ -37,6 +38,7 @@ pub struct AssembledMesh {
     /// `paint_color` is absent (or state 0). `None` means the object declares
     /// no extruder and the reader falls back to the slicer's slot 1.
     pub base_slots: Vec<Option<u8>>,
+    pub(super) authored_placements: Vec<AuthoredPlacement>,
 }
 
 /// Bounds traversal borrows source geometry; no inactive editable mesh is allocated.
@@ -202,6 +204,16 @@ fn assemble_with_budget(
             // fingerprint depends on it); the per-face bases are built
             // alongside in face order.
             base_slots: vec![base; mesh.faces.len()],
+            authored_placements: authored_placement(
+                scene,
+                settings,
+                object_id,
+                Transform::identity(),
+                0,
+                mesh.faces.len(),
+            )
+            .into_iter()
+            .collect(),
         });
     }
     bake_and_merge(scene, group, settings, &mut budget)
@@ -292,12 +304,50 @@ fn bake_and_merge(
                 item.object_id
             ));
         }
+        let count = pieces.iter().try_fold(0_usize, |count, piece| {
+            count.checked_add(piece.mesh.faces.len())
+        });
+        if let Some(hint) = count.and_then(|count| {
+            authored_placement(
+                scene,
+                settings,
+                item.object_id,
+                item.transform,
+                out.faces.len(),
+                count,
+            )
+        }) {
+            out.authored_placements.push(hint);
+        }
         for piece in pieces {
             validate_mesh(piece.mesh, piece.object_id, piece.part)?;
             append_piece(piece, base, &mut out, &mut vertex_map)?;
         }
     }
     Ok(out)
+}
+
+/// An instance transform replaces the outer print placement. Its components
+/// already have the same relative transforms in the print and assembly views.
+fn authored_placement(
+    scene: &Scene,
+    settings: &ModelSettings,
+    object_id: u32,
+    print: Transform,
+    first_face: usize,
+    face_count: usize,
+) -> Option<AuthoredPlacement> {
+    let mut assembly = *settings.authored_transforms.get(&object_id)?;
+    for translation in &mut assembly.0[9..] {
+        *translation *= unit_scale(&scene.unit);
+    }
+    let to_assembly = assembly.compose(print.inverse()?);
+    Some(AuthoredPlacement {
+        object_id,
+        first_face: u32::try_from(first_face).ok()?,
+        end_face: u32::try_from(first_face.checked_add(face_count)?).ok()?,
+        to_assembly: to_assembly.0,
+    })
 }
 
 /// Flatten an object into the meshes it contributes, innermost component first.
@@ -528,6 +578,7 @@ mod tests {
                 .collect(),
             plates: vec![],
             present: false,
+            ..ModelSettings::default()
         }
     }
 

@@ -565,6 +565,13 @@ fn write_project(
         if let Some(entry) = crate::threemf::source_materials_entry(i, plate.mesh, fingerprint) {
             entries.push(entry);
         }
+        if purpose == ProjectWritePurpose::EngineeringSave {
+            if let Some(entry) =
+                crate::threemf::assembly_hints::engineering_entry(i, plate.mesh, fingerprint)
+            {
+                entries.push(entry);
+            }
+        }
         if !plate.mesh.gradient_faces.is_empty() || !plate.mesh.gradient_ramps.is_empty() {
             entries.push((
                 format!("Metadata/cym/gradient_faces_{}.bin", i + 1),

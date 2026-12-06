@@ -5,6 +5,7 @@ import { createPreviewGeometry } from "../TexturePreview/previewGeometry";
 import { pick, type Point } from "./referenceGeometry";
 import {
   buildSemanticParts,
+  findMostlyVisibleSemanticParts,
   findVisibleSemanticParts,
   selectSemanticContour,
   thinPartViews,
@@ -27,6 +28,27 @@ describe("semantic model geometry", () => {
     for (const marker of markers) {
       expect(topology.faceToPart[hit(marker.point)!]).toBe(marker.id);
     }
+  });
+
+  it("requires half the projected silhouette to be visible for a whole-part suggestion", async () => {
+    const vertices = [
+      -0.92,-0.72,0, -0.16,-0.72,0, -0.16,0.72,0, -0.92,0.72,0,
+      0.5,0.45,0, 0.68,0.45,0, 0.68,0.65,0, 0.5,0.65,0,
+      -0.90,-0.9,1, -0.41,-0.9,1, -0.41,0.9,1, -0.90,0.9,1,
+    ];
+    const faces = [0,1,2, 0,2,3, 4,5,6, 4,6,7, 8,9,10, 8,10,11];
+    const topology = await buildSemanticParts(faces, 12, [0,1,2,3]);
+    const geometry = createPreviewGeometry(vertices, faces);
+    const tree = new MeshBVH(geometry, { indirect: true });
+    const camera = new OrthographicCamera(-1, 1, 1, -1, 0.01, 10);
+    camera.position.z = 2;
+    camera.updateMatrixWorld();
+    const hit = (p: Point) => pick(tree, camera, p)?.faceIndex ?? null;
+    const markers = await findVisibleSemanticParts(topology, hit);
+    expect(markers.map(marker => marker.id)).toEqual([1,2]);
+    expect(await findMostlyVisibleSemanticParts({ vertices, faces }, topology, markers, camera, hit))
+      .toEqual(new Set([2]));
+    geometry.dispose();
   });
 
   it("selects only the visible connected patch with a matching target anchor", async () => {
@@ -54,6 +76,24 @@ describe("semantic model geometry", () => {
     geometry.dispose();
   });
 
+  it("keeps the assembly context visible to the ray but unavailable to the editable contour", async () => {
+    const vertices = [-1,-1,0, 1,-1,0, 1,1,0, -1,1,0, -1,-1,1, 1,-1,1, 1,1,1];
+    const faces = [0,1,2, 0,2,3, 4,5,6];
+    const topology = await buildSemanticParts(faces, 7, [0,1]);
+    const geometry = createPreviewGeometry(vertices, faces);
+    const tree = new MeshBVH(geometry, { indirect: true });
+    const camera = new OrthographicCamera(-1, 1, 1, -1, 0.01, 10);
+    camera.position.z = 2;
+    camera.updateMatrixWorld();
+    const contour: Point[] = [[0.01, 0.01], [0.99, 0.01], [0.99, 0.99], [0.01, 0.99]];
+    expect(pick(tree, camera, [0.8, 0.8])?.faceIndex).toBe(2);
+    expect(await selectSemanticContour({ vertices, faces }, topology, geometry, tree, [0,1,2],
+      camera, contour, [0.8, 0.8], [])).toEqual([]);
+    expect(await selectSemanticContour({ vertices, faces }, topology, geometry, tree, [0,1,2],
+      camera, contour, [0.2, 0.2], [])).toEqual([1]);
+    geometry.dispose();
+  });
+
   it("shows both broad sides of a thin part with its longest edge horizontal", () => {
     const flat = thinPartViews({ min: [20, 40, 0], max: [120, 215, 14] });
     expect(flat?.map(({ direction, up }) => [direction.toArray(), up.toArray()])).toEqual([
@@ -76,6 +116,17 @@ describe("semantic model geometry", () => {
     const views = thinPartViews({ min: [-6, -5, 0], max: [6, 5, 0.2] }, vertices);
     expect(views?.[0].up.x).toBeCloseTo(Math.sin(angle));
     expect(views?.[0].up.y).toBeCloseTo(-Math.cos(angle));
+  });
+
+  it("adds two oblique views when a shallow part has appreciable side relief", () => {
+    const cover = thinPartViews({ min: [0, 0, 0], max: [200, 195, 44] });
+    expect(cover).toHaveLength(4);
+    const directions = cover?.map(({ direction }) => direction.toArray()) ?? [];
+    expect(directions.slice(0, 2)).toEqual([[0, 0, 1], [0, 0, -1]]);
+    expect(directions[2][2]).toBeCloseTo(0.5);
+    expect(directions[3][2]).toBeCloseTo(-0.5);
+    expect(directions[2][1]).toBeCloseTo(-Math.sqrt(3) / 2);
+    expect(directions[3][1]).toBeCloseTo(-Math.sqrt(3) / 2);
   });
 
   it("stops topology work when an analysis is cancelled", async () => {

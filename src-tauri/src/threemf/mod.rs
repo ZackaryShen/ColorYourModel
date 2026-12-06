@@ -11,6 +11,7 @@
 //! missing referenced part — are errors.
 
 pub mod assemble;
+pub(crate) mod assembly_hints;
 pub mod legacy_paint;
 mod materials;
 pub mod model;
@@ -193,20 +194,29 @@ pub fn open_active_plate(
     let mut reader = ProjectReader::open(path, progress)?;
     let index = reader.index()?;
     let active = reader.load(index.active_index, progress)?;
+    let authored_ids = reader
+        .settings
+        .authored_transforms
+        .keys()
+        .copied()
+        .collect();
     let layout = stamp.map(|stamp| ProjectLayout {
         path: path.to_path_buf(),
         stamp,
         groups: reader.groups,
+        authored_ids,
     });
     progress(1.0, "3mf:done");
     Ok((index, active, layout))
 }
 
 /// Retain plate membership, but no mesh data, for on-demand source loads.
+#[derive(Clone)]
 pub struct ProjectLayout {
     path: std::path::PathBuf,
     stamp: (std::time::SystemTime, u64),
     groups: Vec<PlateGroup>,
+    authored_ids: std::collections::HashSet<u32>,
 }
 
 impl ProjectLayout {
@@ -235,7 +245,10 @@ impl ProjectLayout {
         progress(0.10, "3mf:model");
         let scene = model::read_selected_scene(&mut package, &group.item_indices)?;
         group.item_indices = (0..scene.build.len()).collect();
-        let settings = read_settings(&mut package);
+        let mut settings = read_settings(&mut package);
+        settings
+            .authored_transforms
+            .retain(|id, _| self.authored_ids.contains(id));
         let config = read_optional(&mut package, PROJECT_SETTINGS_PART);
         let palette = config.as_deref().and_then(read_palette);
         let (bed_width, bed_depth) = config.as_deref().map(bed_size).unwrap_or_default();
@@ -297,7 +310,8 @@ impl ProjectReader {
         progress(0.10, "3mf:model");
         let scene = model::read_scene(&mut package)?;
         progress(0.25, "3mf:plates");
-        let settings = read_settings(&mut package);
+        let mut settings = read_settings(&mut package);
+        retain_unambiguous_authored_instances(&scene, &mut settings);
         let config = read_optional(&mut package, PROJECT_SETTINGS_PART);
         let (bed_width, bed_depth) = config.as_deref().map(bed_size).unwrap_or_default();
         let palette = config.as_deref().and_then(read_palette);
@@ -386,6 +400,24 @@ impl ProjectReader {
     }
 }
 
+/// Build identifies objects by id; repeated instances cannot be safely matched
+/// to a Bambu assembly instance without more topology provenance.
+fn retain_unambiguous_authored_instances(scene: &Scene, settings: &mut ModelSettings) {
+    let mut occurrences = HashMap::<u32, usize>::new();
+    let mut membership = HashMap::<u32, usize>::new();
+    for item in &scene.build {
+        *occurrences.entry(item.object_id).or_default() += 1;
+    }
+    for plate in &settings.plates {
+        for id in &plate.object_ids {
+            *membership.entry(*id).or_default() += 1;
+        }
+    }
+    settings
+        .authored_transforms
+        .retain(|id, _| occurrences.get(id) == Some(&1) && membership.get(id) == Some(&1));
+}
+
 /// Printed world positions win over stale slicer instance metadata.
 fn group_scene(
     scene: &Scene,
@@ -458,7 +490,7 @@ fn import_plate(
 ) -> Result<ImportedPlate, String> {
     let plater_id = group.plater_id.unwrap_or(index as u32 + 1);
 
-    let assembled = assemble::assemble(context.scene, group, context.settings)
+    let mut assembled = assemble::assemble(context.scene, group, context.settings)
         .map_err(|error| format!("plate {plater_id}: {error}"))?;
     let budget = GeometryBudget::new(MAX_EDITOR_FACES);
     let (trees, face_count) = decode_paint(&assembled.paint, budget.faces)?;
@@ -472,11 +504,23 @@ fn import_plate(
     if !engineering_header_present
         && trees.iter().flatten().any(|tree| tree.split > 0)
         && context.palette.is_some_and(|palette| {
-            expanded.slots.iter().any(|&slot| usize::from(slot) > palette.physical.0.len())
+            expanded
+                .slots
+                .iter()
+                .any(|&slot| usize::from(slot) > palette.physical.0.len())
         })
     {
         expanded = refine::for_paint(expanded, budget);
     }
+    // Initial hints are ordinal ranges, so never reuse them through native
+    // paint splitting or topology refinement.
+    let mut authored_placements = if !trees.iter().flatten().any(|tree| tree.split > 0)
+        && expanded.faces.len() == assembled.faces.len()
+    {
+        std::mem::take(&mut assembled.authored_placements)
+    } else {
+        Vec::new()
+    };
     drop(assembled);
     drop(trees);
 
@@ -578,6 +622,22 @@ fn import_plate(
             }
         }
     }
+
+    mesh.authored_assembly = if let Some(fingerprint) = texture_fingerprint {
+        let name = assembly_hints::part_name(texture_ordinal);
+        package
+            .read_at_most(&name, assembly_hints::MAX_SIDECAR_BYTES)
+            .ok()
+            .and_then(|bytes| assembly_hints::read_engineering(&mesh, &bytes, fingerprint))
+    } else if restore.state == EngineeringState::Absent {
+        for hint in &mut authored_placements {
+            let translated = model::Transform(hint.to_assembly).apply(origin);
+            hint.to_assembly[9..].copy_from_slice(&translated);
+        }
+        assembly_hints::AssemblyHints::seal(&mesh, authored_placements)
+    } else {
+        None
+    };
 
     // Import each native mixed slot as its own region, even when different
     // recipes produce the same preview swatch. Ordinary palettes still group
@@ -1065,6 +1125,176 @@ pub(crate) fn bed_size(bytes: &[u8]) -> (f32, f32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn authored_assembly_poses_are_detached_from_print_layout_and_survive_save() {
+        use crate::export::threemf::{write_project_3mf, ProjectPlate, ProjectWritePurpose};
+        use test_support::{mesh_object, model_xml, Fixture};
+        let vertices = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+        let faces = [[0, 1, 2]];
+        let objects = mesh_object(12, "A", &vertices, &faces, &[None])
+            + &mesh_object(14, "B", &vertices, &faces, &[None]);
+        let model = model_xml(
+            "millimeter",
+            &objects,
+            r#"<item objectid="12" transform="1 0 0 0 1 0 0 0 1 25 1 0"/>
+            <item objectid="14" transform="1 0 0 0 1 0 0 0 1 5 1 0"/>"#,
+        );
+        let config = br#"<config>
+          <plate><metadata key="plater_id" value="1"/>
+            <model_instance><metadata key="object_id" value="12"/></model_instance>
+            <model_instance><metadata key="object_id" value="14"/></model_instance>
+          </plate>
+          <assemble>
+            <assemble_item object_id="12" instance_id="0" transform="1 0 0 0 1 0 0 0 1 -11 0 0"/>
+            <assemble_item object_id="14" instance_id="0" transform="1 0 0 0 1 0 0 0 1 11 0 0"/>
+          </assemble>
+        </config>"#;
+        let fixture = Fixture::new(&[
+            ("3D/3dmodel.model", model),
+            ("Metadata/model_settings.config", config.to_vec()),
+        ]);
+        let source = fixture.path();
+        let (_, first, layout) = open_active_plate(source, &|_, _| {}).unwrap();
+        let mut mesh = first.mesh;
+        assert_eq!(mesh.vertices[mesh.faces[0][0] as usize][0], 25.0);
+        assert_eq!(mesh.vertices[mesh.faces[1][0] as usize][0], 5.0);
+        let expected = vec![
+            assembly_hints::AuthoredPlacement {
+                object_id: 12,
+                first_face: 0,
+                end_face: 1,
+                to_assembly: [1., 0., 0., 0., 1., 0., 0., 0., 1., -36., -1., 0.],
+            },
+            assembly_hints::AuthoredPlacement {
+                object_id: 14,
+                first_face: 1,
+                end_face: 2,
+                to_assembly: [1., 0., 0., 0., 1., 0., 0., 0., 1., 6., -1., 0.],
+            },
+        ];
+        assert_eq!(
+            mesh.authored_assembly
+                .as_ref()
+                .unwrap()
+                .for_mesh(&mesh)
+                .unwrap(),
+            expected
+        );
+        let lazy = layout.unwrap().load(source, 0, &|_, _| {}).unwrap().mesh;
+        assert_eq!(
+            lazy.authored_assembly
+                .as_ref()
+                .unwrap()
+                .for_mesh(&lazy)
+                .unwrap(),
+            expected
+        );
+        let room = tempfile::tempdir().unwrap();
+        let saved = room.path().join("assembly-hints.3mf");
+        write_project_3mf(
+            &[ProjectPlate {
+                name: "paired".into(),
+                mesh: &mesh,
+            }],
+            0,
+            &saved,
+            None,
+            None,
+            ProjectWritePurpose::EngineeringSave,
+            &|_, _| {},
+        )
+        .unwrap();
+        let reopened = load_plate(&saved, 0, &|_, _| {}).unwrap().mesh;
+        assert_eq!(
+            reopened
+                .authored_assembly
+                .as_ref()
+                .unwrap()
+                .for_mesh(&reopened)
+                .unwrap(),
+            expected
+        );
+        mesh.faces.swap(0, 1);
+        assert!(mesh
+            .authored_assembly
+            .as_ref()
+            .unwrap()
+            .for_mesh(&mesh)
+            .is_none());
+    }
+
+    #[test]
+    fn smoke_exaid_original_authored_poses() {
+        let Some(path) = std::env::var_os("CYM_EXAID_ASSEMBLY_SOURCE") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(path);
+        let (_, _, layout) = open_active_plate(&path, &|_, _| {}).unwrap();
+        let mesh = layout.unwrap().load(&path, 1, &|_, _| {}).unwrap().mesh;
+        let hints = mesh
+            .authored_assembly
+            .as_ref()
+            .unwrap()
+            .for_mesh(&mesh)
+            .unwrap();
+        assert_eq!(
+            (hints[0].object_id, hints[0].first_face, hints[0].end_face),
+            (12, 0, 5634)
+        );
+        assert_eq!(
+            (hints[1].object_id, hints[1].first_face, hints[1].end_face),
+            (14, 5634, 11070)
+        );
+        let x_center = |hint: &assembly_hints::AuthoredPlacement| {
+            let transform = model::Transform(hint.to_assembly);
+            let (min, max) = mesh.faces[hint.first_face as usize..hint.end_face as usize]
+                .iter()
+                .flatten()
+                .map(|&vertex| transform.apply(mesh.vertices[vertex as usize])[0])
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(min, max), x| {
+                    (min.min(x), max.max(x))
+                });
+            (min + max) * 0.5
+        };
+        assert!((x_center(&hints[0]) + 133.46367).abs() < 0.02);
+        assert!((x_center(&hints[1]) - 132.70045).abs() < 0.02);
+        let before = std::fs::read(&path).unwrap();
+        let source = read_project(&path, &|_, _| {}).unwrap();
+        assert_eq!(source.plates.len(), 6);
+        let plates: Vec<_> = source
+            .plates
+            .iter()
+            .map(|p| crate::export::threemf::ProjectPlate {
+                name: p.name.clone(),
+                mesh: &p.mesh,
+            })
+            .collect();
+        let tmp = tempfile::tempdir().unwrap();
+        let saved = tmp.path().join("exaid-authored-proof.3mf");
+        crate::export::threemf::write_project_3mf(
+            &plates,
+            0,
+            &saved,
+            None,
+            None,
+            crate::export::threemf::ProjectWritePurpose::EngineeringSave,
+            &|_, _| {},
+        )
+        .unwrap();
+        let reopened = load_plate(&saved, 1, &|_, _| {}).unwrap().mesh;
+        assert_eq!(
+            reopened
+                .authored_assembly
+                .as_ref()
+                .unwrap()
+                .for_mesh(&reopened)
+                .unwrap(),
+            hints
+        );
+        assert_eq!(reopened.faces, mesh.faces);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        println!("Exaid P2 authored Assembly space: {hints:?}");
+    }
     use std::collections::HashMap;
 
     use super::*;

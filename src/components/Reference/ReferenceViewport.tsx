@@ -23,8 +23,13 @@ import {
 } from "./referenceGeometry";
 
 import { fitIsolatedMarking, type MarkingFit } from "./isolatedMarking";
+import { readReferenceFaceRaster, refinedReferenceCamera } from "./referenceFaceRaster";
+import { refineSemanticReliefSlot } from "./semanticReliefRefinement";
+import { proposeSemanticReliefs } from "./semanticReliefGeometry";
+import type { ReliefModel } from "./semanticRelief";
 import {
   buildSemanticParts,
+  findMostlyVisibleSemanticParts,
   findVisibleSemanticParts,
   paintSemanticMarkers,
   selectSemanticContour,
@@ -55,23 +60,29 @@ export interface LockedView {
     image: string;
     shapeGuide?: string;
     parts: ReadonlyMap<number, number[]>;
+    wholePartIds?: ReadonlySet<number>;
+    reliefModel: (active: () => boolean) => Promise<ReliefModel>;
     selectContour: (contour: Point[], anchor: Point, partIds: number[],
       active?: () => boolean) => Promise<number[]>;
   };
 }
 export interface ReferenceViewportHandle {
   capture: (mode?: "semantic", active?: () => boolean) => Promise<LockedView>;
+  shapeGuide?: () => string | undefined;
 }
 interface Props {
   mesh: MeshData;
   axes: Axes;
   regions?: Highlight[];
   orbit?: boolean;
+  editableFaceCount?: number;
   hidden?: Set<number>;
   onPick?: (faceIndex: number, point: [number, number, number]) => void;
   onError?: (message: string) => void;
 }
 const neutral = new T.Color("#dcdfdf");
+const assemblyContext = new T.Color("#727d86");
+const assemblyTarget = new T.Color("#38dbef");
 
 export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
   function ReferenceViewport(props, ref) {
@@ -80,6 +91,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
     latest.current = props;
     const api = useRef<{
       capture: ReferenceViewportHandle["capture"];
+      shapeGuide: () => string | undefined;
       paint: (regions: Highlight[]) => void;
       orbit: (enabled: boolean) => void;
     } | null>(null);
@@ -92,6 +104,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
           if (!api.current) throw Error("3D view is unavailable");
           return api.current.capture(mode, active);
         },
+        shapeGuide: () => api.current?.shapeGuide(),
       }),
       [],
     );
@@ -109,11 +122,16 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
       }
       const canvas = renderer.domElement;
       el.appendChild(canvas);
-      const { mesh, axes } = props;
-      const ids: number[] = [],
-        indices: number[] = [];
+      const { mesh, axes, editableFaceCount } = props;
+      const editableLimit = editableFaceCount ?? mesh.faceCount;
+      const ids: number[] = [];
+      const editableIds: number[] = [];
+      const indices: number[] = [];
       for (let i = 0; i < mesh.faceCount; i++) {
-        if (hidden.has(mesh.segmentLabels[i])) continue;
+        if (i < editableLimit) {
+          if (hidden.has(mesh.segmentLabels[i])) continue;
+          editableIds.push(i);
+        }
         ids.push(i);
         indices.push(
           mesh.faces[i * 3],
@@ -121,7 +139,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
           mesh.faces[i * 3 + 2],
         );
       }
-      if (!ids.length) {
+      if (!editableIds.length) {
         latest.current.onError?.("No visible faces");
         renderer.dispose();
         canvas.remove();
@@ -198,14 +216,20 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
       controls.addEventListener("change", draw);
       const reverse = new Map(ids.map((id, i) => [id, i]));
       let semanticTopology: SemanticTopology | undefined;
+      function setBaseColors(active = neutral) {
+        for (let i = 0; i < color.count; i++) {
+          const base = ids[Math.floor(i / 3)] < editableLimit ? active : assemblyContext;
+          color.setXYZ(i, base.r, base.g, base.b);
+        }
+        color.needsUpdate = true;
+      }
       function paint(regions: Highlight[]) {
-        for (let i = 0; i < color.count; i++)
-          color.setXYZ(i, neutral.r, neutral.g, neutral.b);
+        setBaseColors();
         for (const region of regions) {
           const c = new T.Color(region.color);
           for (const face of region.faceIndices) {
             const local = reverse.get(face);
-            if (local === undefined) continue;
+            if (local === undefined || face >= editableLimit) continue;
             for (let j = 0; j < 3; j++)
               color.setXYZ(local * 3 + j, c.r, c.g, c.b);
           }
@@ -218,8 +242,9 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
         if (!views) return undefined;
         const guide = document.createElement("canvas");
         const side = Math.min(canvas.width, 480);
-        guide.width = side * views.length;
-        guide.height = side;
+        const columns = 2;
+        guide.width = side * columns;
+        guide.height = side * Math.ceil(views.length / columns);
         const context = guide.getContext("2d");
         if (!context) return undefined;
         const isolated = new T.OrthographicCamera(-extent, extent, extent, -extent, extent * 0.01, extent * 50);
@@ -230,7 +255,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
             isolated.position.copy(sphere.center).addScaledVector(direction, extent * 4);
             isolated.lookAt(sphere.center);
             renderFrom(isolated);
-            context.drawImage(canvas, side * index, 0, side, side);
+            context.drawImage(canvas, side * (index % columns), side * Math.floor(index / columns), side, side);
           }
           return guide.toDataURL("image/jpeg", 0.92);
         } finally {
@@ -239,6 +264,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
         }
       }
       api.current = {
+        shapeGuide: () => editableIds.length === mesh.faceCount ? captureShapeGuide() : undefined,
         orbit: (enabled) => {
           controls.enabled = enabled;
         },
@@ -246,8 +272,10 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
         async capture(mode, active = () => true) {
           const locked = camera.clone();
           locked.updateMatrixWorld();
+          const side = Math.min(640, canvas.width);
           const image = await new Promise<string>((resolve, reject) => {
-            object.material = neutralMaterial;
+            if (editableFaceCount === undefined) object.material = neutralMaterial;
+            else setBaseColors(assemblyTarget);
             draw();
             try {
               canvas.toBlob((blob) => {
@@ -262,7 +290,8 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
               }, "image/jpeg", 0.9);
             } finally {
               object.material = material;
-              if (latest.current.regions?.length) draw();
+              if (editableFaceCount !== undefined || latest.current.regions?.length)
+                paint(latest.current.regions ?? []);
             }
           });
           let cache: FaceProjectionCache | undefined;
@@ -272,22 +301,41 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
           };
           const pickFace = (p: Point) => {
             const i = pick(tree, locked, p)?.faceIndex;
-            return i == null ? null : ids[i];
+            return i == null || ids[i] >= editableLimit ? null : ids[i];
           };
           let semantic: LockedView["semantic"];
           if (mode === "semantic") {
             const topology = semanticTopology ??= await buildSemanticParts(
-              mesh.faces, mesh.vertices.length / 3, ids, active,
+              mesh.faces, mesh.vertices.length / 3, editableIds, active,
             );
             const markers = await findVisibleSemanticParts(topology, pickFace, active);
             const parts = new Map(markers.map(({ id }) => [id, topology.parts.get(id)!]));
+            const wholePartIds = editableFaceCount === undefined ? undefined
+              : await findMostlyVisibleSemanticParts(mesh, topology, markers, locked, pickFace, active);
             const marked = await paintSemanticMarkers(image, markers);
             if (!active()) throw new DOMException("Semantic capture cancelled", "AbortError");
             semantic = {
               image: marked,
-              shapeGuide: parts.size === 1 && topology.parts.size === 1 && ids.length === mesh.faceCount
+              shapeGuide: editableFaceCount === undefined && parts.size === 1 && topology.parts.size === 1 && editableIds.length === mesh.faceCount
                 ? captureShapeGuide() : undefined,
               parts,
+              wholePartIds,
+              async reliefModel(isCurrent) {
+                if (!isCurrent()) throw new DOMException("Relief proposal cancelled", "AbortError");
+                const raster = readReferenceFaceRaster(renderer, geometry, ids, locked, side, side);
+                const proposals = await proposeSemanticReliefs(mesh, editableIds, raster, { cap: 128, active: isCurrent });
+                return {
+                  raster, proposals,
+                  async refineSlot(proposal, refining) {
+                    if (!refining()) return proposal.faceIndices;
+                    const window = refinedReferenceCamera(locked, side, side, proposal.bbox);
+                    const fine = readReferenceFaceRaster(renderer, geometry, ids, window.camera, window.width, window.height);
+                    return refineSemanticReliefSlot(mesh, editableIds, proposal.faceIndices, fine.firstHit, {
+                      active: refining, towardCamera: fine.towardCamera,
+                    });
+                  },
+                };
+              },
               selectContour(contour, anchor, partIds, selecting = active) {
                 cache ??= {
                   centers: new Float64Array(ids.length * 2).fill(NaN),
@@ -375,7 +423,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
           (e.clientX - box.left) / box.width,
           (e.clientY - box.top) / box.height,
         ]);
-        if (hit?.faceIndex != null)
+        if (hit?.faceIndex != null && ids[hit.faceIndex] < editableLimit)
           latest.current.onPick(
             ids[hit.faceIndex],
             hit.point.toArray() as [number, number, number],
@@ -398,7 +446,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
         renderer.forceContextLoss();
         canvas.remove();
       };
-    }, [props.mesh, props.axes, hidden]);
+    }, [props.mesh, props.axes, hidden, props.editableFaceCount]);
     useLayoutEffect(
       () => api.current?.paint(props.regions ?? []),
       [props.regions],

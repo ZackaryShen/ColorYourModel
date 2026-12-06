@@ -48,7 +48,7 @@ pub(super) fn chat_url(endpoint: &str, allow_plain_http: bool) -> Result<Url, St
     Ok(url)
 }
 
-fn validate_image(uri: &str) -> Result<(), String> {
+pub(super) fn validate_image(uri: &str) -> Result<(), String> {
     let (format, encoded) = if let Some(rest) = uri.strip_prefix("data:image/png;base64,") {
         (image::ImageFormat::Png, rest)
     } else if let Some(rest) = uri.strip_prefix("data:image/jpeg;base64,") {
@@ -76,6 +76,25 @@ pub(super) async fn complete(
     prompt: &str,
     images: &[&str],
 ) -> Result<String, String> {
+    complete_request(config, prompt, images, false).await
+}
+
+pub(super) async fn complete_semantic(
+    config: &VisionConfig,
+    prompt: &str,
+    images: &[&str],
+) -> Result<String, String> {
+    // This gateway model otherwise spends its timeout reasoning before returning JSON.
+    let disable_thinking = config.model.trim().eq_ignore_ascii_case("deepseek-flash");
+    complete_request(config, prompt, images, disable_thinking).await
+}
+
+async fn complete_request(
+    config: &VisionConfig,
+    prompt: &str,
+    images: &[&str],
+    disable_thinking: bool,
+) -> Result<String, String> {
     let url = chat_url(&config.endpoint, config.allow_plain_http)?;
     if config.model.trim().is_empty() || config.model.len() > 256 {
         return Err("Enter a model ID.".into());
@@ -97,22 +116,31 @@ pub(super) async fn complete(
         .timeout(Duration::from_secs(90))
         .build()
         .map_err(|_| "Unable to initialise vision transport.")?;
-    let mut request = client.post(url).json(&json!({
+    let mut payload = json!({
         "model":config.model.trim(),
         "messages":[{"role":"user","content":content}],
         "stream":false
-    }));
-    if !config.api_key.trim().is_empty() {
-        request = request.bearer_auth(config.api_key.trim());
+    });
+    if disable_thinking {
+        payload["thinking"] = json!({"type":"disabled"});
+    }
+    let send = |payload: &Value| {
+        let mut request = client.post(url.clone()).json(payload);
+        if !config.api_key.trim().is_empty() {
+            request = request.bearer_auth(config.api_key.trim());
+        }
+        request.send()
+    };
+    let mut response = send(&payload).await.map_err(transport_error)?;
+    if disable_thinking && matches!(response.status().as_u16(), 400 | 422) {
+        // OpenAI-compatible endpoints can route the same model ID without this extension.
+        payload
+            .as_object_mut()
+            .expect("request payload")
+            .remove("thinking");
+        response = send(&payload).await.map_err(transport_error)?;
     }
     // Provider bodies may echo image data or authentication. Return status only.
-    let mut response = request.send().await.map_err(|err| {
-        if err.is_timeout() {
-            "Vision request timed out."
-        } else {
-            "Unable to connect to the configured vision endpoint."
-        }
-    })?;
     if !response.status().is_success() {
         return Err(format!(
             "Vision endpoint returned HTTP {}.",
@@ -149,6 +177,14 @@ pub(super) async fn complete(
         }
     }
     Err("The provider returned no text result.".into())
+}
+
+fn transport_error(error: reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "Vision request timed out."
+    } else {
+        "Unable to connect to the configured vision endpoint."
+    }
 }
 
 const PALETTE: [(&str, [u8; 3]); 6] = [

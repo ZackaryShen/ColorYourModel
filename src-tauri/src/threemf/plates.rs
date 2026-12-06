@@ -4,7 +4,7 @@
 //! side-car XML part. The reader only needs the object metadata (name,
 //! extruder) and the plate membership that drives [`crate::threemf::plates`]'s
 //! grouping; the per-plate thumbnails, filament maps and the `<assemble>`
-//! block are ignored.
+//! block is parsed for optional reference hints. It does not affect grouping.
 //!
 //! The XML is untrusted: entries with unparsable ids are skipped, plate
 //! metadata falls back to a 1-based ordinal, and a document without a complete
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use quick_xml::Reader;
 
-use crate::threemf::model::BuildItem;
+use crate::threemf::{assembly_hints::MAX_HINTS, model::{parse_transform, BuildItem, Transform}};
 
 /// Object metadata recorded in the config, keyed by object id.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -29,6 +29,7 @@ pub struct ObjectMeta {
 pub struct ModelSettings {
     pub objects: HashMap<u32, ObjectMeta>,
     pub plates: Vec<Plate>,
+    pub(super) authored_transforms: HashMap<u32, Transform>,
     /// Whether the config described at least one plate. A config without any
     /// `<plate>` element carries no plate information, so grouping falls back
     /// to a single plate.
@@ -86,6 +87,7 @@ pub fn parse(xml: &[u8]) -> Result<ModelSettings, String> {
         objects: parser.objects,
         present: !parser.plates.is_empty(),
         plates: parser.plates,
+        authored_transforms: if parser.assembly_invalid { HashMap::new() } else { parser.authored_transforms },
     })
 }
 
@@ -154,6 +156,7 @@ enum Scope {
     ModelInstance {
         object_id: Option<u32>,
     },
+    Assemble,
     Other,
 }
 
@@ -165,6 +168,8 @@ struct ConfigParser {
     scopes: Vec<Scope>,
     config_opened: bool,
     config_closed: bool,
+    authored_transforms: HashMap<u32, Transform>,
+    assembly_invalid: bool,
 }
 
 impl ConfigParser {
@@ -189,6 +194,11 @@ impl ConfigParser {
             }),
             b"model_instance" => self.scopes.push(Scope::ModelInstance { object_id: None }),
             b"metadata" => self.metadata(e),
+            b"assemble" if self.scopes.len() == 1 => self.scopes.push(Scope::Assemble),
+            b"assemble_item" => {
+                self.assembly_item(e);
+                self.scopes.push(Scope::Other);
+            }
             _ => self.scopes.push(Scope::Other),
         }
     }
@@ -198,6 +208,7 @@ impl ConfigParser {
             // Leaves: handled without opening a scope, so they cannot unbalance
             // the stack.
             b"metadata" => self.metadata(e),
+            b"assemble_item" => self.assembly_item(e),
             b"config" => {
                 self.config_opened = true;
                 self.config_closed = true;
@@ -209,6 +220,37 @@ impl ConfigParser {
                 self.finish();
             }
             _ => {}
+        }
+    }
+
+    fn assembly_item(&mut self, element: &BytesStart) {
+        if !matches!(self.scopes.last(), Some(Scope::Assemble)) || self.assembly_invalid {
+            return;
+        }
+        let parse = || {
+            if attribute(element, b"volume_id").is_some()
+                || attribute(element, b"instance_id")?.parse::<u32>().ok()? != 0
+            {
+                return None;
+            }
+            let id = attribute(element, b"object_id")?.parse::<u32>().ok().filter(|&id| id != 0)?;
+            let matrix = parse_transform(&attribute(element, b"transform")?,
+                "model_settings.config assembly pose", 1.0).ok()?;
+            let m = matrix.0;
+            let determinant = m[0] * (m[4]*m[8] - m[5]*m[7])
+                - m[1] * (m[3]*m[8] - m[5]*m[6])
+                + m[2] * (m[3]*m[7] - m[4]*m[6]);
+            if !determinant.is_finite() || determinant.abs() <= 1e-8 {
+                return None;
+            }
+            Some((id, matrix))
+        };
+        let Some((id, matrix)) = parse() else {
+            self.assembly_invalid = true;
+            return;
+        };
+        if self.authored_transforms.len() >= MAX_HINTS || self.authored_transforms.insert(id, matrix).is_some() {
+            self.assembly_invalid = true;
         }
     }
 
@@ -359,6 +401,7 @@ mod tests {
             objects: Default::default(),
             plates: vec![],
             present: false,
+            ..ModelSettings::default()
         };
         let build = vec![item(1), item(4)];
         let groups = group(&build, &s);
@@ -561,6 +604,22 @@ mod tests {
         assert_eq!(s.plates.len(), 1);
         assert_eq!(s.plates[0].object_ids, vec![2]);
         assert!(!s.objects.contains_key(&4));
+    }
+
+    #[test]
+    fn ambiguous_authored_instances_do_not_change_import_membership() {
+        let xml = br#"<config>
+          <plate><metadata key="plater_id" value="1"/>
+            <model_instance><metadata key="object_id" value="2"/></model_instance>
+          </plate>
+          <assemble>
+            <assemble_item object_id="2" instance_id="0" transform="1 0 0 0 1 0 0 0 1 -12 0 0"/>
+            <assemble_item object_id="2" instance_id="0" transform="1 0 0 0 1 0 0 0 1 12 0 0"/>
+          </assemble>
+        </config>"#;
+        let settings = parse(xml).unwrap();
+        assert!(settings.authored_transforms.is_empty());
+        assert_eq!(group(&[item(2)], &settings)[0].item_indices, [0]);
     }
 
     #[test]

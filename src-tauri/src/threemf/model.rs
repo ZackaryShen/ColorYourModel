@@ -63,6 +63,25 @@ impl Transform {
         ])
     }
 
+    pub(super) fn inverse(&self) -> Option<Self> {
+        // In column-vector notation the stored linear block is column-major.
+        let inverse =
+            nalgebra::Matrix3::<f64>::from_column_slice(&std::array::from_fn::<_, 9, _>(|i| {
+                self.0[i] as f64
+            }))
+            .try_inverse()?;
+        let translation = -(inverse
+            * nalgebra::Vector3::new(self.0[9] as f64, self.0[10] as f64, self.0[11] as f64));
+        let values = std::array::from_fn(|i| {
+            if i < 9 {
+                inverse.as_slice()[i] as f32
+            } else {
+                translation[i - 9] as f32
+            }
+        });
+        values.iter().all(|v| v.is_finite()).then_some(Self(values))
+    }
+
     /// Apply the transform to a point.
     pub fn apply(&self, p: [f32; 3]) -> [f32; 3] {
         let m = &self.0;
@@ -654,7 +673,7 @@ impl PartParser<'_> {
 /// Only the translation is unit-dependent: the linear part is unitless, but a
 /// translation written in inches has to become millimetres before it can be
 /// applied to converted vertices.
-fn parse_transform(raw: &str, part: &str, scale: f32) -> Result<Transform, String> {
+pub(super) fn parse_transform(raw: &str, part: &str, scale: f32) -> Result<Transform, String> {
     let mut values = [0.0f32; 12];
     let mut count = 0usize;
     for token in raw.split_whitespace() {
@@ -689,7 +708,7 @@ fn parse_transform(raw: &str, part: &str, scale: f32) -> Result<Transform, Strin
 
 /// Millimetres per file unit. Unknown units (and the default, millimetre) are
 /// read as millimetres.
-fn unit_scale(unit: &str) -> f32 {
+pub(super) fn unit_scale(unit: &str) -> f32 {
     match unit.trim().to_ascii_lowercase().as_str() {
         "inch" => 25.4,
         "meter" => 1000.0,

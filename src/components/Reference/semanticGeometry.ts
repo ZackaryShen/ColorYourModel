@@ -9,6 +9,7 @@ import {
 const alwaysActive = () => true;
 const PART_LIMIT = 24;
 const TIME_SLICE_MS = 12;
+const PART_VISIBILITY_RESOLUTION = 56;
 
 type MeshArrays = { vertices: ArrayLike<number>; faces: ArrayLike<number> };
 
@@ -34,7 +35,7 @@ async function resume(active: () => boolean) {
   return performance.now();
 }
 
-/** Reveal the broad sides of a detached plate without changing the user's view. */
+/** Reveal the sides and raised features of a detached plate without changing the user's view. */
 export function thinPartViews(bounds: BoundingBox, vertices?: ArrayLike<number>) {
   const spans = bounds.max.map((value, axis) => ({ axis, size: value - bounds.min[axis] }))
     .sort((a, b) => a.size - b.size);
@@ -44,10 +45,20 @@ export function thinPartViews(bounds: BoundingBox, vertices?: ArrayLike<number>)
   const up = vertices?.length
     ? plateUp(vertices, bounds, width.axis, height.axis)
     : new Vector3().setComponent(height.axis, 1);
-  return [1, -1].map(side => ({
+  const broadViews = [1, -1].map(side => ({
     direction: new Vector3().setComponent(depth.axis, side),
     up,
   }));
+  if (depth.size < height.size * 0.2) return broadViews;
+
+  // A raised rim or relief can disappear in a broad-side projection. Show its side profile
+  // from either broad face, since the visible face in the assembly depends on the design.
+  const elevation = Math.PI / 6;
+  const obliqueViews = broadViews.map(({ direction }) => ({
+    direction: direction.clone().multiplyScalar(Math.sin(elevation)).addScaledVector(up, -Math.cos(elevation)),
+    up,
+  }));
+  return [...broadViews, ...obliqueViews];
 }
 
 function plateUp(vertices: ArrayLike<number>, bounds: BoundingBox, width: number, height: number) {
@@ -156,7 +167,7 @@ export async function findVisibleSemanticParts(
   { faceToPart, parts }: SemanticTopology,
   pickFace: (point: Point) => number | null,
   active = alwaysActive,
-  resolution = 56,
+  resolution = PART_VISIBILITY_RESOLUTION,
 ): Promise<SemanticMarker[]> {
   checkActive(active);
   const grid = new Uint32Array(resolution * resolution);
@@ -216,6 +227,84 @@ export async function findVisibleSemanticParts(
   return markers;
 }
 
+function rasterizeSilhouetteTriangle(pixels: Uint8Array, side: number, a: Point, b: Point, c: Point) {
+  const edge = ([x, y]: Point, [u, v]: Point, px: number, py: number) =>
+    (u - x) * (py - y) - (v - y) * (px - x);
+  const area = edge(a, b, c[0], c[1]);
+  if (Math.abs(area) < 1e-12) return;
+  const sign = Math.sign(area);
+  const firstX = Math.max(0, Math.ceil(side * Math.min(a[0], b[0], c[0]) - .5));
+  const lastX = Math.min(side - 1, Math.floor(side * Math.max(a[0], b[0], c[0]) - .5));
+  const firstY = Math.max(0, Math.ceil(side * Math.min(a[1], b[1], c[1]) - .5));
+  const lastY = Math.min(side - 1, Math.floor(side * Math.max(a[1], b[1], c[1]) - .5));
+  for (let y = firstY; y <= lastY; y++) {
+    for (let x = firstX; x <= lastX; x++) {
+      const i = y * side + x;
+      if (pixels[i]) continue;
+      const px = (x + .5) / side, py = (y + .5) / side;
+      if (sign * edge(a, b, px, py) >= -1e-12 && sign * edge(b, c, px, py) >= -1e-12 &&
+          sign * edge(c, a, px, py) >= -1e-12) pixels[i] = 1;
+    }
+  }
+}
+
+/** Compare first hits to the same part projected in isolation at the locked viewpoint. */
+export async function findMostlyVisibleSemanticParts(
+  mesh: MeshArrays,
+  { faceToPart, parts }: SemanticTopology,
+  markers: readonly SemanticMarker[],
+  camera: OrthographicCamera,
+  pickFace: (point: Point) => number | null,
+  active = alwaysActive,
+): Promise<Set<number>> {
+  checkActive(active);
+  const side = PART_VISIBILITY_RESOLUTION;
+  const coarse = new Uint8Array(side * side);
+  const fineSide = 2 * side;
+  const fine = new Uint8Array(fineSide * fineSide);
+  const points: (Point | undefined)[] = [];
+  const vector = new Vector3();
+  function vertex(id: number): Point {
+    const i = id * 3;
+    return points[id] ??= project(vector.set(mesh.vertices[i], mesh.vertices[i + 1], mesh.vertices[i + 2]), camera);
+  }
+  const wholePartIds = new Set<number>();
+  let lastPaint = performance.now();
+  async function silhouette(faces: readonly number[], pixels: Uint8Array, side: number) {
+    pixels.fill(0);
+    for (const [index, face] of faces.entries()) {
+      const i = face * 3;
+      rasterizeSilhouetteTriangle(pixels, side, vertex(mesh.faces[i]), vertex(mesh.faces[i + 1]), vertex(mesh.faces[i + 2]));
+      if (index % 128 === 0 && performance.now() - lastPaint > TIME_SLICE_MS) lastPaint = await resume(active);
+    }
+    return pixels.reduce((count, inside) => count + inside, 0);
+  }
+  for (const { id, samples } of markers) {
+    const faces = parts.get(id) ?? [];
+    let projected = await silhouette(faces, coarse, side);
+    let visible = samples;
+    // Near the cutoff, a shallow strip can cover one extra column of coarse samples.
+    // Resample only the isolated footprint to avoid a second full-view ray pass.
+    if (Math.abs(samples * 2 - projected) <= Math.ceil(Math.sqrt(projected))) {
+      const refined = await silhouette(faces, fine, fineSide);
+      if (refined) {
+        projected = refined;
+        visible = 0;
+        for (let i = 0; i < fine.length; i++) {
+          if (!fine[i]) continue;
+          const face = pickFace([(i % fineSide + .5) / fineSide, (Math.floor(i / fineSide) + .5) / fineSide]);
+          if (face !== null && faceToPart[face] === id) visible++;
+          if (performance.now() - lastPaint > TIME_SLICE_MS) lastPaint = await resume(active);
+        }
+      }
+    }
+    // A mostly occluded part can still contain editable detail, but its fragment does not identify the whole piece.
+    if (projected && visible * 2 >= projected) wholePartIds.add(id);
+  }
+  checkActive(active);
+  return wholePartIds;
+}
+
 function placeLabel(point: Point, markers: SemanticMarker[]): Point {
   const clamp = (n: number) => Math.max(0.037, Math.min(0.963, n));
   let label: Point = [clamp(point[0]), clamp(point[1])];
@@ -256,7 +345,7 @@ export async function selectSemanticContour(
   if (local == null) return [];
   const seedFace = faceIds[local];
   const seedPart = topology.faceToPart[seedFace];
-  if (!seedPart || (partIds.length && !partIds.includes(seedPart))) return [];
+  if (!topology.parts.has(seedPart) || (partIds.length && !partIds.includes(seedPart))) return [];
 
   const visible: number[] = [];
   const excluded = new Set<number>();

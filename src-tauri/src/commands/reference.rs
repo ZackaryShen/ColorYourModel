@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 use tauri::{ipc::Response, State};
 
 use super::mesh::{mesh_response, mesh_response_with_details, AppState};
-use super::workspace::Workspace;
-use crate::mesh::model::{MANUAL_SEGMENT_OFFSET, MAX_SEGMENT_NAME_CHARS};
+use super::workspace::{SourcePlate, Workspace};
+use crate::mesh::model::{MeshDataDto, MeshModel, MANUAL_SEGMENT_OFFSET, MAX_SEGMENT_NAME_CHARS};
+use crate::threemf::{assembly_hints::append_plate, load_plate, ProjectLayout};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,6 +18,8 @@ pub(crate) struct ReferenceRegion {
 struct Binding {
     revision: u64,
     hidden_labels: Vec<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authored_assembly: Option<Vec<crate::threemf::assembly_hints::AuthoredPlacement>>,
 }
 
 #[tauri::command]
@@ -31,10 +34,492 @@ pub(crate) async fn begin_reference(
     let details = Binding {
         revision,
         hidden_labels: mesh.hidden_labels.iter().copied().collect(),
+        authored_assembly: mesh
+            .authored_assembly
+            .as_ref()
+            .and_then(|hints| hints.for_mesh(mesh))
+            .map(|placements| placements.to_vec()),
     };
     let dto = ws.dto()?;
     drop(ws);
     mesh_response_with_details(dto, Some(details))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AssemblyBinding {
+    revision: u64,
+    editable_faces: usize,
+}
+
+struct AssemblyPreview {
+    mesh: MeshModel,
+    unloaded_context: Vec<SourcePlate>,
+    layout: Option<ProjectLayout>,
+    editable_faces: usize,
+}
+
+fn snapshot_assembly(
+    ws: &Workspace,
+    tab_id: u64,
+    revision: u64,
+) -> Result<AssemblyPreview, String> {
+    if binding(ws, tab_id)? != revision {
+        return Err("The target view changed".into());
+    }
+    let tab = &ws.tabs[ws.validate_active(tab_id)?];
+    let selected = tab.mesh.as_ref().ok_or("No mesh loaded")?;
+    let mut mesh = MeshModel::new();
+    append_plate(&mut mesh, selected, true)?;
+    let editable_faces = mesh.faces.len();
+    let mut unloaded_context = Vec::new();
+    for neighbor in ws.tabs.iter().filter(|neighbor| neighbor.id != tab_id) {
+        let (Some(source), Some(peer_source)) = (&tab.source, &neighbor.source) else {
+            continue;
+        };
+        if source.path != peer_source.path {
+            continue;
+        }
+        if let Some(peer) = &neighbor.mesh {
+            if peer
+                .authored_assembly
+                .as_ref()
+                .and_then(|hints| hints.for_mesh(peer))
+                .is_some()
+            {
+                append_plate(&mut mesh, peer, false)?;
+            }
+        } else {
+            unloaded_context.push(peer_source.clone());
+        }
+    }
+    Ok(AssemblyPreview {
+        mesh,
+        unloaded_context,
+        layout: ws.source_layout.clone(),
+        editable_faces,
+    })
+}
+
+impl AssemblyPreview {
+    fn finish(mut self, tab_id: u64) -> Result<MeshDataDto, String> {
+        // Inactive source plates supply neutral geometry only. They never enter
+        // the active model or its history, and cannot contribute any editable faces.
+        for source in self.unloaded_context {
+            let progress = &|_, _: &str| {};
+            let plate = match self.layout.as_ref() {
+                Some(layout) if layout.applies_to(&source.path) => {
+                    layout.load(&source.path, source.index, progress)?
+                }
+                Some(_) => return Err("The source assembly changed on disk".into()),
+                None => load_plate(&source.path, source.index, progress)?,
+            };
+            if plate.mesh.authored_assembly.is_some() {
+                append_plate(&mut self.mesh, &plate.mesh, false)?;
+            }
+        }
+        self.mesh.compute_bbox();
+        let mut dto = self.mesh.to_dto();
+        dto.tab_id = tab_id;
+        Ok(dto)
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn reference_assembly(
+    tab_id: u64,
+    revision: u64,
+    state: State<'_, AppState>,
+) -> Result<Response, String> {
+    let preview = {
+        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        snapshot_assembly(&ws, tab_id, revision)?
+    };
+    let editable_faces = preview.editable_faces;
+    let dto = tauri::async_runtime::spawn_blocking(move || preview.finish(tab_id))
+        .await
+        .map_err(|error| error.to_string())??;
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    if binding(&ws, tab_id)? != revision {
+        return Err("The target view changed".into());
+    }
+    drop(ws);
+    mesh_response_with_details(
+        dto,
+        Some(AssemblyBinding {
+            revision,
+            editable_faces,
+        }),
+    )
+}
+
+fn source_photo_parity(
+    path: &std::path::Path,
+    images: &[String],
+) -> Result<Vec<&'static str>, String> {
+    use super::reference_assembly_pair::match_pair_origin;
+    use super::reference_assembly_registration::PhotoParity;
+    use super::reference_parity::{match_reference, ReferenceParity, ReferenceThumbnail};
+
+    let originals = crate::threemf::assembly_hints::model_gallery(path)?;
+    let gallery: Vec<_> = originals
+        .iter()
+        .filter_map(ReferenceThumbnail::from_image)
+        .collect();
+    images
+        .iter()
+        .map(|data| {
+            super::vision::validate_image(data)?;
+            let image = super::vision::decode_primary(data)?;
+            Ok(match match_reference(&image, &gallery) {
+                ReferenceParity::Direct(_) => "direct",
+                ReferenceParity::Reflected(_) => "reflected",
+                ReferenceParity::Unknown
+                    if matches!(
+                        match_pair_origin(&image, &originals),
+                        Some((_, PhotoParity::Reflected))
+                    ) =>
+                {
+                    "reflected"
+                }
+                ReferenceParity::Unknown => "unknown",
+            })
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub(crate) async fn assembly_reference_parity(
+    tab_id: u64,
+    revision: u64,
+    images: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<&'static str>, String> {
+    if images.len() > 5 {
+        return Err("Too many reference images".into());
+    }
+    let source = {
+        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        if binding(&ws, tab_id)? != revision {
+            return Err("The target view changed".into());
+        }
+        ws.tabs[ws.validate_active(tab_id)?]
+            .source
+            .as_ref()
+            .map(|source| source.path.clone())
+    };
+    let Some(path) = source else {
+        return Ok(vec!["unknown"; images.len()]);
+    };
+    let states = tauri::async_runtime::spawn_blocking(move || source_photo_parity(&path, &images))
+        .await
+        .map_err(|error| error.to_string())??;
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    if binding(&ws, tab_id)? != revision {
+        return Err("The target view changed".into());
+    }
+    Ok(states)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RegisteredAssemblyWitness {
+    start: u32,
+    end: u32,
+    image: usize,
+    point: [f64; 2],
+    color: String,
+    confidence: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RegisteredAssemblyView {
+    image: usize,
+    toward_camera: [f64; 2],
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct RegisteredAssemblyProof {
+    witnesses: Vec<RegisteredAssemblyWitness>,
+    viewpoints: Vec<RegisteredAssemblyView>,
+}
+
+fn assembly_witness(
+    placement: &crate::threemf::assembly_hints::AuthoredPlacement,
+    image: usize,
+    point: [f64; 2],
+    [r, g, b]: [u8; 3],
+    confidence: f64,
+) -> RegisteredAssemblyWitness {
+    RegisteredAssemblyWitness {
+        start: placement.first_face,
+        end: placement.end_face,
+        image,
+        point,
+        color: format!("#{r:02x}{g:02x}{b:02x}"),
+        confidence,
+    }
+}
+
+fn assembly_part_center(mesh: &MeshModel, start: usize, end: usize) -> Option<[f32; 3]> {
+    let faces = mesh.faces.get(start..end)?;
+    if faces.is_empty() {
+        return None;
+    }
+    let mut min = [f32::INFINITY; 3];
+    let mut max = [f32::NEG_INFINITY; 3];
+    for vertex in faces.iter().flatten() {
+        let point = mesh.vertices.get(*vertex as usize)?;
+        for axis in 0..3 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+    Some(std::array::from_fn(|axis| (min[axis] + max[axis]) * 0.5))
+}
+
+fn register_source_assembly(
+    source: SourcePlate,
+    layout: ProjectLayout,
+    active_placements: Vec<crate::threemf::assembly_hints::AuthoredPlacement>,
+    images: Vec<String>,
+) -> Result<RegisteredAssemblyProof, String> {
+    use std::collections::{HashMap, HashSet};
+
+    use super::reference_assembly_pair::{
+        match_pair_origin, AssemblyPair, PairAnchor, PairPhoto, PairPlacement,
+    };
+    use super::reference_assembly_registration::{
+        AssemblyAnchor, AssemblyRegistration, PhotoParity,
+    };
+    use super::reference_parity::{match_reference, ReferenceParity, ReferenceThumbnail};
+
+    // The matcher uses an orthographic view bank. Keep it off the UI thread and
+    // reserve it for assemblies with an available, bounded authored context.
+    const MAX_REGISTERED_FACES: usize = 250_000;
+    if !layout.applies_to(&source.path) || !(2..=12).contains(&source.count) {
+        return Ok(RegisteredAssemblyProof::default());
+    }
+    let gallery = crate::threemf::assembly_hints::model_gallery(&source.path)?;
+    if gallery.is_empty() {
+        return Ok(RegisteredAssemblyProof::default());
+    }
+    let thumbnails: Vec<_> = gallery
+        .iter()
+        .filter_map(ReferenceThumbnail::from_image)
+        .collect();
+    let photos = images
+        .iter()
+        .enumerate()
+        .filter_map(|(index, image)| {
+            super::vision::validate_image(image).ok()?;
+            let pixels = super::vision::decode_primary(image).ok()?;
+            match match_reference(&pixels, &thumbnails) {
+                ReferenceParity::Direct(_) => Some((index + 1, pixels, true)),
+                ReferenceParity::Unknown => Some((index + 1, pixels, false)),
+                ReferenceParity::Reflected(_) => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let holds_direct = photos.iter().any(|(_, _, direct)| *direct);
+    if !holds_direct && photos.len() < 2 {
+        return Ok(RegisteredAssemblyProof::default());
+    }
+
+    let mut model = MeshModel::new();
+    let mut owners = Vec::new();
+    let mut seen = HashSet::new();
+    let mut anchors = Vec::new();
+    let mut targets = Vec::new();
+    let mut pair_placements = Vec::new();
+    for index in 0..source.count as usize {
+        let original = layout.load(&source.path, index, &|_, _| {})?.mesh;
+        let Some(placements) = original
+            .authored_assembly
+            .as_ref()
+            .and_then(|hints| hints.for_mesh(&original))
+        else {
+            return Ok(RegisteredAssemblyProof::default());
+        };
+        let active = index == source.index;
+        if active && placements != active_placements {
+            return Ok(RegisteredAssemblyProof::default());
+        }
+        if model.faces.len() + original.faces.len() > MAX_REGISTERED_FACES {
+            return Ok(RegisteredAssemblyProof::default());
+        }
+        for placement in placements {
+            let id = placement.object_id;
+            if !seen.insert(id) {
+                return Ok(RegisteredAssemblyProof::default());
+            }
+            let length = (placement.end_face - placement.first_face) as usize;
+            owners.resize(owners.len() + length, id);
+            if active {
+                targets.push(id);
+            } else {
+                let mut colors = HashMap::<[u8; 3], usize>::new();
+                let Some(source_colors) = original
+                    .face_colors
+                    .get(placement.first_face as usize..placement.end_face as usize)
+                else {
+                    return Ok(RegisteredAssemblyProof::default());
+                };
+                for [r, g, b, a] in source_colors {
+                    if *a != 0 {
+                        *colors.entry([*r, *g, *b]).or_default() += 1;
+                    }
+                }
+                if let Some((rgb, count)) =
+                    colors.into_iter().max_by_key(|&(rgb, count)| (count, rgb))
+                {
+                    if count * 4 >= length * 3 {
+                        anchors.push(AssemblyAnchor { owner_id: id, rgb });
+                    }
+                }
+            }
+        }
+        let offset = model.faces.len();
+        append_plate(&mut model, &original, active)?;
+        if photos.len() >= 2 {
+            for placement in placements {
+                if let Some(center) = assembly_part_center(
+                    &model,
+                    offset + placement.first_face as usize,
+                    offset + placement.end_face as usize,
+                ) {
+                    pair_placements.push(PairPlacement {
+                        owner_id: placement.object_id,
+                        sibling_group: index as u32 + 1,
+                        center,
+                    });
+                }
+            }
+        }
+    }
+    if !layout.applies_to(&source.path) {
+        return Ok(RegisteredAssemblyProof::default());
+    }
+    let placements: HashMap<_, _> = active_placements.iter().map(|p| (p.object_id, p)).collect();
+    let mut witnesses = Vec::new();
+    let mut viewpoints = Vec::new();
+    let mut established = HashSet::new();
+    if holds_direct {
+        if let Ok(registration) =
+            AssemblyRegistration::new(&model.vertices, &model.faces, &owners, &targets, &anchors)
+        {
+            for (slot, image, direct) in &photos {
+                if !direct {
+                    continue;
+                }
+                let Some(proof) = registration.register_photo(image, PhotoParity::Direct) else {
+                    continue;
+                };
+                viewpoints.push(RegisteredAssemblyView {
+                    image: *slot,
+                    toward_camera: proof.toward_camera,
+                });
+                for evidence in proof.parts {
+                    let Some(placement) = placements.get(&evidence.owner_id) else {
+                        continue;
+                    };
+                    witnesses.push(assembly_witness(
+                        placement,
+                        *slot,
+                        evidence.point,
+                        evidence.rgb,
+                        evidence.overlap,
+                    ));
+                    established.insert(evidence.owner_id);
+                }
+            }
+        }
+    }
+    if photos.len() >= 2 && established.len() < targets.len() {
+        let pair_anchors: Vec<_> = anchors
+            .iter()
+            .map(|anchor| PairAnchor {
+                owner_id: anchor.owner_id,
+                rgb: anchor.rgb,
+            })
+            .collect();
+        if let Ok(matcher) = AssemblyPair::new(&pair_placements, &targets, &pair_anchors) {
+            let verified: Vec<_> = photos
+                .iter()
+                .filter_map(|(slot, image, _)| {
+                    let (origin_id, parity) = match_pair_origin(image, &gallery)?;
+                    (parity == PhotoParity::Direct).then_some(PairPhoto {
+                        image,
+                        source_slot: *slot,
+                        origin_id,
+                        parity,
+                    })
+                })
+                .collect();
+            for evidence in matcher.match_photos(&verified) {
+                let Some(placement) = placements.get(&evidence.owner_id) else {
+                    continue;
+                };
+                if !established.contains(&evidence.owner_id) {
+                    witnesses.push(assembly_witness(
+                        placement,
+                        evidence.source_slot,
+                        evidence.point,
+                        evidence.rgb,
+                        1.0 - evidence.hue_distance / 180.0,
+                    ));
+                }
+            }
+        }
+    }
+    Ok(RegisteredAssemblyProof {
+        witnesses,
+        viewpoints,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn register_assembly_reference(
+    tab_id: u64,
+    revision: u64,
+    images: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<RegisteredAssemblyProof, String> {
+    if images.is_empty() || images.len() > 5 {
+        return Err("Choose one to five reference photos.".into());
+    }
+    let (source, layout, placements) = {
+        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        if binding(&ws, tab_id)? != revision {
+            return Err("The target view changed".into());
+        }
+        let tab = &ws.tabs[ws.validate_active(tab_id)?];
+        let Some(source) = tab.source.clone() else {
+            return Ok(RegisteredAssemblyProof::default());
+        };
+        let Some(layout) = ws.source_layout.clone() else {
+            return Ok(RegisteredAssemblyProof::default());
+        };
+        let placements = tab
+            .mesh
+            .as_ref()
+            .and_then(|mesh| mesh.authored_assembly.as_ref()?.for_mesh(mesh));
+        let Some(placements) = placements else {
+            return Ok(RegisteredAssemblyProof::default());
+        };
+        (source, layout, placements.to_vec())
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        register_source_assembly(source, layout, placements, images)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    if binding(&ws, tab_id)? != revision {
+        return Err("The target view changed".into());
+    }
+    Ok(result)
 }
 
 fn binding(ws: &Workspace, tab: u64) -> Result<u64, String> {
@@ -273,5 +758,106 @@ mod tests {
         assert!(mesh.history.can_redo());
         assert_eq!(mesh.segment_labels, [7, 8, 7, 7]);
         assert_eq!(ws.edit_revision, revision);
+    }
+}
+
+#[cfg(test)]
+mod source_registration_tests {
+    use super::*;
+    use base64::Engine;
+
+    #[test]
+    #[ignore = "requires the original six-plate Exaid 3MF and its rear photo"]
+    fn source_assembly_witnesses_bind_original_whole_faces() {
+        let source_path =
+            std::path::PathBuf::from(std::env::var("CYM_REGISTRATION_REAL_3MF").unwrap());
+        let wire = std::env::var_os("CYM_REGISTRATION_WIRE").map(|path| {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
+        });
+        let progress = &|_, _: &str| {};
+        let (index, _, layout) = crate::threemf::open_active_plate(&source_path, progress).unwrap();
+        let layout = layout.unwrap();
+        let source = SourcePlate {
+            path: source_path,
+            count: index.plates.len() as u32,
+            index: wire
+                .as_ref()
+                .and_then(|v| v["plateIndex"].as_u64())
+                .unwrap_or(4) as usize,
+        };
+        let plate = layout.load(&source.path, source.index, progress).unwrap();
+        let placements = plate
+            .mesh
+            .authored_assembly
+            .as_ref()
+            .unwrap()
+            .for_mesh(&plate.mesh)
+            .unwrap()
+            .to_vec();
+        if let Some(wire) = wire {
+            let images: Vec<String> = serde_json::from_value(wire["images"].clone()).unwrap();
+            if wire["mode"].as_str() == Some("parity") {
+                let states = source_photo_parity(&source.path, &images).unwrap();
+                eprintln!(
+                    "Exaid assembly witnesses {}",
+                    serde_json::to_string(&states).unwrap()
+                );
+                return;
+            }
+            let witnesses = register_source_assembly(source, layout, placements, images).unwrap();
+            eprintln!(
+                "Exaid assembly witnesses {}",
+                serde_json::to_string(&witnesses).unwrap()
+            );
+            return;
+        }
+        let photo_path =
+            std::path::PathBuf::from(std::env::var("CYM_REGISTRATION_REAR_PHOTO").unwrap());
+        let photo = image::ImageReader::open(photo_path)
+            .unwrap()
+            .with_guessed_format()
+            .unwrap()
+            .decode()
+            .unwrap()
+            .into_rgb8();
+        let data = |photo: image::RgbImage| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            photo
+                .write_to(&mut bytes, image::ImageFormat::Jpeg)
+                .unwrap();
+            format!(
+                "data:image/jpeg;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+            )
+        };
+        let witnesses = register_source_assembly(
+            source,
+            layout,
+            placements.clone(),
+            vec![
+                data(photo.clone()),
+                data(image::imageops::flip_horizontal(&photo)),
+            ],
+        )
+        .unwrap();
+        let mut observed: Vec<_> = witnesses
+            .witnesses
+            .iter()
+            .map(|w| {
+                assert_eq!(w.image, 1);
+                assert!(w.point.iter().all(|x| (0.0..=1.0).contains(x)));
+                let owner = placements
+                    .iter()
+                    .find(|p| p.first_face == w.start && p.end_face == w.end)
+                    .unwrap();
+                (owner.object_id, w.end - w.start)
+            })
+            .collect();
+        observed.sort_unstable();
+        assert_eq!(observed, [(4, 2940), (10, 2718)]);
+        eprintln!(
+            "Exaid assembly witnesses {}",
+            serde_json::to_string(&witnesses).unwrap()
+        );
     }
 }

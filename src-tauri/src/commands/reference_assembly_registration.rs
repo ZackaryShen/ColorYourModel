@@ -1,0 +1,1179 @@
+use image::{imageops, RgbImage};
+use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhotoParity {
+    Direct,
+    Reflected,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AssemblyAnchor {
+    pub owner_id: u32,
+    pub rgb: [u8; 3],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RegistrationError {
+    InvalidMesh,
+    InvalidOwners,
+    InvalidAnchors,
+    TargetAnchor,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AssemblyCrop {
+    pub owner_id: u32,
+    /// Normalized x/y centers in the full photograph.
+    pub point: [f64; 2],
+    pub rgb: [u8; 3],
+    /// Normalized half-open bounds of the observed color component.
+    pub bounds: [f64; 4],
+    pub overlap: f64,
+    pub pose_margin: f64,
+    pub stability: f64,
+}
+
+pub(crate) struct PhotoRegistration {
+    pub toward_camera: [f64; 2],
+    pub parts: Vec<AssemblyCrop>,
+}
+
+const RASTER_SIZE: Size = Size {
+    width: 450,
+    height: 390,
+};
+const PHOTO_SIDE: u32 = 380;
+const MIN_OVERLAP: f64 = 0.30;
+const MIN_ORIENTATION_MARGIN: f64 = 0.03;
+const MIN_LOCAL_MARGIN: f64 = 0.10;
+const POSE_BAND: f64 = 0.035;
+const MIN_STABLE_OVERLAP: f64 = 0.20;
+const MIN_STABILITY: f64 = 0.60;
+const MAX_PLAUSIBLE_POSES: usize = 20;
+
+impl fmt::Display for RegistrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidMesh => "Invalid assembled mesh",
+            Self::InvalidOwners => "Invalid assembled owner scope",
+            Self::InvalidAnchors => "Incomplete independent assembly anchors",
+            Self::TargetAnchor => "An editable target cannot supply its own material anchor",
+        })
+    }
+}
+
+impl std::error::Error for RegistrationError {}
+
+/// An upright, direct photograph of the original assembly is required. A photo's
+/// source and parity belong to the caller; the bank compares camera poses.
+pub(crate) struct AssemblyRegistration {
+    targets: Vec<(u32, u16)>,
+    materials: Vec<[u8; 3]>,
+    label_materials: Vec<Option<usize>>,
+    views: Vec<RenderedView>,
+}
+
+impl AssemblyRegistration {
+    /// Build the neutral z-buffer bank from the original Z-up assembly.
+    /// Owner labels are source object IDs, independent of rendered UI ordinals.
+    pub(crate) fn new(
+        vertices: &[[f32; 3]],
+        faces: &[[u32; 3]],
+        face_owners: &[u32],
+        target_owners: &[u32],
+        anchors: &[AssemblyAnchor],
+    ) -> Result<Self, RegistrationError> {
+        if vertices.is_empty()
+            || faces.is_empty()
+            || faces.len() != face_owners.len()
+            || vertices.iter().flatten().any(|v| !v.is_finite())
+            || faces
+                .iter()
+                .flatten()
+                .any(|&v| v as usize >= vertices.len())
+        {
+            return Err(RegistrationError::InvalidMesh);
+        }
+
+        let owners: BTreeSet<_> = face_owners.iter().copied().collect();
+        let target_set: BTreeSet<_> = target_owners.iter().copied().collect();
+        if owners.contains(&0)
+            || owners.len() > u16::MAX as usize
+            || target_set.is_empty()
+            || target_set.len() != target_owners.len()
+            || !target_set.is_subset(&owners)
+        {
+            return Err(RegistrationError::InvalidOwners);
+        }
+        let labels: BTreeMap<_, _> = owners.into_iter().zip(1..).collect();
+        let targets = target_owners
+            .iter()
+            .map(|&owner| (owner, labels[&owner]))
+            .collect();
+        let dense_faces: Vec<_> = face_owners.iter().map(|owner| labels[owner]).collect();
+
+        let mut materials = Vec::new();
+        let mut label_materials = vec![None; labels.len() + 1];
+        for anchor in anchors {
+            if target_set.contains(&anchor.owner_id) {
+                return Err(RegistrationError::TargetAnchor);
+            }
+            let Some(&label) = labels.get(&anchor.owner_id) else {
+                return Err(RegistrationError::InvalidAnchors);
+            };
+            if label_materials[label as usize].is_some() {
+                return Err(RegistrationError::InvalidAnchors);
+            }
+            let material = materials
+                .iter()
+                .position(|rgb| rgb == &anchor.rgb)
+                .unwrap_or_else(|| {
+                    materials.push(anchor.rgb);
+                    materials.len() - 1
+                });
+            label_materials[label as usize] = Some(material);
+        }
+        if materials.len() < 2 {
+            return Err(RegistrationError::InvalidAnchors);
+        }
+
+        let angles: Vec<_> = (-180..180)
+            .step_by(10)
+            .flat_map(|yaw| {
+                [4, 12, 20, 28, 36]
+                    .into_iter()
+                    .map(move |pitch| (yaw, pitch))
+            })
+            .collect();
+        let views = angles
+            .par_iter()
+            .filter_map(|&(yaw, pitch)| render_view(vertices, faces, &dense_faces, yaw, pitch))
+            .collect();
+        Ok(Self {
+            targets,
+            materials,
+            label_materials,
+            views,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn match_photo(&self, photo: &RgbImage, parity: PhotoParity) -> Vec<AssemblyCrop> {
+        self.register_photo(photo, parity)
+            .map_or_else(Vec::new, |proof| proof.parts)
+    }
+
+    pub(crate) fn register_photo(
+        &self,
+        photo: &RgbImage,
+        parity: PhotoParity,
+    ) -> Option<PhotoRegistration> {
+        if parity != PhotoParity::Direct || photo.width().min(photo.height()) < 16 {
+            return None;
+        }
+        let prepared = PreparedPhoto::new(photo, &self.materials);
+        let Some(bounds) = Bounds::from_mask(&prepared.occupied, prepared.size) else {
+            return None;
+        };
+        let mut poses: Vec<_> = self
+            .views
+            .par_iter()
+            .filter_map(|view| fit_pose(view, &prepared, bounds, &self.label_materials))
+            .collect();
+        poses.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let Some(best) = poses.first() else {
+            return None;
+        };
+        let Some(rival) = poses
+            .iter()
+            .find(|r| angular_distance(r.view.yaw, best.view.yaw) >= 35)
+        else {
+            return None;
+        };
+        let pose_margin = best.score - rival.score;
+        if !can_locate_view(best.score, pose_margin, best.supported_materials) {
+            return None;
+        }
+        let yaw = f64::from(best.view.yaw).to_radians();
+        let toward_camera = [yaw.sin(), -yaw.cos()];
+        // A strong silhouette plus one swatch can rule out the opposite view.
+        // Locating an individual part still needs two independent material cues.
+        if best.supported_materials < 2 {
+            return Some(PhotoRegistration {
+                toward_camera,
+                parts: Vec::new(),
+            });
+        }
+        let plausible: Vec<_> = poses
+            .iter()
+            .take(MAX_PLAUSIBLE_POSES)
+            .take_while(|p| p.score >= best.score - POSE_BAND)
+            .map(|p| p.warp(prepared.size))
+            .collect();
+        // The owner comes from the projection; scan all hues for the visible pixels.
+        let regions = chromatic_regions(&prepared.hsv, prepared.size);
+
+        let claims = self
+            .targets
+            .iter()
+            .filter_map(|&(owner, label)| {
+                corroborated_crop(
+                    photo,
+                    prepared.size,
+                    owner,
+                    label,
+                    &regions,
+                    &plausible,
+                    pose_margin,
+                )
+            })
+            .collect();
+        Some(PhotoRegistration {
+            toward_camera,
+            parts: distinct_claims(claims),
+        })
+    }
+}
+
+fn can_locate_view(score: f64, margin: f64, supported_materials: usize) -> bool {
+    match supported_materials {
+        0 => false,
+        1 => score >= 0.69 && margin >= 0.12,
+        _ => margin >= MIN_ORIENTATION_MARGIN,
+    }
+}
+
+// One visible patch cannot serve as the witness for two distinct objects.
+fn distinct_claims(claims: Vec<(usize, AssemblyCrop)>) -> Vec<AssemblyCrop> {
+    let mut counts = BTreeMap::new();
+    for (index, _) in &claims {
+        *counts.entry(*index).or_insert(0usize) += 1;
+    }
+    claims
+        .into_iter()
+        .filter_map(|(index, crop)| (counts[&index] == 1).then_some(crop))
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct Size {
+    width: usize,
+    height: usize,
+}
+
+impl Size {
+    fn len(self) -> usize {
+        self.width * self.height
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+}
+
+impl Bounds {
+    fn width(self) -> usize {
+        self.right - self.left
+    }
+
+    fn height(self) -> usize {
+        self.bottom - self.top
+    }
+
+    fn from_mask<T: Copy + Default + PartialEq>(mask: &[T], size: Size) -> Option<Self> {
+        Self::from_indices(
+            mask.iter()
+                .enumerate()
+                .filter_map(|(i, &v)| (v != T::default()).then_some(i)),
+            size,
+        )
+    }
+
+    fn from_indices(indices: impl IntoIterator<Item = usize>, size: Size) -> Option<Self> {
+        let mut out = Self {
+            left: size.width,
+            top: size.height,
+            right: 0,
+            bottom: 0,
+        };
+        for i in indices {
+            let x = i % size.width;
+            let y = i / size.width;
+            out.left = out.left.min(x);
+            out.top = out.top.min(y);
+            out.right = out.right.max(x + 1);
+            out.bottom = out.bottom.max(y + 1);
+        }
+        (out.left < out.right && out.top < out.bottom).then_some(out)
+    }
+
+    fn normalized(self, size: Size) -> [f64; 4] {
+        [
+            self.left as f64 / size.width as f64,
+            self.top as f64 / size.height as f64,
+            self.right as f64 / size.width as f64,
+            self.bottom as f64 / size.height as f64,
+        ]
+    }
+}
+
+struct RenderedView {
+    yaw: i32,
+    labels: Vec<u16>,
+    bounds: Bounds,
+}
+
+fn angular_distance(a: i32, b: i32) -> i32 {
+    ((a - b + 180).rem_euclid(360) - 180).abs()
+}
+
+fn render_view(
+    vertices: &[[f32; 3]],
+    faces: &[[u32; 3]],
+    owners: &[u16],
+    yaw: i32,
+    pitch: i32,
+) -> Option<RenderedView> {
+    let (sin_yaw, cos_yaw) = f64::from(yaw).to_radians().sin_cos();
+    let (sin_pitch, cos_pitch) = f64::from(pitch).to_radians().sin_cos();
+    let mut projected = Vec::with_capacity(vertices.len());
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    for vertex in vertices {
+        let [x, y, z] = vertex.map(f64::from);
+        let plane = -x * sin_yaw + y * cos_yaw;
+        let p = [
+            x * cos_yaw + y * sin_yaw,
+            -plane * sin_pitch - z * cos_pitch,
+            -plane * cos_pitch + z * sin_pitch,
+        ];
+        for j in 0..2 {
+            min[j] = min[j].min(p[j]);
+            max[j] = max[j].max(p[j]);
+        }
+        projected.push(p);
+    }
+    let span = [max[0] - min[0], max[1] - min[1]];
+    if span[0] <= 0.0 || span[1] <= 0.0 {
+        return None;
+    }
+    let w = RASTER_SIZE.width as f64;
+    let h = RASTER_SIZE.height as f64;
+    let scale = ((w - 20.0) / span[0]).min((h - 20.0) / span[1]);
+    for p in &mut projected {
+        p[0] = (p[0] - (max[0] + min[0]) * 0.5) * scale + w * 0.5;
+        p[1] = (p[1] - (max[1] + min[1]) * 0.5) * scale + h * 0.5;
+    }
+
+    let mut depth = vec![f64::NEG_INFINITY; RASTER_SIZE.len()];
+    let mut labels = vec![0; RASTER_SIZE.len()];
+    for (&face, &owner) in faces.iter().zip(owners) {
+        raster_triangle(
+            face.map(|v| projected[v as usize]),
+            owner,
+            &mut depth,
+            &mut labels,
+        );
+    }
+    let bounds = Bounds::from_mask(&labels, RASTER_SIZE)?;
+    Some(RenderedView {
+        yaw,
+        labels,
+        bounds,
+    })
+}
+
+fn raster_triangle([a, b, c]: [[f64; 3]; 3], owner: u16, depth: &mut [f64], labels: &mut [u16]) {
+    let p_x = b[1] - c[1];
+    let p_y = c[0] - b[0];
+    let q_x = c[1] - a[1];
+    let q_y = a[0] - c[0];
+    let determinant = p_x * (a[0] - c[0]) + p_y * (a[1] - c[1]);
+    if determinant.abs() < 1e-9 {
+        return;
+    }
+    let inv_det = determinant.recip();
+    let left = a[0].min(b[0]).min(c[0]).floor().max(0.0) as usize;
+    let top = a[1].min(b[1]).min(c[1]).floor().max(0.0) as usize;
+    let right = a[0]
+        .max(b[0])
+        .max(c[0])
+        .ceil()
+        .min(RASTER_SIZE.width as f64 - 1.0) as usize;
+    let bottom = a[1]
+        .max(b[1])
+        .max(c[1])
+        .ceil()
+        .min(RASTER_SIZE.height as f64 - 1.0) as usize;
+    for y in top..=bottom {
+        let dy = y as f64 + 0.5 - c[1];
+        for x in left..=right {
+            let dx = x as f64 + 0.5 - c[0];
+            let u = (p_x * dx + p_y * dy) * inv_det;
+            let v = (q_x * dx + q_y * dy) * inv_det;
+            let w = 1.0 - u - v;
+            if u >= 0.0 && v >= 0.0 && w >= 0.0 {
+                let z = u * a[2] + v * b[2] + w * c[2];
+                let i = y * RASTER_SIZE.width + x;
+                if z > depth[i] {
+                    depth[i] = z;
+                    labels[i] = owner;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Hsv {
+    h: f64,
+    s: f64,
+    v: f64,
+}
+
+fn hsv([r, g, b]: [u8; 3]) -> Hsv {
+    let [r, g, b] = [r, g, b].map(f64::from);
+    let v = r.max(g).max(b);
+    let delta = v - r.min(g).min(b);
+    if delta == 0.0 {
+        return Hsv { h: 0.0, s: 0.0, v };
+    }
+    let sector = if v == r {
+        (g - b) / delta
+    } else if v == g {
+        2.0 + (b - r) / delta
+    } else {
+        4.0 + (r - g) / delta
+    };
+    Hsv {
+        h: (sector * 30.0).round().rem_euclid(180.0),
+        s: (delta / v * 255.0).round(),
+        v,
+    }
+}
+
+fn hue_distance(a: f64, b: f64) -> f64 {
+    let gap = (a - b).abs();
+    gap.min(180.0 - gap)
+}
+
+struct PreparedPhoto {
+    size: Size,
+    hsv: Vec<Hsv>,
+    occupied: Vec<u8>,
+    color_masks: Vec<Vec<u8>>,
+    color_counts: Vec<usize>,
+}
+
+impl PreparedPhoto {
+    fn new(image: &RgbImage, materials: &[[u8; 3]]) -> Self {
+        let factor = (PHOTO_SIDE as f64 / f64::from(image.width().max(image.height()))).min(1.0);
+        let w = (f64::from(image.width()) * factor).round().max(1.0) as u32;
+        let h = (f64::from(image.height()) * factor).round().max(1.0) as u32;
+        let size = Size {
+            width: w as usize,
+            height: h as usize,
+        };
+        let resized = imageops::resize(image, w, h, imageops::FilterType::Lanczos3);
+        let hues: Vec<_> = resized.pixels().map(|p| hsv(p.0)).collect();
+        let occupied = foreground(&resized, &hues, size);
+        let color_masks: Vec<_> = materials
+            .iter()
+            .map(|&rgb| {
+                let sample = hsv(rgb);
+                let mask: Vec<_> = hues
+                    .iter()
+                    .zip(&occupied)
+                    .map(|(pixel, &inside)| {
+                        let matches = if sample.s < 60.0 {
+                            pixel.s < 100.0
+                                && if sample.v < 105.0 {
+                                    pixel.v <= 110.0
+                                } else {
+                                    pixel.v >= 145.0_f64.min(sample.v * 0.75)
+                                }
+                        } else {
+                            hue_distance(sample.h, pixel.h) < 17.0
+                                && pixel.s >= 60.0
+                                && pixel.v >= 58.0
+                        };
+                        u8::from(matches && inside != 0)
+                    })
+                    .collect();
+                close(&mask, size, 1)
+            })
+            .collect();
+        let color_counts = color_masks
+            .iter()
+            .map(|m| m.iter().map(|&v| usize::from(v)).sum())
+            .collect();
+        Self {
+            size,
+            hsv: hues,
+            occupied,
+            color_masks,
+            color_counts,
+        }
+    }
+}
+
+fn edge_profile(image: &RgbImage, range: std::ops::Range<usize>) -> Vec<[f64; 3]> {
+    let mut profile = Vec::with_capacity(image.height() as usize);
+    for y in 0..image.height() {
+        let channels = [0, 1, 2].map(|c| {
+            let mut samples: Vec<_> = range.clone().map(|x| image[(x as u32, y)][c]).collect();
+            samples.sort_unstable();
+            let mid = samples.len() / 2;
+            if samples.len() % 2 == 0 {
+                0.5 * (f64::from(samples[mid - 1]) + f64::from(samples[mid]))
+            } else {
+                f64::from(samples[mid])
+            }
+        });
+        profile.push(channels);
+    }
+    let sigma = image.height() as f64 * 0.022;
+    let radius = (sigma * 4.0).round() as i32;
+    let kernel: Vec<_> = (-radius..=radius)
+        .map(|offset| (-0.5 * (f64::from(offset) / sigma).powi(2)).exp())
+        .collect();
+    let mass: f64 = kernel.iter().sum();
+    (0..profile.len())
+        .map(|row| {
+            let mut average = [0.0; 3];
+            for (offset, &weight) in (-radius..=radius).zip(&kernel) {
+                let i = (row as i32 + offset).clamp(0, profile.len() as i32 - 1) as usize;
+                for (total, sample) in average.iter_mut().zip(profile[i]) {
+                    *total += sample * weight / mass;
+                }
+            }
+            average
+        })
+        .collect()
+}
+
+fn foreground(image: &RgbImage, hues: &[Hsv], size: Size) -> Vec<u8> {
+    let w = size.width as f64;
+    let lo = (w * 0.018).round() as usize;
+    let hi = ((w * 0.055).round() as usize).max(lo + 1);
+    let left = edge_profile(image, lo..hi);
+    let right = edge_profile(image, size.width - hi..size.width - lo);
+    let mut baseline_samples = Vec::with_capacity(size.len() * 3);
+    let mut baseline = Vec::with_capacity(size.len());
+    let mut delta_sq = Vec::with_capacity(size.len());
+    let margin = ((size.width.min(size.height) as f64) * 0.017).round() as usize;
+    for (i, pixel) in image.pixels().enumerate() {
+        let x = i % size.width;
+        let y = i / size.width;
+        let fraction = x as f64 / (w - 1.0).max(1.0);
+        let pixel = pixel.0.map(f64::from);
+        let bg = [0, 1, 2].map(|c| left[y][c] * (1.0 - fraction) + right[y][c] * fraction);
+        baseline_samples.extend(bg);
+        baseline.push(
+            x >= margin && y >= margin && x + margin < size.width && y + margin < size.height,
+        );
+        delta_sq.push(
+            pixel
+                .iter()
+                .zip(bg)
+                .map(|(&a, b)| (a - b) * (a - b))
+                .sum::<f64>(),
+        );
+    }
+    let median = select_fraction(&mut baseline_samples, 0.50);
+    let light_floor = (select_fraction(&mut baseline_samples, 0.95) + 42.0).clamp(88.0, 144.0);
+    let mask = baseline
+        .iter()
+        .enumerate()
+        .map(|(i, &inside)| {
+            let ch = hues[i];
+            let positive = if median < 85.0 {
+                ch.v >= light_floor
+            } else {
+                delta_sq[i] >= 625.0 || (ch.s >= 60.0 && ch.v >= 64.0)
+            };
+            u8::from(inside && positive)
+        })
+        .collect::<Vec<_>>();
+    let radius = ((size.width.min(size.height) as f64) * 0.014).round() as usize;
+    let connected = close(&mask, size, radius);
+    largest_filled_component(&connected, size)
+}
+
+fn select_fraction(values: &mut [f64], fraction: f64) -> f64 {
+    let index = ((values.len() - 1) as f64 * fraction).round() as usize;
+    *values.select_nth_unstable_by(index, f64::total_cmp).1
+}
+
+fn close(mask: &[u8], size: Size, radius: usize) -> Vec<u8> {
+    if radius == 0 {
+        return mask.to_vec();
+    }
+    let a = morphology_axis(mask, size.height, size.width, size.width, 1, radius, true);
+    let b = morphology_axis(&a, size.width, size.height, 1, size.width, radius, true);
+    let c = morphology_axis(&b, size.height, size.width, size.width, 1, radius, false);
+    morphology_axis(&c, size.width, size.height, 1, size.width, radius, false)
+}
+
+fn morphology_axis(
+    mask: &[u8],
+    lines: usize,
+    length: usize,
+    stride: usize,
+    step: usize,
+    radius: usize,
+    grow: bool,
+) -> Vec<u8> {
+    let mut result = vec![0; mask.len()];
+    for line in 0..lines {
+        let offset = line * stride;
+        let mut begin = 0;
+        let mut end = (radius + 1).min(length);
+        let mut sum: usize = (begin..end)
+            .map(|i| usize::from(mask[offset + i * step]))
+            .sum();
+        for index in 0..length {
+            result[offset + index * step] =
+                u8::from(if grow { sum > 0 } else { sum == end - begin });
+            let next_begin = (index + 1).saturating_sub(radius);
+            let next_end = (index + radius + 2).min(length);
+            if next_begin > begin {
+                sum -= usize::from(mask[offset + begin * step]);
+                begin = next_begin;
+            }
+            if next_end > end {
+                sum += usize::from(mask[offset + end * step]);
+                end = next_end;
+            }
+        }
+    }
+    result
+}
+
+fn connected_component(
+    seed: usize,
+    remaining: &mut [u8],
+    size: Size,
+    queue: &mut Vec<usize>,
+    diagonals: bool,
+) {
+    queue.clear();
+    queue.push(seed);
+    remaining[seed] = 0;
+    let mut head = 0;
+    while head < queue.len() {
+        let index = queue[head];
+        head += 1;
+        let x = index % size.width;
+        let y = index / size.width;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if dx == 0 && dy == 0 || !diagonals && dx != 0 && dy != 0 {
+                    continue;
+                }
+                let Some(px) = x.checked_add_signed(dx) else {
+                    continue;
+                };
+                let Some(py) = y.checked_add_signed(dy) else {
+                    continue;
+                };
+                if px >= size.width || py >= size.height {
+                    continue;
+                }
+                let next = py * size.width + px;
+                if remaining[next] != 0 {
+                    remaining[next] = 0;
+                    queue.push(next);
+                }
+            }
+        }
+    }
+}
+
+fn largest_filled_component(mask: &[u8], size: Size) -> Vec<u8> {
+    let mut left = mask.to_vec();
+    let mut queue = Vec::new();
+    let mut largest = Vec::new();
+    for i in 0..left.len() {
+        if left[i] != 0 {
+            connected_component(i, &mut left, size, &mut queue, true);
+            if queue.len() > largest.len() {
+                std::mem::swap(&mut largest, &mut queue);
+            }
+        }
+    }
+    let mut outside = vec![1; mask.len()];
+    for i in largest {
+        outside[i] = 0;
+    }
+    for y in 0..size.height {
+        for x in 0..size.width {
+            if x == 0 || y == 0 || x + 1 == size.width || y + 1 == size.height {
+                let i = y * size.width + x;
+                if outside[i] != 0 {
+                    connected_component(i, &mut outside, size, &mut queue, false);
+                    for &j in &queue {
+                        left[j] = 1;
+                    }
+                }
+            }
+        }
+    }
+    for value in &mut left {
+        *value = u8::from(*value == 0);
+    }
+    left
+}
+
+struct Pose<'a> {
+    view: &'a RenderedView,
+    score: f64,
+    supported_materials: usize,
+    sx: f64,
+    sy: f64,
+    tx: f64,
+    ty: f64,
+}
+
+impl Pose<'_> {
+    fn warped_labels(&self, size: Size) -> impl Iterator<Item = u16> + '_ {
+        let rows: Vec<_> = (0..size.height)
+            .map(|y| ((y as f64 - self.ty) / self.sy).round() as isize)
+            .collect();
+        let columns: Vec<_> = (0..size.width)
+            .map(|x| ((x as f64 - self.tx) / self.sx).round() as isize)
+            .collect();
+        (0..size.len()).map(move |i| {
+            let x = columns[i % size.width];
+            let y = rows[i / size.width];
+            if x < 0 || y < 0 || x as usize >= RASTER_SIZE.width || y as usize >= RASTER_SIZE.height
+            {
+                0
+            } else {
+                self.view.labels[y as usize * RASTER_SIZE.width + x as usize]
+            }
+        })
+    }
+
+    fn warp(&self, size: Size) -> Vec<u16> {
+        self.warped_labels(size).collect()
+    }
+}
+
+fn fit_pose<'a>(
+    view: &'a RenderedView,
+    photo: &PreparedPhoto,
+    bounds: Bounds,
+    materials: &[Option<usize>],
+) -> Option<Pose<'a>> {
+    let sx = bounds.width() as f64 / view.bounds.width() as f64;
+    let sy = bounds.height() as f64 / view.bounds.height() as f64;
+    if !(0.75..=1.33).contains(&(sx / sy)) {
+        return None;
+    }
+    let mut pose = Pose {
+        view,
+        score: 0.0,
+        supported_materials: 0,
+        sx,
+        sy,
+        tx: bounds.left as f64 - sx * view.bounds.left as f64,
+        ty: bounds.top as f64 - sy * view.bounds.top as f64,
+    };
+    let mut total = 0;
+    let mut common = 0;
+    let mut projected = vec![0; photo.color_masks.len()];
+    let mut agreement = vec![0; photo.color_masks.len()];
+    for (i, label) in pose.warped_labels(photo.size).enumerate() {
+        let model_inside = label != 0;
+        let observed_inside = photo.occupied[i] != 0;
+        total += usize::from(model_inside || observed_inside);
+        common += usize::from(model_inside && observed_inside);
+        if let Some(c) = materials[label as usize] {
+            projected[c] += 1;
+            agreement[c] += usize::from(photo.color_masks[c][i] != 0);
+        }
+    }
+    let silhouette = ratio(common, total);
+    if silhouette < 0.45 {
+        return None;
+    }
+    let area = photo.size.len() as f64;
+    let mut color_sum = 0.0;
+    let mut color_count = 0;
+    for (&real, (&model, &hits)) in photo
+        .color_counts
+        .iter()
+        .zip(projected.iter().zip(&agreement))
+    {
+        if (real.min(model) as f64) < area * 0.004 && (real.max(model) as f64) < area * 0.023 {
+            continue;
+        }
+        let coverage = ((real + model) as f64 / (area * 0.085)).min(1.0);
+        let overlap = ratio(hits * 2, real + model);
+        if real.min(model) as f64 >= area * 0.004 && overlap >= 0.15 {
+            pose.supported_materials += 1;
+        }
+        color_sum += coverage * overlap;
+        color_count += 1;
+    }
+    if color_count == 0 {
+        return None;
+    }
+    pose.score = 0.44 * silhouette + 0.56 * color_sum / f64::from(color_count);
+    Some(pose)
+}
+
+fn ratio(numerator: usize, denominator: usize) -> f64 {
+    numerator as f64 / denominator.max(1) as f64
+}
+
+struct ColorRegion {
+    members: Vec<usize>,
+    closed_area: usize,
+}
+
+fn chromatic_regions(photo: &[Hsv], size: Size) -> Vec<ColorRegion> {
+    let mut regions = Vec::new();
+    let mut queue = Vec::new();
+    for hue in (0..180).step_by(6) {
+        let matching: Vec<_> = photo
+            .iter()
+            .map(|p| {
+                u8::from(hue_distance(p.h, f64::from(hue)) <= 9.0 && p.s >= 53.0 && p.v >= 56.0)
+            })
+            .collect();
+        let mut remaining = close(&matching, size, 1);
+        for i in 0..remaining.len() {
+            if remaining[i] == 0 {
+                continue;
+            }
+            connected_component(i, &mut remaining, size, &mut queue, true);
+            let area = queue.len();
+            if (area as f64) < (size.len() as f64 * 0.001).max(16.0)
+                || (area as f64) > size.len() as f64 * 0.23
+            {
+                continue;
+            }
+            let Some(bounds) = Bounds::from_indices(queue.iter().copied(), size) else {
+                continue;
+            };
+            if bounds.width().min(bounds.height()) < 4
+                || bounds.left < 2
+                || bounds.top < 2
+                || bounds.right >= size.width - 2
+                || bounds.bottom >= size.height - 2
+            {
+                continue;
+            }
+            let mut members: Vec<_> = queue
+                .iter()
+                .copied()
+                .filter(|&j| matching[j] != 0)
+                .collect();
+            members.sort_unstable();
+            if !members.is_empty() {
+                regions.push(ColorRegion {
+                    members,
+                    closed_area: area,
+                });
+            }
+        }
+    }
+    regions.sort_by_key(|r| std::cmp::Reverse(r.closed_area));
+    let mut unique: Vec<ColorRegion> = Vec::new();
+    for region in regions {
+        let duplicate = unique.iter().any(|old| {
+            let threshold = (0.64 * region.closed_area.min(old.closed_area) as f64) as usize + 1;
+            let mut common = 0;
+            let mut a = region.members.iter().peekable();
+            let mut b = old.members.iter().peekable();
+            while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+                match x.cmp(y) {
+                    std::cmp::Ordering::Less => {
+                        a.next();
+                    }
+                    std::cmp::Ordering::Greater => {
+                        b.next();
+                    }
+                    std::cmp::Ordering::Equal => {
+                        a.next();
+                        b.next();
+                        common += 1;
+                    }
+                }
+                if common >= threshold {
+                    return true;
+                }
+            }
+            false
+        });
+        if !duplicate {
+            unique.push(region);
+        }
+    }
+    unique
+}
+
+fn corroborated_crop(
+    image: &RgbImage,
+    size: Size,
+    owner_id: u32,
+    label: u16,
+    regions: &[ColorRegion],
+    poses: &[Vec<u16>],
+    pose_margin: f64,
+) -> Option<(usize, AssemblyCrop)> {
+    let best = poses.first()?;
+    let coverage: Vec<_> = poses
+        .iter()
+        .map(|view| view.iter().filter(|&&v| v == label).count())
+        .collect();
+    let projected = coverage[0];
+    if projected == 0 {
+        return None;
+    }
+    let mut candidates: Vec<_> = regions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, region)| {
+            let common = region.members.iter().filter(|&&i| best[i] == label).count();
+            if common == 0 {
+                return None;
+            }
+            Some((
+                ratio(common, projected + region.members.len() - common),
+                index,
+                region,
+            ))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (overlap, index, selected) = *candidates.first()?;
+    let next = candidates.get(1).map_or(0.0, |r| r.0);
+    if overlap < MIN_OVERLAP || overlap - next < MIN_LOCAL_MARGIN {
+        return None;
+    }
+    let passing = poses
+        .iter()
+        .zip(coverage)
+        .filter(|(view, projected)| {
+            let common = selected
+                .members
+                .iter()
+                .filter(|&&i| view[i] == label)
+                .count();
+            ratio(common, *projected + selected.members.len() - common) >= MIN_STABLE_OVERLAP
+        })
+        .count();
+    let stability = ratio(passing, poses.len());
+    if stability < MIN_STABILITY {
+        return None;
+    }
+
+    let bounds = Bounds::from_indices(selected.members.iter().copied(), size)?;
+    let mut observed = vec![0; size.len()];
+    for &i in &selected.members {
+        observed[i] = u8::from(best[i] == label);
+    }
+    let i = interior_sample(&observed, size)?;
+    let point = [
+        (i % size.width) as f64 / (size.width - 1).max(1) as f64,
+        (i / size.width) as f64 / (size.height - 1).max(1) as f64,
+    ];
+    let x = (point[0] * f64::from(image.width() - 1)).round() as u32;
+    let y = (point[1] * f64::from(image.height() - 1)).round() as u32;
+    Some((
+        index,
+        AssemblyCrop {
+            owner_id,
+            point,
+            rgb: image[(x, y)].0,
+            bounds: bounds.normalized(size),
+            overlap,
+            pose_margin,
+            stability,
+        },
+    ))
+}
+
+fn interior_sample(mask: &[u8], size: Size) -> Option<usize> {
+    let mut distances: Vec<usize> = mask
+        .iter()
+        .map(|&pixel| {
+            if pixel == 0 {
+                0
+            } else {
+                size.width + size.height
+            }
+        })
+        .collect();
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let i = y * size.width + x;
+            let left = if x > 0 { distances[i - 1] } else { 0 };
+            let top = if y > 0 { distances[i - size.width] } else { 0 };
+            distances[i] = distances[i].min(1 + left.min(top));
+        }
+    }
+    let mut best = None;
+    let mut best_distance = 0;
+    for y in (0..size.height).rev() {
+        for x in (0..size.width).rev() {
+            let i = y * size.width + x;
+            let right = if x + 1 < size.width {
+                distances[i + 1]
+            } else {
+                0
+            };
+            let lower = if y + 1 < size.height {
+                distances[i + size.width]
+            } else {
+                0
+            };
+            distances[i] = distances[i].min(1 + right.min(lower));
+            if distances[i] >= best_distance && distances[i] != 0 {
+                best_distance = distances[i];
+                best = Some(i);
+            }
+        }
+    }
+    best.filter(|_| best_distance >= 2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VERTICES: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 1.0]];
+    const FACES: [[u32; 3]; 3] = [[0, 1, 2], [0, 2, 1], [2, 1, 0]];
+    const OWNERS: [u32; 3] = [70_004, 77, 900];
+
+    #[test]
+    fn one_color_only_certifies_a_strongly_separated_assembly_direction() {
+        assert!(can_locate_view(0.728, 0.152, 1));
+        assert!(!can_locate_view(0.459, 0.03, 1));
+        assert!(!can_locate_view(0.73, 0.09, 1));
+        assert!(!can_locate_view(0.79, 0.19, 0));
+        assert!(can_locate_view(0.635, 0.126, 3));
+    }
+
+    #[test]
+    fn target_material_is_not_an_anchor() {
+        let anchors = [
+            AssemblyAnchor {
+                owner_id: 70_004,
+                rgb: [90, 180, 24],
+            },
+            AssemblyAnchor {
+                owner_id: 77,
+                rgb: [20, 20, 20],
+            },
+        ];
+        assert_eq!(
+            AssemblyRegistration::new(&VERTICES, &FACES, &OWNERS, &[70_004], &anchors).err(),
+            Some(RegistrationError::TargetAnchor),
+        );
+    }
+
+    #[test]
+    fn edited_scope_uses_native_owner_ids_and_requires_direct_photo_parity() {
+        let anchors = [
+            AssemblyAnchor {
+                owner_id: 77,
+                rgb: [21, 20, 20],
+            },
+            AssemblyAnchor {
+                owner_id: 900,
+                rgb: [220, 221, 220],
+            },
+        ];
+        let model =
+            AssemblyRegistration::new(&VERTICES, &FACES, &OWNERS, &[70_004], &anchors).unwrap();
+        let photo = RgbImage::from_pixel(80, 60, image::Rgb([140, 77, 11]));
+        assert!(model.match_photo(&photo, PhotoParity::Reflected).is_empty());
+        assert!(model.match_photo(&photo, PhotoParity::Unknown).is_empty());
+    }
+    #[test]
+    fn raster_keeps_the_near_surface_when_two_owners_overlap() {
+        let vertices = [
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0],
+            [0.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [0.0, -1.0, 1.0],
+        ];
+        let faces = [[0, 1, 2], [3, 4, 5]];
+        let front = render_view(&vertices, &faces, &[1, 2], 0, 0).unwrap();
+        let rear = render_view(&vertices, &faces, &[1, 2], 180, 0).unwrap();
+        assert!(front.labels.contains(&2));
+        assert!(!front.labels.contains(&1));
+        assert!(rear.labels.contains(&1));
+        assert!(!rear.labels.contains(&2));
+    }
+
+    #[test]
+    fn equal_competing_patches_abstain_and_hidden_owner_has_no_witness() {
+        let size = Size {
+            width: 30,
+            height: 30,
+        };
+        let pixels = |left| -> Vec<usize> {
+            (6..14)
+                .flat_map(|y| (left..left + 7).map(move |x| y * size.width + x))
+                .collect()
+        };
+        let photo = RgbImage::from_pixel(30, 30, image::Rgb([155, 110, 4]));
+        let real = pixels(4);
+        let decoy = pixels(17);
+        let mut labels = vec![0; size.len()];
+        for &i in real.iter().chain(&decoy) {
+            labels[i] = 1;
+        }
+        let poses = vec![labels];
+        let similar = [
+            ColorRegion {
+                closed_area: real.len(),
+                members: real,
+            },
+            ColorRegion {
+                closed_area: decoy.len(),
+                members: decoy,
+            },
+        ];
+        assert!(corroborated_crop(&photo, size, 140, 1, &similar, &poses, 0.08).is_none());
+        assert!(corroborated_crop(&photo, size, 281, 2, &similar[..1], &poses, 0.08).is_none());
+        let (_, safe) =
+            corroborated_crop(&photo, size, 140, 1, &similar[..1], &poses, 0.08).unwrap();
+        assert_eq!(safe.owner_id, 140);
+        assert_eq!(safe.rgb, [155, 110, 4]);
+        assert!(safe.point[0] > 4.0 / 29.0 && safe.point[0] < 10.0 / 29.0);
+    }
+
+    #[test]
+    fn shared_chromatic_patch_cannot_name_two_owners() {
+        let crop = |owner_id| AssemblyCrop {
+            owner_id,
+            point: [0.5, 0.5],
+            rgb: [138, 92, 9],
+            bounds: [0.4, 0.4, 0.6, 0.6],
+            overlap: 0.51,
+            pose_margin: 0.09,
+            stability: 1.0,
+        };
+        let valid = distinct_claims(vec![(2, crop(11)), (3, crop(12)), (2, crop(13))]);
+        assert_eq!(
+            valid.iter().map(|crop| crop.owner_id).collect::<Vec<_>>(),
+            [12]
+        );
+    }
+}
