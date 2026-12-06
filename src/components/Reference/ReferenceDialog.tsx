@@ -28,6 +28,11 @@ import {
   type VisionConfig,
 } from "./vision";
 import { refineVisionOutlines } from "./localPatches";
+import {
+  analyzeSemanticReference, bindSemanticRegions, semanticHighlight, wholePartFaces,
+  type SemanticAnalysis, type SemanticCandidate,
+} from "./semanticReference";
+import { SemanticCandidates } from "./SemanticCandidates";
 import { ReferenceImages, loadReferenceImages, type ReferenceImage } from "./ReferenceImages";
 import { editProvider, loadProvider, loadProviderId, restoreSavedProvider, saveProvider } from "./visionProviders";
 import { afterPaint, ReferenceProgress } from "./ReferenceProgress";
@@ -70,10 +75,18 @@ export function ReferenceDialog({
     viewport = useRef<ReferenceViewportHandle>(null);
   const serial = useRef(0),
     live = useRef(false);
+  const [mode, setMode] = useState<"semantic" | "panda">("semantic");
+  const isSemantic = mode === "semantic";
+  const [focus, setFocus] = useState("");
+  const [semanticItems, setSemanticItems] = useState<SemanticCandidate[]>([]);
+  const [semanticSubject, setSemanticSubject] = useState<Pick<SemanticAnalysis, "subject" | "category"> | null>(null);
+  const [semanticActive, setSemanticActive] = useState("");
+  const [pickParts, setPickParts] = useState(false);
   const [sources, setSources] = useState<ReferenceImage[]>([]);
   const [primary, setPrimary] = useState<number>();
   const source = sources.find((item) => item.id === primary) ??
     sources.find((item) => item.view === "front") ?? sources[0];
+  const orderedReferences = useMemo(() => source ? [source, ...sources.filter(item => item.id !== source.id)] : [], [source, sources]);
   const [loading, setLoading] = useState(false);
   const loadingRef = useRef(false);
   const nextImageId = useRef(0);
@@ -108,28 +121,29 @@ export function ReferenceDialog({
   const chosen = items.find((c) => c.source.side === active);
   const accepted = useMemo(() => items.filter((c) => c.accepted), [items]);
   const pairPending = accepted.length === 2 && accepted.some((item) => !item.target);
-  const highlights = useMemo(
-    () =>
-      accepted.map((c) => ({
+  const semanticChosen = semanticItems.find(item => item.id === semanticActive);
+  const selected = useMemo(() => isSemantic
+    ? semanticItems.filter(c => c.accepted).map((c) => ({ name: c.name, faceIndices: c.faceIndices }))
+    : accepted.map(c => ({
+        name: c.source.side === "left" ? (language === "zh" ? "左眼圈" : "Left eye patch") : (language === "zh" ? "右眼圈" : "Right eye patch"),
         faceIndices: c.faceIndices,
-        color: sideColor(c.source.side),
-      })),
-    [accepted],
-  );
-  const seen = new Set<number>();
-  let overlap = false;
-  for (const region of accepted)
-    for (const face of region.faceIndices) {
-      if (seen.has(face)) overlap = true;
+      })), [accepted, isSemantic, language, semanticItems]);
+  const highlights = useMemo(() => isSemantic
+    ? semanticItems.flatMap((c, i) => c.accepted ? [{ faceIndices: c.faceIndices, color: semanticHighlight(i) }] : [])
+    : accepted.map(c => ({ faceIndices: c.faceIndices, color: sideColor(c.source.side) })),
+  [accepted, isSemantic, semanticItems]);
+  const overlap = useMemo(() => {
+    const seen = new Set<number>();
+    for (const region of selected) for (const face of region.faceIndices) {
+      if (seen.has(face)) return true;
       seen.add(face);
     }
-  const ready =
-    !!view &&
-    revision !== null &&
-    accepted.length > 0 &&
-    accepted.every((c) => c.faceIndices.length > 0 && isSimple(c.contour)) &&
-    !overlap &&
-    activeTab === tab;
+    return false;
+  }, [selected]);
+  const ready = !!view && revision !== null && selected.length > 0 &&
+    selected.every(c => c.faceIndices.length > 0) && !overlap && activeTab === tab &&
+    (isSemantic || accepted.every(c => isSimple(c.contour)));
+  const hasCandidates = isSemantic ? semanticItems.length > 0 : items.length > 0;
   const aspect = source ? source.pixels.width / source.pixels.height : 1;
   useLayoutEffect(() => {
     const el = dialog.current!;
@@ -176,6 +190,10 @@ export function ReferenceDialog({
   function clearResult() {
     serial.current++;
     setItems([]);
+    setSemanticItems([]);
+    setSemanticSubject(null);
+    setSemanticActive("");
+    setPickParts(false);
     setView(null);
     setEdit(false);
     setEdgePick(false);
@@ -242,22 +260,45 @@ export function ReferenceDialog({
     try {
       await afterPaint();
       if (request !== serial.current) return;
-      const frame = await viewport.current.capture();
+      const stillCurrent = () => request === serial.current;
+      const frame = await viewport.current.capture(isSemantic ? "semantic" : undefined, stillCurrent);
       if (request !== serial.current) return;
       setAnalysisStatus(ai
         ? l("正在等待视觉模型…", "Waiting for the vision model…")
         : l("正在提取暗色轮廓…", "Extracting dark contours…"));
       if (!ai) await afterPaint();
       if (request !== serial.current) return;
+      const references = orderedReferences.map(({ url, view }) => ({ dataUrl: url, view }));
+      if (isSemantic) {
+        if (!frame.semantic) throw Error(l("无法准备白模零件视图。", "Could not prepare the numbered model view."));
+        const result = await analyzeSemanticReference(config, references, frame.semantic.image,
+          Array.from(frame.semantic.parts.keys()), language, focus.trim(), frame.semantic.shapeGuide);
+        if (!stillCurrent()) return;
+        setAnalysisStatus(l("正在匹配白模部件和表面…", "Matching model parts and surfaces…"));
+        await afterPaint();
+        if (!stillCurrent()) return;
+        const candidates = await bindSemanticRegions(result.regions, frame.semantic, stillCurrent);
+        if (!stillCurrent()) return;
+        setView(frame);
+        setSemanticSubject({ subject: result.subject, category: result.category });
+        setSemanticItems(candidates);
+        setSemanticActive(candidates[0]?.id ?? "");
+        setNote([result.message, result.rejected > 0
+          ? l(`已略过 ${result.rejected} 个无法核对的候选。`, `Skipped ${result.rejected} unverified suggestions.`)
+          : ""].filter(Boolean).join(" "));
+        const count = candidates.filter(c => c.accepted).length;
+        if (!count) setError(l("没有匹配到可用的白模分区。可以旋转白模或填写想找的部位。",
+          "No matching model regions. Reorient the model or specify which parts to find."));
+        else setVisionResult({ count, seconds: Math.round((performance.now() - startedAt) / 1000) });
+        return;
+      }
       const eyesPromise = ai
         ? invoke<EyeEvidence[]>("detect_eye_regions_auto", { tabId: tab }).catch(() => [])
         : Promise.resolve([]);
       const result = ai
         ? await analyzeVision(
             config,
-            [source, ...sources.filter((item) => item.id !== source.id)].map(
-              ({ url, view }) => ({ dataUrl: url, view }),
-            ),
+            references,
             frame.image,
           )
         : extractLocalPatches(source.pixels);
@@ -303,7 +344,9 @@ export function ReferenceDialog({
         setError(ai && /HTTP (401|403)\b/.test(message)
           ? l("视觉服务拒绝了请求，请在右上角检查 API 密钥和模型权限。", "The vision provider rejected the request. Check the API key and model access in Vision providers.") + " " + message
           : ai && /vision request timed out/i.test(message)
-            ? l("视觉服务响应超时。可以重试，或改用本地提取。", "The vision request timed out. Retry or extract contours locally.")
+            ? isSemantic
+              ? l("视觉服务响应超时，可以重试。", "The vision request timed out. You can retry.")
+              : l("视觉服务响应超时。可以重试，或改用本地提取。", "The vision request timed out. Retry or extract contours locally.")
             : message);
       }
     } finally {
@@ -402,6 +445,55 @@ export function ReferenceDialog({
     );
     setError("");
   }
+  function pickSemanticPart(face: number) {
+    const target = view?.semantic;
+    const region = semanticChosen;
+    if (!target || !region || region.contour.length || !pickParts || saving || busy) return;
+    const part = Array.from(target.parts).find(([, faces]) => faces.includes(face));
+    if (!part) {
+      setError(l("这个表面没有可选的零件编号。", "This surface has no selectable part number."));
+      return;
+    }
+    const ids = region.partIds.includes(part[0])
+      ? region.partIds.filter(id => id !== part[0])
+      : [...region.partIds, part[0]];
+    const faceIndices = wholePartFaces(target.parts, ids);
+    setSemanticItems(list => list.map(c => c.id === region.id
+      ? { ...c, partIds: ids, faceIndices, accepted: faceIndices.length > 0 } : c));
+    setError("");
+  }
+
+  async function changeSemanticOutline(id: string, contour: Point[], delta: Point) {
+    const target = view?.semantic;
+    const region = semanticItems.find(c => c.id === id);
+    if (!target || !region?.anchor || saving || busy) return;
+    const anchor: Point = [region.anchor[0] + delta[0], region.anchor[1] + delta[1]];
+    if (!isSimple(contour) || contour.some(p => p.some(n => n < 0 || n > 1)) || !inside(anchor, contour)) {
+      setError(l("请让边界留在视图内，并保留选区中心。", "Keep the outline inside the view and around its centre."));
+      return;
+    }
+    const request = ++serial.current;
+    const stillCurrent = () => request === serial.current;
+    setBusy(true);
+    setVisionStartedAt(undefined);
+    setAnalysisStatus(l("正在更新表面选区…", "Updating the surface selection…"));
+    try {
+      await afterPaint();
+      if (!stillCurrent()) return;
+      const faceIndices = await target.selectContour(contour, anchor, region.partIds, stillCurrent);
+      if (!stillCurrent()) return;
+      if (!faceIndices.length) {
+        setError(l("调整后没有匹配到面片，已保留原边界。", "The edit found no matching faces. The previous outline was kept."));
+        return;
+      }
+      setSemanticItems(list => list.map(c => c.id === id ? { ...c, contour, anchor, faceIndices, accepted: true } : c));
+      setError("");
+    } catch (e) {
+      if (stillCurrent()) setError(String(e));
+    } finally {
+      if (stillCurrent()) setBusy(false);
+    }
+  }
   const name = (s: Side) =>
     s === "left"
       ? l("左眼圈", "Left eye patch")
@@ -413,15 +505,11 @@ export function ReferenceDialog({
     setError("");
     try {
       await afterPaint();
-      const regions = accepted.map((c) => ({
-        name: name(c.source.side),
-        faceIndices: c.faceIndices,
-      }));
       const dto = decodeMeshResponse(
         await invoke<ArrayBuffer | MeshData>("apply_reference_regions", {
           tabId: tab,
           revision,
-          regions,
+          regions: selected,
         }),
       );
       if (!dto || dto.tabId !== tab) throw Error("Unexpected reference plate");
@@ -438,7 +526,7 @@ export function ReferenceDialog({
       if (live.current) setSaving(false);
     }
   }
-  const placing = !!chosen?.accepted && !chosen.contour.length;
+  const placing = !isSemantic && !!chosen?.accepted && !chosen.contour.length;
   const eyeSide = active === "left"
     ? l("画面右侧", "right of the image")
     : l("画面左侧", "left of the image");
@@ -503,14 +591,14 @@ export function ReferenceDialog({
           <div className="projection-bar">
             <strong>
               {edit
-                ? l("眼圈定位与修边", "Patch placement")
+                ? isSemantic ? l("语义分区修边", "Edit semantic outlines") : l("眼圈定位与修边", "Patch placement")
                 : l("模型预览", "Model preview")}
             </strong>
-            {view && items.length > 0 && (
+            {view && hasCandidates && (!isSemantic || semanticItems.some(c => c.contour.length > 0)) && (
               <button
                 className="cym-btn"
                 disabled={saving}
-                onClick={() => setEdit(!edit)}
+                onClick={() => { setEdit(!edit); setPickParts(false); }}
               >
                 {edit
                   ? l("查看实际分区 · 旋转", "Inspect selected faces · orbit")
@@ -539,43 +627,72 @@ export function ReferenceDialog({
                   axes={axes}
                   orbit={!busy && !saving}
                   regions={highlights}
+                  onPick={isSemantic && pickParts ? pickSemanticPart : undefined}
                   onError={setViewError}
                 />
               )}
             </div>
-            {edit && view && (
+            {edit && view && isSemantic && (
               <ContourEditor
                 image={view.image}
-                items={items}
+                items={semanticItems.filter(c => c.contour.length > 0).map(c => ({
+                  id: c.id, accepted: c.accepted || c.id === semanticActive, contour: c.contour,
+                  target: c.anchor, color: semanticHighlight(Number(c.id)),
+                }))}
+                active={semanticActive}
+                onActive={setSemanticActive}
+                onPlace={() => {}}
+                onChange={(id, contour, delta) => void changeSemanticOutline(id, contour, delta)}
+                disabled={saving || busy}
+                label={l("语义分区边界编辑", "Semantic region contour editor")}
+                edgePick={false}
+              />
+            )}
+            {edit && view && !isSemantic && (
+              <ContourEditor
+                image={view.image}
+                items={items.map(c => ({ ...c, id: c.source.side, color: sideColor(c.source.side) }))}
                 active={active}
                 onActive={setActive}
                 onPlace={locate}
                 onChange={change}
                 disabled={saving}
-                lang={language}
+                label={l("眼圈位置与边界编辑", "Eye patch contour editor")}
                 edgePick={edgePick}
                 picking={placing || edgePick}
               />
             )}
           </div>
           <small>
-            {edit
-              ? name(active) + " · " + hints
+            {isSemantic && pickParts && semanticChosen
+              ? semanticChosen.name + " · " + l("点选白模零件可增减选区。", "Click a model part to include or remove it.")
+              : edit
+              ? isSemantic ? l("拖动色块移动轮廓，也可拖动轮廓点。", "Drag an outline to move it, or drag its handles.") : name(active) + " · " + hints
               : view
                 ? l(
                     "高亮面片即将写入分区。拖动旋转检查边缘与背面。",
                     "Highlighted faces are the exact selection. Orbit to inspect edges and the back.",
                   )
-                : l(
-                    "将白模转到近正面，再分析参考图。",
-                    "Orient the unpainted model near frontal before analysis.",
-                  )}
+                : isSemantic
+                ? l("转动白模，让想识别的部位可见。", "Orient the model so the parts you want are visible.")
+                : l("将白模转到近正面，再分析参考图。", "Orient the unpainted model near frontal before analysis.")}
           </small>
         </section>
         <fieldset className="projection-settings" disabled={saving}>
+          <label className="reference-semantic-input">
+            {l("分区模式", "Segmentation mode")}
+            <select disabled={busy} value={mode} onChange={e => {
+              clearResult();
+              setMode(e.target.value === "panda" ? "panda" : "semantic");
+            }}>
+              <option value="semantic">{l("通用语义分区", "Semantic regions")}</option>
+              <option value="panda">{l("熊猫眼圈", "Panda eye patches")}</option>
+            </select>
+          </label>
           <ReferenceImages
             images={sources}
             primary={source?.id}
+            semantic={isSemantic}
             disabled={saving || loading}
             zh={language === "zh"}
             onAdd={(files) => void addImages(files)}
@@ -595,6 +712,17 @@ export function ReferenceDialog({
               if (id === primary) setPrimary(undefined);
             }}
           />
+          {isSemantic && (
+            <label className="reference-semantic-input">
+              {l("想识别的部位（可选）", "Parts to look for")}
+              <input disabled={busy} value={focus} maxLength={240}
+                placeholder={l("例如：盒盖、面罩、前后轮", "e.g. lid, faceplate, wheels")}
+                onChange={e => {
+                  clearResult();
+                  setFocus(e.target.value);
+                }} />
+            </label>
+          )}
           {providerEndpointReady && (
             <small>
               {needsHttpPermission
@@ -609,16 +737,20 @@ export function ReferenceDialog({
             onClick={() => providerConfigured ? void analyze(true) : setProviderOpen(true)}
           >
             {providerConfigured
-              ? l("用视觉 AI 建议眼圈", "Suggest with vision AI")
+              ? isSemantic
+                ? l("建议语义分区", "Suggest semantic regions")
+                : l("用视觉 AI 建议眼圈", "Suggest with vision AI")
               : l("配置视觉服务", "Set up vision provider")}
           </button>
-          <button
-            className="cym-btn"
-            disabled={!source || loading || providerOpen || busy || revision === null || !!viewError}
-            onClick={() => void analyze(false)}
-          >
-            {l("本地提取暗色轮廓", "Extract dark contours locally")}
-          </button>
+          {!isSemantic && (
+            <button
+              className="cym-btn"
+              disabled={!source || loading || providerOpen || busy || revision === null || !!viewError}
+              onClick={() => void analyze(false)}
+            >
+              {l("本地提取暗色轮廓", "Extract dark contours locally")}
+            </button>
+          )}
           {loading && <ReferenceProgress label={l("正在载入参考图…", "Loading references…")} />}
           {busy && (
             <div className="reference-analysis-actions">
@@ -630,7 +762,8 @@ export function ReferenceDialog({
               {visionStartedAt !== undefined && (
                 <button type="button" className="cym-btn" onClick={() => {
                   clearResult();
-                  setNote(l("已停止等待。可以重试 AI，或改用本地提取。", "Stopped waiting. Retry AI or extract contours locally."));
+                  setNote(isSemantic ? l("已停止等待，可以重试。", "Stopped waiting. You can retry.")
+                    : l("已停止等待。可以重试 AI，或改用本地提取。", "Stopped waiting. Retry AI or extract contours locally."));
                 }}>
                   {l("停止等待", "Stop waiting")}
                 </button>
@@ -640,7 +773,10 @@ export function ReferenceDialog({
           {saving && <ReferenceProgress label={l("正在写入分区…", "Applying regions…")} />}
           {visionResult && (
             <div className="reference-result-summary" role="status">
-              {l(
+              {isSemantic ? l(
+                `AI 已匹配 ${visionResult.count} 个语义候选 · 用时 ${visionResult.seconds} 秒`,
+                `AI matched ${visionResult.count} semantic candidates · ${visionResult.seconds} seconds`,
+              ) : l(
                 `AI 已生成 ${visionResult.count} 个眼圈候选 · 用时 ${visionResult.seconds} 秒`,
                 `AI found ${visionResult.count} eye patch candidates · ${visionResult.seconds} seconds`,
               )}
@@ -650,7 +786,32 @@ export function ReferenceDialog({
           {placing && edit && (
             <small>{l("请在左侧白模上点选，选中后会标记眼位并切换到下一侧。", "Click the model on the left. An eye marker appears and the next side becomes active.")}</small>
           )}
-          {items.map((c) => (
+          {isSemantic && (
+            <SemanticCandidates
+              items={semanticItems}
+              analysis={semanticSubject}
+              active={semanticActive}
+              editing={edit || pickParts}
+              references={orderedReferences}
+              zh={language === "zh"}
+              disabled={busy || saving}
+              onToggle={(id, checked) => {
+                if (id !== semanticActive) {
+                  setEdit(false);
+                  setPickParts(false);
+                }
+                setSemanticActive(id);
+                setSemanticItems(list => list.map(c => c.id === id ? { ...c, accepted: checked } : c));
+              }}
+              onEdit={item => {
+                setSemanticActive(item.id);
+                setEdit(item.contour.length > 0);
+                setPickParts(item.contour.length === 0);
+                setError("");
+              }}
+            />
+          )}
+          {!isSemantic && items.map((c) => (
             <div key={c.source.side} className="reference-candidate">
               <label>
                 <input
@@ -699,7 +860,7 @@ export function ReferenceDialog({
               </small>
             </div>
           ))}
-          {view && chosen?.accepted && chosen.contour.length > 0 && (
+          {!isSemantic && view && chosen?.accepted && chosen.contour.length > 0 && (
             <div className="reference-tools">
               <button
                 className="cym-btn"
@@ -769,10 +930,9 @@ export function ReferenceDialog({
           )}
           {overlap && (
             <small role="alert">
-              {l(
-                "左右眼圈重叠，请调整边界或仅采纳一侧。",
-                "The patches overlap. Edit the outline or accept only one side.",
-              )}
+              {isSemantic
+                ? l("候选分区有重叠，请调整边界或取消其中一项。", "Candidates overlap. Adjust the boundary or deselect one.")
+                : l("左右眼圈重叠，请调整边界或仅采纳一侧。", "The patches overlap. Edit the outline or accept only one side.")}
             </small>
           )}
           {view && (

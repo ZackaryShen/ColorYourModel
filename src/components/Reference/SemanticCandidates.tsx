@@ -1,0 +1,72 @@
+import type { ReferenceImage } from "./ReferenceImages";
+import type { SemanticAnalysis, SemanticCandidate } from "./semanticReference";
+import { semanticHighlight } from "./semanticReference";
+
+const kindLabel = {
+  part: ["部件", "Part"],
+  material: ["材质区", "Material region"],
+  detail: ["细节", "Detail"],
+};
+
+export function SemanticCandidates({
+  items, analysis, active, editing, references, zh, disabled, onToggle, onEdit,
+}: {
+  items: SemanticCandidate[];
+  analysis: Pick<SemanticAnalysis, "subject" | "category"> | null;
+  active: string;
+  editing: boolean;
+  references: ReferenceImage[];
+  zh: boolean;
+  disabled: boolean;
+  onToggle: (id: string, accepted: boolean) => void;
+  onEdit: (item: SemanticCandidate) => void;
+}) {
+  const l = (cn: string, en: string) => zh ? cn : en;
+  return <>
+    {analysis?.subject && (
+      <p className="reference-semantic-subject">
+        <strong>{analysis.subject}</strong>{analysis.category && <> · {analysis.category}</>}
+      </p>
+    )}
+    {items.map((region, index) => {
+      const source = references[region.evidence.image - 1];
+      const chosen = active === region.id;
+      return (
+        <div key={region.id} className="reference-candidate">
+          <label className="reference-semantic-choice">
+            <input
+              type="checkbox"
+              checked={region.accepted}
+              disabled={disabled || region.faceIndices.length === 0}
+              onChange={(e) => onToggle(region.id, e.target.checked)}
+            />
+            <span className="reference-semantic-swatch" aria-hidden style={{ background: semanticHighlight(index) }} />
+            {region.name}
+          </label>
+          <button type="button" className="cym-btn" disabled={disabled} aria-pressed={chosen && editing}
+            onClick={() => onEdit(region)}
+          >
+            {region.contour.length ? l("修边", "Edit outline") : l("调整零件", "Adjust parts")}
+          </button>
+          <small>
+            {kindLabel[region.kind][zh ? 0 : 1]} · {region.faceIndices.length
+              ? region.faceIndices.length + " " + l("面", "faces")
+              : l("没有落到可选的白模表面", "No selectable model faces")}
+            {region.color && <span className="reference-source-color">
+              <span className="reference-semantic-swatch" aria-hidden style={{ background: region.color }} />{region.color}
+            </span>}
+            {source && <> · {source.name}</>}
+          </small>
+          {chosen && source && (
+            <figure className="reference-semantic-evidence">
+              <div>
+                <img src={source.url} alt={l("参考图证据", "Reference evidence")} />
+                <span aria-hidden style={{ left: `${region.evidence.point[0] * 100}%`, top: `${region.evidence.point[1] * 100}%` }} />
+              </div>
+            </figure>
+          )}
+        </div>
+      );
+    })}
+  </>;
+}

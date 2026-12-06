@@ -23,6 +23,14 @@ import {
 } from "./referenceGeometry";
 
 import { fitIsolatedMarking, type MarkingFit } from "./isolatedMarking";
+import {
+  buildSemanticParts,
+  findVisibleSemanticParts,
+  paintSemanticMarkers,
+  selectSemanticContour,
+  thinPartViews,
+  type SemanticTopology,
+} from "./semanticGeometry";
 
 export type Axes = {
   right: [number, number, number];
@@ -43,9 +51,16 @@ export interface LockedView {
   fitMarking?: (contour: Point[], faces: number[], eye: Point, excluded: Set<number>, hole: Point[], active: () => boolean) => Promise<MarkingFit | null>;
   hasEyeRelief?: (center: Point, spacing: number) => boolean;
   globeRadius?: (center: Point, extent: number) => number;
+  semantic?: {
+    image: string;
+    shapeGuide?: string;
+    parts: ReadonlyMap<number, number[]>;
+    selectContour: (contour: Point[], anchor: Point, partIds: number[],
+      active?: () => boolean) => Promise<number[]>;
+  };
 }
 export interface ReferenceViewportHandle {
-  capture: () => Promise<LockedView>;
+  capture: (mode?: "semantic", active?: () => boolean) => Promise<LockedView>;
 }
 interface Props {
   mesh: MeshData;
@@ -64,7 +79,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
     const latest = useRef(props);
     latest.current = props;
     const api = useRef<{
-      capture: () => Promise<LockedView>;
+      capture: ReferenceViewportHandle["capture"];
       paint: (regions: Highlight[]) => void;
       orbit: (enabled: boolean) => void;
     } | null>(null);
@@ -73,9 +88,9 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
     useImperativeHandle(
       ref,
       () => ({
-        capture() {
+        capture(mode, active) {
           if (!api.current) throw Error("3D view is unavailable");
-          return api.current.capture();
+          return api.current.capture(mode, active);
         },
       }),
       [],
@@ -155,14 +170,15 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
       controls.target.copy(sphere.center);
       controls.enabled = props.orbit ?? true;
       controls.update();
-      const draw = () => {
+      const renderFrom = (view: T.OrthographicCamera) => {
         light.position
-          .copy(camera.position)
-          .addScaledVector(camera.up, extent * 2);
+          .copy(view.position)
+          .addScaledVector(view.up, extent * 2);
         light.target.position.copy(controls.target);
         light.target.updateMatrixWorld();
-        renderer.render(scene, camera);
+        renderer.render(scene, view);
       };
+      const draw = () => renderFrom(camera);
       const resize = () => {
         const side = Math.min(
           900,
@@ -181,6 +197,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
       observer.observe(el);
       controls.addEventListener("change", draw);
       const reverse = new Map(ids.map((id, i) => [id, i]));
+      let semanticTopology: SemanticTopology | undefined;
       function paint(regions: Highlight[]) {
         for (let i = 0; i < color.count; i++)
           color.setXYZ(i, neutral.r, neutral.g, neutral.b);
@@ -196,12 +213,37 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
         color.needsUpdate = true;
         draw();
       }
+      function captureShapeGuide() {
+        const views = thinPartViews(mesh.bbox, mesh.vertices);
+        if (!views) return undefined;
+        const guide = document.createElement("canvas");
+        const side = Math.min(canvas.width, 480);
+        guide.width = side * views.length;
+        guide.height = side;
+        const context = guide.getContext("2d");
+        if (!context) return undefined;
+        const isolated = new T.OrthographicCamera(-extent, extent, extent, -extent, extent * 0.01, extent * 50);
+        object.material = neutralMaterial;
+        try {
+          for (const [index, { direction, up }] of views.entries()) {
+            isolated.up.copy(up);
+            isolated.position.copy(sphere.center).addScaledVector(direction, extent * 4);
+            isolated.lookAt(sphere.center);
+            renderFrom(isolated);
+            context.drawImage(canvas, side * index, 0, side, side);
+          }
+          return guide.toDataURL("image/jpeg", 0.92);
+        } finally {
+          object.material = material;
+          draw();
+        }
+      }
       api.current = {
         orbit: (enabled) => {
           controls.enabled = enabled;
         },
         paint,
-        async capture() {
+        async capture(mode, active = () => true) {
           const locked = camera.clone();
           locked.updateMatrixWorld();
           const image = await new Promise<string>((resolve, reject) => {
@@ -228,13 +270,39 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
             const hit = pick(tree, locked, p);
             return hit ? (-hit.distance * locked.zoom) / (locked.right - locked.left) : null;
           };
+          const pickFace = (p: Point) => {
+            const i = pick(tree, locked, p)?.faceIndex;
+            return i == null ? null : ids[i];
+          };
+          let semantic: LockedView["semantic"];
+          if (mode === "semantic") {
+            const topology = semanticTopology ??= await buildSemanticParts(
+              mesh.faces, mesh.vertices.length / 3, ids, active,
+            );
+            const markers = await findVisibleSemanticParts(topology, pickFace, active);
+            const parts = new Map(markers.map(({ id }) => [id, topology.parts.get(id)!]));
+            const marked = await paintSemanticMarkers(image, markers);
+            if (!active()) throw new DOMException("Semantic capture cancelled", "AbortError");
+            semantic = {
+              image: marked,
+              shapeGuide: parts.size === 1 && topology.parts.size === 1 && ids.length === mesh.faceCount
+                ? captureShapeGuide() : undefined,
+              parts,
+              selectContour(contour, anchor, partIds, selecting = active) {
+                cache ??= {
+                  centers: new Float64Array(ids.length * 2).fill(NaN),
+                  visibility: new Uint8Array(ids.length),
+                };
+                return selectSemanticContour(mesh, { faceToPart: topology.faceToPart, parts },
+                  geometry, tree, ids, locked, contour, anchor, partIds, selecting, cache);
+              },
+            };
+          }
           return {
             image,
+            semantic,
             project: (p) => project(new T.Vector3(...p), locked),
-            pickFace: (p) => {
-              const i = pick(tree, locked, p)?.faceIndex;
-              return i == null ? null : ids[i];
-            },
+            pickFace,
             hasEyeRelief: (center, spacing) => hasEyeRelief(center, spacing, depth),
             globeRadius: (center, range) => estimateGlobeRadius(center, range, depth),
             fitMarking: (contour, faces, eye, excluded, hole, active) => fitIsolatedMarking(

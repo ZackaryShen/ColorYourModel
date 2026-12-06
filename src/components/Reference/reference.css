@@ -278,3 +278,59 @@
 .reference-overlay.is-picking * {
   cursor: crosshair !important;
 }
+
+.reference-semantic-input {
+  display: grid;
+  gap: 5px;
+}
+.reference-semantic-input input,
+.reference-semantic-input select {
+  min-width: 0;
+  box-sizing: border-box;
+  font: inherit;
+  color: var(--text-1);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 5px 7px;
+}
+.reference-semantic-subject { margin: 0; }
+.reference-semantic-choice,
+.reference-source-color {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.reference-source-color { margin-inline-start: 8px; }
+.reference-semantic-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex: 0 0 10px;
+  border: 1px solid var(--border);
+}
+.reference-semantic-evidence {
+  grid-column: 1/-1;
+  margin: 0;
+}
+.reference-semantic-evidence > div {
+  position: relative;
+  display: table;
+  max-width: 100%;
+}
+.reference-semantic-evidence img {
+  display: block;
+  max-width: 100%;
+  max-height: 116px;
+  border-radius: 4px;
+}
+.reference-semantic-evidence span {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px #232930;
+  transform: translate(-50%, -50%);
+}

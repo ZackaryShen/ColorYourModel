@@ -38,6 +38,11 @@ vi.mock("./ReferenceViewport", async () => {
           pickFace: () => 1,
           project: (p: number[]) => p.slice(0, 2),
           select: (poly: number[][]) => (poly[0][0] > 0.5 ? [2] : [0]),
+          semantic: {
+            image: "data:image/png;base64,numbered",
+            parts: new Map([[1, [0, 1]], [2, [2]]]),
+            selectContour: async () => [0],
+          },
         }),
       }));
       return (
@@ -73,11 +78,13 @@ const response = {
     reason: "",
   })),
 };
-function start() {
+function start(mode: "panda" | "semantic" = "panda") {
   const close = vi.fn();
   const { container } = render(
     <ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={close} />,
   );
+  const modeSelect = screen.queryByLabelText("Segmentation mode");
+  if (modeSelect) fireEvent.change(modeSelect, { target: { value: mode } });
   fireEvent.change(container.querySelector("input[type=file]")!, {
     target: { files: [new File(["a"], "panda.png", { type: "image/png" })] },
   });
@@ -379,4 +386,68 @@ it("confirms a single visible eye after a centre and an edge pick", async () => 
     revision: 11,
     regions: [{ name: "Left eye patch", faceIndices: [2] }],
   });
+});
+
+it("previews and commits two named semantic parts without entering the eye workflow", async () => {
+  editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "" });
+  const original = stubs.invoke.getMockImplementation()!;
+  stubs.invoke.mockImplementation((cmd, params) => {
+    if (cmd !== "analyze_semantic_reference") return original(cmd, params);
+    expect(params).toMatchObject({
+      references: [{ dataUrl: "data:image/png;base64,abc", view: "unknown" }],
+      targetDataUrl: "data:image/png;base64,numbered", partIds: [1, 2],
+      focus: "yellow lid and black faceplate",
+    });
+    return Promise.resolve({
+      subject: "Exaid tissue box", category: "prop", message: "",
+      regions: [
+        { name: "Yellow lid", kind: "part", color: "#FDCF35", evidence: { image: 1, point: [.5,.2] }, partIds: [2], contour: [], anchor: null },
+        { name: "Black faceplate", kind: "part", color: "#232323", evidence: { image: 1, point: [.5,.6] }, partIds: [1], contour: [], anchor: null },
+      ],
+    });
+  });
+  const close = start("semantic");
+  await screen.findByAltText("panda.png");
+  fireEvent.change(screen.getByLabelText("Parts to look for"), {
+    target: { value: "yellow lid and black faceplate" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Suggest semantic regions" }));
+  await screen.findByRole("checkbox", { name: "Black faceplate" });
+  expect(screen.getByText("Visible faces 2,0,1")).toBeTruthy();
+  expect(stubs.invoke.mock.calls.some(([command]) => command === "detect_eye_regions_auto")).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "Confirm selected regions" }));
+  await waitFor(() => expect(close).toHaveBeenCalledOnce());
+  expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
+    tabId: 5, revision: 11,
+    regions: [
+      { name: "Yellow lid", faceIndices: [2] },
+      { name: "Black faceplate", faceIndices: [0, 1] },
+    ],
+  });
+});
+
+
+it("invalidates white lower-jaw candidate when the focus changes to black faceplate", async () => {
+  editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "" });
+  const original = stubs.invoke.getMockImplementation()!;
+  stubs.invoke.mockImplementation((cmd, params) => {
+    if (cmd !== "analyze_semantic_reference") return original(cmd, params);
+    return Promise.resolve({
+      subject: "Exaid tissue box", category: "prop", message: "",
+      regions: [
+        { name: "White lower jaw plate", kind: "part", color: "#F2F2F2", evidence: { image: 1, point: [.5,.6] }, partIds: [1], contour: [], anchor: null },
+      ],
+    });
+  });
+  start("semantic");
+  await screen.findByAltText("panda.png");
+  const focus = screen.getByLabelText("Parts to look for");
+  fireEvent.change(focus, { target: { value: "white lower jaw plate" } });
+  fireEvent.click(screen.getByRole("button", { name: "Suggest semantic regions" }));
+  await screen.findByRole("checkbox", { name: "White lower jaw plate" });
+  const confirm = screen.getByRole<HTMLButtonElement>("button", { name: "Confirm selected regions" });
+  expect(confirm.disabled).toBe(false);
+  fireEvent.change(focus, { target: { value: "black faceplate" } });
+  expect(confirm.disabled).toBe(true);
+  expect(screen.queryByRole("checkbox", { name: "White lower jaw plate" })).toBeNull();
 });

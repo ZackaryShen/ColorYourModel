@@ -1,9 +1,18 @@
 import { useRef, useState } from "react";
 import { inside, type Point } from "./referenceGeometry";
-import type { Candidate, Side } from "./referencePlacement";
+import type { Side } from "./referencePlacement";
 export const sideColor = (side: Side) =>
   side === "left" ? "#f9a442" : "#36c3cd";
-export function ContourEditor({
+type EditableContour<Key extends string> = {
+  id: Key;
+  color: string;
+  accepted: boolean;
+  contour: Point[];
+  target: Point | null;
+  inner?: Point[];
+};
+
+export function ContourEditor<Key extends string>({
   image,
   items,
   active,
@@ -11,24 +20,24 @@ export function ContourEditor({
   onPlace,
   onChange,
   disabled,
-  lang,
+  label,
   edgePick,
   picking,
 }: {
   image: string;
-  items: Candidate[];
-  active: Side;
-  onActive: (s: Side) => void;
+  items: EditableContour<Key>[];
+  active: Key;
+  onActive: (id: Key) => void;
   onPlace: (p: Point) => void;
-  onChange: (side: Side, points: Point[], delta: Point) => void;
+  onChange: (id: Key, points: Point[], delta: Point) => void;
   disabled: boolean;
-  lang: string;
+  label: string;
   edgePick: boolean;
   picking?: boolean;
 }) {
   const svg = useRef<SVGSVGElement>(null);
   const drag = useRef<{
-    side: Side;
+    id: Key;
     at: Point;
     original: Point[];
     index: number;
@@ -57,13 +66,11 @@ export function ContourEditor({
       preserveAspectRatio="none"
       className={picking ? "reference-overlay is-picking" : "reference-overlay"}
       role="img"
-      aria-label={
-        lang === "zh" ? "眼圈位置与边界编辑" : "Eye patch contour editor"
-      }
+      aria-label={label}
       onPointerDown={(e) => {
         if (disabled || e.button !== 0) return;
         const at = coords(e);
-        const chosen = items.find((c) => c.source.side === active);
+        const chosen = items.find((c) => c.id === active);
         if (chosen && chosen.accepted && (!chosen.contour.length || edgePick)) {
           onPlace(at);
           return;
@@ -71,13 +78,13 @@ export function ContourEditor({
         const el = e.target as SVGElement;
         const side =
           el.dataset.side ??
-          items.find((c) => c.accepted && inside(at, c.contour))?.source.side;
-        const region = items.find((c) => c.source.side === side && c.accepted);
+          items.find((c) => c.accepted && inside(at, c.contour))?.id;
+        const region = items.find((c) => c.id === side && c.accepted);
         if (!region) return;
-        onActive(region.source.side);
+        onActive(region.id);
         e.currentTarget.setPointerCapture(e.pointerId);
         drag.current = {
-          side: region.source.side,
+          id: region.id,
           at,
           original: region.contour,
           index: el.dataset.index === undefined ? -1 : Number(el.dataset.index),
@@ -91,7 +98,7 @@ export function ContourEditor({
         if (!d) return;
         const p = coords(e);
         onChange(
-          d.side,
+          d.id,
           update(p),
           d.index < 0 ? [p[0] - d.at[0], p[1] - d.at[1]] : [0, 0],
         );
@@ -107,8 +114,8 @@ export function ContourEditor({
       {items
         .filter((c) => c.accepted)
         .map((c) => {
-          const side = c.source.side,
-            points = drag.current?.side === side && draft ? draft : c.contour;
+          const side = c.id,
+            points = drag.current?.id === side && draft ? draft : c.contour;
           return (
             <g key={side}>
               {c.target && !points.length && (
@@ -116,7 +123,7 @@ export function ContourEditor({
                   cx={c.target[0] * 1000}
                   cy={c.target[1] * 1000}
                   r="6"
-                  fill={sideColor(side)}
+                  fill={c.color}
                 />
               )}
               <polygon
@@ -124,13 +131,13 @@ export function ContourEditor({
                   .map(([x, y]) => [x * 1000, y * 1000].join(","))
                   .join(" ")}
                 data-side={side}
-                fill={sideColor(side)}
+                fill={c.color}
                 fillOpacity=".22"
-                stroke={sideColor(side)}
+                stroke={c.color}
                 strokeWidth="3"
                 style={{ cursor: "move" }}
               />
-              {c.inner.length > 0 && (
+              {c.inner && c.inner.length > 0 && (
                 <polygon
                   points={c.inner
                     .map(([x, y]) => [x * 1000, y * 1000].join(","))
@@ -151,7 +158,7 @@ export function ContourEditor({
                     cx={x * 1000}
                     cy={y * 1000}
                     r={4.8}
-                    stroke={sideColor(side)}
+                    stroke={c.color}
                     strokeWidth={2}
                     fill="#fff"
                     style={{ cursor: "crosshair" }}

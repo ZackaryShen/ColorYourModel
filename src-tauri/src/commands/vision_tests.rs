@@ -396,3 +396,207 @@ fn rejects_a_coloured_visor_but_retains_a_dark_patch_with_a_coloured_eye() {
     }
     assert!(!contradicts_dark_marking(&img, &patch));
 }
+
+#[test]
+fn semantic_review_uses_target_ids_and_keeps_only_grounded_regions() {
+    let (front, _) = probe_image(10).unwrap();
+    let (side, _) = probe_image(11).unwrap();
+    let (target, _) = probe_image(12).unwrap();
+    let expected = [front.clone(), side.clone(), target.clone()];
+    let (config, server) = test_endpoint(1, move |_, parts| {
+        let parts = parts.as_array().unwrap();
+        let prompt = parts[0]["text"].as_str().unwrap();
+        assert!(prompt
+            .contains("Image 1 view: front. Image 2 view: side. Image 3 is the target model."));
+        assert!(prompt.contains("[2,7]"));
+        assert!(prompt.contains("盒盖和面罩"));
+        for (index, data_url) in expected.iter().enumerate() {
+            assert_eq!(parts[index + 1]["image_url"]["url"], *data_url);
+        }
+        let part = json!({
+            "name":"黄色盒盖", "kind":"part", "color":"#E9B530",
+            "evidence":{"image":1,"point":[0.48,0.25]},
+            "partIds":[2], "contour":[], "anchor":null
+        });
+        let outline = json!({
+            "name":"黑色面罩", "kind":"material", "color":"#1A1A1A",
+            "evidence":{"image":2,"point":[0.43,0.52]},
+            "partIds":[7],
+            "contour":[[0.15,0.3],[0.7,0.3],[0.7,0.9],[0.15,0.9]],
+            "anchor":[0.4,0.5]
+        });
+        let mut unlisted_id = part.clone();
+        unlisted_id["partIds"] = json!([99]);
+        let mut nonexistent_reference = outline.clone();
+        nonexistent_reference["evidence"]["image"] = json!(3);
+        let mut crossed_outline = outline.clone();
+        crossed_outline["contour"] = json!([[0.15, 0.3], [0.7, 0.9], [0.7, 0.3], [0.15, 0.9]]);
+        let mut wrong_side = outline.clone();
+        wrong_side["anchor"] = json!([0.05, 0.05]);
+        (
+            "200 OK",
+            completion(&json!({
+                "subject":"纸巾盒", "category":"物件", "message":"",
+                "regions":[part, outline, unlisted_id, nonexistent_reference, crossed_outline, wrong_side]
+            }).to_string())
+        )
+    });
+    let references = vec![
+        VisionReference {
+            data_url: front,
+            view: ReferenceView::Front,
+        },
+        VisionReference {
+            data_url: side,
+            view: ReferenceView::Side,
+        },
+    ];
+    let answer = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(super::super::vision_semantic::analyze_semantic_reference(
+            config,
+            references,
+            target,
+            vec![2, 7],
+            "zh".into(),
+            "盒盖和面罩".into(),
+            None,
+        ))
+        .unwrap();
+    assert_eq!(answer["subject"], "纸巾盒");
+    assert_eq!(answer["rejected"], 4);
+    let regions = answer["regions"].as_array().unwrap();
+    assert_eq!(regions.len(), 2);
+    assert_eq!(regions[0]["partIds"], json!([2]));
+    assert_eq!(regions[1]["anchor"], json!([0.4, 0.5]));
+    server.join().unwrap();
+}
+
+#[test]
+fn semantic_shape_guide_is_neither_reference_evidence_nor_the_locked_model_view() {
+    let (photo, _) = probe_image(20).unwrap();
+    let (guide, _) = probe_image(21).unwrap();
+    let (target, _) = probe_image(22).unwrap();
+    let expected = [photo.clone(), guide.clone(), target.clone()];
+    let (config, server) = test_endpoint(1, move |_, parts| {
+        let items = parts.as_array().unwrap();
+        let prompt = items[0]["text"].as_str().unwrap();
+        assert!(prompt.contains("Image 1 view: front."));
+        assert!(prompt.contains("Image 2 shows additional views of the same target model"));
+        assert!(prompt.contains("Image 3 is the target model."));
+        assert!(prompt.contains("continuous base material"));
+        for (i, image) in expected.iter().enumerate() {
+            assert_eq!(items[i + 1]["image_url"]["url"], *image);
+        }
+        let invalid = json!({
+            "name":"dark faceplate", "kind":"part", "color":"#191919",
+            "evidence":{"image":2,"point":[0.5,0.5]},
+            "partIds":[1], "contour":[], "anchor":null
+        });
+        (
+            "200 OK",
+            completion(
+                &json!({
+                    "subject":"faceplate", "category":"part", "message":"", "regions":[invalid]
+                })
+                .to_string(),
+            ),
+        )
+    });
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(super::super::vision_semantic::analyze_semantic_reference(
+            config,
+            vec![VisionReference {
+                data_url: photo,
+                view: ReferenceView::Front,
+            }],
+            target,
+            vec![1],
+            "en".into(),
+            "find the inner stripe".into(),
+            Some(guide),
+        ))
+        .unwrap();
+    assert_eq!(result["regions"], json!([]));
+    assert_eq!(result["rejected"], 1);
+    server.join().unwrap();
+}
+
+#[test]
+fn guided_part_requires_a_shape_match_and_color_at_the_reviewed_point() {
+    let pixels = image::RgbImage::from_fn(32, 32, |x, _| {
+        image::Rgb(if x < 16 {
+            [24, 24, 24]
+        } else {
+            [236, 236, 236]
+        })
+    });
+    let mut png = Cursor::new(Vec::new());
+    pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let photo = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    );
+    let (guide, _) = probe_image(31).unwrap();
+    let (target, _) = probe_image(32).unwrap();
+    for (verification, expected_point) in [
+        (
+            json!({"match":true,"referencePoint":[0.75,0.5],"alternatePoints":[[0.25,0.5]]}),
+            Some([0.25, 0.5]),
+        ),
+        (json!({"match":false,"referencePoint":[0.25,0.5]}), None),
+        (json!({"match":true,"referencePoint":[0.75,0.5]}), None),
+    ] {
+        let photo_copy = photo.clone();
+        let guide_copy = guide.clone();
+        let (config, server) = test_endpoint(2, move |index, parts| {
+            let reply = if index == 0 {
+                assert_eq!(
+                    parts.as_array().unwrap().len(),
+                    3,
+                    "automatic whole-part analysis needs the photo and the two-sided guide only"
+                );
+                assert_eq!(parts[1]["image_url"]["url"], photo_copy);
+                assert_eq!(parts[2]["image_url"]["url"], guide_copy);
+                json!({
+                    "subject":"toy", "category":"part", "message":"",
+                    "regions":[{
+                        "name":"faceplate", "color":"#181818",
+                        "evidence":{"image":1,"point":[0.75,0.5]}
+                    }]
+                })
+            } else {
+                assert_eq!(parts[1]["image_url"]["url"], photo_copy);
+                assert_eq!(parts[2]["image_url"]["url"], guide_copy);
+                verification.clone()
+            };
+            ("200 OK", completion(&reply.to_string()))
+        });
+        let result = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(super::super::vision_semantic::analyze_semantic_reference(
+                config,
+                vec![VisionReference {
+                    data_url: photo.clone(),
+                    view: ReferenceView::Front,
+                }],
+                target.clone(),
+                vec![1],
+                "en".into(),
+                String::new(),
+                Some(guide.clone()),
+            ))
+            .unwrap();
+        assert_eq!(
+            unit_point(&result["regions"][0]["evidence"]["point"]),
+            expected_point
+        );
+        assert_eq!(result["rejected"], u64::from(expected_point.is_none()));
+        if expected_point.is_some() {
+            assert_eq!(result["regions"][0]["kind"], "part");
+            assert_eq!(result["regions"][0]["partIds"], json!([1]));
+        }
+        server.join().unwrap();
+    }
+}

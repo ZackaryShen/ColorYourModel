@@ -16,3 +16,4 @@ pub mod projection;
 pub mod reference;
 pub mod vision;
 pub mod vision_credentials;
+pub mod vision_semantic;

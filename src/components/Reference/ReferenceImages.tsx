@@ -64,11 +64,12 @@ const viewLabels: Record<ReferenceView, [string, string]> = {
   back: ["背面", "Back"],
 };
 
-export function ReferenceImages({ images, primary, disabled, zh, onAdd, onPrimary, onView, onRemove }: {
+export function ReferenceImages({ images, primary, disabled, zh, semantic, onAdd, onPrimary, onView, onRemove }: {
   images: ReferenceImage[];
   primary?: number;
   disabled: boolean;
   zh: boolean;
+  semantic?: boolean;
   onAdd: (files: File[]) => void;
   onPrimary: (id: number) => void;
   onView: (id: number, view: ReferenceView) => void;
@@ -98,7 +99,9 @@ export function ReferenceImages({ images, primary, disabled, zh, onAdd, onPrimar
         />
       </label>
       {images.length > 0 && <small>
-        {l("主图用于描边和本地提取，其余视角辅助 AI 判断。", "Trace from the primary image. Extra views help vision AI interpret it.")}
+        {semantic
+          ? l("选一张能看清目标部位的主图，其余视角可补充证据。", "Use a primary image that clearly shows the target parts. Extra views can help.")
+          : l("主图用于描边和本地提取，其余视角辅助 AI 判断。", "Trace from the primary image. Extra views help vision AI interpret it.")}
       </small>}
       <ul className="reference-image-list" tabIndex={images.length > 1 ? 0 : undefined}
         aria-label={l("参考图列表", "Reference image list")}>

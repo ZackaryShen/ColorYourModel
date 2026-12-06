@@ -39,6 +39,7 @@ pub fn run() {
             commands::vision_credentials::load_vision_credential,
             commands::vision_credentials::save_vision_credential,
             commands::vision::analyze_reference_vision,
+            commands::vision_semantic::analyze_semantic_reference,
             commands::projection::begin_projection,
             commands::projection::load_projection_source,
             commands::projection::prepare_projection,
