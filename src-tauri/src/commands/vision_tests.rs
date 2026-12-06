@@ -192,3 +192,207 @@ fn accepts_a_complete_contour_answer_after_model_commentary() {
         assert!(parse_analysis(&bad).is_err());
     }
 }
+
+#[test]
+fn reviews_primary_markings_before_returning_candidates() {
+    let primary = mark_primary(
+        image::RgbImage::from_pixel(256, 64, image::Rgb([42; 3])),
+        &[],
+    )
+    .unwrap();
+    let (extra, _) = probe_image(2).unwrap();
+    let (target, _) = probe_image(3).unwrap();
+    let target_copy = target.clone();
+    let candidate = r#"{"side":"left","referenceAnchor":[0.561,0.398],"contour":[[0.53,0.36],[0.64,0.39],[0.57,0.46]]}"#;
+    let other = r#"{"side":"right","referenceAnchor":[0.438,0.398],"contour":[[0.38,0.38],[0.48,0.38],[0.43,0.46]]}"#;
+    let (config, server) = test_endpoint(4, move |i, parts| {
+        if i % 2 == 0 {
+            assert_eq!(parts.as_array().unwrap().len(), 4);
+            return (
+                "200 OK",
+                completion(&format!(
+                    "{{\"patches\":[{candidate},{other}],\"message\":\"Two suggested outlines\"}}"
+                )),
+            );
+        }
+        let prompt = parts[0]["text"].as_str().unwrap();
+        assert!(prompt.contains("same physical subject"));
+        assert_eq!(parts.as_array().unwrap().len(), 3);
+        let marked = parts[1]["image_url"]["url"].as_str().unwrap();
+        assert_eq!(
+            image::load_from_memory(
+                &base64::engine::general_purpose::STANDARD
+                    .decode(marked.split_once(',').unwrap().1)
+                    .unwrap()
+            )
+            .unwrap()
+            .width(),
+            256
+        );
+        assert_eq!(parts[2]["image_url"]["url"], target_copy);
+        (
+            "200 OK",
+            completion(if i == 1 {
+                r#"{"confirmed":[]}"#
+            } else {
+                r#"{"confirmed":[2]}"#
+            }),
+        )
+    });
+    let views = || {
+        vec![
+            VisionReference {
+                data_url: primary.clone(),
+                view: ReferenceView::Front,
+            },
+            VisionReference {
+                data_url: extra.clone(),
+                view: ReferenceView::Oblique,
+            },
+        ]
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let covered = analyze_reference_vision(config.clone(), views(), target.clone())
+            .await
+            .unwrap();
+        assert_eq!(covered["patches"], json!([]));
+        let partial = analyze_reference_vision(config, views(), target)
+            .await
+            .unwrap();
+        assert_eq!(partial["patches"].as_array().unwrap().len(), 1);
+        assert_eq!(partial["patches"][0]["side"], "right");
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn rejects_bright_warm_polygons_even_when_the_reviewer_confirms() {
+    let mut img = image::RgbImage::from_pixel(96, 96, image::Rgb([205, 145, 115]));
+    for y in 0..96 {
+        for x in 48..96 {
+            // The valid patch is still reddish, but it has the darkness expected of fur.
+            img.put_pixel(x, y, image::Rgb([90, 44, 25]));
+        }
+    }
+    let mut png = Cursor::new(Vec::new());
+    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let primary = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    );
+    let (target, _) = probe_image(2).unwrap();
+    let (config, server) = test_endpoint(2, |i, _| {
+        (
+            "200 OK",
+            completion(if i == 0 {
+                r#"{"patches":[
+                    {"side":"right","referenceAnchor":[0.25,0.45],"contour":[[0.12,0.3],[0.4,0.3],[0.4,0.6],[0.12,0.6]]},
+                    {"side":"left","referenceAnchor":[0.75,0.45],"contour":[[0.62,0.3],[0.9,0.3],[0.9,0.6],[0.62,0.6]]}
+                ],"message":"Two outlines"}"#
+            } else {
+                r#"{"confirmed":[1]}"#
+            }),
+        )
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let result = analyze_reference_vision(
+            config,
+            vec![VisionReference {
+                data_url: primary,
+                view: ReferenceView::Front,
+            }],
+            target,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["patches"].as_array().unwrap().len(), 1);
+        assert_eq!(result["patches"][0]["side"], "left");
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn rejects_a_mid_grey_patch_without_a_dark_interior() {
+    let mut img = image::RgbImage::from_pixel(96, 96, image::Rgb([128; 3]));
+    for y in 28..68 {
+        for x in 12..40 {
+            img.put_pixel(x, y, image::Rgb([80; 3]));
+        }
+    }
+    let primary = mark_primary(img, &[]).unwrap();
+    let (target, _) = probe_image(2).unwrap();
+    let (config, server) = test_endpoint(1, |_, _| {
+        (
+            "200 OK",
+            completion(
+                r#"{"patches":[
+                {"side":"right","referenceAnchor":[0.25,0.45],"contour":[[0.15,0.32],[0.39,0.32],[0.39,0.67],[0.15,0.67]]}
+            ],"message":"One outline"}"#,
+            ),
+        )
+    });
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let response = analyze_reference_vision(
+            config,
+            vec![VisionReference {
+                data_url: primary,
+                view: ReferenceView::Front,
+            }],
+            target,
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["patches"], json!([]));
+    });
+    server.join().unwrap();
+}
+
+#[test]
+fn retains_a_medium_grey_patch_that_is_dark_relative_to_the_face() {
+    let mut img = image::RgbImage::from_pixel(96, 96, image::Rgb([235; 3]));
+    for y in 28..68 {
+        for x in 12..40 {
+            img.put_pixel(x, y, image::Rgb([99; 3]));
+        }
+    }
+    let patch = json!({
+        "side":"right",
+        "referenceAnchor":[0.25,0.45],
+        "contour":[[0.15,0.32],[0.39,0.32],[0.39,0.67],[0.15,0.67]]
+    });
+    assert!(!contradicts_dark_marking(&img, &patch));
+}
+
+#[test]
+fn rejects_a_coloured_visor_but_retains_a_dark_patch_with_a_coloured_eye() {
+    let patch = json!({
+        "side":"right",
+        "referenceAnchor":[0.5,0.5],
+        "contour":[[0.2,0.2],[0.8,0.2],[0.8,0.8],[0.2,0.8]]
+    });
+    let mut img = image::RgbImage::from_pixel(100, 100, image::Rgb([235; 3]));
+    for y in 20..80 {
+        for x in 20..80 {
+            let rgb = if x < 44 {
+                [242, 149, 20]
+            } else if x < 55 {
+                [32; 3]
+            } else {
+                [235; 3]
+            };
+            img.put_pixel(x, y, image::Rgb(rgb));
+        }
+    }
+    assert!(contradicts_dark_marking(&img, &patch));
+    for y in 20..80 {
+        for x in 20..80 {
+            let rgb = if (43..57).contains(&x) && (43..57).contains(&y) {
+                [242, 149, 20]
+            } else {
+                [32; 3]
+            };
+            img.put_pixel(x, y, image::Rgb(rgb));
+        }
+    }
+    assert!(!contradicts_dark_marking(&img, &patch));
+}

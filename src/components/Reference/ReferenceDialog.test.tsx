@@ -295,3 +295,88 @@ it("shows elapsed time during AI inference and lets local analysis replace a lat
   await act(async () => resolveVision({ ...response, message: "Late vision response" }));
   expect(screen.queryByText("Late vision response")).toBeNull();
 });
+
+it("keeps the old contour after an out-of-frame drag and confirms the next valid edit", async () => {
+  start();
+  await screen.findByAltText("panda.png");
+  fireEvent.click(screen.getByRole("button", { name: "Extract dark contours locally" }));
+  await screen.findByText("Two patches");
+  fireEvent.click(screen.getByRole("checkbox", { name: "Right eye patch" }));
+
+  const overlay = screen.getByRole("img", { name: "Eye patch contour editor" });
+  vi.spyOn(overlay, "getBoundingClientRect").mockReturnValue({
+    left: 0, top: 0, width: 1000, height: 1000,
+  } as DOMRect);
+  Object.defineProperty(overlay, "setPointerCapture", { value: vi.fn() });
+  const polygon = overlay.querySelector("polygon[data-side=left]")!;
+  const original = polygon.getAttribute("points");
+  function dragTo(x: number) {
+    fireEvent(polygon, new MouseEvent("pointerdown", {
+      bubbles: true, clientX: 700, clientY: 490, button: 0,
+    }));
+    fireEvent(overlay, new MouseEvent("pointermove", {
+      bubbles: true, clientX: x, clientY: 490,
+    }));
+    fireEvent(overlay, new MouseEvent("pointerup", {
+      bubbles: true, clientX: x, clientY: 490,
+    }));
+  }
+
+  dragTo(999);
+  expect(screen.getByRole("alert").textContent).toMatch(/leaves the view/);
+  expect(polygon.getAttribute("points")).toBe(original);
+  expect(stubs.invoke).not.toHaveBeenCalledWith("apply_reference_regions", expect.anything());
+
+  dragTo(495);
+  expect(polygon.getAttribute("points")).not.toBe(original);
+  fireEvent.click(screen.getByRole("button", { name: "Confirm selected regions" }));
+  await waitFor(() => expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
+    tabId: 5,
+    revision: 11,
+    regions: [{ name: "Left eye patch", faceIndices: [0] }],
+  }));
+});
+
+it("explains an empty contour result and keeps confirmation unavailable", async () => {
+  stubs.local.mockReturnValue({ message: "", patches: [] });
+  start();
+  await screen.findByAltText("panda.png");
+  fireEvent.click(screen.getByRole("button", { name: "Extract dark contours locally" }));
+
+  expect((await screen.findByRole("alert")).textContent).toMatch(/No usable patch outline/);
+  const confirm = screen.getByRole<HTMLButtonElement>("button", { name: "Confirm selected regions" });
+  expect(confirm.disabled).toBe(true);
+  fireEvent.click(confirm);
+  expect(stubs.invoke).not.toHaveBeenCalledWith("apply_reference_regions", expect.anything());
+});
+
+it("confirms a single visible eye after a centre and an edge pick", async () => {
+  stubs.local.mockReturnValue({
+    ...response,
+    patches: [{ ...response.patches[0], targetAnchor: null }],
+  });
+  const close = start();
+  await screen.findByAltText("panda.png");
+  fireEvent.click(screen.getByRole("button", { name: "Extract dark contours locally" }));
+  const overlay = await screen.findByRole("img", { name: "Eye patch contour editor" });
+  vi.spyOn(overlay, "getBoundingClientRect").mockReturnValue({
+    left: 0, top: 0, width: 1000, height: 1000,
+  } as DOMRect);
+  const confirm = screen.getByRole<HTMLButtonElement>("button", { name: "Confirm selected regions" });
+  const pick = (x: number, y: number) => fireEvent(overlay, new MouseEvent("pointerdown", {
+    bubbles: true, clientX: x, clientY: y, button: 0,
+  }));
+
+  expect(screen.queryByRole("checkbox", { name: "Right eye patch" })).toBeNull();
+  pick(700, 500);
+  expect(confirm.disabled).toBe(true);
+  pick(750, 450);
+  expect(confirm.disabled).toBe(false);
+  fireEvent.click(confirm);
+  await waitFor(() => expect(close).toHaveBeenCalledOnce());
+  expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
+    tabId: 5,
+    revision: 11,
+    regions: [{ name: "Left eye patch", faceIndices: [2] }],
+  });
+});
