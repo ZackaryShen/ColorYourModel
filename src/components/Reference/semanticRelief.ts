@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { inside, isSimple, type Point } from "./referenceGeometry";
 import type { SemanticReliefProposal, SemanticReliefRaster } from "./semanticReliefGeometry";
+import { bindSemanticReliefRibGroup, type SemanticReliefRibGroup } from "./semanticReliefRibGroups";
+import { findSemanticReliefRibPhotoEvidence } from "./semanticReliefRibPhoto";
 import type { RegisteredAssemblyView, SemanticCandidate } from "./semanticReference";
 import type { VisionConfig, VisionReference } from "./vision";
 
@@ -8,6 +10,7 @@ export interface ReliefModel {
   raster: SemanticReliefRaster;
   proposals: SemanticReliefProposal[];
   refineSlot?: (proposal: SemanticReliefProposal, active: () => boolean) => Promise<number[]>;
+  ribGroups?: (frame: RibFrame, active: () => boolean) => Promise<SemanticReliefRibGroup[]>;
 }
 interface Observation {
   name: string;
@@ -203,6 +206,107 @@ export function isOppositeAssemblyView(toward: readonly [number, number, number]
   return (toward[0] * source[0] + toward[1] * source[1]) / (span * sourceSpan) < -.45;
 }
 
+interface MatchedRelief {
+  candidate: SemanticCandidate;
+  profile: string;
+  wallOwner?: number;
+  evidenceOffset: number;
+}
+
+function sameWallContext(a: MatchedRelief, b: MatchedRelief): boolean {
+  return a.wallOwner !== undefined && a.wallOwner === b.wallOwner &&
+    a.candidate.evidence.image === b.candidate.evidence.image;
+}
+
+function selectReliefDefaults(matches: MatchedRelief[]): SemanticCandidate[] {
+  const byFaces = new Map<string, MatchedRelief>();
+  for (const match of matches) {
+    const key = [...match.candidate.faceIndices].sort((a, b) => a - b).join(",");
+    const previous = byFaces.get(key);
+    if (!previous || (sameWallContext(previous, match) && match.evidenceOffset < previous.evidenceOffset)) {
+      byFaces.set(key, match);
+    }
+  }
+
+  // Contained walls can be alternative boundaries of one surface. Preserve both
+  // previews and leave partial overlaps for the user to resolve explicitly.
+  const walls = [...byFaces.values()]
+    .filter(match => match.wallOwner !== undefined && match.candidate.accepted)
+    .sort((a, b) => a.evidenceOffset - b.evidenceOffset ||
+      b.candidate.faceIndices.length - a.candidate.faceIndices.length);
+  const kept: { match: MatchedRelief; faces: Set<number> }[] = [];
+  const unchecked = new Set<string>();
+  for (const wall of walls) {
+    const faces = new Set(wall.candidate.faceIndices);
+    const nested = kept.some(other => sameWallContext(wall, other.match) &&
+      (faces.size < other.faces.size
+        ? wall.candidate.faceIndices.every(face => other.faces.has(face))
+        : other.match.candidate.faceIndices.every(face => faces.has(face))));
+    if (nested) unchecked.add(wall.candidate.id);
+    else kept.push({ match: wall, faces });
+  }
+  return [...byFaces.values()].map(({ candidate }) => unchecked.has(candidate.id)
+    ? { ...candidate, accepted: false } : candidate);
+}
+
+type RibSide = SemanticReliefRibGroup["side"];
+type RibFrame = { upper: Point; lower: Point };
+
+function requestedRibSide(name: string): RibSide | undefined {
+  const label = name.toLowerCase();
+  if (!/(?:斜肋|平行肋|肋条|肋组|\bribs\b|\bslats\b)/.test(label)) return undefined;
+  const left = /左侧|左边|左组|\bleft\b/.test(label);
+  const right = /右侧|右边|右组|\bright\b/.test(label);
+  return left === right ? undefined : left ? "left" : "right";
+}
+
+function renderedMedian(faces: number[], { width, height, firstHit }: SemanticReliefRaster): Point | null {
+  const ids = new Set(faces);
+  const columns = new Uint32Array(width);
+  const rows = new Uint32Array(height);
+  let count = 0;
+  for (let i = 0; i < firstHit.length; i++) {
+    if (!ids.has(firstHit[i])) continue;
+    columns[i % width]++;
+    rows[Math.floor(i / width)]++;
+    count++;
+  }
+  if (!count) return null;
+  function median(histogram: Uint32Array) {
+    let total = 0;
+    const pixel = histogram.findIndex(value => (total += value) > count / 2);
+    return (pixel + 0.5) / histogram.length;
+  }
+  return [median(columns), median(rows)];
+}
+
+function ribFrame(matches: MatchedRelief[], image: number, raster: SemanticReliefRaster) {
+  const visible = matches.filter(({ candidate }) => candidate.evidence.image === image && candidate.faceIndices.length);
+  const slots = visible.filter(match => match.profile === "slot");
+  if (slots.length !== 1) return null;
+  const upper = renderedMedian(slots[0].candidate.faceIndices, raster);
+  if (!upper) return null;
+  const lower = visible.flatMap(({ profile, candidate }) => {
+    if (profile !== "panel" || candidate.partIds.length !== 1 || candidate.partIds[0] !== slots[0].candidate.partIds[0]) return [];
+    const point = renderedMedian(candidate.faceIndices, raster);
+    if (!point) return [];
+    const separation = point[1] - upper[1];
+    return separation > .025 && separation < .24 && Math.abs(point[0] - upper[0]) < separation * .65
+      ? [{ point, candidate }] : [];
+  });
+  if (lower.length !== 1) return null;
+  return { model: { upper, lower: lower[0].point },
+    source: { upper: slots[0].candidate.evidence.point, lower: lower[0].candidate.evidence.point },
+    reserved: new Set([...slots[0].candidate.faceIndices, ...lower[0].candidate.faceIndices]) };
+}
+
+function supportsRibSide(point: Point, side: RibSide, frame: RibFrame) {
+  const dy = frame.lower[1] - frame.upper[1];
+  if (dy <= 0 || point[1] < frame.upper[1] - dy || point[1] > frame.lower[1] + dy) return false;
+  const center = frame.upper[0] + (frame.lower[0] - frame.upper[0]) * (point[1] - frame.upper[1]) / dy;
+  return (point[0] - center) * (side === "left" ? -1 : 1) > dy * .05;
+}
+
 interface ReliefRecognition {
   config: VisionConfig;
   references: VisionReference[];
@@ -224,13 +328,13 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
   target.src = targetDataUrl;
   await target.decode();
   if (!active()) return [];
-  const mapped = await Promise.allSettled(observed.map(async (observation, index) => {
+  async function select(observation: Observation, index: number, group?: SemanticReliefProposal): Promise<MatchedRelief | null> {
     const reference = references[observation.image - 1];
     if (!reference || !active()) return null;
     const sourceView = input.viewpoints?.find(item => item.image === observation.image);
     if (sourceView && model.raster.towardCamera &&
         isOppositeAssemblyView(model.raster.towardCamera, sourceView.towardCamera)) return null;
-    const options = rankReliefOptions(model.proposals, observation.profile, observation.targetPoint);
+    const options = group ? [group] : rankReliefOptions(model.proposals, observation.profile, observation.targetPoint);
     if (!options.length) return null;
     const atlasDataUrl = drawReliefAtlas(target, model.raster, options);
     const selected = await invoke<ReliefSelection | null>("choose_semantic_relief", {
@@ -245,26 +349,56 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
       ? await model.refineSlot(match, active) : match.faceIndices;
     if (!active()) return null;
     const first = match.faceIndices[0];
-    const partId = [...input.partIds].find(([, faces]) => faces.includes(first))?.[0];
-    return {
-      id: String(index), name: observation.name, kind: "detail" as const, color: null,
+    const part = [...input.partIds].find(([, faces]) => faces.includes(first));
+    const partId = part?.[0];
+    const scopedFaces = observation.profile === "recess-wall" && part ? new Set(part[1]) : undefined;
+    const wallOwner = scopedFaces && faceIndices.every(face => scopedFaces.has(face)) ? partId : undefined;
+    const evidenceOffset = Math.hypot(selected.point[0] - observation.point[0], selected.point[1] - observation.point[1]);
+    return { wallOwner, evidenceOffset, profile: observation.profile, candidate: {
+      id: String(index), name: observation.name, kind: "detail", color: null,
       evidence: { image: observation.image, point: selected.point },
       partIds: partId === undefined ? [] : [partId],
       contour, anchor: contour.length ? match.point : null,
       faceIndices, accepted: faceIndices.length > 0,
-      geometryRelief: true as const,
-    };
+      geometryRelief: true,
+    } };
+  }
+  const jobs = observed.map((observation, index) => ({ observation, index, side: requestedRibSide(observation.name) }));
+  const mapped = await Promise.allSettled(jobs.filter(job => !job.side).map(job => select(job.observation, job.index)));
+  if (!active()) return [];
+  const fulfilled = (results: PromiseSettledResult<MatchedRelief | null>[]) => results.flatMap(result =>
+    result.status === "fulfilled" && result.value ? [result.value] : []);
+  const support = fulfilled(mapped);
+  const groupJobs = new Map<number, Promise<SemanticReliefRibGroup[]>>();
+  const grouped = await Promise.allSettled(jobs.map(async ({ observation, index, side }) => {
+    if (!side || !model.ribGroups || !active()) return null;
+    const sourceView = input.viewpoints?.find(item => item.image === observation.image);
+    const toward = model.raster.towardCamera;
+    if (!sourceView || !toward || isOppositeAssemblyView(toward, sourceView.towardCamera)) return null;
+    const frame = ribFrame(support, observation.image, model.raster);
+    if (!frame) return null;
+    const pending = groupJobs.get(observation.image) ?? model.ribGroups(frame.model, active);
+    groupJobs.set(observation.image, pending);
+    const group = bindSemanticReliefRibGroup(await pending, {
+      side, parity: "direct", sourceTowardCamera: sourceView.towardCamera, targetTowardCamera: toward,
+    });
+    if (!group || !active()) return null;
+    const faceIndices = group.faceIndices.filter(face => !frame.reserved.has(face));
+    const reference = references[observation.image - 1];
+    if (!faceIndices.length || !reference) return null;
+    const photo = await findSemanticReliefRibPhotoEvidence(reference.dataUrl, {
+      side, parity: "direct", frame: frame.source, hint: observation.point,
+    });
+    if (!photo || !active() || !supportsRibSide(photo.point, side, frame.source)) return null;
+    const selected = await select({ ...observation, point: photo.point, profile: "rib-group" }, index, { ...group, faceIndices });
+    if (!selected) return null;
+    // The provider can veto the group; the measured rib controls the displayed photo point.
+    return { ...selected, candidate: { ...selected.candidate,
+      evidence: { image: observation.image, point: photo.point } } };
   }));
   if (!active()) return [];
-  const used = new Set<string>();
-  const candidates = mapped.flatMap(result => {
-    if (result.status !== "fulfilled" || !result.value) return [];
-    const key = result.value.faceIndices.join(",");
-    if (used.has(key)) return [];
-    used.add(key);
-    return [result.value];
-  });
-  const failure = mapped.find(result => result.status === "rejected");
+  const candidates = selectReliefDefaults([...support, ...fulfilled(grouped)]);
+  const failure = [...mapped, ...grouped].find(result => result.status === "rejected");
   if (!candidates.length && failure?.status === "rejected") throw failure.reason;
   return candidates;
 }

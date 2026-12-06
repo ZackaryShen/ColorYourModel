@@ -140,6 +140,7 @@ interface RegisteredAssemblyWitness {
   point: Point;
   color: string;
   confidence: number;
+  compactBounds?: [number, number, number, number];
 }
 
 export interface RegisteredAssemblyView {
@@ -152,8 +153,45 @@ interface RegisteredAssemblyProof {
   viewpoints: RegisteredAssemblyView[];
 }
 
-export function readRegisteredAssembly(tabId: number, revision: number, images: string[]) {
-  return invoke<RegisteredAssemblyProof>("register_assembly_reference", { tabId, revision, images });
+export interface LockedAssemblyCamera {
+  clipFromWorld: readonly number[];
+  width: number;
+  height: number;
+}
+
+export function readRegisteredAssembly(tabId: number, revision: number, images: string[], camera?: LockedAssemblyCamera) {
+  return invoke<RegisteredAssemblyProof>("register_assembly_reference", {
+    tabId, revision, images, ...(camera ? { camera } : {}),
+  });
+}
+
+function chromaticHex(color: string): boolean {
+  const levels = [1, 3, 5].map(offset => Number.parseInt(color.slice(offset, offset + 2), 16));
+  // Allow a small channel spread from lighting and JPEG encoding on a neutral surface.
+  return Math.max(...levels) - Math.min(...levels) >= 28;
+}
+
+function compactLabelMaterialMatches(region: SemanticRegion, color: string): boolean {
+  const text = region.name.toLowerCase();
+  const neutral = /白色|黑色|灰色|\b(?:white|black|gr[ae]y)\b/.test(text);
+  const chromatic = /红色|橙色|黄色|绿色|蓝色|紫色|粉色|棕色|\b(?:red|orange|yellow|green|blue|purple|pink|brown)\b/.test(text);
+  const sampled = chromaticHex(color);
+  if (neutral !== chromatic) return sampled === chromatic;
+  return !region.color || chromaticHex(region.color) === sampled;
+}
+
+function nearbyCompactLabel(witness: RegisteredAssemblyWitness, bounds: NonNullable<RegisteredAssemblyWitness["compactBounds"]>, regions: SemanticRegion[]) {
+  const [left, top, right, bottom] = bounds;
+  const width = right - left;
+  const height = bottom - top;
+  if (width <= 0 || height <= 0) return undefined;
+  return regions.map(region => {
+    const [x, y] = region.evidence.point;
+    const nearby = region.evidence.image === witness.image && compactLabelMaterialMatches(region, witness.color) &&
+      Math.max(left - x, x - right) <= width / 2 && Math.max(top - y, y - bottom) <= height / 2;
+    return { region, distance: nearby
+      ? Math.hypot((x - witness.point[0]) / width, (y - witness.point[1]) / height) : Infinity };
+  }).filter(label => Number.isFinite(label.distance)).sort((a, b) => a.distance - b.distance)[0]?.region;
 }
 
 export function mergeRegisteredAssembly(
@@ -165,7 +203,7 @@ export function mergeRegisteredAssembly(
 ): SemanticRegion[] {
   const { wholePartIds } = target;
   if (!wholePartIds || !witnesses.length) return regions;
-  const output = [...regions];
+  let output = [...regions];
   const seen = new Set<number>();
   for (const witness of [...witnesses].sort((a, b) => b.confidence - a.confidence)) {
     const { start, end, image, color } = witness;
@@ -184,6 +222,14 @@ export function mergeRegisteredAssembly(
       region.kind !== "detail" && !region.projection && !region.contour.length && region.partIds.includes(id);
     const index = output.findIndex(region => coversWholePart(region) && region.partIds.length === 1);
     const evidence = { image, point: witness.point };
+    if (witness.compactBounds && !output.some(region => coversWholePart(region) && region.partIds.length > 1)) {
+      const own = (region: SemanticRegion) => region.partIds.length === 1 && region.partIds[0] === id;
+      const label = nearbyCompactLabel(witness, witness.compactBounds, output.filter(own));
+      output = output.filter(region => region !== label && !(own(region) && coversWholePart(region)));
+      output.push({ name: label?.name ?? name(id), kind: "part", color, evidence, partIds: [id], contour: [], anchor: null });
+      seen.add(id);
+      continue;
+    }
     if (index >= 0) {
       output[index] = { ...output[index], color, evidence };
     } else if (!output.some(coversWholePart)) {

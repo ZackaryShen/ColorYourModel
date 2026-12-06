@@ -8,6 +8,8 @@ import * as T from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { MeshBVH } from "three-mesh-bvh";
 import type { MeshData } from "../../types/mesh";
+import type { LockedAssemblyCamera } from "./semanticReference";
+import { proposeSemanticReliefRibGroups } from "./semanticReliefRibGroups";
 import "./reference.css";
 import { useAppStore } from "../../store/appStore";
 import { createPreviewGeometry } from "../TexturePreview/previewGeometry";
@@ -61,6 +63,7 @@ export interface LockedView {
     shapeGuide?: string;
     parts: ReadonlyMap<number, number[]>;
     wholePartIds?: ReadonlySet<number>;
+    assemblyCamera?: LockedAssemblyCamera;
     reliefModel: (active: () => boolean) => Promise<ReliefModel>;
     selectContour: (contour: Point[], anchor: Point, partIds: number[],
       active?: () => boolean) => Promise<number[]>;
@@ -320,12 +323,19 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
                 ? captureShapeGuide() : undefined,
               parts,
               wholePartIds,
+              assemblyCamera: editableFaceCount === undefined ? undefined : {
+                clipFromWorld: new T.Matrix4().multiplyMatrices(locked.projectionMatrix, locked.matrixWorldInverse).elements,
+                width: side, height: side,
+              },
               async reliefModel(isCurrent) {
                 if (!isCurrent()) throw new DOMException("Relief proposal cancelled", "AbortError");
                 const raster = readReferenceFaceRaster(renderer, geometry, ids, locked, side, side);
                 const proposals = await proposeSemanticReliefs(mesh, editableIds, raster, { cap: 128, active: isCurrent });
                 return {
                   raster, proposals,
+                  ribGroups: (frame, current) => proposeSemanticReliefRibGroups(mesh, editableIds, raster, {
+                    frame, active: current, modelUp: axes.up,
+                  }),
                   async refineSlot(proposal, refining) {
                     if (!refining()) return proposal.faceIndices;
                     const window = refinedReferenceCamera(locked, side, side, proposal.bbox);

@@ -176,7 +176,7 @@ impl Outline {
     }
 }
 
-fn hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
+pub(super) fn hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
     let [r, g, b] = rgb.map(f32::from);
     let high = r.max(g).max(b);
     let delta = high - r.min(g).min(b);

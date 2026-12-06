@@ -331,13 +331,13 @@ fn midpoint(a: [f32; 3], b: [f32; 3]) -> [f64; 3] {
 }
 
 #[derive(Clone, Copy)]
-struct Hsv {
-    h: u8,
-    s: u8,
-    v: u8,
+pub(super) struct Hsv {
+    pub h: u8,
+    pub s: u8,
+    pub v: u8,
 }
 
-fn hsv(rgb: [u8; 3]) -> Hsv {
+pub(super) fn hsv(rgb: [u8; 3]) -> Hsv {
     let [r, g, b] = rgb.map(f64::from);
     let v = r.max(g).max(b);
     let delta = v - r.min(g).min(b);
@@ -773,8 +773,31 @@ pub(crate) fn match_pair_origin(
     photo: &RgbImage,
     gallery: &[RgbImage],
 ) -> Option<(u64, PhotoParity)> {
-    let evidence = match_gallery(photo, gallery)?;
+    let evidence = match_gallery(photo, gallery, false)?;
     Some((evidence.origin, evidence.parity))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DirectOriginMapping {
+    pub origin: u64,
+    pub gallery_index: usize,
+    pub scale: f64,
+    pub offset: [f64; 2],
+}
+
+/// Map the winning gallery image into the upload in centered coordinates normalized by
+/// each image's longer side. The gallery index can differ from the canonical origin ID.
+pub(super) fn match_direct_origin_mapping(
+    photo: &RgbImage,
+    gallery: &[RgbImage],
+) -> Option<DirectOriginMapping> {
+    let evidence = match_gallery(photo, gallery, true)?;
+    (evidence.parity == PhotoParity::Direct).then_some(DirectOriginMapping {
+        origin: evidence.origin,
+        gallery_index: evidence.index,
+        scale: evidence.fit.scale,
+        offset: [evidence.fit.offset_x, evidence.fit.offset_y],
+    })
 }
 
 const PROVENANCE_SIDE: u32 = 84;
@@ -948,7 +971,12 @@ fn content_error(
     error / valid as f64 + 16.0 * (1.0 - valid as f64 / anchors.len() as f64)
 }
 
-fn fit_provenance(image: &ProvenanceImage, source: &ProvenanceImage, sign: f64) -> ImageFit {
+fn fit_provenance(
+    image: &ProvenanceImage,
+    source: &ProvenanceImage,
+    sign: f64,
+    refine: bool,
+) -> ImageFit {
     if source.features.len() < 64 {
         return ImageFit {
             scale: 1.0,
@@ -969,7 +997,7 @@ fn fit_provenance(image: &ProvenanceImage, source: &ProvenanceImage, sign: f64) 
         offset_y: 0.0,
         error: f64::INFINITY,
     };
-    for scale_step in -4..=4 {
+    for scale_step in -4..=if refine { 6 } else { 4 } {
         for y in -5..=5 {
             for x in -5..=5 {
                 let mut fit = ImageFit {
@@ -1006,15 +1034,36 @@ fn fit_provenance(image: &ProvenanceImage, source: &ProvenanceImage, sign: f64) 
             }
         }
     }
+    if refine {
+        let center = best;
+        for scale_step in -3..=3 {
+            for y in -3..=3 {
+                for x in -3..=3 {
+                    let mut fit = ImageFit {
+                        scale: center.scale + f64::from(scale_step) * 0.0025,
+                        offset_x: center.offset_x + f64::from(x) * 0.0025,
+                        offset_y: center.offset_y + f64::from(y) * 0.0025,
+                        error: 0.0,
+                    };
+                    fit.error = content_error(image, &source.features, fit, sign);
+                    if fit.error < best.error {
+                        best = fit;
+                    }
+                }
+            }
+        }
+    }
     best
 }
 
 struct OriginMatch {
     origin: u64,
     parity: PhotoParity,
+    index: usize,
+    fit: ImageFit,
 }
 
-fn match_gallery(photo: &RgbImage, gallery: &[RgbImage]) -> Option<OriginMatch> {
+fn match_gallery(photo: &RgbImage, gallery: &[RgbImage], refine: bool) -> Option<OriginMatch> {
     if !(1..=24).contains(&gallery.len()) {
         return None;
     }
@@ -1033,8 +1082,8 @@ fn match_gallery(photo: &RgbImage, gallery: &[RgbImage]) -> Option<OriginMatch> 
         .map(|(index, source)| {
             (
                 *index,
-                fit_provenance(&actual, source, 1.0),
-                fit_provenance(&actual, source, -1.0),
+                fit_provenance(&actual, source, 1.0, refine),
+                fit_provenance(&actual, source, -1.0, refine),
             )
         })
         .collect();
@@ -1089,15 +1138,17 @@ fn match_gallery(photo: &RgbImage, gallery: &[RgbImage]) -> Option<OriginMatch> 
         } else {
             PhotoParity::Reflected
         },
+        index,
+        fit,
     })
 }
 
 fn same_exposure(a: &ProvenanceImage, b: &ProvenanceImage) -> bool {
-    let direct = fit_provenance(b, a, 1.0);
+    let direct = fit_provenance(b, a, 1.0, false);
     if direct.error > 15.0 || structure_agreement(a, b, direct, 1.0) < 0.88 {
         return false;
     }
-    let mirror = fit_provenance(b, a, -1.0);
+    let mirror = fit_provenance(b, a, -1.0, false);
     mirror.error - direct.error >= 15.0
 }
 

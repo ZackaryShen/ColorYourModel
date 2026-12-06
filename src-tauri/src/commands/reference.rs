@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{ipc::Response, State};
 
 use super::mesh::{mesh_response, mesh_response_with_details, AppState};
+use super::reference_assembly_registration::LockedAssemblyCamera;
 use super::workspace::{SourcePlate, Workspace};
 use crate::mesh::model::{MeshDataDto, MeshModel, MANUAL_SEGMENT_OFFSET, MAX_SEGMENT_NAME_CHARS};
 use crate::threemf::{assembly_hints::append_plate, load_plate, ProjectLayout};
@@ -230,6 +231,8 @@ pub(crate) struct RegisteredAssemblyWitness {
     point: [f64; 2],
     color: String,
     confidence: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compact_bounds: Option<[f64; 4]>,
 }
 
 #[derive(Serialize)]
@@ -259,6 +262,7 @@ fn assembly_witness(
         point,
         color: format!("#{r:02x}{g:02x}{b:02x}"),
         confidence,
+        compact_bounds: None,
     }
 }
 
@@ -284,9 +288,11 @@ fn register_source_assembly(
     layout: ProjectLayout,
     active_placements: Vec<crate::threemf::assembly_hints::AuthoredPlacement>,
     images: Vec<String>,
+    camera: Option<LockedAssemblyCamera>,
 ) -> Result<RegisteredAssemblyProof, String> {
     use std::collections::{HashMap, HashSet};
 
+    use super::reference_assembly_badge::BadgeLock;
     use super::reference_assembly_pair::{
         match_pair_origin, AssemblyPair, PairAnchor, PairPhoto, PairPlacement,
     };
@@ -323,7 +329,7 @@ fn register_source_assembly(
         })
         .collect::<Vec<_>>();
     let holds_direct = photos.iter().any(|(_, _, direct)| *direct);
-    if !holds_direct && photos.len() < 2 {
+    if photos.is_empty() || (!holds_direct && photos.len() < 2 && camera.is_none()) {
         return Ok(RegisteredAssemblyProof::default());
     }
 
@@ -469,6 +475,49 @@ fn register_source_assembly(
                         evidence.rgb,
                         1.0 - evidence.hue_distance / 180.0,
                     ));
+                    established.insert(evidence.owner_id);
+                }
+            }
+        }
+    }
+    if let Some(camera) = camera.filter(|_| established.len() < targets.len()) {
+        let anchor_materials: Vec<_> = anchors
+            .iter()
+            .map(|anchor| (anchor.owner_id, anchor.rgb))
+            .collect();
+        let isolated_owners: Vec<_> = targets
+            .iter()
+            .copied()
+            .chain(anchors.iter().map(|anchor| anchor.owner_id))
+            .collect();
+        if let Some((raster, isolated)) =
+            camera.rasterize(&model.vertices, &model.faces, &owners, &isolated_owners)
+        {
+            if let Some(locked) = BadgeLock::from_raster(
+                [camera.width, camera.height],
+                &raster,
+                &isolated,
+                &targets,
+                &anchor_materials,
+            ) {
+                for (slot, image, _) in &photos {
+                    let Some(evidence) = locked.match_photo(image, &gallery) else {
+                        continue;
+                    };
+                    let Some(placement) = placements.get(&evidence.owner_id) else {
+                        continue;
+                    };
+                    if established.insert(evidence.owner_id) {
+                        let mut witness = assembly_witness(
+                            placement,
+                            *slot,
+                            evidence.point,
+                            evidence.rgb,
+                            evidence.overlap,
+                        );
+                        witness.compact_bounds = Some(evidence.bounds);
+                        witnesses.push(witness);
+                    }
                 }
             }
         }
@@ -484,6 +533,7 @@ pub(crate) async fn register_assembly_reference(
     tab_id: u64,
     revision: u64,
     images: Vec<String>,
+    camera: Option<LockedAssemblyCamera>,
     state: State<'_, AppState>,
 ) -> Result<RegisteredAssemblyProof, String> {
     if images.is_empty() || images.len() > 5 {
@@ -511,7 +561,7 @@ pub(crate) async fn register_assembly_reference(
         (source, layout, placements.to_vec())
     };
     let result = tauri::async_runtime::spawn_blocking(move || {
-        register_source_assembly(source, layout, placements, images)
+        register_source_assembly(source, layout, placements, images, camera)
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -804,7 +854,11 @@ mod source_registration_tests {
                 );
                 return;
             }
-            let witnesses = register_source_assembly(source, layout, placements, images).unwrap();
+            let camera = wire
+                .get("camera")
+                .and_then(|value| serde_json::from_value(value.clone()).ok());
+            let witnesses =
+                register_source_assembly(source, layout, placements, images, camera).unwrap();
             eprintln!(
                 "Exaid assembly witnesses {}",
                 serde_json::to_string(&witnesses).unwrap()
@@ -838,6 +892,7 @@ mod source_registration_tests {
                 data(photo.clone()),
                 data(image::imageops::flip_horizontal(&photo)),
             ],
+            None,
         )
         .unwrap();
         let mut observed: Vec<_> = witnesses

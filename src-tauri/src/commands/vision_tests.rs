@@ -616,6 +616,129 @@ fn relief_photo_observation_cannot_use_the_model_to_invent_a_source_feature() {
 }
 
 #[test]
+fn recess_wall_requires_the_requested_host_in_the_full_source_photo() {
+    use super::super::vision_relief::{choose_semantic_relief, ReliefObservation};
+
+    for host_visible in [Some(false), None, Some(true)] {
+        let (photo, _) = probe_image(18).unwrap();
+        let (target, _) = probe_image(19).unwrap();
+        let (atlas, _) = probe_image(20).unwrap();
+        let full_photo = photo.clone();
+        let (config, server) = test_endpoint(2, move |request, parts| {
+            if request == 0 {
+                return ("200 OK", completion(r#"{"id":1}"#));
+            }
+            let mut proof = json!({"surface":"solid", "point":[0.5,0.5]});
+            if let Some(visible) = host_visible {
+                proof["hostVisible"] = json!(visible);
+            }
+            if host_visible == Some(true) {
+                assert_eq!(parts.as_array().unwrap().len(), 3);
+                assert_eq!(parts[1]["image_url"]["url"], full_photo);
+                assert_ne!(parts[2]["image_url"]["url"], full_photo);
+            }
+            ("200 OK", completion(&proof.to_string()))
+        });
+        let result = tokio::runtime::Runtime::new().unwrap().block_on(choose_semantic_relief(
+            config,
+            VisionReference { data_url: photo, view: ReferenceView::Back },
+            target,
+            atlas,
+            vec![1],
+            ReliefObservation {
+                name: "Inner wall".into(),
+                profile: "recess-wall".into(),
+                image: 1,
+                point: [0.5, 0.5],
+                target_point: None,
+                focus: "Find the inner wall of the recess in the yellow top cover".into(),
+            },
+        )).unwrap();
+        server.join().unwrap();
+        assert_eq!(result.is_some(), host_visible == Some(true));
+    }
+}
+
+#[test]
+fn a_generic_recess_wall_can_move_the_proof_off_the_rim_without_changing_its_mesh_id() {
+    use super::super::vision_relief::{choose_semantic_relief, ReliefObservation};
+
+    let photo = image::RgbImage::from_fn(280, 280, |x, y| {
+        let rgb = if (146..190).contains(&x) && (97..134).contains(&y) {
+            [130, 89, 8]
+        } else if (87..222).contains(&x) && (53..160).contains(&y) {
+            [234, 168, 12]
+        } else {
+            [210, 210, 210]
+        };
+        image::Rgb(rgb)
+    });
+    let mut buffer = std::io::Cursor::new(Vec::new());
+    photo.write_to(&mut buffer, image::ImageFormat::Png).unwrap();
+    let uri = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(buffer.into_inner()));
+    for explicitly_left in [false, true] {
+        let (config, server) = test_endpoint(2, move |request, _| {
+            let answer = if request == 0 { r#"{"id":17}"# }
+                else { r#"{"hostVisible":true,"surface":"solid","point":[0.26,0.50]}"# };
+            ("200 OK", completion(answer))
+        });
+        let focus = if explicitly_left { "Find the left inner wall of the recess." }
+            else { "Find the inner wall of the recess." };
+        let response = tokio::runtime::Runtime::new().unwrap().block_on(choose_semantic_relief(
+            config, VisionReference { data_url: uri.clone(), view: ReferenceView::Front },
+            uri.clone(), uri.clone(), vec![17], ReliefObservation {
+                name: "Inner wall".into(), profile: "recess-wall".into(), image: 1,
+                point: [0.50, 0.40], target_point: None, focus: focus.into(),
+            },
+        )).unwrap();
+        server.join().unwrap();
+        assert_eq!(json!(response)["id"], 17);
+        let point = json!(response)["point"].clone();
+        let x = point[0].as_f64().unwrap();
+        let y = point[1].as_f64().unwrap();
+        if explicitly_left {
+            assert!(x < 0.45, "a directional request cannot be re-anchored to a different wall");
+        } else {
+            assert!((0.53..0.66).contains(&x) && (0.36..0.46).contains(&y), "{point:?} remains off the bounded wall");
+        }
+    }
+}
+
+#[test]
+fn a_rib_group_requires_photo_only_bank_evidence_and_original_coordinates() {
+    use super::super::vision_relief::{choose_semantic_relief, ReliefObservation};
+
+    for visible in [false, true] {
+        let (photo, _) = probe_image(19).unwrap();
+        let full = photo.clone();
+        let (config, server) = test_endpoint(2, move |request, parts| {
+            if request == 0 {
+                return ("200 OK", completion(r#"{"id":501}"#));
+            }
+            if visible {
+                assert_eq!(parts.as_array().unwrap().len(), 2);
+                assert_eq!(parts[1]["image_url"]["url"], full);
+            }
+            ("200 OK", completion(&json!({"bankVisible":visible,"surface":"solid","point":[0.30,0.58]}).to_string()))
+        });
+        let answer = tokio::runtime::Runtime::new().unwrap().block_on(choose_semantic_relief(
+            config, VisionReference { data_url: photo.clone(), view: ReferenceView::Back },
+            photo.clone(), photo, vec![501], ReliefObservation {
+                name: "Left group of parallel ribs".into(), profile: "rib-group".into(), image: 1,
+                point: [0.40, 0.48], target_point: None,
+                focus: "Check the rear slot, center panel and the two banks of ribs".into(),
+            },
+        )).unwrap();
+        server.join().unwrap();
+        if visible {
+            assert_eq!(json!(answer)["point"], json!([0.30,0.58]));
+        } else {
+            assert!(answer.is_none());
+        }
+    }
+}
+
+#[test]
 fn semantic_shape_guide_is_neither_reference_evidence_nor_the_locked_model_view() {
     let (photo, _) = probe_image(20).unwrap();
     let (guide, _) = probe_image(21).unwrap();

@@ -327,9 +327,11 @@ export function ReferenceDialog({
           return;
         }
         const sources = sourceSlots.map(index => references[index]);
+        const assemblyCamera = strategy !== "relief" && !focus.trim() && !hidden.size
+          ? frame.semantic.assemblyCamera : undefined;
         const registration = assemblyMesh && revision !== null && (strategy === "relief" || !focus.trim()) &&
-          (sources.length > 1 || sourceSlots.some(index => parity?.[index] === "direct"))
-          ? readRegisteredAssembly(tab, revision, sources.map(source => source.dataUrl)).catch(() => undefined)
+          (assemblyCamera || sources.length > 1 || sourceSlots.some(index => parity?.[index] === "direct"))
+          ? readRegisteredAssembly(tab, revision, sources.map(source => source.dataUrl), assemblyCamera).catch(() => undefined)
           : Promise.resolve(undefined);
         if (strategy === "relief") {
           setAnalysisStatus(l("正在核对参考图并匹配局部表面…", "Checking photos and matching local surfaces…"));
@@ -346,7 +348,7 @@ export function ReferenceDialog({
           } }));
           setView(frame);
           setSemanticItems(candidates);
-          setSemanticActive(candidates[0]?.id ?? "");
+          setSemanticActive(candidates.find(candidate => candidate.accepted)?.id ?? candidates[0]?.id ?? "");
           if (candidates.length) {
             setVisionResult({ count: candidates.length, seconds: Math.round((performance.now() - startedAt) / 1000) });
           } else {

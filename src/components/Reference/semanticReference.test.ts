@@ -139,3 +139,32 @@ it("uses an assembly witness only when it names an entire visible part in the lo
   expect(mergeRegisteredAssembly([colored], [witness], locked, id => "Assembly part " + id, 2))
     .toEqual([{ ...colored, evidence: { image: 2, point: [.74,.62] }, color: "#CC9205" }]);
 });
+
+it("uses the name evidenced by the compact component and drops a competing adjacent label", () => {
+  const side = parseSemanticAnalysis(result(
+    { ...proposal("White trim", [8]), evidence: { image: 1, point: [.44, .46] }, color: "#F2F2F0" },
+    { ...proposal("Green forehead badge", [8], contour), evidence: { image: 1, point: [.49, .44] } },
+    { ...proposal("Orange panel", [9]), evidence: { image: 1, point: [.31, .47] } },
+  ), new Set([8, 9]), 1).regions;
+  const witness = { start: 4, end: 6, image: 1, point: [.497, .49] as Point, color: "#078634", confidence: .4,
+    compactBounds: [.481, .463, .515, .518] as [number, number, number, number] };
+  const locked = { parts: new Map([[8, [4, 5]], [9, [6, 7, 8]]]), wholePartIds: new Set([8, 9]) };
+  const output = mergeRegisteredAssembly(side, [witness], locked, id => "Assembly part " + id, 1);
+  expect(output).toContainEqual({
+    name: "Green forehead badge", kind: "part", partIds: [8], color: "#078634",
+    evidence: { image: 1, point: [.497, .49] }, contour: [], anchor: null,
+  });
+  expect(output.map(region => region.name)).toEqual(["Orange panel", "Green forehead badge"]);
+  const fallback = mergeRegisteredAssembly([side[0]], [witness], locked, id => "Assembly part " + id, 1);
+  expect(fallback.map(region => region.name)).toEqual(["Assembly part 8"]);
+});
+
+it("does not lend a neighboring neutral name to a resolved chromatic component", () => {
+  const [white] = parseSemanticAnalysis(result({ ...proposal("White faceplate", [8]), color: "#FFFFFF",
+    evidence: { image: 1, point: [.51, .54] } }), new Set([8]), 1).regions;
+  const witness = { start: 4, end: 6, image: 1, point: [.497, .49] as Point, color: "#078634", confidence: .4,
+    compactBounds: [.481, .463, .515, .518] as [number, number, number, number] };
+  const locked = { parts: new Map([[8, [4, 5]]]), wholePartIds: new Set([8]) };
+  expect(mergeRegisteredAssembly([white], [witness], locked, id => "Assembly part " + id, 1)[0].name)
+    .toBe("Assembly part 8");
+});

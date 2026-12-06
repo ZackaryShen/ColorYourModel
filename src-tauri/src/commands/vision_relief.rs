@@ -9,6 +9,7 @@ use super::vision::{
     complete_semantic, decode_primary, parse_model_json, unit_point, validate_image, VisionConfig,
     VisionReference,
 };
+use super::vision_wall_evidence::recover_recess_wall_point;
 use crate::mesh::model::MAX_SEGMENT_NAME_CHARS;
 
 const OBSERVE: &str = r#"Only the input photographs are shown. Find the requested local surface relief, such as a shallow emblem, ridge, rim, or the solid inside of a recess. A focus phrase is a hypothesis. Report only a directly visible physical surface with a real boundary. Do not substitute a surrounding part, a feature on the opposite side, or the empty air through a hole. Return one observation for each requested feature. When the request specifies the inner wall of a recess, do not add observations for its floor or lip. Treat multiple facets of one requested wall as one observation unless the request lists them separately. Include a small feature nested in a larger one if both were requested. Give a point strictly inside each feature, on the actual material. First classify what is at that point: solid means the requested material itself, void means empty space, background or something seen through an opening, and uncertain means the requested material cannot be established. Omit void and uncertain observations. An apparent dark center can be an opening; darkness alone does not establish a floor. Prefer a clear, least occluded photograph. Select a geometric profile: triangle, slot (thin elongated depression), strip (raised line or band), panel (broad area with its own boundary), recess (interior cavity surface), recess-wall (only a side wall below a visible lip; use recess for a general cavity or its floor), or other. JSON only: {"observations":[{"name":"small triangle","profile":"triangle","image":1,"surface":"solid","point":[0.4,0.6]}]}. Coordinates are relative to the entire corresponding photo, normalized from the top left. Use one-based image numbers. Example values describe the format only. When none qualify, return {"observations":[]}."#;
@@ -18,6 +19,8 @@ const SELECT: &str = r#"Image 1 is the entire source photo and image 2 is its en
 const MAX_OBSERVATIONS: usize = 8;
 const MAX_ATLAS_OPTIONS: usize = 24;
 const VERIFY_PHOTO: &str = r#"This crop shows the original photograph only. Find the exact requested local feature and place a point inside its physical surface within the visible boundary. For a triangle, keep all three boundaries around the point. For a containing relief, use its material away from the nested emblem. For a slot or recess, locate a visible internal surface and avoid rim, background or air space. Independently classify the requested feature as solid, void, or uncertain. Solid requires visible material belonging to the requested feature itself. A dark center, a distant surface visible through a hole, or the neighboring material at an opening does not qualify as its surface. If the request describes empty space or you cannot tell whether there is a floor, return void or uncertain. Coordinates are normalized from the top left of the entire crop. Return JSON only: {"surface":"solid","point":[0.4,0.6]} or {"surface":"void","point":null} or {"surface":"uncertain","point":null}."#;
+const VERIFY_WALL_PHOTO: &str = r#"Image 1 is the complete original photograph. Image 2 is a crop of it. Before deciding about a wall, identify the specific host component named by the ORIGINAL REQUEST in image 1. Its identity, described color, position and relationship to the rest of the object must be consistent. If the host is cropped out, occluded or cannot be distinguished from another part, mark hostVisible false. An adjacent panel or separate piece of the same color is not the host. Then find the visible solid wall belonging to the named recess of that host. A rim, another nearby depression, the background, and material visible through an opening do not qualify. If an individual side is requested, it must be the named side. Mark hostVisible independently even if the wall cannot be found. Return a JSON object with hostVisible (boolean), surface (solid, void or uncertain), and point (a pair of normalized coordinates in image 2 or null)."#;
+const VERIFY_RIB_PHOTO: &str = r#"Only the complete source photograph is shown. Verify the named bank of repeated parallel ribs on its explicit image side, relative to the visible central structure. Left and right refer to the viewer's left and right in this photograph. Require clearly visible, repeated solid raised bars with the same direction and spacing. Do not use the other bank, flat shell, a lone edge, openings between ribs or background. If the named side or bank cannot be established, report bankVisible false with a null point. Otherwise choose a point on the solid face of an interior bar, away from the ends and gaps. Return JSON only with fields bankVisible (boolean), surface (solid, void or uncertain), and point (a normalized [x,y] pair in the complete original photograph or null)."#;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,10 +59,13 @@ const WALL_TERMS: &[&str] = &[
 const FLOOR_TERMS: &[&str] = &["底部", "底壁", "底面", "底板", "底台", "floor", "bottom"];
 const SLOT_TERMS: &[&str] = &[
     "横向凹槽",
+    "横槽",
+    "水平槽",
     "细长凹槽",
     "细槽",
     "narrow groove",
     "horizontal groove",
+    "horizontal slot",
     "elongated slot",
 ];
 
@@ -89,12 +95,25 @@ fn named_profile(focus: &str, name: &str, declared: Option<&str>) -> Option<&'st
         .next()
         .unwrap_or("");
     let excludes = ["排除", "不含", "不包含", "exclude ", "without "];
-    let wall_only = WALL_TERMS.iter().any(|term| scope.contains(term))
+    let lists_features = [
+        "分别",
+        "以及",
+        "和",
+        "与",
+        " and ",
+        "respectively",
+        "as well as",
+    ]
+    .iter()
+    .any(|term| scope.contains(term));
+    let wall_only = !lists_features
+        && WALL_TERMS.iter().any(|term| scope.contains(term))
         && !excludes.iter().any(|term| scope.contains(term))
         && !FLOOR_TERMS.iter().any(|term| text.contains(term));
     let profile = observed_profile(name, declared);
     if !wall_only {
-        let slot_only = SLOT_TERMS.iter().any(|term| scope.contains(term))
+        let slot_only = !lists_features
+            && SLOT_TERMS.iter().any(|term| scope.contains(term))
             && !WALL_TERMS.iter().any(|term| scope.contains(term))
             && !excludes.iter().any(|term| scope.contains(term));
         return if slot_only {
@@ -108,6 +127,39 @@ fn named_profile(focus: &str, name: &str, declared: Option<&str>) -> Option<&'st
         return None;
     }
     matches!(profile, "recess-wall" | "recess" | "other").then_some("recess-wall")
+}
+
+fn generic_wall_request(focus: &str) -> bool {
+    let focus = focus.to_lowercase();
+    let scope = focus
+        .split(['。', '.', '，', ',', '；', ';'])
+        .next()
+        .unwrap_or("");
+    WALL_TERMS.iter().any(|term| scope.contains(term))
+        && ![
+            "左",
+            "右",
+            "前侧",
+            "后侧",
+            "后内壁",
+            "前内壁",
+            "上内壁",
+            "下内壁",
+            "分别",
+            "以及",
+            "和",
+            "与",
+            "left",
+            "right",
+            "front",
+            "rear",
+            "back",
+            "upper",
+            "lower",
+            " and ",
+        ]
+        .iter()
+        .any(|qualifier| scope.contains(qualifier))
 }
 
 // Air has no model face. Keep a request explicitly limited to it from shifting to the rim.
@@ -307,7 +359,7 @@ pub async fn choose_semantic_relief(
     let [u, v] = observation.point;
     let span = match observation.profile.as_str() {
         "triangle" => 0.18,
-        "slot" | "strip" | "panel" | "recess" | "recess-wall" => 0.34,
+        "slot" | "strip" | "panel" | "recess" | "recess-wall" | "rib-group" => 0.34,
         _ => 0.26,
     };
     let x0 = ((u - span * 0.5).max(0.0) * f64::from(w - 1)).floor() as u32;
@@ -358,12 +410,41 @@ pub async fn choose_semantic_relief(
     if !valid_ids.contains(&id) {
         return Ok(None);
     }
-    let verification = format!(
-        "{VERIFY_PHOTO}\nOriginal request: {}. Feature to verify: {}. The photograph is tagged {view}.",
-        json!(observation.focus),
-        json!(observation.name)
-    );
-    let proof = parse_model_json(&complete_semantic(&config, &verification, &[&cropped]).await?)?;
+    if observation.profile == "rib-group" {
+        let verification = format!(
+            "{VERIFY_RIB_PHOTO} Original request: {}. Bank to verify: {}.",
+            json!(observation.focus),
+            json!(observation.name)
+        );
+        let proof = parse_model_json(&complete_semantic(&config, &verification, &[photo]).await?)?;
+        if proof["bankVisible"].as_bool() != Some(true)
+            || proof["surface"].as_str() != Some("solid")
+        {
+            return Ok(None);
+        }
+        return Ok(unit_point(&proof["point"]).map(|point| ReliefSelection { id, point }));
+    }
+    let proof = if observation.profile == "recess-wall" {
+        let verification = format!(
+            "{VERIFY_WALL_PHOTO} ORIGINAL REQUEST: {}. Wall to verify: {}.",
+            json!(observation.focus),
+            json!(observation.name)
+        );
+        let proof = parse_model_json(
+            &complete_semantic(&config, &verification, &[photo, &cropped]).await?,
+        )?;
+        if proof["hostVisible"].as_bool() != Some(true) {
+            return Ok(None);
+        }
+        proof
+    } else {
+        let verification = format!(
+            "{VERIFY_PHOTO}\nOriginal request: {}. Feature to verify: {}. The photograph is tagged {view}.",
+            json!(observation.focus),
+            json!(observation.name)
+        );
+        parse_model_json(&complete_semantic(&config, &verification, &[&cropped]).await?)?
+    };
     if proof["surface"].as_str() != Some("solid") {
         return Ok(None);
     }
@@ -373,13 +454,14 @@ pub async fn choose_semantic_relief(
     if !(0.015..=0.985).contains(&cx) || !(0.015..=0.985).contains(&cy) {
         return Ok(None);
     }
-    Ok(Some(ReliefSelection {
-        id,
-        point: [
-            (f64::from(x0) + cx * f64::from(x1 - x0)) / f64::from(w - 1),
-            (f64::from(y0) + cy * f64::from(y1 - y0)) / f64::from(h - 1),
-        ],
-    }))
+    let mut point = [
+        (f64::from(x0) + cx * f64::from(x1 - x0)) / f64::from(w - 1),
+        (f64::from(y0) + cy * f64::from(y1 - y0)) / f64::from(h - 1),
+    ];
+    if observation.profile == "recess-wall" && generic_wall_request(&observation.focus) {
+        point = recover_recess_wall_point(&photo_pixels, observation.point, point).unwrap_or(point);
+    }
+    Ok(Some(ReliefSelection { id, point }))
 }
 
 #[cfg(test)]
@@ -423,6 +505,27 @@ mod tests {
         );
         assert_eq!(
             named_profile("找盾形上方横向凹槽。", "横向凹槽内表面", Some("recess")),
+            Some("slot")
+        );
+    }
+
+    #[test]
+    fn a_named_horizontal_slot_keeps_its_profile_in_a_multi_feature_request() {
+        let focus = "识别背面的细长横槽以及盾形突面和左右两组斜肋。";
+        assert_eq!(
+            named_profile(focus, "细长横槽底面", Some("recess")),
+            Some("slot")
+        );
+        assert_eq!(
+            named_profile(focus, "盾形突面", Some("panel")),
+            Some("panel")
+        );
+        assert_eq!(
+            named_profile(focus, "左侧平行斜肋", Some("strip")),
+            Some("strip")
+        );
+        assert_eq!(
+            named_profile("只识别盾形上方细长横槽。", "底面", Some("recess")),
             Some("slot")
         );
     }

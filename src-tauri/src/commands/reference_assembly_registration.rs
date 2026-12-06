@@ -1,5 +1,6 @@
 use image::{imageops, RgbImage};
 use rayon::prelude::*;
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -325,6 +326,84 @@ impl Bounds {
     }
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LockedAssemblyCamera {
+    /// Column-major projection times view, in original assembly coordinates.
+    pub(crate) clip_from_world: [f64; 16],
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+impl LockedAssemblyCamera {
+    pub(crate) fn rasterize(
+        &self,
+        vertices: &[[f32; 3]],
+        faces: &[[u32; 3]],
+        owners: &[u32],
+        isolated_owners: &[u32],
+    ) -> Option<(Vec<u32>, Vec<(u32, usize)>)> {
+        let [width, height] = [self.width, self.height];
+        let m = self.clip_from_world;
+        if !(32..=640).contains(&width)
+            || !(32..=640).contains(&height)
+            || m.iter().any(|coordinate| !coordinate.is_finite())
+            || [m[3], m[7], m[11], m[15]] != [0., 0., 0., 1.]
+            || faces.is_empty()
+            || faces.len() != owners.len()
+            || faces
+                .iter()
+                .flatten()
+                .any(|&index| index as usize >= vertices.len())
+        {
+            return None;
+        }
+        let size = Size { width, height };
+        let mut projected = Vec::with_capacity(vertices.len());
+        for &vertex in vertices {
+            let [x, y, z] = vertex.map(f64::from);
+            let clip: [f64; 3] = std::array::from_fn(|row| {
+                m[row] * x + m[row + 4] * y + m[row + 8] * z + m[row + 12]
+            });
+            if clip.iter().any(|coordinate| !coordinate.is_finite()) || clip[2].abs() > 1.0 {
+                return None;
+            }
+            projected.push([
+                (clip[0] + 1.0) * width as f64 * 0.5,
+                (1.0 - clip[1]) * height as f64 * 0.5,
+                -clip[2],
+            ]);
+        }
+
+        let mut depth = vec![f64::NEG_INFINITY; size.len()];
+        let mut labels = vec![0; size.len()];
+        let mut isolated: BTreeMap<_, Vec<_>> = isolated_owners
+            .iter()
+            .map(|&owner| (owner, Vec::new()))
+            .collect();
+        for (&face, &owner) in faces.iter().zip(owners) {
+            let triangle = face.map(|index| projected[index as usize]);
+            raster_triangle(triangle, owner, size, &mut depth, &mut labels);
+            if let Some(items) = isolated.get_mut(&owner) {
+                items.push(triangle);
+            }
+        }
+        let mut local = vec![0; size.len()];
+        let counts = isolated
+            .into_iter()
+            .map(|(owner, triangles)| {
+                depth.fill(f64::NEG_INFINITY);
+                local.fill(0);
+                for triangle in triangles {
+                    raster_triangle(triangle, owner, size, &mut depth, &mut local);
+                }
+                (owner, local.iter().filter(|&&label| label != 0).count())
+            })
+            .collect();
+        Some((labels, counts))
+    }
+}
+
 struct RenderedView {
     yaw: i32,
     labels: Vec<u16>,
@@ -379,6 +458,7 @@ fn render_view(
         raster_triangle(
             face.map(|v| projected[v as usize]),
             owner,
+            RASTER_SIZE,
             &mut depth,
             &mut labels,
         );
@@ -391,7 +471,13 @@ fn render_view(
     })
 }
 
-fn raster_triangle([a, b, c]: [[f64; 3]; 3], owner: u16, depth: &mut [f64], labels: &mut [u16]) {
+fn raster_triangle<T: Copy>(
+    [a, b, c]: [[f64; 3]; 3],
+    owner: T,
+    size: Size,
+    depth: &mut [f64],
+    labels: &mut [T],
+) {
     let p_x = b[1] - c[1];
     let p_y = c[0] - b[0];
     let q_x = c[1] - a[1];
@@ -403,16 +489,12 @@ fn raster_triangle([a, b, c]: [[f64; 3]; 3], owner: u16, depth: &mut [f64], labe
     let inv_det = determinant.recip();
     let left = a[0].min(b[0]).min(c[0]).floor().max(0.0) as usize;
     let top = a[1].min(b[1]).min(c[1]).floor().max(0.0) as usize;
-    let right = a[0]
-        .max(b[0])
-        .max(c[0])
-        .ceil()
-        .min(RASTER_SIZE.width as f64 - 1.0) as usize;
+    let right = a[0].max(b[0]).max(c[0]).ceil().min(size.width as f64 - 1.0) as usize;
     let bottom = a[1]
         .max(b[1])
         .max(c[1])
         .ceil()
-        .min(RASTER_SIZE.height as f64 - 1.0) as usize;
+        .min(size.height as f64 - 1.0) as usize;
     for y in top..=bottom {
         let dy = y as f64 + 0.5 - c[1];
         for x in left..=right {
@@ -422,7 +504,7 @@ fn raster_triangle([a, b, c]: [[f64; 3]; 3], owner: u16, depth: &mut [f64], labe
             let w = 1.0 - u - v;
             if u >= 0.0 && v >= 0.0 && w >= 0.0 {
                 let z = u * a[2] + v * b[2] + w * c[2];
-                let i = y * RASTER_SIZE.width + x;
+                let i = y * size.width + x;
                 if z > depth[i] {
                     depth[i] = z;
                     labels[i] = owner;
@@ -1056,6 +1138,39 @@ mod tests {
     const VERTICES: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 1.0]];
     const FACES: [[u32; 3]; 3] = [[0, 1, 2], [0, 2, 1], [2, 1, 0]];
     const OWNERS: [u32; 3] = [70_004, 77, 900];
+
+    #[test]
+    fn locked_raster_uses_image_coordinates_depth_and_original_owners() {
+        let clip_from_world = [
+            1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+        ];
+        let camera = LockedAssemblyCamera {
+            clip_from_world,
+            width: 32,
+            height: 48,
+        };
+        let vertices = [
+            [-0.5, 0.1, 0.5],
+            [0.5, 0.1, 0.5],
+            [0.0, 0.7, 0.5],
+            [-0.5, 0.1, -0.5],
+            [0.5, 0.1, -0.5],
+            [0.0, 0.7, -0.5],
+        ];
+        let faces = [[0, 1, 2], [3, 4, 5]];
+        let (owners, alone) = camera
+            .rasterize(&vertices, &faces, &[70_004, 90_008], &[70_004, 90_008])
+            .unwrap();
+        assert_eq!(owners[16 * 32 + 16], 90_008);
+        assert_eq!(owners[32 * 32 + 16], 0);
+        assert_eq!(alone[0].1, alone[1].1);
+        assert!(alone[0].1 > 80);
+        let mut invalid = camera;
+        invalid.clip_from_world[11] = 0.5;
+        assert!(invalid
+            .rasterize(&vertices, &faces, &[70_004, 90_008], &[70_004])
+            .is_none());
+    }
 
     #[test]
     fn one_color_only_certifies_a_strongly_separated_assembly_direction() {

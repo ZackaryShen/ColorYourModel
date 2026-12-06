@@ -1,5 +1,5 @@
-import { expect, it } from "vitest";
-import { isOppositeAssemblyView, rankReliefOptions } from "./semanticRelief";
+import { afterEach, expect, it, vi } from "vitest";
+import { isOppositeAssemblyView, rankReliefOptions, suggestSemanticReliefs } from "./semanticRelief";
 import type { Point } from "./referenceGeometry";
 import type { SemanticReliefProposal } from "./semanticReliefGeometry";
 
@@ -95,4 +95,133 @@ it("rejects an authenticated opposite assembly view without excluding a side or 
   expect(isOppositeAssemblyView([0, 1, .2], [0, -1])).toBe(true);
   expect(isOppositeAssemblyView([1, 0, .2], [0, -1])).toBe(false);
   expect(isOppositeAssemblyView([0, .1, 1], [0, -1])).toBe(false);
+});
+
+
+const invoke = vi.hoisted(() => vi.fn());
+const ribPhoto = vi.hoisted(() => vi.fn());
+vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("./semanticReliefRibPhoto", () => ({ findSemanticReliefRibPhotoEvidence: ribPhoto }));
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function stubReliefRendering() {
+  vi.stubGlobal("Image", class {
+    width = 6;
+    height = 4;
+    async decode() {}
+  });
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+    drawImage() {}, fillRect() {}, fillText() {}, putImageData() {},
+    createImageData(width: number, height: number) {
+      return { data: new Uint8ClampedArray(width * height * 4) };
+    },
+  } as unknown as CanvasRenderingContext2D);
+  vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/jpeg;base64,AA==");
+}
+
+async function recognizeWallMatches(innerFaces: number[]) {
+  stubReliefRendering();
+  const complete: SemanticReliefProposal = {
+    id: 11, faceIndices: [30, 31, 32], bbox: [.18, .30, .68, .48], point: [.42, .40],
+    polygon: [[.18, .30], [.68, .30], [.68, .48], [.18, .48]], angles: [24], pixels: 120,
+    surface: { rimAlignment: .31, insetFraction: .29, insetCoverage: .94 },
+  };
+  const inner: SemanticReliefProposal = {
+    ...complete, id: 12, faceIndices: innerFaces, bbox: [.34, .30, .63, .48], point: [.49, .39], pixels: 63,
+    polygon: [[.34, .30], [.63, .30], [.63, .48], [.34, .48]],
+  };
+  const observations = ["weak context", "partial wall", "supported wall"].map(name => ({
+    name, image: 1, point: [.52, .38] as Point, targetPoint: [.48, .39] as Point, profile: "recess-wall",
+  }));
+  invoke.mockImplementation(async (method: string, args) => {
+    if (method === "observe_semantic_reliefs") return observations;
+    const name = args.observation.name;
+    return { id: name === "partial wall" ? 12 : 11,
+      point: name === "weak context" ? [.30, .40] : name === "partial wall" ? [.55, .41] : [.525, .385] };
+  });
+  const url = "data:image/jpeg;base64,AA==";
+  return suggestSemanticReliefs({ config: { endpoint: "", model: "", apiKey: "" },
+    references: [{ dataUrl: url, view: "front" }], targetDataUrl: url, focus: "Find the inner wall", language: "en",
+    partIds: new Map([[5, [30, 31, 32, 33]]]),
+    reliefModel: async () => ({ proposals: [complete, inner],
+      raster: { width: 6, height: 4, firstHit: new Int32Array(24).fill(30) } }),
+  }, () => true);
+}
+
+it("selects one of two nested wall candidates and retains the corroborated source for a duplicate", async () => {
+  const candidates = await recognizeWallMatches([31, 32]);
+  expect(candidates.map(({ name, accepted }) => [name, accepted])).toEqual([
+    ["supported wall", true], ["partial wall", false],
+  ]);
+  expect(candidates.find(candidate => candidate.accepted)?.evidence.point).toEqual([.525, .385]);
+});
+
+it("preserves a partial overlap for user review instead of treating it as the same wall", async () => {
+  const candidates = await recognizeWallMatches([32, 33]);
+  expect(candidates.map(({ name, accepted }) => [name, accepted])).toEqual([
+    ["supported wall", true], ["partial wall", true],
+  ]);
+});
+
+
+it("builds rib groups from two confirmed landmarks on the registered source and uses the requested side", async () => {
+  stubReliefRendering();
+  const slot: SemanticReliefProposal = {
+    id: 21, faceIndices: [30], bbox: [.40, .29, .62, .31], point: [.52, .30],
+    polygon: [[.40, .29], [.62, .29], [.62, .31], [.40, .31]], angles: [24], pixels: 120,
+    surface: { rimAlignment: .99, insetFraction: .08, insetCoverage: .9 },
+  };
+  const panel: SemanticReliefProposal = {
+    ...slot, id: 22, faceIndices: [31], point: [.52, .50], bbox: [.49, .45, .55, .55],
+    polygon: [[.49, .45], [.55, .45], [.55, .55], [.49, .55]],
+  };
+  const ribGroup = { ...slot, id: 501, faceIndices: [33, 34], side: "left" as const, lineCount: 6 };
+  const raster = new Int32Array(100).fill(-1);
+  raster[34] = raster[35] = 30;
+  raster[54] = raster[55] = 31;
+  const seen: string[] = [];
+  const verifiedRibPoint: Point = [.32, .51];
+  ribPhoto.mockResolvedValue({ point: verifiedRibPoint, lineCount: 6 });
+  invoke.mockImplementation(async (method: string, args) => {
+    if (method === "observe_semantic_reliefs") return [
+      { name: "Left bank of parallel ribs", profile: "strip", image: 1, point: [.30, .50] },
+      { name: "Upper slot", profile: "slot", image: 1, point: [.52, .30] },
+      { name: "Central shield", profile: "panel", image: 1, point: [.52, .50] },
+    ];
+    const name = args.observation.name;
+    seen.push(name);
+    if (name.startsWith("Left")) {
+      expect(args.ids).toEqual([501]);
+      expect(args.observation.profile).toBe("rib-group");
+      expect(args.observation.point).toEqual(verifiedRibPoint);
+    }
+    return { id: name.startsWith("Left") ? 501 : name === "Upper slot" ? 21 : 22,
+      point: name.startsWith("Left") ? [.46, .53] : args.observation.point };
+  });
+  const url = "data:image/jpeg;base64,AA==";
+  const suggest = (source: Point) => suggestSemanticReliefs({ config: { endpoint: "", model: "", apiKey: "" },
+    references: [{ dataUrl: url, view: "back" }], targetDataUrl: url, focus: "Inspect the rear features", language: "en",
+    viewpoints: [{ image: 1, towardCamera: source }], partIds: new Map([[5, [30, 31, 33, 34]]]),
+    reliefModel: async () => ({ proposals: [slot, panel],
+      raster: { width: 10, height: 10, firstHit: raster, towardCamera: [0, 1, 0] },
+      ribGroups: async (frame: { upper: Point; lower: Point }) => {
+        expect(frame).toEqual({ upper: [.55, .35], lower: [.55, .55] });
+        return [ribGroup];
+      } }),
+  }, () => true);
+  const candidates = await suggest([0, 1]);
+  expect(candidates.find(candidate => candidate.faceIndices.includes(33))?.evidence.point).toEqual(verifiedRibPoint);
+  expect(ribPhoto).toHaveBeenCalledWith(url, {
+    side: "left", parity: "direct", frame: { upper: [.52, .30], lower: [.52, .50] }, hint: [.30, .50],
+  });
+  expect(seen).toEqual(["Upper slot", "Central shield", "Left bank of parallel ribs"]);
+  seen.length = 0;
+  expect(await suggest([0, -1])).toEqual([]);
+  expect(seen).toEqual([]);
+  ribPhoto.mockResolvedValue(null);
+  expect((await suggest([0, 1])).map(candidate => candidate.faceIndices)).toEqual([[30], [31]]);
+  expect(seen).toEqual(["Upper slot", "Central shield"]);
 });
