@@ -10,6 +10,7 @@ import { MeshBVH } from "three-mesh-bvh";
 import type { MeshData } from "../../types/mesh";
 import type { LockedAssemblyCamera } from "./semanticReference";
 import { proposeSemanticReliefRibGroups } from "./semanticReliefRibGroups";
+import { findRecessWallFaces } from "./semanticReliefCavity";
 import "./reference.css";
 import { useAppStore } from "../../store/appStore";
 import { createPreviewGeometry } from "../TexturePreview/previewGeometry";
@@ -333,6 +334,16 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
                 const proposals = await proposeSemanticReliefs(mesh, editableIds, raster, { cap: 128, active: isCurrent });
                 return {
                   raster, proposals,
+                  cavity: hidden.size ? undefined : {
+                    mesh,
+                    async find(ownerFaces, rearSeed, current) {
+                      return findRecessWallFaces({ ...mesh, raycast(ray) {
+                        const hit = tree.raycastFirst(ray, T.DoubleSide);
+                        const face = hit?.faceIndex;
+                        return hit && face != null ? { face: ids[face], distance: hit.distance } : null;
+                      } }, { ownerFaces, rearSeed, up: axes.up, active: current });
+                    },
+                  },
                   ribGroups: (frame, current) => proposeSemanticReliefRibGroups(mesh, editableIds, raster, {
                     frame, active: current, modelUp: axes.up,
                   }),

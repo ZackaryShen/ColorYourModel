@@ -15,6 +15,7 @@ pub mod mesh_lease;
 pub mod projection;
 pub mod reference;
 mod reference_assembly_badge;
+mod reference_assembly_bracket;
 mod reference_assembly_pair;
 mod reference_assembly_registration;
 mod reference_parity;

@@ -194,7 +194,7 @@ fn valid_pixels(size: [usize; 2], length: usize) -> Option<()> {
         .then_some(())
 }
 
-fn thumbnail(photo: &RgbImage) -> RgbImage {
+pub(super) fn thumbnail(photo: &RgbImage) -> RgbImage {
     let [w, h] = [photo.width(), photo.height()];
     let max = w.max(h);
     if max <= PHOTO_SIDE {
@@ -210,7 +210,7 @@ fn thumbnail(photo: &RgbImage) -> RgbImage {
     )
 }
 
-fn luma([r, g, b]: [u8; 3]) -> u8 {
+pub(super) fn luma([r, g, b]: [u8; 3]) -> u8 {
     ((299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) + 500) / 1000) as u8
 }
 
@@ -219,29 +219,29 @@ fn separation([x, y]: [f64; 2], [u, v]: [f64; 2]) -> f64 {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Bounds {
-    left: usize,
-    top: usize,
-    right: usize,
-    bottom: usize,
+pub(super) struct Bounds {
+    pub(super) left: usize,
+    pub(super) top: usize,
+    pub(super) right: usize,
+    pub(super) bottom: usize,
 }
 
 impl Bounds {
-    fn extent(self) -> [f64; 2] {
+    pub(super) fn extent(self) -> [f64; 2] {
         [
             (self.right - self.left) as f64,
             (self.bottom - self.top) as f64,
         ]
     }
 
-    fn center(self) -> [f64; 2] {
+    pub(super) fn center(self) -> [f64; 2] {
         [
             (self.left + self.right) as f64 * 0.5,
             (self.top + self.bottom) as f64 * 0.5,
         ]
     }
 
-    fn expanded(self, margin: usize, [w, h]: [usize; 2]) -> Self {
+    pub(super) fn expanded(self, margin: usize, [w, h]: [usize; 2]) -> Self {
         Self {
             left: self.left.saturating_sub(margin),
             top: self.top.saturating_sub(margin),
@@ -259,13 +259,13 @@ impl Bounds {
 }
 
 #[derive(Clone, Copy)]
-struct Map {
-    scale: [f64; 2],
-    offset: [f64; 2],
+pub(super) struct Map {
+    pub(super) scale: [f64; 2],
+    pub(super) offset: [f64; 2],
 }
 
 impl Map {
-    fn between(source: Bounds, dest: Bounds) -> Self {
+    pub(super) fn between(source: Bounds, dest: Bounds) -> Self {
         let [sw, sh] = source.extent();
         let [dw, dh] = dest.extent();
         let scale = [dw / sw, dh / sh];
@@ -307,25 +307,25 @@ impl Map {
     }
 }
 
-struct Mask {
-    size: [usize; 2],
-    values: Vec<u8>,
+pub(super) struct Mask {
+    pub(super) size: [usize; 2],
+    pub(super) values: Vec<u8>,
 }
 
-struct Interior {
-    point: [usize; 2],
+pub(super) struct Interior {
+    pub(super) point: [usize; 2],
     distance: Vec<u16>,
 }
 
 impl Mask {
-    fn from_pixels(size: [usize; 2], values: impl Iterator<Item = u8>) -> Self {
+    pub(super) fn from_pixels(size: [usize; 2], values: impl Iterator<Item = u8>) -> Self {
         Self {
             size,
             values: values.collect(),
         }
     }
 
-    fn points(&self) -> impl Iterator<Item = [usize; 2]> + '_ {
+    pub(super) fn points(&self) -> impl Iterator<Item = [usize; 2]> + '_ {
         self.values
             .iter()
             .enumerate()
@@ -333,22 +333,22 @@ impl Mask {
             .map(|(i, _)| [i % self.size[0], i / self.size[0]])
     }
 
-    fn area(&self) -> usize {
+    pub(super) fn area(&self) -> usize {
         self.values.iter().map(|&v| usize::from(v != 0)).sum()
     }
 
-    fn bounds(&self) -> Option<Bounds> {
+    pub(super) fn bounds(&self) -> Option<Bounds> {
         bounds(self.points(), self.size)
     }
 
-    fn center(&self) -> Option<[f64; 2]> {
+    pub(super) fn center(&self) -> Option<[f64; 2]> {
         let (sum, n) = self.points().fold(([0.0, 0.0], 0), |(sum, n), [x, y]| {
             ([sum[0] + x as f64 + 0.5, sum[1] + y as f64 + 0.5], n + 1)
         });
         (n > 0).then(|| sum.map(|v| v / f64::from(n)))
     }
 
-    fn get(&self, [x, y]: [f64; 2]) -> u8 {
+    pub(super) fn get(&self, [x, y]: [f64; 2]) -> u8 {
         if x >= 0.0 && y >= 0.0 && x < self.size[0] as f64 && y < self.size[1] as f64 {
             self.values[y as usize * self.size[0] + x as usize]
         } else {
@@ -356,7 +356,7 @@ impl Mask {
         }
     }
 
-    fn warp(&self, size: [usize; 2], map: Map) -> Self {
+    pub(super) fn warp(&self, size: [usize; 2], map: Map) -> Self {
         let inv = map.inverse();
         let xs: Vec<_> = (0..size[0])
             .map(|x| inv.apply([x as f64 + 0.5, 0.0])[0])
@@ -394,7 +394,7 @@ impl Mask {
         (!best.is_empty()).then(|| mask_for(self.size, &best))
     }
 
-    fn filled(&self) -> Option<Self> {
+    pub(super) fn filled(&self) -> Option<Self> {
         let b = self.bounds()?;
         let [w, h] = self.size;
         let mut inverted = vec![0; w * h];
@@ -472,7 +472,7 @@ impl Mask {
         })
     }
 
-    fn interior(&self) -> Option<Interior> {
+    pub(super) fn interior(&self) -> Option<Interior> {
         let [w, h] = self.size;
         let mut distance: Vec<_> = self
             .values
@@ -550,7 +550,7 @@ fn hull_chain(points: impl Iterator<Item = [i32; 2]>) -> Vec<[i32; 2]> {
     chain
 }
 
-fn mask_for(size: [usize; 2], indices: &[usize]) -> Mask {
+pub(super) fn mask_for(size: [usize; 2], indices: &[usize]) -> Mask {
     let mut values = vec![0; size[0] * size[1]];
     for &i in indices {
         values[i] = 1;
@@ -558,7 +558,7 @@ fn mask_for(size: [usize; 2], indices: &[usize]) -> Mask {
     Mask { size, values }
 }
 
-fn components(mask: &Mask, mut visit: impl FnMut(&[usize])) {
+pub(super) fn components(mask: &Mask, mut visit: impl FnMut(&[usize])) {
     let [w, h] = mask.size;
     let mut pending = mask.values.clone();
     let mut queue = Vec::new();
@@ -588,7 +588,7 @@ fn components(mask: &Mask, mut visit: impl FnMut(&[usize])) {
     }
 }
 
-fn morphology(mask: &Mask, radius: usize, grow: bool) -> Mask {
+pub(super) fn morphology(mask: &Mask, radius: usize, grow: bool) -> Mask {
     let [w, h] = mask.size;
     let axis = |src: &[u8], length, lines, stride, step| {
         let mut dst = vec![0; w * h];
@@ -622,7 +622,7 @@ fn morphology(mask: &Mask, radius: usize, grow: bool) -> Mask {
     }
 }
 
-fn normalized_overlap(a: &Mask, b: &Mask, keep_aspect: bool) -> Option<f64> {
+pub(super) fn normalized_overlap(a: &Mask, b: &Mask, keep_aspect: bool) -> Option<f64> {
     let n = 96;
     let regular = Bounds {
         left: 2,
@@ -653,7 +653,7 @@ fn normalized_overlap(a: &Mask, b: &Mask, keep_aspect: bool) -> Option<f64> {
     Some(standard(a, a.bounds()?).overlap(&standard(b, b.bounds()?)))
 }
 
-fn photo_foreground(photo: &RgbImage, chroma: &[Hsv]) -> Option<Mask> {
+pub(super) fn photo_foreground(photo: &RgbImage, chroma: &[Hsv]) -> Option<Mask> {
     let [w, h] = [photo.width() as usize, photo.height() as usize];
     let side = (w / 25).max(4);
     let bg = |left: bool| -> Vec<[f64; 3]> {
@@ -865,6 +865,16 @@ fn check_local_archive(
     map: DirectOriginMapping,
     region: &Mask,
 ) -> bool {
+    check_archive_region(photo, archive, map, region, 22.0)
+}
+
+pub(super) fn check_archive_region(
+    photo: &RgbImage,
+    archive: &RgbImage,
+    map: DirectOriginMapping,
+    region: &Mask,
+    maximum_context_error: f64,
+) -> bool {
     if archive.width().min(archive.height()) < 2 {
         return false;
     }
@@ -944,7 +954,7 @@ fn check_local_archive(
             }
         }
     }
-    if best.0 > 22.0 {
+    if best.0 > maximum_context_error {
         return false;
     }
     let Some(core) = region.interior() else {

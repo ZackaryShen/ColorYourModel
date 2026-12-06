@@ -1,0 +1,117 @@
+import type { Point } from "./referenceGeometry";
+import { cavityMaskInterior, type CavityMesh, type CavityWallFaces } from "./semanticReliefCavity";
+
+type Pixels = Pick<ImageData, "data" | "width" | "height">;
+type Side = "left" | "right";
+
+interface SeamPoint { y: number; x: number; center: number; contrast: number; radius: number; width: number }
+
+function median(values: number[]) {
+  values.sort((a, b) => a - b);
+  const index = Math.floor(values.length / 2);
+  return (values[index] + values[Math.floor((values.length - 1) / 2)]) / 2;
+}
+
+function luma(data: Uint8ClampedArray, index: number) {
+  return .2126 * data[index] + .7152 * data[index + 1] + .0722 * data[index + 2];
+}
+
+/** Require a resolvable projected side and a continuous optical fold on the source photograph. */
+export function verifyCavitySideSeam(photo: Pixels, projectedSide: Uint8Array, side: Side) {
+  const { width, height, data } = photo;
+  if (width < 120 || height < 120 || data.length !== 4 * width * height || projectedSide.length !== width * height) return null;
+  const region = cavityMaskInterior(projectedSide, width, height);
+  const short = Math.min(width, height);
+  if (!region || region.count < .002 * projectedSide.length || region.radius < .012 * short) return null;
+  const sign = side === "right" ? 1 : -1;
+  const span = region.bottom - region.top;
+  const rows: SeamPoint[] = [];
+  const verticalRadius = Math.max(1, Math.round(short / 550));
+  for (let row = 0; row < 25; row++) {
+    const y = Math.round(region.top + span * (.18 + .66 * row / 24));
+    let first = width, last = 0;
+    for (let x = region.left; x < region.right; x++) {
+      if (!region.distances[y * width + x]) continue;
+      first = Math.min(first, x);
+      last = x;
+    }
+    const section = last - first;
+    if (section < .024 * width) continue;
+    const origin = sign > 0 ? first : last;
+    const walk = (fraction: number) => Math.round(origin + sign * fraction * section);
+    if (walk(-.33) < 0 || walk(1.03) < 0 || walk(-.33) >= width || walk(1.03) >= width) continue;
+    const samples = Array.from({ length: 109 }, (_, i) => {
+      const column = walk(-.33 + 1.36 * i / 108);
+      const values: number[] = [];
+      for (let dy = -verticalRadius; dy <= verticalRadius; dy++) {
+        const line = Math.max(0, Math.min(height - 1, y + dy));
+        values.push(luma(data, (line * width + column) * 4));
+      }
+      return median(values);
+    });
+    const at = (fraction: number) => Math.round((fraction + .33) / 1.36 * 108);
+    const from = at(.12), to = at(.61);
+    let peak = from, lowest = Infinity;
+    for (let i = from; i <= to; i++) {
+      const value = (samples[i - 1] + 2 * samples[i] + samples[i + 1]) / 4;
+      if (value >= lowest) continue;
+      lowest = value;
+      peak = i;
+    }
+    if (peak === from || peak === to) continue;
+    const rear = median(samples.slice(at(-.25), at(-.05) + 1));
+    const wall = median(samples.slice(at(.67), at(.94) + 1));
+    const contrast = Math.min(rear, wall) - lowest;
+    if (contrast < Math.max(14, .085 * Math.max(rear, wall))) continue;
+    const seam = -.33 + 1.36 * peak / 108;
+    const x = walk(seam + .33), radius = region.distances[y * width + x];
+    if (radius < .009 * short) continue;
+    rows.push({ y, x, center: walk(seam), contrast, radius, width: section });
+  }
+  if (rows.length < 11 || rows[rows.length - 1].y - rows[0].y < .3 * span) return null;
+  const middleY = median(rows.map(row => row.y));
+  const middleX = median(rows.map(row => row.center));
+  const lower = rows[0], higher = rows[rows.length - 1];
+  const slope = (higher.center - lower.center) / (higher.y - lower.y);
+  const errors = rows.map(({ y, center }) => Math.abs(center - middleX - slope * (y - middleY))).sort((a, b) => a - b);
+  const residual = errors[Math.floor(.9 * (errors.length - 1))];
+  if (residual > Math.max(2, .1 * median(rows.map(row => row.width)))) return null;
+  const quality = (row: SeamPoint) => Math.min(row.contrast, 50) + .18 * row.radius - .25 * Math.abs(row.y - middleY);
+  const witness = rows.reduce((best, row) => quality(row) > quality(best) ? row : best);
+  const point: Point = [witness.x / (width - 1), witness.y / (height - 1)];
+  return { point, rows: rows.length, residual };
+}
+
+export interface CavitySidePhotoOptions {
+  side: Side;
+  parity: "direct" | "reflected" | "unknown";
+  rearPoint: Point;
+  mesh: Pick<CavityMesh, "vertices" | "faces">;
+  ownerFaces: readonly number[];
+  walls: CavityWallFaces;
+}
+
+/** A local shape fit cannot authenticate a reflection of a symmetric host. */
+export async function findCavitySidePhotoEvidence(dataUrl: string, options: CavitySidePhotoOptions) {
+  if (options.parity !== "direct") return null;
+  const { registerCavitySidePhoto } = await import("./semanticReliefCavityPose");
+  const image = new Image();
+  image.src = dataUrl;
+  try {
+    await image.decode();
+    const surface = document.createElement("canvas");
+    const scale = Math.min(1, 720 / Math.max(image.naturalWidth, image.naturalHeight));
+    surface.width = Math.round(image.naturalWidth * scale);
+    surface.height = Math.round(image.naturalHeight * scale);
+    const context = surface.getContext("2d", { willReadFrequently: true });
+    if (!context) return null;
+    context.drawImage(image, 0, 0, surface.width, surface.height);
+    const photo = context.getImageData(0, 0, surface.width, surface.height);
+    const registered = registerCavitySidePhoto(photo, options.mesh, options.ownerFaces, options.walls, options.rearPoint, options.side);
+    if (!registered) return null;
+    const evidence = verifyCavitySideSeam(photo, registered.mask, options.side);
+    return evidence ? { ...evidence, fit: registered.fit } : null;
+  } catch {
+    return null;
+  }
+}

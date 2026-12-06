@@ -35,6 +35,7 @@ import {
 } from "./semanticReference";
 import { SemanticCandidates } from "./SemanticCandidates";
 import { suggestSemanticReliefs } from "./semanticRelief";
+import { requestedCavitySides } from "./semanticReliefCavity";
 import { bindRegisteredDetails } from "./referenceDetailBinding";
 import { ReferenceImages, loadReferenceImages, type ReferenceImage } from "./ReferenceImages";
 import { editProvider, loadProvider, loadProviderId, restoreSavedProvider, saveProvider } from "./visionProviders";
@@ -327,18 +328,22 @@ export function ReferenceDialog({
           return;
         }
         const sources = sourceSlots.map(index => references[index]);
-        const assemblyCamera = strategy !== "relief" && !focus.trim() && !hidden.size
+        const assemblyCamera = (strategy === "relief" || !focus.trim()) && !hidden.size
           ? frame.semantic.assemblyCamera : undefined;
+        const certifyDirectOrigins = strategy === "relief" && !!assemblyCamera && requestedCavitySides(focus).length > 0;
         const registration = assemblyMesh && revision !== null && (strategy === "relief" || !focus.trim()) &&
           (assemblyCamera || sources.length > 1 || sourceSlots.some(index => parity?.[index] === "direct"))
-          ? readRegisteredAssembly(tab, revision, sources.map(source => source.dataUrl), assemblyCamera).catch(() => undefined)
+          ? readRegisteredAssembly(tab, revision, sources.map(source => source.dataUrl), assemblyCamera,
+            strategy === "relief", certifyDirectOrigins)
+            .catch(() => undefined)
           : Promise.resolve(undefined);
         if (strategy === "relief") {
           setAnalysisStatus(l("正在核对参考图并匹配局部表面…", "Checking photos and matching local surfaces…"));
-          const viewpoints = (await registration)?.viewpoints;
+          const registered = await registration;
           if (!stillCurrent()) return;
           const matched = await suggestSemanticReliefs({
-            config, references: sources, viewpoints,
+            config, references: sources, viewpoints: registered?.viewpoints, bracketReliefs: registered?.bracketReliefs,
+            directImageSlots: registered?.directImageSlots,
             targetDataUrl: frame.semantic.image, focus: focus.trim(), language,
             partIds: frame.semantic.parts, reliefModel: frame.semantic.reliefModel,
           }, stillCurrent);

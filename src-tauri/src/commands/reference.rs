@@ -158,11 +158,13 @@ fn source_photo_parity(
     path: &std::path::Path,
     images: &[String],
 ) -> Result<Vec<&'static str>, String> {
+    use crate::threemf::assembly_hints::{model_gallery, GalleryResolution};
+
     use super::reference_assembly_pair::match_pair_origin;
     use super::reference_assembly_registration::PhotoParity;
     use super::reference_parity::{match_reference, ReferenceParity, ReferenceThumbnail};
 
-    let originals = crate::threemf::assembly_hints::model_gallery(path)?;
+    let originals = model_gallery(path, GalleryResolution::Preview)?;
     let gallery: Vec<_> = originals
         .iter()
         .filter_map(ReferenceThumbnail::from_image)
@@ -246,6 +248,10 @@ pub(crate) struct RegisteredAssemblyView {
 pub(crate) struct RegisteredAssemblyProof {
     witnesses: Vec<RegisteredAssemblyWitness>,
     viewpoints: Vec<RegisteredAssemblyView>,
+    #[serde(rename = "directImageSlots", skip_serializing_if = "Vec::is_empty")]
+    direct_image_slots: Vec<usize>,
+    #[serde(rename = "bracketReliefs", skip_serializing_if = "Vec::is_empty")]
+    bracket_reliefs: Vec<super::reference_assembly_bracket::BracketReliefProof>,
 }
 
 fn assembly_witness(
@@ -290,11 +296,27 @@ fn register_source_assembly(
     images: Vec<String>,
     camera: Option<LockedAssemblyCamera>,
 ) -> Result<RegisteredAssemblyProof, String> {
+    register_source_assembly_mode(source, layout, active_placements, images, camera, false, false)
+}
+
+fn register_source_assembly_mode(
+    source: SourcePlate,
+    layout: ProjectLayout,
+    active_placements: Vec<crate::threemf::assembly_hints::AuthoredPlacement>,
+    images: Vec<String>,
+    camera: Option<LockedAssemblyCamera>,
+    local_relief: bool,
+    certify_direct_origins: bool,
+) -> Result<RegisteredAssemblyProof, String> {
     use std::collections::{HashMap, HashSet};
 
+    use crate::threemf::assembly_hints::{model_gallery, GalleryResolution};
+
     use super::reference_assembly_badge::BadgeLock;
+    use super::reference_assembly_bracket::{find_bracket_relief, find_chin_relief, BracketAssembly};
     use super::reference_assembly_pair::{
-        match_pair_origin, AssemblyPair, PairAnchor, PairPhoto, PairPlacement,
+        match_direct_origin_mapping, match_pair_origin, AssemblyPair, PairAnchor, PairPhoto,
+        PairPlacement,
     };
     use super::reference_assembly_registration::{
         AssemblyAnchor, AssemblyRegistration, PhotoParity,
@@ -307,7 +329,12 @@ fn register_source_assembly(
     if !layout.applies_to(&source.path) || !(2..=12).contains(&source.count) {
         return Ok(RegisteredAssemblyProof::default());
     }
-    let gallery = crate::threemf::assembly_hints::model_gallery(&source.path)?;
+    let gallery_resolution = if local_relief && camera.is_some() {
+        GalleryResolution::LocalRelief
+    } else {
+        GalleryResolution::Preview
+    };
+    let gallery = model_gallery(&source.path, gallery_resolution)?;
     if gallery.is_empty() {
         return Ok(RegisteredAssemblyProof::default());
     }
@@ -339,6 +366,7 @@ fn register_source_assembly(
     let mut anchors = Vec::new();
     let mut targets = Vec::new();
     let mut pair_placements = Vec::new();
+    let mut active_range = None;
     for index in 0..source.count as usize {
         let original = layout.load(&source.path, index, &|_, _| {})?.mesh;
         let Some(placements) = original
@@ -388,6 +416,9 @@ fn register_source_assembly(
         }
         let offset = model.faces.len();
         append_plate(&mut model, &original, active)?;
+        if active {
+            active_range = Some(offset..model.faces.len());
+        }
         if photos.len() >= 2 {
             for placement in placements {
                 if let Some(center) = assembly_part_center(
@@ -480,7 +511,7 @@ fn register_source_assembly(
             }
         }
     }
-    if let Some(camera) = camera.filter(|_| established.len() < targets.len()) {
+    if let Some(camera) = camera.filter(|_| !local_relief && established.len() < targets.len()) {
         let anchor_materials: Vec<_> = anchors
             .iter()
             .map(|anchor| (anchor.owner_id, anchor.rgb))
@@ -522,9 +553,46 @@ fn register_source_assembly(
             }
         }
     }
+    let bracket_reliefs = if local_relief && targets.len() == 1 {
+        camera
+            .zip(active_range)
+            .map(|(camera, active)| {
+                let assembly = BracketAssembly {
+                    vertices: &model.vertices,
+                    faces: &model.faces,
+                    owners: &owners,
+                    active,
+                    anchors: &anchors,
+                    camera,
+                };
+                [
+                    find_bracket_relief(assembly.clone(), &photos, &gallery),
+                    find_chin_relief(assembly, &photos, &gallery),
+                ]
+                .into_iter()
+                .flatten()
+                .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let direct_image_slots = if local_relief && certify_direct_origins && camera.is_some() {
+        // A direct archived exposure resolves handedness. It gives no camera angle.
+        photos
+            .iter()
+            .filter_map(|(slot, image, _)| {
+                match_direct_origin_mapping(image, &gallery).map(|_| *slot)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(RegisteredAssemblyProof {
         witnesses,
         viewpoints,
+        direct_image_slots,
+        bracket_reliefs,
     })
 }
 
@@ -534,6 +602,8 @@ pub(crate) async fn register_assembly_reference(
     revision: u64,
     images: Vec<String>,
     camera: Option<LockedAssemblyCamera>,
+    local_relief: Option<bool>,
+    certify_direct_origins: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<RegisteredAssemblyProof, String> {
     if images.is_empty() || images.len() > 5 {
@@ -561,7 +631,19 @@ pub(crate) async fn register_assembly_reference(
         (source, layout, placements.to_vec())
     };
     let result = tauri::async_runtime::spawn_blocking(move || {
-        register_source_assembly(source, layout, placements, images, camera)
+        if local_relief == Some(true) {
+            register_source_assembly_mode(
+                source,
+                layout,
+                placements,
+                images,
+                camera,
+                true,
+                certify_direct_origins == Some(true),
+            )
+        } else {
+            register_source_assembly(source, layout, placements, images, camera)
+        }
     })
     .await
     .map_err(|error| error.to_string())??;
@@ -857,8 +939,18 @@ mod source_registration_tests {
             let camera = wire
                 .get("camera")
                 .and_then(|value| serde_json::from_value(value.clone()).ok());
-            let witnesses =
-                register_source_assembly(source, layout, placements, images, camera).unwrap();
+            let local_relief = wire["localRelief"].as_bool() == Some(true);
+            let certify_direct_origins = wire["certifyDirectOrigins"].as_bool() == Some(true);
+            let witnesses = register_source_assembly_mode(
+                source,
+                layout,
+                placements,
+                images,
+                camera,
+                local_relief,
+                certify_direct_origins,
+            )
+            .unwrap();
             eprintln!(
                 "Exaid assembly witnesses {}",
                 serde_json::to_string(&witnesses).unwrap()

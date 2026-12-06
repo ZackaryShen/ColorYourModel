@@ -178,12 +178,21 @@ pub(crate) fn append_plate(
     Ok(())
 }
 
-/// Small, display-oriented copies of the model author's gallery. These are
-/// used locally for reference identity and are never sent to a vision provider.
-pub(crate) fn model_gallery(path: &std::path::Path) -> Result<Vec<image::RgbImage>, String> {
+#[derive(Clone, Copy)]
+pub(crate) enum GalleryResolution {
+    Preview,
+    LocalRelief,
+}
+
+/// Bounded copies of the author's gallery for local image comparison.
+pub(crate) fn model_gallery(
+    path: &std::path::Path,
+    resolution: GalleryResolution,
+) -> Result<Vec<image::RgbImage>, String> {
     use image::ImageDecoder;
     use std::io::Cursor;
 
+    const LOCAL_RELIEF_SIDE: u32 = 650;
     let mut package = super::opc::Package::open(path)?;
     let mut entries: Vec<_> = package
         .part_names()
@@ -221,7 +230,18 @@ pub(crate) fn model_gallery(path: &std::path::Path) -> Result<Vec<image::RgbImag
             continue;
         };
         decoded.apply_orientation(orientation);
-        gallery.push(decoded.thumbnail(480, 480).into_rgb8());
+        let photo = match resolution {
+            GalleryResolution::Preview => decoded.thumbnail(480, 480),
+            // Match the local evidence raster and avoid a second resize of its edges.
+            GalleryResolution::LocalRelief if width.max(height) > LOCAL_RELIEF_SIDE => decoded
+                .resize(
+                    LOCAL_RELIEF_SIDE,
+                    LOCAL_RELIEF_SIDE,
+                    image::imageops::FilterType::Lanczos3,
+                ),
+            GalleryResolution::LocalRelief => decoded,
+        };
+        gallery.push(photo.into_rgb8());
     }
     Ok(gallery)
 }
@@ -229,6 +249,35 @@ pub(crate) fn model_gallery(path: &std::path::Path) -> Result<Vec<image::RgbImag
 #[cfg(test)]
 mod reference_view_tests {
     use super::*;
+
+    #[test]
+    fn local_relief_gallery_preserves_more_detail_without_enlarging_small_images() {
+        use crate::threemf::test_support::Fixture;
+        use image::{ImageFormat, RgbImage};
+        use std::io::Cursor;
+
+        let png = |width, height| {
+            let mut bytes = Cursor::new(Vec::new());
+            RgbImage::new(width, height)
+                .write_to(&mut bytes, ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let package = Fixture::new(&[
+            ("Auxiliaries/Model Pictures/a.png", png(560, 280)),
+            ("Auxiliaries/Model Pictures/b.png", png(1000, 500)),
+        ]);
+        let preview = model_gallery(package.path(), GalleryResolution::Preview).unwrap();
+        let relief = model_gallery(package.path(), GalleryResolution::LocalRelief).unwrap();
+        assert_eq!(
+            preview.iter().map(RgbImage::dimensions).collect::<Vec<_>>(),
+            [(480, 240); 2]
+        );
+        assert_eq!(
+            relief.iter().map(RgbImage::dimensions).collect::<Vec<_>>(),
+            [(560, 280), (650, 325)]
+        );
+    }
 
     #[test]
     fn assembly_preview_keeps_edited_face_ordinals_before_context_faces() {

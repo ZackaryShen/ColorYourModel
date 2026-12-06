@@ -1,3 +1,4 @@
+import type { BracketReliefProof } from "./semanticReliefBracket";
 import { invoke } from "@tauri-apps/api/core";
 import { inside, isSimple, type Point } from "./referenceGeometry";
 import type { VisionConfig, VisionReference } from "./vision";
@@ -151,6 +152,8 @@ export interface RegisteredAssemblyView {
 interface RegisteredAssemblyProof {
   witnesses: RegisteredAssemblyWitness[];
   viewpoints: RegisteredAssemblyView[];
+  bracketReliefs?: BracketReliefProof[];
+  directImageSlots?: number[];
 }
 
 export interface LockedAssemblyCamera {
@@ -159,9 +162,13 @@ export interface LockedAssemblyCamera {
   height: number;
 }
 
-export function readRegisteredAssembly(tabId: number, revision: number, images: string[], camera?: LockedAssemblyCamera) {
+export function readRegisteredAssembly(
+  tabId: number, revision: number, images: string[], camera?: LockedAssemblyCamera, localRelief?: boolean,
+  certifyDirectOrigins?: boolean,
+) {
   return invoke<RegisteredAssemblyProof>("register_assembly_reference", {
-    tabId, revision, images, ...(camera ? { camera } : {}),
+    tabId, revision, images, ...(camera ? { camera } : {}), ...(localRelief ? { localRelief } : {}),
+    ...(certifyDirectOrigins ? { certifyDirectOrigins } : {}),
   });
 }
 
