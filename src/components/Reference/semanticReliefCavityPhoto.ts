@@ -1,10 +1,11 @@
 import type { Point } from "./referenceGeometry";
 import { cavityMaskInterior, type CavityMesh, type CavityWallFaces } from "./semanticReliefCavity";
+import type { CavityPhotoHost } from "./semanticReliefCavityPose";
 
 type Pixels = Pick<ImageData, "data" | "width" | "height">;
 type Side = "left" | "right";
 
-interface SeamPoint { y: number; x: number; center: number; contrast: number; radius: number; width: number }
+interface SeamPoint { y: number; x: number; center: number; width: number }
 
 function median(values: number[]) {
   values.sort((a, b) => a - b);
@@ -66,7 +67,7 @@ export function verifyCavitySideSeam(photo: Pixels, projectedSide: Uint8Array, s
     const seam = -.33 + 1.36 * peak / 108;
     const x = walk(seam + .33), radius = region.distances[y * width + x];
     if (radius < .009 * short) continue;
-    rows.push({ y, x, center: walk(seam), contrast, radius, width: section });
+    rows.push({ y, x, center: walk(seam), width: section });
   }
   if (rows.length < 11 || rows[rows.length - 1].y - rows[0].y < .3 * span) return null;
   const middleY = median(rows.map(row => row.y));
@@ -76,42 +77,81 @@ export function verifyCavitySideSeam(photo: Pixels, projectedSide: Uint8Array, s
   const errors = rows.map(({ y, center }) => Math.abs(center - middleX - slope * (y - middleY))).sort((a, b) => a - b);
   const residual = errors[Math.floor(.9 * (errors.length - 1))];
   if (residual > Math.max(2, .1 * median(rows.map(row => row.width)))) return null;
-  const quality = (row: SeamPoint) => Math.min(row.contrast, 50) + .18 * row.radius - .25 * Math.abs(row.y - middleY);
-  const witness = rows.reduce((best, row) => quality(row) > quality(best) ? row : best);
+  // An end lip can cast a stronger shadow than the continuous side wall.
+  const witness = rows[Math.floor(rows.length / 2)];
   const point: Point = [witness.x / (width - 1), witness.y / (height - 1)];
   return { point, rows: rows.length, residual };
 }
 
-export interface CavitySidePhotoOptions {
-  side: Side;
-  parity: "direct" | "reflected" | "unknown";
-  rearPoint: Point;
+interface CavityPhotoGeometry {
   mesh: Pick<CavityMesh, "vertices" | "faces">;
   ownerFaces: readonly number[];
   walls: CavityWallFaces;
 }
 
-/** A local shape fit cannot authenticate a reflection of a symmetric host. */
-export async function findCavitySidePhotoEvidence(dataUrl: string, options: CavitySidePhotoOptions) {
-  if (options.parity !== "direct") return null;
-  const { registerCavitySidePhoto } = await import("./semanticReliefCavityPose");
+interface CavitySidePhotoOptions extends CavityPhotoGeometry {
+  side: Side;
+  parity: "direct" | "reflected" | "unknown";
+  host: CavityPhotoHost;
+}
+
+async function cavityPhotoPixels(dataUrl: string) {
   const image = new Image();
   image.src = dataUrl;
+  await image.decode();
+  const surface = document.createElement("canvas");
+  const scale = Math.min(1, 720 / Math.max(image.naturalWidth, image.naturalHeight));
+  surface.width = Math.round(image.naturalWidth * scale);
+  surface.height = Math.round(image.naturalHeight * scale);
+  const context = surface.getContext("2d", { willReadFrequently: true });
+  if (!context || Math.min(surface.width, surface.height) < 120) return null;
+  context.drawImage(image, 0, 0, surface.width, surface.height);
+  return context.getImageData(0, 0, surface.width, surface.height);
+}
+
+/** A local shape fit cannot authenticate a reflection of a symmetric host. */
+export async function findCavitySidePhotoEvidence(dataUrl: string, options: CavitySidePhotoOptions,
+  verify?: VerifyCavitySource) {
+  if (options.parity !== "direct") return null;
+  const { registerCavitySidePhoto } = await import("./semanticReliefCavityPose");
   try {
-    await image.decode();
-    const surface = document.createElement("canvas");
-    const scale = Math.min(1, 720 / Math.max(image.naturalWidth, image.naturalHeight));
-    surface.width = Math.round(image.naturalWidth * scale);
-    surface.height = Math.round(image.naturalHeight * scale);
-    const context = surface.getContext("2d", { willReadFrequently: true });
-    if (!context) return null;
-    context.drawImage(image, 0, 0, surface.width, surface.height);
-    const photo = context.getImageData(0, 0, surface.width, surface.height);
-    const registered = registerCavitySidePhoto(photo, options.mesh, options.ownerFaces, options.walls, options.rearPoint, options.side);
+    const photo = await cavityPhotoPixels(dataUrl);
+    if (!photo) return null;
+    const registered = registerCavitySidePhoto(photo, options.mesh, options.ownerFaces, options.walls, options.host, options.side);
     if (!registered) return null;
     const evidence = verifyCavitySideSeam(photo, registered.mask, options.side);
-    return evidence ? { ...evidence, fit: registered.fit } : null;
+    if (!evidence) return null;
+    if (verify && !await verify(dataUrl, cavitySourceProof(photo, registered.mask, evidence.point))) return null;
+    return { ...evidence, fit: registered.fit };
   } catch {
     return null;
   }
+}
+
+export type VerifyCavitySource = (dataUrl: string, proof: {
+  size: [number, number];
+  mask: string;
+  point: Point;
+}) => Promise<boolean>;
+
+function cavitySourceProof({ width, height }: Pixels, mask: ArrayLike<number>, point: Point) {
+  const packed = new Uint8Array(Math.ceil(mask.length / 8));
+  for (let i = 0; i < mask.length; i++) if (mask[i]) packed[i >> 3] |= 1 << (i & 7);
+  let binary = "";
+  for (const byte of packed) binary += String.fromCharCode(byte);
+  return { size: [width, height] as [number, number], mask: btoa(binary), point };
+}
+
+export async function findCavityRearPhotoEvidence(dataUrl: string, options: CavityPhotoGeometry & { rearPoint: Point },
+  verify: VerifyCavitySource) {
+  const { registerCavityRearPhoto } = await import("./semanticReliefCavityPose");
+  const photo = await cavityPhotoPixels(dataUrl).catch(() => null);
+  if (!photo) return null;
+  const mask = registerCavityRearPhoto(photo, options.mesh, options.ownerFaces, options.walls, options.rearPoint);
+  if (!mask) return null;
+  const { width, height } = photo;
+  const region = cavityMaskInterior(mask, width, height);
+  if (!region || region.count < .004 * mask.length || region.radius < .014 * Math.min(width, height)) return null;
+  const point: Point = [(region.point % width + .5) / width, (Math.floor(region.point / width) + .5) / height];
+  return await verify(dataUrl, cavitySourceProof(photo, region.distances, point)) ? { point } : null;
 }

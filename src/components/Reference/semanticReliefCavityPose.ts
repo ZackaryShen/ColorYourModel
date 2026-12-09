@@ -17,6 +17,8 @@ interface Outline {
   y1: number;
 }
 
+export type CavityPhotoHost = { point: Point } | { color: string } | "detect";
+
 interface ProjectedLid {
   points: V3[];
   triangles: { id: number; indices: readonly [number, number, number] }[];
@@ -38,23 +40,59 @@ function hueDistance(a: number, b: number) {
   return Math.abs(((a - b + 540) % 360) - 180);
 }
 
-/** Use a verified material point only to find the host hue and connected exterior. */
-function sourceOutline(photo: Photo, point: Point): Outline | null {
-  const { width: originalW, height: originalH, data } = photo;
-  const scale = Math.min(1, 220 / Math.max(originalW, originalH));
-  const width = Math.round(originalW * scale), height = Math.round(originalH * scale);
-  const anchorX = Math.round(point[0] * (originalW - 1)), anchorY = Math.round(point[1] * (originalH - 1));
+function sampledHue(photo: Photo, x0: number, y0: number) {
+  const { width, height, data } = photo;
   const nearby: number[] = [];
   for (let dy = -3; dy <= 3; dy++) for (let dx = -3; dx <= 3; dx++) {
-    const x = anchorX + dx, y = anchorY + dy;
-    if (x < 0 || y < 0 || x >= originalW || y >= originalH) continue;
-    const i = (y * originalW + x) * 4;
+    const x = x0 + dx, y = y0 + dy;
+    if (x < 0 || y < 0 || x >= width || y >= height) continue;
+    const i = (y * width + x) * 4;
     const r = data[i], g = data[i + 1], b = data[i + 2];
     if (data[i + 3] >= 192 && Math.max(r, g, b) >= 48 && Math.max(r, g, b) - Math.min(r, g, b) > 36) nearby.push(hue(r, g, b));
   }
   if (nearby.length < 16) return null;
-  const hostHue = nearby.reduce((seed, value) =>
+  return nearby.reduce((seed, value) =>
     nearby.reduce((s, v) => s + hueDistance(v, value), 0) < nearby.reduce((s, v) => s + hueDistance(v, seed), 0) ? value : seed);
+}
+
+function materialHue(color: string) {
+  if (!/^#[0-9a-f]{6}$/i.test(color)) return null;
+  const value = Number.parseInt(color.slice(1), 16);
+  const r = value >> 16, g = (value >> 8) & 255, b = value & 255;
+  return Math.max(r, g, b) - Math.min(r, g, b) > 36 ? hue(r, g, b) : null;
+}
+
+function dominantMaterialHues(photo: Photo) {
+  const votes = new Uint32Array(30);
+  const { data, width, height } = photo;
+  for (let y = 0; y < height; y += 4) for (let x = 0; x < width; x += 4) {
+    const i = (y * width + x) * 4;
+    const r = data[i], g = data[i + 1], b = data[i + 2];
+    const value = Math.max(r, g, b);
+    if (data[i + 3] < 192 || value <= 64 || value - Math.min(r, g, b) <= .33 * value) continue;
+    votes[Math.floor(hue(r, g, b) / 12)]++;
+  }
+  const peaks = Array.from(votes, (count, i) => ({
+    hue: 12 * i + 6, count: count + votes[(i + 29) % 30] + votes[(i + 1) % 30],
+  })).filter(peak => peak.count > 0).sort((a, b) => b.count - a.count);
+  const hues: number[] = [];
+  for (const peak of peaks) {
+    if (hues.every(value => hueDistance(value, peak.hue) >= 48)) hues.push(peak.hue);
+    if (hues.length === 3) break;
+  }
+  return hues;
+}
+
+/** Either hint identifies the host hue. Pose and fold still come from this photo. */
+function sourceOutline(photo: Photo, host: Exclude<CavityPhotoHost, "detect"> | { hue: number }): Outline | null {
+  const { width: originalW, height: originalH, data } = photo;
+  const scale = Math.min(1, 220 / Math.max(originalW, originalH));
+  const width = Math.round(originalW * scale), height = Math.round(originalH * scale);
+  const anchor = "point" in host && host.point.every(value => value >= 0 && value <= 1)
+    ? [Math.round(host.point[0] * (originalW - 1)), Math.round(host.point[1] * (originalH - 1))] : null;
+  const hostHue = "hue" in host ? host.hue : "color" in host ? materialHue(host.color) :
+    anchor ? sampledHue(photo, anchor[0], anchor[1]) : null;
+  if (hostHue === null) return null;
   const primary = new Uint8Array(width * height);
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
     const source = (Math.floor(y * originalH / height) * originalW + Math.floor(x * originalW / width)) * 4;
@@ -63,11 +101,12 @@ function sourceOutline(photo: Photo, point: Point): Outline | null {
     primary[y * width + x] = Number(data[source + 3] >= 192 && value > 64 && delta / value > .33 && hueDistance(hostHue, hue(r, g, b)) < 24);
   }
   const labels = new Int32Array(primary.length).fill(-1), queue = new Uint32Array(primary.length);
-  const cx = anchorX * scale, cy = anchorY * scale;
+  const radius2 = (Math.min(width, height) * .025) ** 2;
+  const cx = (anchor?.[0] ?? 0) * scale, cy = (anchor?.[1] ?? 0) * scale;
   let best: { index: number; count: number } | null = null;
   for (let i = 0; i < primary.length; i++) {
     if (!primary[i] || labels[i] !== -1) continue;
-    let tail = 1, closest = Infinity;
+    let tail = 1, touchesAnchor = !anchor;
     queue[0] = i;
     labels[i] = i;
     const visit = (n: number) => {
@@ -77,13 +116,13 @@ function sourceOutline(photo: Photo, point: Point): Outline | null {
     };
     for (let j = 0; j < tail; j++) {
       const p = queue[j], x = p % width, y = Math.floor(p / width);
-      closest = Math.min(closest, (x - cx) ** 2 + (y - cy) ** 2);
+      touchesAnchor ||= (x - cx) ** 2 + (y - cy) ** 2 <= radius2;
       if (x > 0) visit(p - 1);
       if (x < width - 1) visit(p + 1);
       if (y > 0) visit(p - width);
       if (y < height - 1) visit(p + width);
     }
-    if (closest <= (Math.min(width, height) * .025) ** 2 && (!best || tail > best.count)) best = { index: i, count: tail };
+    if (touchesAnchor && (!best || tail > best.count)) best = { index: i, count: tail };
   }
   if (!best || best.count < .012 * width * height) return null;
   let x0 = width, x1 = 0, y0 = height, y1 = 0;
@@ -259,15 +298,32 @@ function sideProjection(mesh: ProjectedLid, fit: Pose, outline: Outline, width: 
 
 /** Fit the host outline and project a physical side through the fitted photo camera. */
 export function registerCavitySidePhoto(photo: Photo, mesh: Mesh, ownerFaces: readonly number[],
-  walls: CavityWallFaces, rearPoint: Point, side: "left" | "right") {
-  if (photo.width < 120 || photo.height < 120 || photo.data.length !== 4 * photo.width * photo.height ||
-      !rearPoint.every(value => value >= 0 && value <= 1)) return null;
-  const outline = sourceOutline(photo, rearPoint);
-  if (!outline) return null;
+  walls: CavityWallFaces, host: CavityPhotoHost, side: "left" | "right") {
+  if (photo.width < 120 || photo.height < 120 || photo.data.length !== 4 * photo.width * photo.height) return null;
   const shape = lidGeometry(mesh, ownerFaces, walls.axes);
   if (!shape) return null;
-  const fit = restoreFit(shape, outline);
-  const matchingSide = side === "right" ? fit.pose.yaw < -8 : fit.pose.yaw > 8;
-  if (!matchingSide || fit.iou < .88 || fit.margin < .015) return null;
+  const hints = host === "detect" ? dominantMaterialHues(photo).map(hue => ({ hue })) : [host];
+  const registered = [];
+  for (const hint of hints) {
+    const outline = sourceOutline(photo, hint);
+    if (!outline) continue;
+    const fit = restoreFit(shape, outline);
+    const matchingSide = side === "right" ? fit.pose.yaw < -8 : fit.pose.yaw > 8;
+    if (matchingSide && fit.iou >= .88 && fit.margin >= .015) registered.push({ fit, outline });
+  }
+  if (registered.length !== 1) return null;
+  const [{ outline, fit }] = registered;
   return { fit, mask: sideProjection(shape, fit.pose, outline, photo.width, photo.height, walls[side]) };
+}
+
+
+/** Front-facing source visibility is checked before comparing to the authored photo. */
+export function registerCavityRearPhoto(photo: Photo, mesh: Mesh, ownerFaces: readonly number[],
+  walls: CavityWallFaces, hostPoint: Point) {
+  const outline = sourceOutline(photo, { point: hostPoint });
+  const shape = outline && lidGeometry(mesh, ownerFaces, walls.axes);
+  if (!outline || !shape) return null;
+  const fit = restoreFit(shape, outline);
+  if (Math.abs(fit.pose.yaw) > 12 || fit.iou < .88) return null;
+  return sideProjection(shape, fit.pose, outline, photo.width, photo.height, walls.rear);
 }

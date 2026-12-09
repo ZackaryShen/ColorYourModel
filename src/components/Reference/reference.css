@@ -13,6 +13,30 @@
   position: absolute;
   inset: 0;
 }
+.reference-wall-marker-layer {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: min(100cqw, 100cqh);
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+.reference-wall-marker {
+  position: absolute;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  transform: translate(-50%, -50%);
+  border: 2px solid white;
+  border-radius: 50%;
+  background: #176276;
+  box-shadow: 0 0 0 2px #12202a;
+}
+.reference-wall-marker:focus-visible {
+  outline: 2px solid #65e9ff;
+  outline-offset: 3px;
+}
 .reference-viewport {
   container-type: size;
 }

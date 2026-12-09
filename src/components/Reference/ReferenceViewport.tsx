@@ -82,6 +82,7 @@ interface Props {
   editableFaceCount?: number;
   hidden?: Set<number>;
   onPick?: (faceIndex: number, point: [number, number, number]) => void;
+  onLockedPick?: (point: Point) => void;
   onError?: (message: string) => void;
 }
 const neutral = new T.Color("#dcdfdf");
@@ -428,30 +429,38 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
           };
         },
       };
-      let start: [number, number] = [0, 0];
+      let start: { id: number; x: number; y: number } | undefined;
       const down = (e: PointerEvent) => {
-        start = [e.clientX, e.clientY];
+        if (e.button === 0) start = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      };
+      const cancel = (e: PointerEvent) => {
+        if (start?.id === e.pointerId) start = undefined;
       };
       const up = (e: PointerEvent) => {
-        if (
-          !latest.current.onPick ||
-          e.button !== 0 ||
-          Math.hypot(start[0] - e.clientX, start[1] - e.clientY) > 4
-        )
-          return;
+        const { onPick, onLockedPick } = latest.current;
+        if (!start || start.id !== e.pointerId || e.button !== 0) return;
+        const { x, y } = start;
+        start = undefined;
+        if ((!onPick && !onLockedPick) || Math.hypot(x - e.clientX, y - e.clientY) > 4) return;
         const box = canvas.getBoundingClientRect();
-        const hit = pick(tree, camera, [
+        const point: Point = [
           (e.clientX - box.left) / box.width,
           (e.clientY - box.top) / box.height,
-        ]);
+        ];
+        if (onLockedPick) {
+          onLockedPick(point);
+          return;
+        }
+        const hit = pick(tree, camera, point);
         if (hit?.faceIndex != null && ids[hit.faceIndex] < editableLimit)
-          latest.current.onPick(
+          onPick?.(
             ids[hit.faceIndex],
             hit.point.toArray() as [number, number, number],
           );
       };
       canvas.addEventListener("pointerdown", down);
       canvas.addEventListener("pointerup", up);
+      canvas.addEventListener("pointercancel", cancel);
       resize();
       paint(latest.current.regions ?? []);
       return () => {
@@ -460,6 +469,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
         controls.dispose();
         canvas.removeEventListener("pointerdown", down);
         canvas.removeEventListener("pointerup", up);
+        canvas.removeEventListener("pointercancel", cancel);
         geometry.dispose();
         material.dispose();
         neutralMaterial.dispose();

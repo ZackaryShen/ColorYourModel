@@ -7,9 +7,14 @@ import {
 } from "./semanticReliefBracket";
 import { bindSemanticReliefRibGroup, type SemanticReliefRibGroup } from "./semanticReliefRibGroups";
 import { findSemanticReliefRibPhotoEvidence } from "./semanticReliefRibPhoto";
-import { prepareVisibleCavitySide, requestedCavitySides, type CavityMesh, type CavityWallFaces } from "./semanticReliefCavity";
-import { findCavitySidePhotoEvidence } from "./semanticReliefCavityPhoto";
-import { cropBoundBracketSource } from "./semanticReliefBracketCrop";
+import { findRearSlotPhotoEvidence } from "./semanticReliefRearSlotPhoto";
+import { findInvertedTrianglePhotoEvidence } from "./semanticReliefTrianglePhoto";
+import {
+  chooseCavityRearProposal, prepareManualCavitySide, prepareVisibleCavitySide, requestedCavitySides, requestsCavityRear,
+  type CavityMesh, type CavityWallFaces,
+} from "./semanticReliefCavity";
+import { findCavityRearPhotoEvidence, findCavitySidePhotoEvidence, type VerifyCavitySource } from "./semanticReliefCavityPhoto";
+import { cropBoundBracketSource, markChinAnchor } from "./semanticReliefBracketCrop";
 import type { RegisteredAssemblyView, SemanticCandidate } from "./semanticReference";
 import type { VisionConfig, VisionReference } from "./vision";
 
@@ -25,6 +30,7 @@ export interface ReliefModel {
 }
 interface Observation {
   name: string;
+  focus?: string;
   profile: string;
   image: number;
   point: Point;
@@ -78,10 +84,14 @@ function candidateDistance([x, y]: Point, [l, t, r, b]: SemanticReliefProposal["
   return Math.hypot(Math.max(l - x, 0, x - r), Math.max(t - y, 0, y - b));
 }
 
+function hasInsetWallDepth(surface: NonNullable<SemanticReliefProposal["surface"]>) {
+  return surface.insetFraction > .025 && surface.insetCoverage > .65;
+}
+
 function completeWalls(proposals: readonly SemanticReliefProposal[], target: Point | null) {
   // A wall must descend below the adjacent rim and meet it obliquely.
   const surfaces = proposals.filter(({ surface }) =>
-    surface && surface.rimAlignment < .75 && surface.insetFraction > .025 && surface.insetCoverage > .65);
+    surface && surface.rimAlignment < .75 && hasInsetWallDepth(surface));
   const faces = surfaces.map(wall => new Set(wall.faceIndices));
   const walls = surfaces.filter(wall => !surfaces.some((other, index) =>
     other.pixels > 3 * wall.pixels && wall.faceIndices.every(id => faces[index].has(id))));
@@ -92,6 +102,40 @@ function completeWalls(proposals: readonly SemanticReliefProposal[], target: Poi
   const localWalls = walls.filter((_, index) => distances[index] <= neighborhood);
   const dominantArea = Math.max(...localWalls.map(wall => wall.pixels));
   return localWalls.filter(wall => wall.pixels >= dominantArea / 3);
+}
+
+async function findUniqueCavity(model: ReliefModel, partIds: ReadonlyMap<number, number[]>, active: () => boolean) {
+  if (!model.cavity || !active()) return null;
+  const cavities: { walls: CavityWallFaces; ownerFaces: number[] }[] = [];
+  const seeds = completeWalls(model.proposals, null).sort((a, b) => b.pixels - a.pixels).slice(0, 4);
+  for (const seed of seeds) {
+    if (!active()) return null;
+    const owners = [...partIds.values()].filter(faces => {
+      const owner = new Set(faces);
+      return seed.faceIndices.every(id => owner.has(id));
+    });
+    if (owners.length !== 1) continue;
+    const walls = await model.cavity.find(owners[0], seed.faceIndices, active);
+    if (!walls) continue;
+    // Complete and partial rear seeds can lead to the same physical cavity.
+    const same = cavities.some(previous => previous.walls.left.join(",") === walls.left.join(",") &&
+      previous.walls.right.join(",") === walls.right.join(","));
+    if (!same) cavities.push({ walls, ownerFaces: owners[0] });
+  }
+  return active() && cavities.length === 1 ? cavities[0] : null;
+}
+
+export async function prepareManualCavityLeftWall(
+  model: ReliefModel, partIds: ReadonlyMap<number, number[]>, active: () => boolean,
+) {
+  const cavity = await findUniqueCavity(model, partIds, active);
+  if (!cavity) return null;
+  const patch = prepareManualCavitySide(cavity.walls.left, model.raster, 701);
+  if (!patch) return null;
+  return {
+    proposal: patch.proposal,
+    acceptsPick: (point: Point, face: number | null) => active() && patch.acceptsPick(point, face),
+  };
 }
 
 function orientedAspect(points: Point[]) {
@@ -176,11 +220,12 @@ function drawReliefAtlas(
   { width, height, firstHit }: SemanticReliefRaster,
   options: SemanticReliefProposal[],
   sharedView: boolean,
+  widerContext = false,
 ): string {
   const canvas = document.createElement("canvas");
   const columns = Math.min(options.length, COLUMNS);
-  const tileWidth = sharedView ? 236 : TILE;
-  const tileHeight = sharedView ? 224 : TILE;
+  const tileWidth = sharedView || widerContext ? 236 : TILE;
+  const tileHeight = sharedView || widerContext ? 224 : TILE;
   const shared = sharedView ? options.reduce<[number, number, number, number]>(([l,t,r,b], option) => [
     Math.min(l, option.bbox[0]), Math.min(t, option.bbox[1]),
     Math.max(r, option.bbox[2]), Math.max(b, option.bbox[3]),
@@ -197,7 +242,7 @@ function drawReliefAtlas(
 
   for (const [index, option] of options.entries()) {
     const [left, top, right, bottom] = shared ?? option.bbox;
-    const margin = Math.max(7, Math.round((shared ? .13 : .23) *
+    const margin = Math.max(7, Math.round((widerContext ? 1.1 : shared ? .13 : .23) *
       Math.max((right - left) * width, (bottom - top) * height)));
     const x0 = Math.max(0, Math.floor(left * width) - margin);
     const y0 = Math.max(0, Math.floor(top * height) - margin);
@@ -245,7 +290,9 @@ interface MatchedRelief {
   candidate: SemanticCandidate;
   profile: string;
   wallOwner?: number;
+  registeredWall?: boolean;
   evidenceOffset: number;
+  sourceHint?: Point;
 }
 
 function sameWallContext(a: MatchedRelief, b: MatchedRelief): boolean {
@@ -254,8 +301,18 @@ function sameWallContext(a: MatchedRelief, b: MatchedRelief): boolean {
 }
 
 function selectReliefDefaults(matches: MatchedRelief[]): SemanticCandidate[] {
+  const registeredWalls = matches.filter(match => match.registeredWall);
   const byFaces = new Map<string, MatchedRelief>();
   for (const match of matches) {
+    // The chooser can attach the same photo pin to an unrelated surface. Prefer
+    // the confirmed cavity for duplicate labels at the same spot on the source.
+    if (!match.registeredWall && registeredWalls.some(wall => {
+      if (!sameWallContext(match, wall) ||
+          match.candidate.name.trim().toLowerCase() !== wall.candidate.name.trim().toLowerCase()) return false;
+      const [x, y] = match.candidate.evidence.point;
+      const [a, b] = wall.candidate.evidence.point;
+      return Math.hypot(x - a, y - b) <= .025;
+    })) continue;
     const key = [...match.candidate.faceIndices].sort((a, b) => a - b).join(",");
     const previous = byFaces.get(key);
     if (!previous || (sameWallContext(previous, match) && match.evidenceOffset < previous.evidenceOffset)) {
@@ -287,9 +344,27 @@ function selectReliefDefaults(matches: MatchedRelief[]): SemanticCandidate[] {
 type RibSide = SemanticReliefRibGroup["side"];
 type RibFrame = { upper: Point; lower: Point };
 
+const ribLabel = /斜肋|平行肋|肋条|肋组|\bribs?\b|\bslats?\b/i;
+const rearShieldLabel = /(?:中央|中心|中部|中间).{0,6}(?:盾形|凸台|凸起的?板)|盾形(?:板|凸台)|\b(?:central|center|centre)[ -](?:(?:white|raised|molded|moulded) )*shield\b|\b(?:central|center|centre)[ -](?:white )?raised panel\b/i;
+const rearSlotLabel = /槽底|(?:细长|横向|水平)(?:凹)?槽|\bslot\b/i;
+const rearLocation = /背面|背部|背视|后视|后部|后壳|\b(?:rear|back|backside)\b/i;
+const invertedTriangleLabel = /倒三角|\b(?:inverted|downward[- ]pointing|down[- ]pointing)\s+triang/i;
+const invertedTriangleName = /(?:倒三角(?:形)?(?:标记|标志|徽记|浮雕|凹槽)?|^(?:(?:small|central|rear|recessed)\s+)*(?:inverted|downward[- ]pointing|down[- ]pointing)\s+triangle(?:\s+(?:mark|emblem|recess))?)$/i;
+
+function isRearShield(observation: Observation) {
+  return observation.profile === "panel" && rearShieldLabel.test(observation.name) && !rearSlotLabel.test(observation.name);
+}
+
+function isRaisedShieldProposal({ bbox: [left, top, right, bottom], surface }: SemanticReliefProposal) {
+  const width = right - left, height = bottom - top;
+  // A compact raised panel has a coherent rim and projects out from its surroundings.
+  return !!surface && width > 0 && height > 0 && Math.max(width, height) < 1.75 * Math.min(width, height) &&
+    surface.rimAlignment >= .9 && surface.insetFraction < -.012 && surface.insetCoverage < .2;
+}
+
 function requestedRibSide(name: string): RibSide | undefined {
+  if (!ribLabel.test(name)) return undefined;
   const label = name.toLowerCase();
-  if (!/(?:斜肋|平行肋|肋条|肋组|\bribs\b|\bslats\b)/.test(label)) return undefined;
   const left = /左侧|左边|左组|\bleft\b/.test(label);
   const right = /右侧|右边|右组|\bright\b/.test(label);
   return left === right ? undefined : left ? "left" : "right";
@@ -321,17 +396,18 @@ function ribFrame(matches: MatchedRelief[], image: number, raster: SemanticRelie
   if (slots.length !== 1) return null;
   const upper = renderedMedian(slots[0].candidate.faceIndices, raster);
   if (!upper) return null;
-  const lower = visible.flatMap(({ profile, candidate }) => {
+  const lower = visible.flatMap(({ profile, candidate, sourceHint }) => {
     if (profile !== "panel" || candidate.partIds.length !== 1 || candidate.partIds[0] !== slots[0].candidate.partIds[0]) return [];
     const point = renderedMedian(candidate.faceIndices, raster);
     if (!point) return [];
     const separation = point[1] - upper[1];
     return separation > .025 && separation < .24 && Math.abs(point[0] - upper[0]) < separation * .65
-      ? [{ point, candidate }] : [];
+      ? [{ point, candidate, sourceHint }] : [];
   });
   if (lower.length !== 1) return null;
   return { model: { upper, lower: lower[0].point },
     source: { upper: slots[0].candidate.evidence.point, lower: lower[0].candidate.evidence.point },
+    slot: slots[0], shieldHint: lower[0].sourceHint,
     reserved: new Set([...slots[0].candidate.faceIndices, ...lower[0].candidate.faceIndices]) };
 }
 
@@ -340,6 +416,11 @@ function supportsRibSide(point: Point, side: RibSide, frame: RibFrame) {
   if (dy <= 0 || point[1] < frame.upper[1] - dy || point[1] > frame.lower[1] + dy) return false;
   const center = frame.upper[0] + (frame.lower[0] - frame.upper[0]) * (point[1] - frame.upper[1]) / dy;
   return (point[0] - center) * (side === "left" ? -1 : 1) > dy * .05;
+}
+
+function isAlignedPhotoFrame({ upper, lower }: RibFrame) {
+  const separation = lower[1] - upper[1];
+  return separation >= .04 && separation <= .32 && Math.abs(lower[0] - upper[0]) <= .65 * separation;
 }
 
 function reliefIdentity(name: string) {
@@ -355,15 +436,60 @@ function inSourceContext(source: BracketReliefSource, [u, v]: Point) {
   return u * width >= x && u * width < x + w && v * height >= y && v * height < y + h;
 }
 
+const wholeSurface = /完整|整个|整体|全部|全宽|整组|\b(entire|whole|complete)\b/i;
+
 function connectedSurfaceScope(focus: string) {
-  const requested = focus.split(/[。；.;]|排除|不包括|exclude|without/i, 1)[0];
+  const [positive, exclusions = ""] = focus.split(/排除|不包括|不包含|避免|避开|\bexclud(?:e[sd]?|ing)\b|\bwithout\b|\bavoid\b/i, 2);
+  const requested = positive.split(/[。；.;]/, 1)[0];
+  const excluded = exclusions.split(/[。；.;]/, 1)[0];
   const exclusive = /只识别|只选择|仅识别|仅选择|仅限|单独|\bonly\b|\bjust\b|\bsolely\b/i.test(requested);
-  const whole = /完整|整个|整体|全部|全宽|整组|\b(entire|whole|complete)\b/i.test(requested);
+  const whole = wholeSurface.test(requested);
   const joined = /以及|与|和|\b(both|and)\b/i.test(requested);
   const limited = /小块|小段|一角|半边|一部分|\b(partial|small patch|only one side)\b/i.test(requested) ||
     exclusive && /局部/.test(requested);
-  return { requested, allowed: !limited && (!exclusive || whole),
+  return { positive, requested, excluded, exclusive, allowed: !limited && (!exclusive || whole),
     full: !limited && (whole || joined && !exclusive) };
+}
+
+const upperBracket = /眉框|眉弓|\b(?:eye)?brow[ -](?:frame|ridge|rim|surround|trim)\b/i;
+const lowerBracket = /下颌(?:折缘|折边|外沿|外缘|边缘|完整|表面)|下巴(?:外沿|外缘|边缘|折边)|(?:下颌|下巴)(?=$|[、，。\s])|\bchin(?:[ -](?:fold|rim|edge|frame|surround|surface|trim)\b|(?=\s*(?:$|[,.;]|\band\b)))/i;
+const bracketSeat = /徽块座|徽标座|\bbadge[ -](?:seat|mount|base|holder)\b/i;
+const coordinatedTargets = /[、，,。；.;]|以及|及(?!其)|与|和|并且|或|\b(?:and|or|plus|also|along with|as well as)\b/i;
+
+type BracketKind = NonNullable<BracketReliefProof["kind"]>;
+
+function namedBracketKinds(name: string, includeSeat = false): BracketKind[] {
+  const kinds: BracketKind[] = [];
+  if (upperBracket.test(name) || (includeSeat && bracketSeat.test(name))) kinds.push("upper");
+  if (lowerBracket.test(name)) kinds.push("lower");
+  return kinds;
+}
+
+function isExclusiveBracketScope(instruction: string, kind: BracketKind) {
+  const head = (kind === "upper" ? upperBracket : lowerBracket).exec(instruction);
+  if (!head) return false;
+  const lead = instruction.slice(0, head.index);
+  // Ignore conjunctions within a positional description before the named target.
+  const clauses = lead.split(/上方|下方|上沿之外|下沿之外|\b(?:above|below|outside|beneath)\b/i);
+  const prefix = clauses[clauses.length - 1];
+  const [end, ...companions] = instruction.slice(head.index + head[0].length).split(coordinatedTargets);
+  return !coordinatedTargets.test(prefix) && wholeSurface.test(prefix + end) &&
+    companions.filter(part => part.trim()).every(part => namedBracketKinds(part, true).includes(kind));
+}
+
+function isBadgeSeatTarget(instruction: string) {
+  const seat = bracketSeat.exec(instruction);
+  if (!seat) return false;
+  const brow = upperBracket.exec(instruction);
+  if (!brow) return !coordinatedTargets.test(instruction.replace(/[、，,。.;\s]+$/, ""));
+  const seatEnd = seat.index + seat[0].length;
+  const browEnd = brow.index + brow[0].length;
+  const before = instruction.slice(0, Math.min(seat.index, brow.index));
+  const after = instruction.slice(Math.max(seatEnd, browEnd)).replace(/[、，,。.;\s]+$/, "");
+  if (coordinatedTargets.test(before) || coordinatedTargets.test(after)) return false;
+  return brow.index < seat.index
+    ? /^(?:的)?(?:中央|中间|中部|中心)|^['’]s\s+(?:central|center|centre|middle)\b/i.test(instruction.slice(browEnd, seat.index))
+    : /^\s*(?:[（(]\s*)?(?:位于|在|\b(?:within|inside|of)\b)/i.test(instruction.slice(seatEnd, brow.index));
 }
 
 interface ReliefRecognition {
@@ -375,39 +501,113 @@ interface ReliefRecognition {
   viewpoints?: readonly RegisteredAssemblyView[];
   bracketReliefs?: readonly BracketReliefProof[];
   directImageSlots?: readonly number[];
+  cavityHosts?: readonly { start: number; end: number; image: number; point: Point; color?: string }[];
+  verifyCavitySource?: VerifyCavitySource;
+  verifyRearSlotSource?: VerifyCavitySource;
   partIds: ReadonlyMap<number, number[]>;
   reliefModel: (active: () => boolean) => Promise<ReliefModel>;
 }
 
 export async function suggestSemanticReliefs(input: ReliefRecognition, active: () => boolean): Promise<SemanticCandidate[]> {
   const { config, references, targetDataUrl, focus, language } = input;
+  const scope = connectedSurfaceScope(focus);
+  const explicitRibs = ribLabel.test(scope.positive);
+  const rearScope = rearLocation.test(scope.positive);
+  const rearRibScope = explicitRibs && rearScope;
+  const requiresVisibleTriangle = rearScope && invertedTriangleLabel.test(scope.positive);
+  const excludesRearTriangle = rearScope && invertedTriangleLabel.test(scope.excluded);
+  const chinRequested = scope.exclusive && scope.full &&
+    !lowerBracket.test(scope.excluded) && isExclusiveBracketScope(scope.positive, "lower");
+  const hasChinAnchor = chinRequested && input.bracketReliefs?.some(proof =>
+    proof.kind === "lower" && proof.sources.some(source => source.verifiedAnchor === true));
+  const requestedWalls = requestedCavitySides(focus);
+  const requestsRear = requestsCavityRear(focus);
+  const verifyRearSource = requestsRear ? input.verifyCavitySource : undefined;
+  const verifySingleSide = !requestsRear && requestedWalls.length === 1 && references.length === 1 &&
+    input.directImageSlots?.includes(1) ? input.verifyCavitySource : undefined;
   const observed = await invoke<Observation[]>("observe_semantic_reliefs", { config, references, targetDataUrl, focus, language });
-  if (!active() || !observed.length) return [];
+  if (!active() || (!observed.length && !verifyRearSource && !verifySingleSide && !hasChinAnchor)) return [];
   const model = await input.reliefModel(active);
   if (!active() || !model.proposals.length) return [];
   const firstBracketId = 1 + model.proposals.reduce((maximum, proposal) => Math.max(maximum, proposal.id), 0);
-  const scope = connectedSurfaceScope(focus);
-  const brackets = scope.allowed
+  const seatScope = scope.exclusive && isBadgeSeatTarget(scope.positive);
+  const brackets = scope.allowed || seatScope
     ? prepareBracketReliefs(input.bracketReliefs, model.raster, input.partIds, firstBracketId) : [];
+  const requestedBrackets = new Set(scope.full && !seatScope ? namedBracketKinds(scope.requested) : []);
+  const excludedBrackets = new Set(namedBracketKinds(scope.excluded));
+  const requiredBrackets = new Set(brackets.flatMap(({ kind }) => kind && requestedBrackets.has(kind) ? [kind] : []));
+  const [singleBracket] = requestedBrackets;
+  const onlyBracket = scope.exclusive && singleBracket && requestedBrackets.size === 1 && requiredBrackets.has(singleBracket) &&
+    isExclusiveBracketScope(scope.positive, singleBracket) ? singleBracket : undefined;
   const samples = brackets.length ? reliefFaceSamples(model.raster) : new Map<number, number>();
+  const seatContext = seatScope ? brackets.find(({ kind }) => kind === "upper")?.proposal : undefined;
+  const excludedGeometry = brackets.filter(({ kind }) => kind && excludedBrackets.has(kind) && !(seatScope && kind === "upper"));
+  const isExcludedBracket = (kinds: readonly BracketKind[]) => kinds.some(kind => excludedBrackets.has(kind));
+  const isExcludedSurface = (proposal: Pick<SemanticReliefProposal, "faceIndices">) =>
+    excludedGeometry.some(({ proposal: complete }) => bracketOverlap(complete, proposal, samples).containment >= .9);
+  const isSeatCandidate = (proposal: SemanticReliefProposal) => {
+    if (!seatContext) return true;
+    const [left, , right] = seatContext.bbox;
+    const [l, , r] = proposal.bbox;
+    const width = right - left;
+    const { containment, coverage } = bracketOverlap(seatContext, proposal, samples);
+    // A central seat is a contained local surface in the middle third of its parent.
+    return containment >= .9 && coverage < .5 && r - l <= width / 2 &&
+      Math.abs((l + r - left - right) / 2) <= width / 6;
+  };
+  const ordinaryProposals = seatContext ? model.proposals.filter(isSeatCandidate) : model.proposals;
   const target = new Image();
   target.src = targetDataUrl;
   await target.decode();
   if (!active()) return [];
+  async function wallAtRegisteredTarget(observation: Observation,
+    view: RegisteredAssemblyView | undefined, ranked: SemanticReliefProposal[],
+  ) {
+    const cavity = model.cavity;
+    if (!cavity || !view || observation.profile !== "recess-wall" || !observation.targetPoint) return undefined;
+    const { width, height, firstHit } = model.raster;
+    const [x, y] = observation.targetPoint;
+    if (x < 0 || x >= 1 || y < 0 || y >= 1) return undefined;
+    const face = firstHit[Math.floor(y * height) * width + Math.floor(x * width)];
+    if (ranked.some(proposal => proposal.faceIndices.includes(face))) return undefined;
+    const owner = [...input.partIds.values()].find(faces => faces.includes(face));
+    if (!owner || !input.cavityHosts?.some(host => host.image === view.image &&
+      owner.length === host.end - host.start && owner.every(id => id >= host.start && id < host.end))) return undefined;
+    const proposal = ordinaryProposals.filter(({ surface, faceIndices }) =>
+      surface && surface.rimAlignment >= .75 && hasInsetWallDepth(surface) && faceIndices.includes(face))
+      .sort((a, b) => b.pixels - a.pixels)[0];
+    if (!proposal) return undefined;
+    // The foreground edge can dominate the visible rim normal. In that case use the
+    // connected cavity and its paired sides to establish the wall independently.
+    const walls = await cavity.find(owner, proposal.faceIndices, active);
+    if (!walls || !active()) return undefined;
+    const [a, b] = walls.axes.inward;
+    const [u, v] = view.towardCamera;
+    const rear = new Set(walls.rear);
+    return a * u + b * v >= .94 && proposal.faceIndices.every(id => rear.has(id)) ? proposal : undefined;
+  }
   async function select(
     observation: Observation, index: number, group?: SemanticReliefProposal,
     bracket?: { relief: PreparedBracketRelief; source: BracketReliefSource; observed: Point;
-      alternatives: SemanticReliefProposal[]; cropRetry: { used: boolean } },
+      alternatives: SemanticReliefProposal[]; cropRetry: { used: boolean }; exact?: boolean },
+    widerContext = false,
   ): Promise<MatchedRelief | null> {
     const reference = references[observation.image - 1];
     if (!reference || !active()) return null;
     const sourceView = input.viewpoints?.find(item => item.image === observation.image);
     if (sourceView && model.raster.towardCamera &&
         isOppositeAssemblyView(model.raster.towardCamera, sourceView.towardCamera)) return null;
-    const options = group ? [group] : bracket ? [bracket.relief.proposal, ...bracket.alternatives] :
-      rankReliefOptions(model.proposals, observation.profile, observation.targetPoint);
+    const ranked = group ? (isSeatCandidate(group) ? [group] : []) : bracket ? [bracket.relief.proposal, ...bracket.alternatives] :
+      rankReliefOptions(ordinaryProposals, observation.profile, observation.targetPoint);
+    const verifiedWall = !group && !bracket && observation.profile === "recess-wall"
+      ? await wallAtRegisteredTarget(observation, sourceView, ranked) : undefined;
+    if (!active()) return null;
+    const candidates = verifiedWall ? [verifiedWall] : ranked;
+    const requiresRaisedShield = rearRibScope && !!input.verifyRearSlotSource && isRearShield(observation);
+    const options = candidates.filter(candidate => !isExcludedSurface(candidate) &&
+      (!requiresRaisedShield || isRaisedShieldProposal(candidate)));
     if (!options.length || bracket && options.length < 2) return null;
-    const atlasDataUrl = drawReliefAtlas(target, model.raster, options, !!bracket);
+    const atlasDataUrl = drawReliefAtlas(target, model.raster, options, !!bracket, widerContext);
     const selected = await invoke<ReliefSelection | null>("choose_semantic_relief", {
       config, reference, targetDataUrl, atlasDataUrl, ids: options.map(p => p.id), observation,
     });
@@ -416,16 +616,26 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
     if (!match || (observation.profile === "slot" && !isSlotFloor(match))) return null;
     let verifiedPoint = selected.point;
     let photoPoint: Point | null = verifiedPoint;
+    if (requiresVisibleTriangle && observation.profile === "triangle") {
+      const hints = [selected.point, observation.point];
+      const verify = reference.view === "oblique" ? input.verifyRearSlotSource : undefined;
+      photoPoint = reference.view === "front" ? null :
+        await findInvertedTrianglePhotoEvidence(reference.dataUrl, hints, ...(verify ? [verify] : []));
+      if (!photoPoint || !active()) return null;
+      verifiedPoint = photoPoint;
+    }
     if (bracket) {
       const complete = bracket.relief.proposal;
       if (match.id !== complete.id) {
-        if (bracket.relief.kind !== "lower" || !scope.full) return null;
+        if (bracket.exact || bracket.relief.kind !== "lower" || !scope.full) return null;
         const { containment, coverage } = bracketOverlap(complete, match, samples);
         if (containment < .85 || coverage < .45) return null;
         match = complete;
       }
-      photoPoint = bindBracketChoice(bracket.source, bracket.observed, selected.point);
-      if (!photoPoint && bracket.relief.kind === "lower" && scope.full &&
+      // Recovery independently checks the marked source point. The chooser still has to select the exact locked surface.
+      photoPoint = bracket.exact ? bracket.source.point : bindBracketChoice(bracket.source, bracket.observed, selected.point);
+      if (bracket.exact) verifiedPoint = bracket.source.point;
+      if (!photoPoint && !bracket.exact && bracket.relief.kind === "lower" && scope.full &&
           selected.id === complete.id && !bracket.cropRetry.used) {
         // The whole locked surface already won. Try locating its material in the
         // independently bound source band, without extending its exterior edge.
@@ -458,7 +668,7 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
     const scopedFaces = observation.profile === "recess-wall" && part ? new Set(part[1]) : undefined;
     const wallOwner = scopedFaces && faceIndices.every(face => scopedFaces.has(face)) ? partId : undefined;
     const evidenceOffset = Math.hypot(verifiedPoint[0] - observation.point[0], verifiedPoint[1] - observation.point[1]);
-    return { wallOwner, evidenceOffset, profile: observation.profile, candidate: {
+    return { wallOwner, registeredWall: !!verifiedWall, evidenceOffset, profile: observation.profile, sourceHint: observation.point, candidate: {
       id: String(index), name: observation.name, kind: "detail", color: null,
       evidence: { image: observation.image, point: photoPoint },
       partIds: partId === undefined ? [] : [partId],
@@ -467,38 +677,84 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
       geometryRelief: true,
     } };
   }
-  const requestedWalls = requestedCavitySides(focus);
-  const rearName = /后(?:侧|方)?(?:的)?(?:内壁|槽壁|壁)|\b(?:rear|back)\s+(?:inner\s+|interior\s+)?wall\b/i;
   const intended = focus.split(/排除|不包括|不包含|\bexclude\b|\bwithout\b/i, 1)[0];
-  const broadWall = requestedWalls.length > 0 && rearName.test(intended);
+  const broadWall = requestedWalls.length > 0 && requestsRear;
   const exclusiveWall = /只识别|仅识别|只选择|仅选择|\b(?:only|solely)\b/i.test(intended);
-  const jobs = observed.map((observation, index) => {
+  const jobs = observed.map((hit, index) => {
+    let observation = hit;
+    if (["recess", "other"].includes(hit.profile)) {
+      // A molded triangle can be recessed. Its shape still needs triangle geometry and physical photo evidence.
+      if ((requiresVisibleTriangle || excludesRearTriangle) && invertedTriangleName.test(hit.name.trim())) {
+        observation = { ...hit, profile: "triangle" };
+      } else if (rearRibScope && rearSlotLabel.test(hit.name)) {
+        observation = { ...hit, profile: "slot" };
+      }
+    }
     const names = requestedCavitySides(observation.name);
     const isWall = observation.profile === "recess-wall" || observation.profile === "recess" || names.length > 0;
     let cavitySide: "left" | "right" | null = null;
-    const allowRear = broadWall && rearName.test(observation.name);
-    const scopedWall = requestedWalls.length > 0 && (isWall || exclusiveWall) && !allowRear;
+    const namesRear = requestsCavityRear(observation.name);
+    const allowRear = broadWall && namesRear && !verifyRearSource;
+    const scopedWall = !!verifyRearSource && (namesRear || (!names.length && isWall)) ||
+      requestedWalls.length > 0 && (isWall || exclusiveWall) && !allowRear;
     if (scopedWall) {
       if (names.length === 1 && requestedWalls.includes(names[0])) cavitySide = names[0];
-      else if (isWall && !names.length && !rearName.test(observation.name) && requestedWalls.length === 1) cavitySide = requestedWalls[0];
+      else if (isWall && !names.length && !namesRear && requestedWalls.length === 1) cavitySide = requestedWalls[0];
     }
     return {
       observation: observation.profile === "recess-wall"
         ? { ...observation, name: observedWallLabel(observation.name, focus) }
         : observation,
       index, side: requestedRibSide(observation.name), scopedWall, cavitySide,
+      bracketKinds: seatScope && isBadgeSeatTarget(observation.name) ? [] :
+        namedBracketKinds(observation.name, !seatScope && (requestedBrackets.has("upper") || excludedBrackets.has("upper"))),
     };
   });
   const bracketMatches: MatchedRelief[] = [];
   const confirmedBrackets: { relief: PreparedBracketRelief; identities: ReadonlySet<string> }[] = [];
   const covered = new Set<number>();
-  for (const relief of brackets) {
+  const chinName = language === "zh" ? "白色下颌折缘" : "White chin rim";
+  async function observeMarkedChin(relief: PreparedBracketRelief) {
+    const prompt = language === "zh"
+      ? "只识别深色饰条紧下方完整可见的白色下颌折缘。核对蓝色细圆圈中心露出的原图材料。如果圆心在该实体面上，报告该实体名称和圆心坐标。如果中心是相邻黑条、白壳、阴影、背景或无法判断，返回空结果。"
+      : "Identify only the complete visible white chin rim immediately below the dark trim. Check the material visible at the center of the thin blue ring. If that center is on the requested surface, report its name and the center coordinates. Return no observations if it is on nearby trim, shell, shadow, background, or uncertain.";
+    for (const source of [...relief.sources.values()].filter(source => source.verifiedAnchor).slice(0, 2)) {
+      if (!active()) return null;
+      const original = references[source.image - 1];
+      if (!original || original.view === "back") continue;
+      const crop = await markChinAnchor(original.dataUrl, source);
+      const center = crop?.intoCrop(source.point);
+      if (!crop || !center || !active()) continue;
+      const hits = await invoke<Observation[]>("observe_semantic_reliefs", { config, targetDataUrl, language, focus: prompt,
+        references: [{ ...original, dataUrl: crop.dataUrl }] }).catch(() => []);
+      for (const hit of hits) {
+        if (hit.image !== 1 || !["panel", "strip"].includes(hit.profile) || !lowerBracket.test(hit.name) ||
+            /黑色|深色|\b(?:dark|black|visor)\b/i.test(hit.name) ||
+            Math.hypot(hit.point[0] - center[0], hit.point[1] - center[1]) > .125) continue;
+        const point = crop.intoOriginal(hit.point);
+        if (point && bracketSourceFor(relief, source.image, point) && active()) return {
+          index: jobs.length, source, observation: { ...hit, name: chinName, focus, image: source.image, point },
+        };
+      }
+    }
+    return null;
+  }
+  for (const relief of seatScope ? [] : brackets) {
     if (!active()) return [];
-    const scoped = jobs.flatMap(({ observation, index, side, scopedWall }) => {
+    if ((onlyBracket && relief.kind !== onlyBracket) || (relief.kind && excludedBrackets.has(relief.kind))) continue;
+    const requiresNamedEvidence = relief.kind && requiredBrackets.has(relief.kind);
+    const belongsToBracket = (kinds: BracketKind[]) => !requiresNamedEvidence ||
+      kinds.length === 1 && kinds[0] === relief.kind;
+    const scoped = jobs.flatMap(({ observation, index, side, scopedWall, bracketKinds }) => {
       if (side || scopedWall || covered.has(index) || !["panel", "strip"].includes(observation.profile)) return [];
+      if (isExcludedBracket(bracketKinds) || !belongsToBracket(bracketKinds) ||
+          bracketKinds.some(kind => requestedBrackets.has(kind) && kind !== relief.kind)) return [];
       const source = bracketSourceFor(relief, observation.image, observation.point);
       return source ? [{ observation, source, index }] : [];
     });
+    const recovered = !scoped.length && onlyBracket === "lower" && hasChinAnchor
+      ? await observeMarkedChin(relief) : null;
+    if (recovered) scoped.push(recovered);
     if (!scoped.length) continue;
     // A staged candidate may combine the separately named patches on one source surface.
     const { observation, source, index } = scoped[0];
@@ -509,19 +765,20 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
     // observation above supplies evidence for the compound; these neighbors are not source votes.
     const neighbors = jobs.filter(job => job.observation.image === source.image && !job.side && !job.scopedWall &&
       ["panel", "strip"].includes(job.observation.profile) && !covered.has(job.index) &&
+      belongsToBracket(job.bracketKinds) && !isExcludedBracket(job.bracketKinds) &&
       (directlySupported.has(job.index) || (job.observation.targetPoint &&
         candidateDistance(job.observation.targetPoint, relief.proposal.bbox) <= tolerance)));
     const names = [...new Set(neighbors.map(item => item.observation.name))];
     const joined = names.join(" / ");
     const connectedName = language === "zh" ? "请求的完整连续模塑表面" : "Requested complete connected molded surface";
-    const displayName = names.length > 1 && Array.from(joined).length <= 42 ? joined :
+    const displayName = onlyBracket === "lower" ? chinName : names.length > 1 && Array.from(joined).length <= 42 ? joined :
       names.length > 1 || scope.full ? connectedName : observation.name;
     const name = relief.kind === "lower" ? observation.name : scope.full ? connectedName : displayName;
     const scopedObservation = { ...observation, name, profile: "panel", point: source.point };
     const ranked = rankReliefOptions(model.proposals, scopedObservation.profile, observation.targetPoint).slice(0, 2);
-    const proof = { relief, source, observed: observation.point, cropRetry: { used: false } };
+    const proof = { relief, source, observed: observation.point, cropRetry: { used: false }, exact: !!recovered };
     let match = await select(scopedObservation, index, undefined, { ...proof, alternatives: ranked }).catch(() => null);
-    if (!match && scope.full && active()) {
+    if (!match && scope.full && active() && !recovered) {
       // Recrop changes the geometric hypotheses, not the number of chances for an identical atlas.
       const offered = new Set(ranked.map(candidate => candidate.id));
       const alternatives = comparableBracketOptions(relief.proposal, model.proposals, samples);
@@ -548,9 +805,9 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
     const identities = new Set<string>();
     if (scope.full) {
       const intent = reliefIdentity(scope.requested);
-      for (const { observation: related, index: relatedIndex, side } of jobs) {
+      for (const { observation: related, index: relatedIndex, side, bracketKinds } of jobs) {
         if (side || !["panel", "strip"].includes(related.profile) ||
-            related.image !== source.image || supportsDifferentPart(related)) continue;
+            related.image !== source.image || supportsDifferentPart(related) || !belongsToBracket(bracketKinds)) continue;
         const identity = reliefIdentity(related.name);
         if (identity.length < 2) continue;
         // A name is supported by an actual matching source observation, or a named part
@@ -564,7 +821,18 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
       if (!supportsDifferentPart(item.observation)) covered.add(item.index);
     }
   }
-  const mapped = await Promise.allSettled(jobs
+  // A complete named region on recognized locked geometry needs its own source and atlas checks.
+  const excludeRibLandmark = (observation: Observation) => explicitRibs && (
+    rearShieldLabel.test(scope.excluded) && isRearShield(observation) ||
+    observation.profile === "slot" && rearSlotLabel.test(scope.excluded) && rearSlotLabel.test(observation.name)
+  );
+  const ordinaryJobs = onlyBracket ? [] : jobs.filter(job => !isExcludedBracket(job.bracketKinds) &&
+    !excludeRibLandmark(job.observation) &&
+    !(excludesRearTriangle &&
+      job.observation.profile === "triangle" && invertedTriangleLabel.test(job.observation.name)) &&
+    !(seatScope && job.bracketKinds.includes("upper")) &&
+    !job.bracketKinds.some(kind => requiredBrackets.has(kind)));
+  const mapped = await Promise.allSettled(ordinaryJobs
     .filter(job => !job.side && !job.scopedWall && !covered.has(job.index))
     .map(job => select(job.observation, job.index)));
   if (!active()) return [];
@@ -583,27 +851,154 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
     return duplicate ? { ...match, candidate: { ...candidate, accepted: false } } : match;
   });
   const support = [...bracketMatches, ...ordinary];
-  const groupJobs = new Map<number, Promise<SemanticReliefRibGroup[]>>();
-  const grouped = await Promise.allSettled(jobs.map(async ({ observation, index, side }) => {
+  const verifySlot = rearRibScope ? input.verifyRearSlotSource : undefined;
+  const verifiedSlots = new Map<string, Map<number, Point>>();
+  const slotChecks = new Map<string, Promise<{ point: Point } | null>>();
+  const slotKey = ({ candidate }: MatchedRelief) => [...candidate.faceIndices].sort((a,b) => a-b).join(",");
+  function rearSlotReference(image: number) {
+    const reference = references[image - 1];
+    const direction = input.viewpoints?.find(view => view.image === image)?.towardCamera;
+    const toward = model.raster.towardCamera;
+    if (!reference || reference.view === "front" || !direction || !toward) return null;
+    const alignment = (toward[0] * direction[0] + toward[1] * direction[1]) /
+      (Math.hypot(toward[0], toward[1]) * Math.hypot(...direction));
+    return alignment >= .85 ? reference : null;
+  }
+  async function bindFrameSlot(frame: NonNullable<ReturnType<typeof ribFrame>>, image: number) {
+    if (!verifySlot) return frame;
+    const { slot, source, shieldHint } = frame;
+    const reference = rearSlotReference(image);
+    if (!slot.sourceHint || !reference) return null;
+    // The chooser can select the right mesh while its photo click drifts off the shield.
+    for (const panel of new Set([source.lower, shieldHint])) {
+      if (!panel || !isAlignedPhotoFrame({ upper: slot.sourceHint, lower: panel })) continue;
+      const key = [image, ...slot.sourceHint, ...panel].join(",");
+      const pending = slotChecks.get(key) ?? findRearSlotPhotoEvidence(reference.dataUrl, {
+        hint: slot.sourceHint, panel,
+      }, verifySlot).catch(() => null);
+      slotChecks.set(key, pending);
+      const measured = await pending;
+      if (!active()) return null;
+      if (!measured) continue;
+      const measuredFrame = { upper: measured.point, lower: panel };
+      if (!isAlignedPhotoFrame(measuredFrame)) continue;
+      const faces = slotKey(slot);
+      const sources = verifiedSlots.get(faces) ?? new Map<number, Point>();
+      sources.set(image, measured.point);
+      verifiedSlots.set(faces, sources);
+      return { ...frame, source: measuredFrame };
+    }
+    return null;
+  }
+  const recoveredFrames = new Map<number, Promise<ReturnType<typeof ribFrame>>>();
+  async function recoverRibFrame(image: number) {
+    const reference = references[image - 1];
+    if (!active() || !reference || reference.view === "front") return null;
+    const observationArgs = { config, references: [reference], targetDataUrl, language };
+    const landmarks = language === "zh"
+      ? "核对背面中央的两个实体定位点。分别命名为横向凹槽槽底和中央盾形凸台。槽底是细长凹槽的实体底面，凸台是凹槽正下方的完整盾形板。略过无法辨认的定位点及其他表面。"
+      : "Verify two solid landmarks on the rear. Name the horizontal slot floor and the central shield. The floor is the solid bottom of the narrow slot. The shield is the raised panel directly below it. Omit either landmark if obscured and skip all other surfaces.";
+    const located = await invoke<Observation[]>("observe_semantic_reliefs", { ...observationArgs, focus: landmarks });
+    if (!active()) return null;
+    const anchors = located.filter(hit => hit.image === 1);
+    const isNamedSlot = (hit: Observation) => hit.image === 1 && hit.profile === "slot" && rearSlotLabel.test(hit.name);
+    const isNamedShield = (hit: Observation) => hit.image === 1 && isRearShield(hit);
+    const slots = anchors.filter(isNamedSlot);
+    const shields = anchors.filter(isNamedShield);
+    const existing = support.filter(hit => hit.profile === "slot" && hit.candidate.evidence.image === image);
+    const reusedSlot = verifySlot && existing.length === 1 ? existing[0] : null;
+    const slotFocus = language === "zh"
+      ? "只识别白色盒身背面中央细长横向凹槽的实体槽底。将坐标放在凹下的底面。看不到槽底时省略。"
+      : "Verify only the solid floor of the narrow horizontal slot in the middle of the rear face. Give a point inside its recessed floor. Omit it if obscured.";
+    const shieldFocus = language === "zh"
+      ? "核对背面中央盾形凸台。只报告细槽下方完整可见的白色盾形凸台，坐标应在凸台实体内部。看不清时省略。"
+      : "Verify only the raised shield in the middle of the rear face. Give a point within the solid white shield immediately below the narrow slot. Omit it if obscured.";
+    async function uniqueAnchor(hits: Observation[], singleFocus: string, isNamed: (hit: Observation) => boolean) {
+      // The joint request can omit a visible landmark. A focused retry still needs the same optical and geometry checks.
+      const retry = !hits.length && !!verifySlot && active();
+      const options = retry ? (await invoke<Observation[]>("observe_semantic_reliefs", {
+        ...observationArgs, focus: singleFocus,
+      })).filter(isNamed) : hits;
+      return options.length === 1 ? { ...options[0], image, focus: retry ? singleFocus : landmarks } : null;
+    }
+    const [slot, shield] = await Promise.all([
+      reusedSlot ? null : uniqueAnchor(slots, slotFocus, isNamedSlot),
+      uniqueAnchor(shields, shieldFocus, isNamedShield),
+    ]);
+    if (!active() || !shield) return null;
+    let privateSlot: { observation: Observation; floor: SemanticReliefProposal } | null = null;
+    if (!slot && !reusedSlot && !slots.length && verifySlot && rearSlotLabel.test(scope.excluded) && rearSlotReference(image)) {
+      const left = jobs.filter(job => job.side === "left" && job.observation.image === image);
+      const right = jobs.filter(job => job.side === "right" && job.observation.image === image);
+      const floors = rankReliefOptions(ordinaryProposals, "slot", null);
+      if (left.length === 1 && right.length === 1 && floors.length === 1) {
+        const proof = await findRearSlotPhotoEvidence(reference.dataUrl, {
+          panel: shield.point, ribs: { left: left[0].observation.point, right: right[0].observation.point },
+        }, verifySlot).catch(() => null);
+        if (proof && active()) privateSlot = { floor: floors[0], observation: {
+          name: language === "zh" ? "横向凹槽槽底" : "Rear horizontal slot floor", profile: "slot",
+          image, point: proof.point, targetPoint: floors[0].point, focus: landmarks,
+        } };
+      }
+    }
+    const upper = slot?.point ?? reusedSlot?.sourceHint ?? privateSlot?.observation.point;
+    const alternate = reusedSlot && slots.length === 1 ? slots[0].point : null;
+    const aligned = upper && isAlignedPhotoFrame({ upper, lower: shield.point });
+    const alternateAligned = alternate && isAlignedPhotoFrame({ upper: alternate, lower: shield.point });
+    if (!aligned && !alternateAligned) return null;
+    const matched = await Promise.all([
+      slot ? select(slot, 0) : privateSlot ? select(privateSlot.observation, 0, privateSlot.floor) : reusedSlot,
+      select(shield, 1),
+    ]);
+    const frame = ribFrame(matched.flatMap(result => result ? [result] : []), image, model.raster);
+    if (!frame) return null;
+    if (privateSlot) return { ...frame, source: { upper: privateSlot.observation.point, lower: shield.point } };
+    if (!verifySlot) return isAlignedPhotoFrame(frame.source) ? frame : null;
+    const measured = aligned ? await bindFrameSlot(frame, image) : null;
+    // The locked floor can be right even if the first observation lands near its end.
+    return measured ?? (alternateAligned ? bindFrameSlot({ ...frame,
+      slot: { ...frame.slot, sourceHint: alternate },
+    }, image) : null);
+  }
+  const groupJobs = new Map<string, Promise<SemanticReliefRibGroup[]>>();
+  const grouped = await Promise.allSettled(ordinaryJobs.map(async ({ observation, index, side }) => {
     if (!side || !model.ribGroups || !active()) return null;
-    const sourceView = input.viewpoints?.find(item => item.image === observation.image);
+    const { image } = observation;
+    const sourceView = input.viewpoints?.find(item => item.image === image);
     const toward = model.raster.towardCamera;
     if (!sourceView || !toward || isOppositeAssemblyView(toward, sourceView.towardCamera)) return null;
-    const frame = ribFrame(support, observation.image, model.raster);
-    if (!frame) return null;
-    const pending = groupJobs.get(observation.image) ?? model.ribGroups(frame.model, active);
-    groupJobs.set(observation.image, pending);
+    const reference = references[image - 1];
+    if (!reference) return null;
+    const findPhoto = async (frame: NonNullable<ReturnType<typeof ribFrame>>) => {
+      const photo = await findSemanticReliefRibPhotoEvidence(reference.dataUrl, {
+        side, parity: "direct", frame: frame.source, hint: observation.point,
+        ...(verifySlot ? { allowExtendedWindow: true } : {}),
+      });
+      return photo && active() && supportsRibSide(photo.point, side, frame.source) ? photo : null;
+    };
+    let frame = ribFrame(support, image, model.raster);
+    if (frame) frame = await bindFrameSlot(frame, image);
+    let photo = frame ? await findPhoto(frame) : null;
+    if (!photo && explicitRibs && active()) {
+      // The slot and shield can establish the frame even when the user has excluded them from the partition.
+      const pending = recoveredFrames.get(image) ?? recoverRibFrame(image).catch(() => null);
+      recoveredFrames.set(image, pending);
+      const recovered = await pending;
+      if (recovered && active()) {
+        frame = recovered;
+        photo = await findPhoto(recovered);
+      }
+    }
+    if (!frame || !photo || !active()) return null;
+    const geometryKey = [image, ...frame.model.upper, ...frame.model.lower].join(",");
+    const pending = groupJobs.get(geometryKey) ?? model.ribGroups(frame.model, active);
+    groupJobs.set(geometryKey, pending);
     const group = bindSemanticReliefRibGroup(await pending, {
       side, parity: "direct", sourceTowardCamera: sourceView.towardCamera, targetTowardCamera: toward,
     });
     if (!group || !active()) return null;
     const faceIndices = group.faceIndices.filter(face => !frame.reserved.has(face));
-    const reference = references[observation.image - 1];
-    if (!faceIndices.length || !reference) return null;
-    const photo = await findSemanticReliefRibPhotoEvidence(reference.dataUrl, {
-      side, parity: "direct", frame: frame.source, hint: observation.point,
-    });
-    if (!photo || !active() || !supportsRibSide(photo.point, side, frame.source)) return null;
+    if (!faceIndices.length) return null;
     const selected = await select({ ...observation, point: photo.point, profile: "rib-group" }, index, { ...group, faceIndices });
     if (!selected) return null;
     // The provider can veto the group; the measured rib controls the displayed photo point.
@@ -612,54 +1007,98 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
   }));
   if (!active()) return [];
   const cavityModel = model.cavity;
-  const explicit = jobs.filter(job => job.cavitySide && input.directImageSlots?.includes(job.observation.image));
-  const sideChoices: { observation: Observation; index: number; proposal: SemanticReliefProposal }[] = [];
-  if (cavityModel && explicit.length && active()) {
-    // A seed is geometric support, not an observation of a requested side.
-    // Retain one physically reconstructed cavity, even when both complete
-    // and partial proposals identify the same rear plane.
-    const cavities: { walls: CavityWallFaces; ownerFaces: number[] }[] = [];
-    const seeds = completeWalls(model.proposals, null).sort((a, b) => b.pixels - a.pixels).slice(0, 4);
-    for (const seed of seeds) {
-      if (!active()) return [];
-      const owners = [...input.partIds.values()].filter(faces => {
-        const owner = new Set(faces);
-        return seed.faceIndices.every(id => owner.has(id));
+  const explicit = ordinaryJobs.filter(job => job.cavitySide && input.directImageSlots?.includes(job.observation.image));
+  const sideChoices: { observation: Observation; index: number; proposal: SemanticReliefProposal; widerRetry?: true }[] = [];
+  const registeredHosts = (input.cavityHosts ?? []).filter(host => input.directImageSlots?.includes(host.image));
+  if (cavityModel && (explicit.length || verifySingleSide || (verifyRearSource || broadWall) && registeredHosts.length) && active()) {
+    const cavity = await findUniqueCavity(model, input.partIds, active);
+    if (cavity && active()) {
+      const { walls, ownerFaces } = cavity;
+      const [x, y] = walls.axes.inward;
+      const forwardHosts = registeredHosts.filter(host => {
+        const view = input.viewpoints?.find(viewpoint => viewpoint.image === host.image)?.towardCamera;
+        return view && x * view[0] + y * view[1] >= .94 &&
+          ownerFaces.length === host.end - host.start && ownerFaces.every(face => face >= host.start && face < host.end);
       });
-      if (owners.length !== 1) continue;
-      const walls = await cavityModel.find(owners[0], seed.faceIndices, active);
-      if (!walls) continue;
-      const same = cavities.some(previous => previous.walls.left.join(",") === walls.left.join(",") &&
-        previous.walls.right.join(",") === walls.right.join(","));
-      if (!same) cavities.push({ walls, ownerFaces: owners[0] });
-    }
-    if (cavities.length === 1) for (const { cavitySide, observation, index } of explicit) {
-      if (!cavitySide || !active()) continue;
-      const reference = references[observation.image - 1];
-      const { walls, ownerFaces } = cavities[0];
-      const visible = prepareVisibleCavitySide(walls[cavitySide], model.raster, cavitySide === "left" ? 701 : 702);
-      if (!visible || !reference) continue;
-      const proof = await findCavitySidePhotoEvidence(reference.dataUrl, {
-        side: cavitySide, parity: "direct", rearPoint: observation.point, mesh: cavityModel.mesh, walls, ownerFaces,
-      });
-      if (!proof || !active()) continue;
-      const name = language === "zh" ? (cavitySide === "left" ? "凹腔左侧内壁" : "凹腔右侧内壁") :
-        (cavitySide === "left" ? "Left inner wall" : "Right inner wall");
-      sideChoices.push({
-        observation: { ...observation, name, profile: "recess-wall", point: proof.point },
-        index, proposal: visible,
-      });
+      const rear = verifyRearSource && chooseCavityRearProposal(walls.rear, model.proposals, model.raster);
+      if (rear && verifyRearSource) for (const host of forwardHosts) {
+        if (!active()) return [];
+        const reference = references[host.image - 1];
+        if (!reference) continue;
+        const proof = await findCavityRearPhotoEvidence(reference.dataUrl, {
+          rearPoint: host.point, mesh: cavityModel.mesh, walls, ownerFaces,
+        }, verifyRearSource).catch(() => null);
+        if (!proof || !active()) continue;
+        sideChoices.push({
+          index: jobs.length, proposal: rear, widerRetry: true,
+          observation: {
+            name: language === "zh" ? "凹腔后内壁" : "Rear inner wall",
+            profile: "recess-wall", focus, image: host.image, point: proof.point, targetPoint: rear.point,
+          },
+        });
+        break;
+      }
+      for (const side of requestedWalls) {
+        if (!active()) return [];
+        const visible = prepareVisibleCavitySide(walls[side], model.raster, side === "left" ? 701 : 702);
+        if (!visible) continue;
+        const name = language === "zh" ? (side === "left" ? "凹腔左侧内壁" : "凹腔右侧内壁") :
+          (side === "left" ? "Left inner wall" : "Right inner wall");
+        const geometry = { side, parity: "direct" as const, mesh: cavityModel.mesh, walls, ownerFaces };
+        const before = sideChoices.length;
+        for (const { cavitySide, observation, index } of explicit) {
+          if (!active()) return [];
+          const reference = references[observation.image - 1];
+          if (cavitySide !== side || !reference) continue;
+          const proof = await findCavitySidePhotoEvidence(reference.dataUrl, { ...geometry, host: { point: observation.point } });
+          if (proof && active()) sideChoices.push({
+            observation: { ...observation, name, profile: "recess-wall", point: proof.point },
+            index, proposal: visible,
+          });
+        }
+        if (sideChoices.length > before) continue;
+        const calibration = broadWall && forwardHosts.find(host => host.color);
+        const color = calibration ? calibration.color : undefined;
+        if (!color && !verifySingleSide) continue;
+        const views = color ? (input.directImageSlots ?? []).filter(image =>
+          !forwardHosts.some(host => host.image === image)) : [1];
+        for (const image of views) {
+          if (!active()) return [];
+          const reference = references[image - 1];
+          if (!reference) continue;
+          // A hue only locates the host. Unanchored fits also need a local archive match.
+          const proof = await findCavitySidePhotoEvidence(reference.dataUrl,
+            { ...geometry, host: color ? { color } : "detect" }, verifySingleSide);
+          if (!proof || !active()) continue;
+          sideChoices.push({
+            observation: { name, profile: "recess-wall", focus, image, point: proof.point, targetPoint: visible.point },
+            index: jobs.length + (side === "left" ? 1 : 2), proposal: visible, widerRetry: true,
+          });
+          break;
+        }
+      }
     }
   }
   if (!active()) return [];
-  const sided = await Promise.allSettled(sideChoices.map(async ({ observation, index, proposal }) => {
-    const selected = await select(observation, index, proposal);
+  const sided = await Promise.allSettled(sideChoices.map(async ({ observation, index, proposal, widerRetry }) => {
+    const first = await select(observation, index, proposal);
+    // The source and mesh already agree. A wider crop gives the provider more context for the same faces.
+    const selected = first ?? (widerRetry && active() ? await select(observation, index, proposal, undefined, true) : null);
     return selected && { ...selected, candidate: {
       ...selected.candidate, evidence: { image: observation.image, point: observation.point },
     } };
   }));
   if (!active()) return [];
-  const candidates = selectReliefDefaults([...support, ...fulfilled(grouped), ...fulfilled(sided)]);
+  const verifiedSupport = support.flatMap(match => {
+    if (!verifySlot || match.profile !== "slot") return [match];
+    const sources = verifiedSlots.get(slotKey(match));
+    if (!sources) return [];
+    const original = match.candidate.evidence.image;
+    const image = sources.has(original) ? original : Math.min(...sources.keys());
+    const point = sources.get(image)!;
+    return [{ ...match, candidate: { ...match.candidate, evidence: { image, point } } }];
+  });
+  const candidates = selectReliefDefaults([...verifiedSupport, ...fulfilled(grouped), ...fulfilled(sided)]);
   const failure = [...mapped, ...grouped, ...sided].find(result => result.status === "rejected");
   if (!candidates.length && failure?.status === "rejected") throw failure.reason;
   return candidates;

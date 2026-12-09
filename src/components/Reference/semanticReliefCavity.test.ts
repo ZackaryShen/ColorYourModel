@@ -1,6 +1,6 @@
 import { Ray, Vector3 } from "three";
 import { expect, it } from "vitest";
-import { findRecessWallFaces, prepareVisibleCavitySide, requestedCavitySides } from "./semanticReliefCavity";
+import { findRecessWallFaces, prepareVisibleCavitySide, requestedCavitySides, requestsCavityRear } from "./semanticReliefCavity";
 
 function chamber() {
   const vertices = [
@@ -59,4 +59,12 @@ it("only opts in for named cavity sides and ignores excluded sides", () => {
   expect(requestedCavitySides("仅选择左右内壁")).toEqual(["left", "right"]);
   expect(requestedCavitySides("Select the right inner wall of the cavity")).toEqual(["right"]);
   expect(requestedCavitySides("选择黄色盒盖前方右侧，保留凹腔底面")).toEqual([]);
+});
+
+
+it("only asks for the rear wall when it is affirmatively named", () => {
+  expect(requestsCavityRear("找凹腔内壁，避免后内壁")).toBe(false);
+  expect(requestsCavityRear("Select the left inner wall and avoid the rear inner wall")).toBe(false);
+  expect(requestsCavityRear("凹腔后内壁，排除其他侧壁")).toBe(true);
+  expect(requestsCavityRear("Select the inner wall at the rear of the recess")).toBe(true);
 });

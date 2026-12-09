@@ -19,6 +19,7 @@ export interface SemanticAnalysis {
   category: string;
   message: string;
   regions: SemanticRegion[];
+  duplicateRegions: SemanticRegion[];
   rejected: number;
 }
 export interface SemanticCandidate extends SemanticRegion {
@@ -94,12 +95,16 @@ export function parseSemanticAnalysis(value: unknown, partIds: ReadonlySet<numbe
       nativeRejected < 0 || nativeRejected + raw.regions.length > MAX_SEMANTIC_REGIONS))
     throw Error("Invalid number of discarded regions / 已略过的分区数量无效");
   const regions: SemanticRegion[] = [];
+  const duplicateRegions: SemanticRegion[] = [];
   const names = new Set<string>();
   for (const candidate of raw.regions) {
     try {
       const region = parseRegion(candidate, partIds, referenceCount);
       const key = region.name.toLowerCase();
-      if (names.has(key)) continue;
+      if (names.has(key)) {
+        duplicateRegions.push(region);
+        continue;
+      }
       names.add(key);
       regions.push(region);
     } catch {
@@ -111,6 +116,7 @@ export function parseSemanticAnalysis(value: unknown, partIds: ReadonlySet<numbe
     category: text(raw.category, 64),
     message: text(raw.message, 1200),
     regions,
+    duplicateRegions,
     rejected: (nativeRejected ?? 0) + raw.regions.length - regions.length,
   };
 }
@@ -134,14 +140,23 @@ export async function analyzeSemanticReference(
   return parseSemanticAnalysis(result, new Set(partIds), references.length);
 }
 
-interface RegisteredAssemblyWitness {
+interface AssemblyFaceRange {
   start: number;
   end: number;
+}
+
+interface CompactAssemblyRange extends AssemblyFaceRange {
+  images: number[];
+}
+
+interface RegisteredAssemblyWitness extends AssemblyFaceRange {
   image: number;
   point: Point;
   color: string;
   confidence: number;
   compactBounds?: [number, number, number, number];
+  recessedTop?: true;
+  sourceRegion?: { size: [number, number]; bounds: [number, number, number, number]; mask: string };
 }
 
 export interface RegisteredAssemblyView {
@@ -152,6 +167,7 @@ export interface RegisteredAssemblyView {
 interface RegisteredAssemblyProof {
   witnesses: RegisteredAssemblyWitness[];
   viewpoints: RegisteredAssemblyView[];
+  compactRanges?: CompactAssemblyRange[];
   bracketReliefs?: BracketReliefProof[];
   directImageSlots?: number[];
 }
@@ -172,16 +188,78 @@ export function readRegisteredAssembly(
   });
 }
 
+// Allow a small channel spread from lighting and JPEG encoding on a neutral surface.
+const CHROMATIC_CHANNEL_GAP = 28;
+const hexLevels = (color: string) => [1, 3, 5].map(offset => Number.parseInt(color.slice(offset, offset + 2), 16));
+const CHROMATIC_LABEL = /红色|橙色|黄色|绿色|蓝色|紫色|粉色|棕色|\b(?:red|orange|yellow|green|blue|purple|pink|brown)\b/i;
+const GREEN_LABEL = /绿色|\bgreen\b/i;
+
 function chromaticHex(color: string): boolean {
-  const levels = [1, 3, 5].map(offset => Number.parseInt(color.slice(offset, offset + 2), 16));
-  // Allow a small channel spread from lighting and JPEG encoding on a neutral surface.
-  return Math.max(...levels) - Math.min(...levels) >= 28;
+  const levels = hexLevels(color);
+  return Math.max(...levels) - Math.min(...levels) >= CHROMATIC_CHANNEL_GAP;
+}
+
+function verifiedGreen(color: string): boolean {
+  const [red, green, blue] = hexLevels(color);
+  return green - Math.max(red, blue) >= CHROMATIC_CHANNEL_GAP;
+}
+
+function verifiedCompactColor(
+  witness: RegisteredAssemblyWitness, bounds: NonNullable<RegisteredAssemblyWitness["compactBounds"]>,
+): "green" | undefined {
+  const [left, top, right, bottom] = bounds;
+  const [x, y] = witness.point;
+  if (!(0 <= left && left <= x && x <= right && right <= 1 && left < right &&
+        0 <= top && top <= y && y <= bottom && bottom <= 1 && top < bottom)) return;
+  if (verifiedGreen(witness.color)) return "green";
+}
+
+function verifiedYellow(color: string): boolean {
+  const [red, green, blue] = hexLevels(color);
+  const span = red - blue;
+  return span >= CHROMATIC_CHANNEL_GAP && blue <= green && green <= red &&
+    (green - blue) / span >= .57;
+}
+
+function namesRecessedCover(name: string): boolean {
+  return /盒盖|顶盖|盖板|\b(?:lid|top cover)\b/i.test(name) &&
+    /顶|肋|凹槽|带槽|开槽|格栅|\b(?:top|rib(?:s|bed)|groov(?:ed|es)|recess(?:ed)?|slotted)\b/i.test(name) &&
+    !/红色|绿色|蓝色|白色|黑色|\b(?:red|green|blue|white|black)\b/i.test(name);
+}
+
+function reviewedPointIsInsideMaterial(region: SemanticRegion, witness: RegisteredAssemblyWitness): boolean {
+  const source = witness.sourceRegion;
+  if (!source || !region.color || region.evidence.image !== witness.image) return false;
+  const [width, height] = source.size;
+  const [left, top, columns, rows] = source.bounds;
+  if (![width, height, left, top, columns, rows].every(Number.isInteger) ||
+      width < 3 || height < 3 || width > 640 || height > 640 ||
+      left < 0 || top < 0 || columns < 3 || rows < 3 || left + columns > width || top + rows > height) return false;
+  const [u, v] = region.evidence.point;
+  const x = Math.round(u * (width - 1)) - left, y = Math.round(v * (height - 1)) - top;
+  if (!(x >= 1 && y >= 1 && x < columns - 1 && y < rows - 1)) return false;
+  const bytes = Math.ceil(columns * rows / 8);
+  if (source.mask.length !== 4 * Math.ceil(bytes / 3)) return false;
+  let bits: string;
+  try {
+    bits = atob(source.mask);
+  } catch {
+    return false;
+  }
+  if (bits.length !== bytes) return false;
+  for (let row = y - 1; row <= y + 1; row++) {
+    for (let column = x - 1; column <= x + 1; column++) {
+      const bit = row * columns + column;
+      if (!(bits.charCodeAt(bit >> 3) & (1 << (bit & 7)))) return false;
+    }
+  }
+  return true;
 }
 
 function compactLabelMaterialMatches(region: SemanticRegion, color: string): boolean {
   const text = region.name.toLowerCase();
   const neutral = /白色|黑色|灰色|\b(?:white|black|gr[ae]y)\b/.test(text);
-  const chromatic = /红色|橙色|黄色|绿色|蓝色|紫色|粉色|棕色|\b(?:red|orange|yellow|green|blue|purple|pink|brown)\b/.test(text);
+  const chromatic = CHROMATIC_LABEL.test(text);
   const sampled = chromaticHex(color);
   if (neutral !== chromatic) return sampled === chromatic;
   return !region.color || chromaticHex(region.color) === sampled;
@@ -205,42 +283,72 @@ export function mergeRegisteredAssembly(
   regions: SemanticRegion[],
   witnesses: readonly RegisteredAssemblyWitness[],
   target: Pick<SemanticTarget, "parts" | "wholePartIds">,
-  name: (part: number) => string,
+  name: (part: number, description?: "green" | "recessed-yellow-top") => string,
   referenceCount: number,
+  compactRanges: readonly CompactAssemblyRange[] = [],
+  duplicateRegions: readonly SemanticRegion[] = [],
 ): SemanticRegion[] {
   const { wholePartIds } = target;
-  if (!wholePartIds || !witnesses.length) return regions;
-  let output = [...regions];
-  const seen = new Set<number>();
-  for (const witness of [...witnesses].sort((a, b) => b.confidence - a.confidence)) {
-    const { start, end, image, color } = witness;
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start ||
-        !Number.isInteger(image) || image < 1 || image > referenceCount ||
-        !/^#[0-9a-f]{6}$/i.test(color) || !Number.isFinite(witness.confidence) ||
-        witness.point.length !== 2 || witness.point.some(x => !Number.isFinite(x) || x < 0 || x > 1)) continue;
-    // Identity is the entire original range. A partial, occluded, or nearby part cannot inherit the witness.
-    const parts = [...target.parts].filter(([id, faces]) =>
+  if (!wholePartIds || (!witnesses.length && !compactRanges.length)) return regions;
+  const partInRange = ({ start, end }: AssemblyFaceRange) => {
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start) return undefined;
+    // A partial or occluded part cannot inherit the evidence of an entire original range.
+    const matches = [...target.parts].filter(([id, faces]) =>
       wholePartIds.has(id) && faces.length === end - start &&
       faces.every(face => Number.isInteger(face) && start <= face && face < end) &&
       new Set(faces).size === faces.length);
-    if (parts.length !== 1 || seen.has(parts[0][0])) continue;
-    const id = parts[0][0];
-    const coversWholePart = (region: SemanticRegion) =>
-      region.kind !== "detail" && !region.projection && !region.contour.length && region.partIds.includes(id);
+    return matches.length === 1 ? matches[0][0] : undefined;
+  };
+  const wholeClaim = (region: SemanticRegion) => region.kind !== "detail" && !region.projection && !region.contour.length;
+  const compactParts = new Map(compactRanges.map(range => [partInRange(range), range.images]));
+  const compactInPhoto = (id: number, image: number) => compactParts.get(id)?.includes(image);
+  // A locked compact shape identifies the mesh range, while the source must establish that piece independently.
+  let output = regions.flatMap(region => {
+    if (!wholeClaim(region)) return [region];
+    const partIds = region.partIds.filter(id => !compactInPhoto(id, region.evidence.image));
+    if (!partIds.length) return [];
+    return [partIds.length === region.partIds.length ? region : { ...region, partIds }];
+  });
+  const seen = new Set<number>();
+  for (const witness of [...witnesses].sort((a, b) => b.confidence - a.confidence)) {
+    const { image, color } = witness;
+    if (!Number.isInteger(image) || image < 1 || image > referenceCount ||
+        !/^#[0-9a-f]{6}$/i.test(color) || !Number.isFinite(witness.confidence) ||
+        witness.point.length !== 2 || witness.point.some(x => !Number.isFinite(x) || x < 0 || x > 1)) continue;
+    const id = partInRange(witness);
+    if (id === undefined || seen.has(id)) continue;
+    const authenticatedCompact = compactInPhoto(id, image);
+    if (authenticatedCompact && !witness.compactBounds) continue;
+    const coversWholePart = (region: SemanticRegion) => wholeClaim(region) && region.partIds.includes(id);
     const index = output.findIndex(region => coversWholePart(region) && region.partIds.length === 1);
     const evidence = { image, point: witness.point };
     if (witness.compactBounds && !output.some(region => coversWholePart(region) && region.partIds.length > 1)) {
       const own = (region: SemanticRegion) => region.partIds.length === 1 && region.partIds[0] === id;
-      const label = nearbyCompactLabel(witness, witness.compactBounds, output.filter(own));
-      output = output.filter(region => region !== label && !(own(region) && coversWholePart(region)));
-      output.push({ name: label?.name ?? name(id), kind: "part", color, evidence, partIds: [id], contour: [], anchor: null });
+      const labelOptions = regions.filter(own);
+      // A repeated label can point to the same feature more accurately without creating a second candidate.
+      if (authenticatedCompact) labelOptions.push(...duplicateRegions.filter(region => own(region) && !region.projection));
+      const label = nearbyCompactLabel(witness, witness.compactBounds, labelOptions);
+      const sameLabel = (region: SemanticRegion) => region.name.toLowerCase() === label?.name.toLowerCase();
+      output = output.filter(region => !(own(region) && (coversWholePart(region) || sameLabel(region))));
+      const compactColor = authenticatedCompact ? verifiedCompactColor(witness, witness.compactBounds) : undefined;
+      output.push({ name: label?.name ?? name(id, compactColor), kind: "part", color, evidence, partIds: [id], contour: [], anchor: null });
       seen.add(id);
       continue;
     }
+    const recessedYellow = witness.recessedTop && verifiedYellow(color);
     if (index >= 0) {
-      output[index] = { ...output[index], color, evidence };
+      const candidate = output[index];
+      const reviewed = reviewedPointIsInsideMaterial(candidate, witness);
+      // A name borrowed from another color patch should not survive a registered green photo sample.
+      const conflictingLabel = !reviewed && verifiedGreen(color)
+        && CHROMATIC_LABEL.test(candidate.name) && !GREEN_LABEL.test(candidate.name);
+      let label = candidate.name;
+      if (recessedYellow && !namesRecessedCover(label)) label = name(id, "recessed-yellow-top");
+      else if (conflictingLabel) label = name(id);
+      output[index] = { ...candidate, name: label, color, evidence: reviewed ? candidate.evidence : evidence };
     } else if (!output.some(coversWholePart)) {
-      output.push({ name: name(id), kind: "part", color, evidence, partIds: [id], contour: [], anchor: null });
+      output.push({ name: name(id, recessedYellow ? "recessed-yellow-top" : undefined),
+        kind: "part", color, evidence, partIds: [id], contour: [], anchor: null });
     }
     seen.add(id);
   }

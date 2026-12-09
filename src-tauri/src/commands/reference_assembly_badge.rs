@@ -30,6 +30,10 @@ pub(crate) struct BadgeLock {
 }
 
 impl BadgeLock {
+    pub(super) fn owner_id(&self) -> u32 {
+        self.owner_id
+    }
+
     /// Use a first-visible owner raster and per-owner isolated silhouette sizes from the same camera.
     /// Owner zero marks background. Source material is supplied only for non-editable components.
     pub(crate) fn from_raster(
@@ -868,6 +872,48 @@ fn check_local_archive(
     check_archive_region(photo, archive, map, region, 22.0)
 }
 
+/// Authenticate the projected region and its evidence point in the uploaded photo.
+pub(super) fn check_archive_region_at_pin(
+    photo: &RgbImage,
+    gallery: &[RgbImage],
+    mask_size: [usize; 2],
+    mask: &[u8],
+    pin: [f64; 2],
+) -> bool {
+    if valid_pixels(mask_size, mask.len()).is_none()
+        || !pin.iter().all(|value| (0.0..1.0).contains(value))
+        || photo.width().min(photo.height()) < 48
+    {
+        return false;
+    }
+    let [mw, mh] = mask_size;
+    let left = mw as f64 * f64::from(photo.height());
+    let right = mh as f64 * f64::from(photo.width());
+    if (left - right).abs() > left.max(right) * 0.01 {
+        return false;
+    }
+
+    let photo = thumbnail(photo);
+    let Some(map) = match_direct_origin_mapping(&photo, gallery) else {
+        return false;
+    };
+    let archive = thumbnail(&gallery[map.gallery_index]);
+    let Some(raw_mask) = image::GrayImage::from_raw(mw as u32, mh as u32, mask.to_vec()) else {
+        return false;
+    };
+    let resized = imageops::resize(
+        &raw_mask,
+        photo.width(),
+        photo.height(),
+        imageops::FilterType::Nearest,
+    );
+    let region = Mask::from_pixels(
+        [photo.width() as usize, photo.height() as usize],
+        resized.pixels().map(|pixel| u8::from(pixel.0[0] != 0)),
+    );
+    compare_archive_region(&photo, &archive, map, &region, 18.0, Some(pin))
+}
+
 pub(super) fn check_archive_region(
     photo: &RgbImage,
     archive: &RgbImage,
@@ -875,7 +921,44 @@ pub(super) fn check_archive_region(
     region: &Mask,
     maximum_context_error: f64,
 ) -> bool {
-    if archive.width().min(archive.height()) < 2 {
+    compare_archive_region(photo, archive, map, region, maximum_context_error, None)
+}
+
+pub(super) fn check_archive_local_pin(
+    photo: &RgbImage,
+    archive: &RgbImage,
+    map: DirectOriginMapping,
+    region: &Mask,
+    pin: [f64; 2],
+) -> bool {
+    let [width, height] = region.size;
+    if width < 3 || height < 3 || !pin.iter().all(|value| (0.0..=1.0).contains(value)) {
+        return false;
+    }
+    let radius = width.min(height) as f64 * 0.04;
+    let x = pin[0] * (width - 1) as f64;
+    let y = pin[1] * (height - 1) as f64;
+    // Compare a local patch around the pin. A wider pale region can include the backdrop.
+    let local = Mask::from_pixels(
+        region.size,
+        region.values.iter().enumerate().map(|(i, &hit)| {
+            let dx = (i % width) as f64 - x;
+            let dy = (i / width) as f64 - y;
+            u8::from(hit != 0 && dx * dx + dy * dy <= radius * radius)
+        }),
+    );
+    compare_archive_region(photo, archive, map, &local, 18.0, Some(pin))
+}
+
+fn compare_archive_region(
+    photo: &RgbImage,
+    archive: &RgbImage,
+    map: DirectOriginMapping,
+    region: &Mask,
+    maximum_context_error: f64,
+    pin: Option<[f64; 2]>,
+) -> bool {
+    if archive.width().min(archive.height()) < 2 || photo.width().min(photo.height()) < 3 {
         return false;
     }
     let current = imageops::blur(photo, 0.8);
@@ -964,16 +1047,39 @@ pub(super) fn check_archive_region(
     let floor = (f64::from(core.distance[cp[1] * w + cp[0]]) * 0.15)
         .ceil()
         .max(2.0) as u16;
+    let error_at = |[x, y]: [usize; 2]| {
+        let sample = bilinear(&source, mapped([x as f64, y as f64], best.1))?;
+        Some(rgb_distance(
+            current.get_pixel(x as u32, y as u32).0.map(f64::from),
+            sample,
+        ))
+    };
+    if let Some([u, v]) = pin {
+        let x = (u * (w - 1) as f64).round() as usize;
+        let y = (v * (h - 1) as f64).round() as usize;
+        // Four pixels at the maximum thumbnail scale check the evidence point locally.
+        let radius = ((w.min(h) as f64 * 0.006).round() as usize).max(2);
+        let clearance = floor.max((2 * radius + 1) as u16);
+        if core.distance[y * w + x] < clearance {
+            return false;
+        }
+        let pixels = (y - radius..=y + radius)
+            .flat_map(|row| (x - radius..=x + radius).map(move |column| [column, row]));
+        let Some(mut patch_errors): Option<Vec<_>> = pixels.map(error_at).collect() else {
+            return false;
+        };
+        patch_errors.sort_unstable_by(f64::total_cmp);
+        // Ignore isolated re-encoding noise without forgiving a coherent overlay at the pin.
+        if patch_errors[patch_errors.len() / 2] > 16.0
+            || patch_errors[(patch_errors.len() - 1) * 4 / 5] > 24.0
+        {
+            return false;
+        }
+    }
     let errors: Option<Vec<_>> = region
         .points()
         .filter(|&[x, y]| core.distance[y * w + x] >= floor)
-        .map(|[x, y]| {
-            let sample = bilinear(&source, mapped([x as f64, y as f64], best.1))?;
-            Some(rgb_distance(
-                current.get_pixel(x as u32, y as u32).0.map(f64::from),
-                sample,
-            ))
-        })
+        .map(error_at)
         .collect();
     let Some(mut errors) = errors else {
         return false;
@@ -989,6 +1095,92 @@ pub(super) fn check_archive_region(
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn cavity_archive_rejects_a_small_overlay_on_an_otherwise_matching_region() {
+        let size = [420, 340];
+        let original = RgbImage::from_fn(size[0] as u32, size[1] as u32, |x, y| {
+            let v = ((53 * (x / 15) + 113 * (y / 17) + 11 * (x / 15) * (y / 17)) % 192) as u8;
+            image::Rgb([v, v / 2 + 60, 210 - v / 2])
+        });
+        let mask: Vec<_> = (0..size[0] * size[1])
+            .map(|i| {
+                let (x, y) = (i % size[0], i / size[0]);
+                u8::from((115..280).contains(&x) && (92..214).contains(&y))
+            })
+            .collect();
+        let pin = [0.48, 0.46];
+        let gallery = [original.clone()];
+        assert!(check_archive_region_at_pin(
+            &original, &gallery, size, &mask, pin
+        ));
+
+        let mut covered = original;
+        let center = [
+            (pin[0] * size[0] as f64) as u32,
+            (pin[1] * size[1] as f64) as u32,
+        ];
+        for y in center[1] - 4..=center[1] + 4 {
+            for x in center[0] - 4..=center[0] + 4 {
+                covered.put_pixel(x, y, image::Rgb([245, 232, 12]));
+            }
+        }
+        assert!(!check_archive_region_at_pin(
+            &covered, &gallery, size, &mask, pin
+        ));
+    }
+
+    #[test]
+    #[ignore = "requires the external Exaid cavity photo fixtures"]
+    fn real_cavity_archive_pin_accepts_original_and_rejects_overlays() {
+        use crate::threemf::assembly_hints::{model_gallery, GalleryResolution};
+
+        let folder = PathBuf::from(std::env::var_os("CYM_CAVITY_REAR_FIXTURES").unwrap());
+        let wire = |path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(folder.join(path)).unwrap()).unwrap()
+        };
+        let original = wire("native/wire.json");
+        let pins = wire("pin-occlusion/wire.json");
+        let project = Path::new(original["archive"].as_str().unwrap());
+        let gallery = model_gallery(project, GalleryResolution::LocalRelief).unwrap();
+        let mut tested = 0;
+        for case in original["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(pins["cases"].as_array().unwrap().iter().skip(1))
+        {
+            let name = case["case"].as_str().unwrap();
+            if matches!(
+                name,
+                "photo2-bright" | "photo2-dark" | "camera-rear-control" | "photo1-raw"
+            ) {
+                continue;
+            }
+            let photo = image::open(case["photo"].as_str().unwrap())
+                .unwrap()
+                .into_rgb8();
+            let mask = image::open(case["regionMask"].as_str().unwrap())
+                .unwrap()
+                .into_luma8();
+            let size = [mask.width() as usize, mask.height() as usize];
+            let expected = matches!(
+                name,
+                "photo2-raw" | "photo2-browser" | "photo2-low" | "photo2-blur"
+            );
+            let passed = check_archive_region_at_pin(
+                &photo,
+                &gallery,
+                size,
+                mask.as_raw(),
+                [0.48572, 0.35096],
+            );
+            eprintln!("{name} accepted={passed}");
+            assert_eq!(passed, expected, "{name}");
+            tested += 1;
+        }
+        assert_eq!(tested, 16);
+    }
 
     fn photo(path: &Path, name: &str) -> RgbImage {
         image::open(path.join(format!("photo-{name}.png")))

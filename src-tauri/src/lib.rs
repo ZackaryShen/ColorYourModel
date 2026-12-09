@@ -37,6 +37,7 @@ pub fn run() {
             commands::reference::reference_assembly,
             commands::reference::assembly_reference_parity,
             commands::reference::register_assembly_reference,
+            commands::reference::check_cavity_rear_reference,
             commands::reference::apply_reference_regions,
             commands::vision::probe_reference_vision,
             commands::vision_credentials::load_vision_credential,

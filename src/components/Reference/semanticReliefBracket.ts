@@ -7,6 +7,7 @@ interface BracketReliefSourceProof {
   size: [width: number, height: number];
   bounds: [x: number, y: number, width: number, height: number];
   compatibleMask: string;
+  verifiedAnchor?: boolean;
 }
 
 export interface BracketReliefProof {
@@ -56,7 +57,8 @@ function decodeSource(source: BracketReliefSourceProof): BracketReliefSource | n
     return null;
   }
   if (bits.length !== bytes) return null;
-  const ready = { image: source.image, point: source.point, size: source.size, bounds: source.bounds, bits };
+  const ready = { image: source.image, point: source.point, size: source.size, bounds: source.bounds,
+    bits, verifiedAnchor: source.verifiedAnchor === true };
   return compatibleSourcePoint(ready, ready.point) ? ready : null;
 }
 
@@ -83,7 +85,6 @@ export function prepareBracketReliefs(
       if (!ready || sources.has(ready.image)) continue;
       sources.set(ready.image, ready);
     }
-    if (!sources.size) return [];
     const hits: number[] = [];
     const visibleFaces = new Set<number>();
     let [left, top, right, bottom] = [width, height, 0, 0];

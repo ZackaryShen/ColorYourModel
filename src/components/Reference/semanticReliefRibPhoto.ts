@@ -7,6 +7,8 @@ export interface RibPhotoOptions {
   frame: { upper: Point; lower: Point };
   /** A source observation limits the search. Its coordinate is never returned unchecked. */
   hint: Point;
+  /** Allow a wider optical search after the upper landmark has independent photo evidence. */
+  allowExtendedWindow?: boolean;
 }
 
 export interface RibPhotoEvidence {
@@ -98,6 +100,20 @@ function lineBank(points: readonly Ridge[], span: number): Bank | null {
 
 /** Verify an image-side bank from repeated bright ridges in the original photograph. */
 export function verifySemanticReliefRibPhotoEvidence(pixels: Pixels, options: RibPhotoOptions): RibPhotoEvidence | null {
+  const exact = verifyRibWindow(pixels, options);
+  if (exact || !options.allowExtendedWindow || options.parity !== "direct") return exact;
+  const { upper, lower } = options.frame;
+  const span = lower[1] - upper[1];
+  if (span <= 0 || ![...upper, ...lower].every(value => value >= 0 && value <= 1)) return null;
+  const [near, far] = [1.25, 1.5].map(scale => verifyRibWindow(pixels, { ...options, frame: {
+    upper, lower: [upper[0] + scale * (lower[0] - upper[0]), upper[1] + scale * span],
+  } }));
+  // The two different filter sizes should converge on the same material.
+  return near && far && near.lineCount >= 7 && far.lineCount >= 7 &&
+    Math.hypot(near.point[0] - far.point[0], near.point[1] - far.point[1]) <= .06 * span ? near : null;
+}
+
+function verifyRibWindow(pixels: Pixels, options: RibPhotoOptions): RibPhotoEvidence | null {
   const { frame: { upper, lower }, side, parity, hint } = options;
   const { width, height, data } = pixels;
   if (parity !== "direct" || width < 120 || height < 120 || data.length !== 4 * width * height ||
@@ -147,7 +163,10 @@ export function verifySemanticReliefRibPhotoEvidence(pixels: Pixels, options: Ri
   if (!bank) return null;
   const middle = bank.lines[Math.floor(bank.lines.length / 2)].intercept;
   const positions = Array.from({ length: 25 }, (_, i) => (i - 12) / 4);
-  let best: { point: Point; score: number } | null = null;
+  const nearbyLimit = .42;
+  // Repeated ridges can recover an inward-biased observation on the same side.
+  const maximumOffset = bank.lines.length >= 7 ? .82 : nearbyLimit;
+  let best: { point: Point; score: number; nearby: boolean } | null = null;
   for (const line of bank.lines) for (const fraction of [.3, .42, .5, .58, .7]) {
     // A boundary at the end of the bank can belong to an adjacent part.
     if (Math.abs(line.intercept - middle) > .22 * span) continue;
@@ -171,10 +190,13 @@ export function verifySemanticReliefRibPhotoEvidence(pixels: Pixels, options: Ri
     const yEvidence = y + (positions[start] + positions[end]) / 2 * scale;
     const offset = Math.hypot(x - hint[0] * (width - 1), yEvidence - hint[1] * (height - 1)) / span;
     // The exterior and the ribs can be the same material. Do not move an observation across the bank.
-    if (offset > .42) continue;
+    if (offset > maximumOffset) continue;
+    const nearby = offset <= nearbyLimit;
     const score = line.weight / span + (high - low) / 35 - 1.2 * Math.abs(fraction - .5) -
       4 * Math.abs(line.intercept - middle) / span - offset;
-    if (!best || score > best.score) best = { score, point: [x / (width - 1), yEvidence / (height - 1)] };
+    if (!best || (nearby && !best.nearby) || (nearby === best.nearby && score > best.score)) {
+      best = { score, nearby, point: [x / (width - 1), yEvidence / (height - 1)] };
+    }
   }
   return best ? { point: best.point, lineCount: bank.lines.length } : null;
 }

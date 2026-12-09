@@ -34,8 +34,8 @@ import {
   type SemanticAnalysis, type SemanticCandidate,
 } from "./semanticReference";
 import { SemanticCandidates } from "./SemanticCandidates";
-import { suggestSemanticReliefs } from "./semanticRelief";
-import { requestedCavitySides } from "./semanticReliefCavity";
+import { prepareManualCavityLeftWall, suggestSemanticReliefs } from "./semanticRelief";
+import { requestedCavitySides, requestsCavityRear } from "./semanticReliefCavity";
 import { bindRegisteredDetails } from "./referenceDetailBinding";
 import { ReferenceImages, loadReferenceImages, type ReferenceImage } from "./ReferenceImages";
 import { editProvider, loadProvider, loadProviderId, restoreSavedProvider, saveProvider } from "./visionProviders";
@@ -56,6 +56,8 @@ import {
 import { circle, inside, isSimple, type Point } from "./referenceGeometry";
 import "../Projection/projection.css";
 import "./reference.css";
+
+type ManualWallPreview = NonNullable<Awaited<ReturnType<typeof prepareManualCavityLeftWall>>>;
 
 export function ReferenceDialog({
   tab,
@@ -102,6 +104,16 @@ export function ReferenceDialog({
   const [assembly, setAssembly] = useState<{ revision: number; mesh: MeshData; shapeGuide?: string } | null>(null);
   const assemblyMesh = isSemantic && assembly?.revision === revision ? assembly.mesh : undefined;
   const hidden = useMemo(() => new Set(bound?.hidden ?? []), [bound]);
+  const [manualLock, setManualLock] = useState<{
+    frame: LockedView; preview: ManualWallPreview; revision: number; mesh: MeshData; request: number;
+  }>();
+  const [manualWall, setManualWall] = useState<{
+    faceIndices: number[]; accepted: boolean; revision: number; mesh: MeshData;
+  }>();
+  const wallLock = manualLock?.revision === revision && manualLock.mesh === assemblyMesh ? manualLock : undefined;
+  const wall = manualWall?.revision === revision && manualWall.mesh === assemblyMesh ? manualWall : undefined;
+  const canLocateWall = !!assemblyMesh && !hidden.size && requestedCavitySides(focus).includes("left");
+  const manualWallName = l("凹腔左侧内壁（白模手动确认）", "Left inner wall (manual)");
   const [view, setView] = useState<LockedView | null>(null),
     [items, setItems] = useState<Candidate[]>([]);
   const [active, setActive] = useState<Side>("left"),
@@ -131,15 +143,22 @@ export function ReferenceDialog({
   const semanticChosen = semanticItems.find(item => item.id === semanticActive);
   const partitioned = useMemo(() => partitionSemanticCandidates(semanticItems), [semanticItems]);
   const selected = useMemo(() => isSemantic
-    ? partitioned.filter(c => c.accepted && c.faceIndices.length).map((c) => ({ name: c.name, faceIndices: c.faceIndices }))
+    ? [
+        ...partitioned.filter(c => c.accepted && c.faceIndices.length).map(c => ({ name: c.name, faceIndices: c.faceIndices })),
+        ...(wall?.accepted ? [{ name: manualWallName, faceIndices: wall.faceIndices }] : []),
+      ]
     : accepted.map(c => ({
         name: c.source.side === "left" ? (language === "zh" ? "左眼圈" : "Left eye patch") : (language === "zh" ? "右眼圈" : "Right eye patch"),
         faceIndices: c.faceIndices,
-      })), [accepted, isSemantic, language, partitioned]);
+      })), [accepted, isSemantic, language, partitioned, wall, manualWallName]);
   const highlights = useMemo(() => isSemantic
-    ? partitioned.flatMap((c, i) => c.accepted && c.faceIndices.length ? [{ faceIndices: c.faceIndices, color: semanticHighlight(i) }] : [])
+    ? [
+        ...partitioned.flatMap((c, i) => c.accepted && c.faceIndices.length ? [{ faceIndices: c.faceIndices, color: semanticHighlight(i) }] : []),
+        ...(wall?.accepted ? [{ faceIndices: wall.faceIndices, color: semanticHighlight(partitioned.length) }] : []),
+        ...(wallLock ? [{ faceIndices: wallLock.preview.proposal.faceIndices, color: "#65e9ff" }] : []),
+      ]
     : accepted.map(c => ({ faceIndices: c.faceIndices, color: sideColor(c.source.side) })),
-  [accepted, isSemantic, partitioned]);
+  [accepted, isSemantic, partitioned, wall, wallLock]);
   const overlap = useMemo(() => {
     const seen = new Set<number>();
     for (const region of selected) for (const face of region.faceIndices) {
@@ -148,7 +167,7 @@ export function ReferenceDialog({
     }
     return false;
   }, [selected]);
-  const ready = !!view && revision !== null && selected.length > 0 &&
+  const ready = (!!view || !!wall) && !wallLock && revision !== null && selected.length > 0 &&
     selected.every(c => c.faceIndices.length > 0) && !overlap && activeTab === tab &&
     (isSemantic || accepted.every(c => isSimple(c.contour)));
   const hasCandidates = isSemantic ? semanticItems.length > 0 : items.length > 0;
@@ -198,7 +217,7 @@ export function ReferenceDialog({
     return () => { mounted = false; };
   }, [providerId]);
 
-  function clearResult() {
+  function clearResult(keepManualWall = false) {
     serial.current++;
     appendingView.current = false;
     setItems([]);
@@ -206,6 +225,8 @@ export function ReferenceDialog({
     setSemanticSubject(null);
     setSemanticActive("");
     setPickParts(false);
+    setManualLock(undefined);
+    if (!keepManualWall) setManualWall(undefined);
     setView(null);
     setEdit(false);
     setEdgePick(false);
@@ -238,7 +259,7 @@ export function ReferenceDialog({
 
   async function addImages(files: File[]) {
     if (!files.length || loadingRef.current) return;
-    clearResult();
+    clearResult(true);
     const selected = files.slice(0, MAX_REFERENCE_IMAGES - sources.length);
     const id = nextImageId.current;
     nextImageId.current += selected.length;
@@ -261,7 +282,7 @@ export function ReferenceDialog({
       setError(l("最多保留 5 张参考图。", "Up to five reference images can be kept."));
   }
   function updateProvider(id: string, next: VisionConfig) {
-    clearResult();
+    clearResult(true);
     providerRevision.current++;
     setProviderError("");
     editProvider(id, next);
@@ -273,6 +294,52 @@ export function ReferenceDialog({
     setProviderOpen(false);
     providerButton.current?.focus();
   }
+  function cancelWallLock() {
+    serial.current++;
+    setManualLock(undefined);
+    setError("");
+  }
+  async function locateManualWall() {
+    const control = viewport.current;
+    if (!canLocateWall || !assemblyMesh || !control || revision === null || busy || saving || loading || wallLock) return;
+    const request = ++serial.current;
+    const stillCurrent = () => live.current && request === serial.current && useAppStore.getState().activeTabId === tab;
+    setEdit(false);
+    setPickParts(false);
+    setError("");
+    setNote("");
+    setVisionStartedAt(undefined);
+    setBusy(true);
+    setAnalysisStatus(l("正在查找可点选的左内壁…", "Finding a selectable left inner wall…"));
+    try {
+      await afterPaint();
+      if (!stillCurrent()) return;
+      const frame = await control.capture("semantic", stillCurrent);
+      if (!stillCurrent()) return;
+      const target = frame.semantic;
+      const model = await target?.reliefModel(stillCurrent);
+      const preview = target && model && stillCurrent()
+        ? await prepareManualCavityLeftWall(model, target.parts, stillCurrent)
+        : null;
+      if (!stillCurrent()) return;
+      if (preview) setManualLock({ frame, preview, revision, mesh: assemblyMesh, request });
+      else setNote(l("当前视角没有可点选的左内壁，请转动白模再试。", "The left inner wall is unavailable from this view. Rotate the model and try again."));
+    } catch (failure) {
+      if (stillCurrent()) setError(String(failure));
+    } finally {
+      if (stillCurrent()) setBusy(false);
+    }
+  }
+  function pickManualWall(point: Point) {
+    if (!wallLock || busy || saving || wallLock.request !== serial.current || useAppStore.getState().activeTabId !== tab) return;
+    if (!wallLock.preview.acceptsPick(point, wallLock.frame.pickFace(point))) {
+      setError(l("请点选高亮内壁的内部，避开边缘。", "Pick inside the highlighted wall, away from the edges."));
+      return;
+    }
+    const faceIndices = [...new Set([...(wall?.faceIndices ?? []), ...wallLock.preview.proposal.faceIndices])].sort((a, b) => a - b);
+    setManualWall({ revision: wallLock.revision, mesh: wallLock.mesh, faceIndices, accepted: true });
+    cancelWallLock();
+  }
   async function analyze(ai: boolean, strategy: "replace" | "append" | "relief" = "replace") {
     if (
       !source ||
@@ -281,7 +348,7 @@ export function ReferenceDialog({
       !viewport.current ||
       applying.current ||
       loading ||
-      busy
+      busy || wallLock
     )
       return;
     const previousView = strategy === "append" && canAppendView ? view : null;
@@ -295,7 +362,7 @@ export function ReferenceDialog({
       setPickParts(false);
       setVisionResult(undefined);
     } else {
-      clearResult();
+      clearResult(true);
     }
     const request = serial.current;
     setBusy(true);
@@ -330,7 +397,12 @@ export function ReferenceDialog({
         const sources = sourceSlots.map(index => references[index]);
         const assemblyCamera = (strategy === "relief" || !focus.trim()) && !hidden.size
           ? frame.semantic.assemblyCamera : undefined;
-        const certifyDirectOrigins = strategy === "relief" && !!assemblyCamera && requestedCavitySides(focus).length > 0;
+        const cavityRequest = requestsCavityRear(focus) || requestedCavitySides(focus).length > 0;
+        const verifyArchiveSource = strategy === "relief" && assemblyMesh && assemblyCamera &&
+          revision !== null ? (image: string, proof: {
+            size: [number, number]; mask: string; point: Point;
+          }) => invoke<boolean>("check_cavity_rear_reference", { tabId: tab, revision, image, proof }) : undefined;
+        const certifyDirectOrigins = strategy === "relief" && !!assemblyCamera && cavityRequest;
         const registration = assemblyMesh && revision !== null && (strategy === "relief" || !focus.trim()) &&
           (assemblyCamera || sources.length > 1 || sourceSlots.some(index => parity?.[index] === "direct"))
           ? readRegisteredAssembly(tab, revision, sources.map(source => source.dataUrl), assemblyCamera,
@@ -343,7 +415,9 @@ export function ReferenceDialog({
           if (!stillCurrent()) return;
           const matched = await suggestSemanticReliefs({
             config, references: sources, viewpoints: registered?.viewpoints, bracketReliefs: registered?.bracketReliefs,
-            directImageSlots: registered?.directImageSlots,
+            directImageSlots: registered?.directImageSlots, cavityHosts: registered?.witnesses,
+            verifyCavitySource: cavityRequest ? verifyArchiveSource : undefined,
+            verifyRearSlotSource: verifyArchiveSource,
             targetDataUrl: frame.semantic.image, focus: focus.trim(), language,
             partIds: frame.semantic.parts, reliefModel: frame.semantic.reliefModel,
           }, stillCurrent);
@@ -379,8 +453,11 @@ export function ReferenceDialog({
               .catch(() => result.regions.filter(region => !region.projection))
           : result.regions;
         if (!stillCurrent()) return;
-        const observed = mergeRegisteredAssembly(grounded, registered?.witnesses ?? [], frame.semantic,
-          id => l("装配零件 " + id, "Assembly part " + id), sources.length);
+        const observed = mergeRegisteredAssembly(grounded, registered?.witnesses ?? [], frame.semantic, (id, description) => {
+          if (description === "green") return l("绿色小部件", "Small green part");
+          if (description === "recessed-yellow-top") return l("顶部黄色带槽部件", "Recessed yellow top piece");
+          return l("装配零件 " + id, "Assembly part " + id);
+        }, sources.length, registered?.compactRanges, result.duplicateRegions);
         const mapped = observed.map(region => ({
           ...region,
           evidence: { ...region.evidence, image: sourceSlots[region.evidence.image - 1] + 1 },
@@ -682,6 +759,7 @@ export function ReferenceDialog({
       onCancel={(e) => {
         e.preventDefault();
         if (providerOpen) closeProvider();
+        else if (wallLock) cancelWallLock();
         else if (!applying.current) onClose();
       }}
     >
@@ -692,7 +770,7 @@ export function ReferenceDialog({
         <button ref={providerButton} type="button" className="cym-btn reference-provider-button"
           aria-expanded={providerOpen} aria-controls="reference-provider-panel"
           onClick={() => providerOpen ? closeProvider() : setProviderOpen(true)}
-          disabled={saving || busy}
+          disabled={saving || busy || !!wallLock}
         >{l("⚙ 视觉服务", "⚙ Vision providers")}</button>
         {providerOpen && (
           <section id="reference-provider-panel" className="reference-provider-panel">
@@ -722,14 +800,14 @@ export function ReferenceDialog({
             </strong>
             {isSemantic && bound?.authoredAssembly && (
               <button className="cym-btn" type="button" onClick={toggleAssemblyView}
-                disabled={busy || saving} aria-pressed={!!assemblyMesh}>
+                disabled={busy || saving || !!wallLock} aria-pressed={!!assemblyMesh}>
                 {assemblyMesh ? l("返回打印盘", "Back to print layout") : l("查看装配位置", "Show assembly placement")}
               </button>
             )}
             {view && hasCandidates && (!isSemantic || semanticItems.some(c => c.contour.length > 0)) && (
               <button
                 className="cym-btn"
-                disabled={saving}
+                disabled={saving || !!wallLock}
                 onClick={() => { setEdit(!edit); setPickParts(false); }}
               >
                 {edit
@@ -758,13 +836,22 @@ export function ReferenceDialog({
                   editableFaceCount={assemblyMesh ? bound.mesh.faceCount : undefined}
                   hidden={hidden}
                   axes={axes}
-                  orbit={!busy && !saving}
+                  orbit={!busy && !saving && !wallLock}
                   regions={highlights}
+                  onLockedPick={wallLock ? pickManualWall : undefined}
                   onPick={isSemantic && pickParts ? pickSemanticPart : undefined}
                   onError={setViewError}
                 />
               )}
             </div>
+            {wallLock && (
+              <div className="reference-wall-marker-layer">
+                <button type="button" className="reference-wall-marker"
+                  aria-label={l("选中高亮左内壁", "Select highlighted left inner wall")}
+                  style={{ left: `${wallLock.preview.proposal.point[0] * 100}%`, top: `${wallLock.preview.proposal.point[1] * 100}%` }}
+                  onClick={() => pickManualWall(wallLock.preview.proposal.point)} />
+              </div>
+            )}
             {edit && view && isSemantic && (
               <ContourEditor
                 image={view.image}
@@ -797,11 +884,13 @@ export function ReferenceDialog({
             )}
           </div>
           <small>
-            {isSemantic && pickParts && semanticChosen
+            {wallLock
+              ? l("已锁定当前视角。点选高亮的左内壁，或取消点选后旋转。", "View locked. Pick the highlighted left inner wall, or cancel picking to rotate.")
+              : isSemantic && pickParts && semanticChosen
               ? semanticChosen.name + " · " + l("点选白模零件可增减选区。", "Click a model part to include or remove it.")
               : edit
               ? isSemantic ? l("拖动色块移动轮廓，也可拖动轮廓点。", "Drag an outline to move it, or drag its handles.") : name(active) + " · " + hints
-              : view
+              : view || wall
                 ? l(
                     "高亮面片即将写入分区。拖动旋转检查边缘与背面。",
                     "Highlighted faces are the exact selection. Orbit to inspect edges and the back.",
@@ -830,17 +919,17 @@ export function ReferenceDialog({
             zh={language === "zh"}
             onAdd={(files) => void addImages(files)}
             onPrimary={(id) => {
-              clearResult();
+              clearResult(true);
               setPrimary(id);
             }}
             onView={(id, view: ReferenceView) => {
-              clearResult();
+              clearResult(true);
               setSources((previous) => previous.map((item) =>
                 item.id === id ? { ...item, view } : item,
               ));
             }}
             onRemove={(id) => {
-              clearResult();
+              clearResult(true);
               setSources((previous) => previous.filter((item) => item.id !== id));
               if (id === primary) setPrimary(undefined);
             }}
@@ -865,7 +954,7 @@ export function ReferenceDialog({
           )}
           <button
             className="cym-btn"
-            disabled={loading || providerOpen || busy ||
+            disabled={loading || providerOpen || busy || !!wallLock ||
               (providerConfigured && (!source || revision === null || !!viewError))}
             onClick={() => providerConfigured ? void analyze(true) : setProviderOpen(true)}
           >
@@ -877,16 +966,24 @@ export function ReferenceDialog({
           </button>
           {providerConfigured && isSemantic && focus.trim() && (
             <button type="button" className="cym-btn"
-              disabled={loading || providerOpen || busy || !source || revision === null || !!viewError}
+              disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
               onClick={() => void analyze(true, "relief")}>
               {l("建议浮雕与凹槽分区", "Suggest relief surfaces")}
             </button>
           )}
           {providerConfigured && canAppendView && (
             <button type="button" className="cym-btn"
-              disabled={loading || providerOpen || busy || !source || revision === null || !!viewError}
+              disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
               onClick={() => void analyze(true, "append")}>
               {l("追加当前视角建议", "Add suggestions from this view")}
+            </button>
+          )}
+          {canLocateWall && (
+            <button type="button" className="cym-btn" disabled={busy || loading || providerOpen || !!viewError}
+              onClick={() => wallLock ? cancelWallLock() : void locateManualWall()}>
+              {wallLock ? l("取消左壁点选", "Cancel left wall picking") :
+                wall ? l("追加当前视角的左内壁", "Add visible left wall from this view") :
+                l("在白模上定位左内壁", "Locate left inner wall on model")}
             </button>
           )}
           {!isSemantic && (
@@ -914,7 +1011,7 @@ export function ReferenceDialog({
                     setBusy(false);
                     setVisionStartedAt(undefined);
                   } else {
-                    clearResult();
+                    clearResult(true);
                   }
                   setNote(isSemantic ? l("已停止等待，可以重试。", "Stopped waiting. You can retry.")
                     : l("已停止等待。可以重试 AI，或改用本地提取。", "Stopped waiting. Retry AI or extract contours locally."));
@@ -949,7 +1046,7 @@ export function ReferenceDialog({
               editing={edit || pickParts}
               references={orderedReferences}
               zh={language === "zh"}
-              disabled={busy || saving}
+              disabled={busy || saving || !!wallLock}
               onToggle={(id, checked) => {
                 if (id !== semanticActive) {
                   setEdit(false);
@@ -965,6 +1062,17 @@ export function ReferenceDialog({
                 setError("");
               }}
             />
+          )}
+          {isSemantic && wall && (
+            <div className="reference-candidate">
+              <label className="reference-semantic-choice">
+                <input type="checkbox" checked={wall.accepted} disabled={busy || !!wallLock}
+                  onChange={e => setManualWall({ ...wall, accepted: e.target.checked })} />
+                <span className="reference-semantic-swatch" aria-hidden style={{ background: semanticHighlight(partitioned.length) }} />
+                {manualWallName}
+              </label>
+              <small>{wall.faceIndices.length} {l("面", "faces")}</small>
+            </div>
           )}
           {!isSemantic && items.map((c) => (
             <div key={c.source.side} className="reference-candidate">
@@ -1090,7 +1198,7 @@ export function ReferenceDialog({
                 : l("左右眼圈重叠，请调整边界或仅采纳一侧。", "The patches overlap. Edit the outline or accept only one side.")}
             </small>
           )}
-          {view && (
+          {(view || wall) && (
             <small>
               {l(
                 "本次按原网格面片确认。较粗网格的边缘可能呈折线，请在实际分区中检查。",

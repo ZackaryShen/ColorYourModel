@@ -4,8 +4,8 @@ use serde::Serialize;
 use std::ops::Range;
 
 use super::reference_assembly_badge::{
-    check_archive_region, components, luma, mask_for, morphology, normalized_overlap,
-    photo_foreground, thumbnail, Bounds, Map, Mask,
+    check_archive_local_pin, check_archive_region, components, luma, mask_for, morphology,
+    normalized_overlap, photo_foreground, thumbnail, Bounds, Map, Mask,
 };
 use super::reference_assembly_pair::{hsv, match_direct_origin_mapping, DirectOriginMapping, Hsv};
 use super::reference_assembly_registration::{AssemblyAnchor, LockedAssemblyCamera};
@@ -29,6 +29,8 @@ pub(crate) struct BracketReliefSource {
     size: [usize; 2],
     bounds: [usize; 4],
     compatible_mask: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_anchor: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -43,6 +45,7 @@ pub(crate) enum ReliefKind {
 pub(crate) struct BracketReliefProof {
     pub(crate) kind: ReliefKind,
     pub(crate) faces: Vec<u32>,
+    // The visible locked region is known even when no photograph supports it.
     pub(crate) sources: Vec<BracketReliefSource>,
 }
 
@@ -78,15 +81,16 @@ fn find_relief(
     gallery: &[RgbImage],
     kind: ReliefKind,
 ) -> Option<BracketReliefProof> {
-    if photos.is_empty() || photos.len() > 5 || gallery.is_empty() || gallery.len() > 24 {
-        return None;
-    }
     let lock = LockedBracket::new(assembly, kind)?;
-    let sources: Vec<_> = photos
-        .iter()
-        .filter_map(|(slot, photo, _)| lock.match_photo(*slot, photo, gallery))
-        .collect();
-    (!sources.is_empty()).then_some(BracketReliefProof {
+    let sources = if photos.len() <= 5 && (1..=24).contains(&gallery.len()) {
+        photos
+            .iter()
+            .filter_map(|(slot, photo, _)| lock.match_photo(*slot, photo, gallery))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some(BracketReliefProof {
         kind,
         faces: lock.faces,
         sources,
@@ -332,20 +336,40 @@ impl LockedBracket {
         let direct = self.source_surface(&photo, &colors);
         let origin = match_direct_origin_mapping(&photo, gallery)?;
         let archive = thumbnail(gallery.get(origin.gallery_index)?);
+        let canonical = if self.kind == ReliefKind::Lower || direct.is_none() {
+            let colors: Vec<_> = archive.pixels().map(|p| hsv(p.0)).collect();
+            self.source_surface(&archive, &colors)
+        } else {
+            None
+        };
+        let size = [photo.width() as usize, photo.height() as usize];
+        let map = map_archive_to_photo(size, &archive, origin);
         let region = match direct {
             Some(mask) => mask,
-            None => self.recover_same_exposure(&photo, &archive, origin, &colors)?,
+            None => recover_same_exposure(&photo, canonical.as_ref()?, map, &colors)?,
         };
         if !check_archive_region(&photo, &archive, origin, &region, 28.0) {
             return None;
         }
-        let [x, y] = region.interior()?.point;
-        let [width, height] = region.size;
-        let point = [
-            (x as f64 + 0.5) / width as f64,
-            (y as f64 + 0.5) / height as f64,
-        ];
-        encode_source(slot, point, &region, &colors)
+        let point = if self.kind == ReliefKind::Lower {
+            let [x, y] = canonical?.interior()?.point;
+            let point = [x, y].map(|value| value as f64 + 0.5);
+            let point = [0, 1].map(|i| (point[i] * map.scale[i] + map.offset[i]) / size[i] as f64);
+            // Keep the pin on the archived feature when a change erases its interior in the upload.
+            if !check_archive_local_pin(&photo, &archive, origin, &region, point) {
+                return None;
+            }
+            point
+        } else {
+            let [x, y] = region.interior()?.point;
+            [
+                (x as f64 + 0.5) / size[0] as f64,
+                (y as f64 + 0.5) / size[1] as f64,
+            ]
+        };
+        let mut evidence = encode_source(slot, point, &region, &colors)?;
+        evidence.verified_anchor = (self.kind == ReliefKind::Lower).then_some(true);
+        Some(evidence)
     }
 
     fn source_surface(&self, photo: &RgbImage, chroma: &[Hsv]) -> Option<Mask> {
@@ -500,44 +524,47 @@ impl LockedBracket {
         let [spread, _] = result.bounds()?.extent();
         (spread >= 0.58 * span && result.area() as f64 <= 0.18 * span * span).then_some(result)
     }
+}
 
-    fn recover_same_exposure(
-        &self,
-        photo: &RgbImage,
-        archive: &RgbImage,
-        origin: DirectOriginMapping,
-        chroma: &[Hsv],
-    ) -> Option<Mask> {
-        let color: Vec<_> = archive.pixels().map(|p| hsv(p.0)).collect();
-        let canonical = self.source_surface(archive, &color)?;
-        let [w, h] = [photo.width() as usize, photo.height() as usize];
-        let lens = w.max(h) as f64;
-        let ratio = origin.scale * lens / f64::from(archive.width().max(archive.height()));
-        let offset = [
+fn map_archive_to_photo(
+    [w, h]: [usize; 2],
+    archive: &RgbImage,
+    origin: DirectOriginMapping,
+) -> Map {
+    let lens = w.max(h) as f64;
+    let ratio = origin.scale * lens / f64::from(archive.width().max(archive.height()));
+    Map {
+        scale: [ratio; 2],
+        offset: [
             w as f64 * 0.5 - f64::from(archive.width()) * ratio * 0.5 + origin.offset[0] * lens,
             h as f64 * 0.5 - f64::from(archive.height()) * ratio * 0.5 + origin.offset[1] * lens,
-        ];
-        let mapped = canonical.warp(
-            [w, h],
-            Map {
-                scale: [ratio; 2],
-                offset,
-            },
-        );
-        let fg = photo_foreground(photo, chroma)?;
-        let actual =
-            Mask::from_pixels(
-                [w, h],
-                mapped.values.iter().zip(&fg.values).zip(chroma).map(
-                    |((&inside, &foreground), h)| {
-                        u8::from(inside != 0 && foreground != 0 && h.s <= 67 && h.v >= 142)
-                    },
-                ),
-            );
-        let count = actual.area();
-        (count >= 1000 && count as f64 >= 0.78 * canonical.area() as f64 * ratio * ratio)
-            .then_some(actual)
+        ],
     }
+}
+
+fn recover_same_exposure(
+    photo: &RgbImage,
+    canonical: &Mask,
+    map: Map,
+    chroma: &[Hsv],
+) -> Option<Mask> {
+    let [w, h] = [photo.width() as usize, photo.height() as usize];
+    let mapped = canonical.warp([w, h], map);
+    let fg = photo_foreground(photo, chroma)?;
+    let actual = Mask::from_pixels(
+        [w, h],
+        mapped
+            .values
+            .iter()
+            .zip(&fg.values)
+            .zip(chroma)
+            .map(|((&inside, &foreground), h)| {
+                u8::from(inside != 0 && foreground != 0 && h.s <= 67 && h.v >= 142)
+            }),
+    );
+    let count = actual.area();
+    (count >= 1000 && count as f64 >= 0.78 * canonical.area() as f64 * map.scale[0] * map.scale[1])
+        .then_some(actual)
 }
 
 // The original photograph has to show a pale surface after a distinct, continuous
@@ -844,6 +871,7 @@ fn encode_source(
         size,
         bounds: [window.left, window.top, width, height],
         compatible_mask: STANDARD.encode(bits),
+        verified_anchor: None,
     })
 }
 
@@ -965,7 +993,14 @@ mod tests {
         }
         let mut reflected = photo(2);
         reflected.1 = image::imageops::flip_horizontal(&reflected.1);
-        assert!(find_bracket_relief(assemble(lock(&d, "front")), &[reflected], &gallery).is_none());
+        let frontal = find_bracket_relief(assemble(lock(&d, "front")), &[photo(2)], &gallery)
+            .expect("front geometry and photo");
+        for photos in [&[][..], &[reflected], &[photo(3)]] {
+            let unverified = find_bracket_relief(assemble(lock(&d, "front")), photos, &gallery)
+                .expect("the same upper geometry without a usable source");
+            assert_eq!(unverified.faces, frontal.faces);
+            assert!(unverified.sources.is_empty());
+        }
         let duplicate_gallery_crop = vec![photo(1), (2, photo(5).1, false)];
         let grouped = find_bracket_relief(
             assemble(lock(&d, "oblique")),
@@ -986,14 +1021,14 @@ mod tests {
             grouped.faces.len()
         );
         for (name, n) in [
-            ("front", 3),
             ("oblique", 4),
             ("rear-lock", 2),
             ("oblique", 2),
             ("front", 1),
         ] {
             assert!(
-                find_bracket_relief(assemble(lock(&d, name)), &[photo(n)], &gallery).is_none(),
+                find_bracket_relief(assemble(lock(&d, name)), &[photo(n)], &gallery)
+                    .is_none_or(|proof| proof.sources.is_empty()),
                 "false match {name} {n}"
             );
         }
@@ -1039,8 +1074,8 @@ mod tests {
         .into_iter()
         .map(|(owner_id, rgb)| AssemblyAnchor { owner_id, rgb })
         .collect::<Vec<_>>();
-        let photo = |file: &str| (1, image::open(d.join(file)).unwrap().into_rgb8(), false);
-        let run = |name: &str, file: &str| {
+        let photo = |file: &str| image::open(d.join(file)).unwrap().into_rgb8();
+        let run_image = |name: &str, image: RgbImage| {
             find_chin_relief(
                 BracketAssembly {
                     vertices: &vertices,
@@ -1050,10 +1085,11 @@ mod tests {
                     active: 0..55426,
                     camera: lock(&d, name),
                 },
-                &[photo(file)],
+                &[(1, image, false)],
                 &gallery,
             )
         };
+        let run = |name: &str, file: &str| run_image(name, photo(file));
         for (name, n) in [("front", 2), ("oblique", 1), ("oblique", 5)] {
             let proof = run(name, &format!("{n}.png")).unwrap_or_else(|| {
                 panic!("expected independently witnessed chin on {name} photo {n}")
@@ -1082,6 +1118,9 @@ mod tests {
                 .into_luma8();
             let [x, y] = proof.sources[0].point;
             eprintln!("locked source point: [{x:.4}, {y:.4}]");
+            if n == 1 || n == 2 {
+                assert_eq!(proof.sources[0].verified_anchor, Some(true));
+            }
             assert_ne!(
                 mask.get_pixel(
                     (x * mask.width() as f64) as u32,
@@ -1091,10 +1130,28 @@ mod tests {
                 0
             );
         }
-        assert!(run("front", "3.png").is_none());
+        let oblique = run("oblique", "1.png").expect("oblique geometry and photo");
+        let mut patched = photo("1.png");
+        let [x, y] = oblique.sources[0].point;
+        let (width, height) = patched.dimensions();
+        let (cx, cy) = (x * f64::from(width), y * f64::from(height));
+        let radius = 0.02 * f64::from(width.min(height));
+        for (x, y, pixel) in patched.enumerate_pixels_mut() {
+            if (f64::from(x) - cx).hypot(f64::from(y) - cy) <= radius {
+                *pixel = image::Rgb([69; 3]);
+            }
+        }
+        let obscured = run_image("oblique", patched).expect("locked geometry still exists");
+        assert_eq!(obscured.faces, oblique.faces);
+        assert!(obscured.sources.is_empty());
+        let frontal = run("front", "2.png").expect("front geometry and photo");
+        for image in ["3.png", "white-chin-occluded.png", "1.png"] {
+            let unverified =
+                run("front", image).expect("the same lower geometry without a usable source");
+            assert_eq!(unverified.faces, frontal.faces);
+            assert!(unverified.sources.is_empty());
+        }
         assert!(run("rear-lock", "2.png").is_none());
-        assert!(run("front", "white-chin-occluded.png").is_none());
-        assert!(run("front", "1.png").is_none());
-        assert!(run("oblique", "2.png").is_none());
+        assert!(run("oblique", "2.png").is_none_or(|proof| proof.sources.is_empty()));
     }
 }

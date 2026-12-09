@@ -14,9 +14,13 @@ const stubs = vi.hoisted(() => ({
   assembly: vi.fn(),
   parity: vi.fn(),
   relief: vi.fn(),
+  manualWall: vi.fn(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: stubs.invoke }));
-vi.mock("./semanticRelief", () => ({ suggestSemanticReliefs: stubs.relief }));
+vi.mock("./semanticRelief", () => ({
+  suggestSemanticReliefs: stubs.relief,
+  prepareManualCavityLeftWall: stubs.manualWall,
+}));
 vi.mock("./referenceBinding", () => ({
   captureReference: stubs.binding,
   captureAssemblyReference: stubs.assembly,
@@ -48,6 +52,7 @@ vi.mock("./ReferenceViewport", async () => {
           semantic: {
             image: "data:image/png;base64,numbered",
             parts: new Map([[1, [0, 1]], [2, [2]]]),
+            reliefModel: async () => ({}),
             selectContour: async () => [0],
           },
         }),
@@ -55,6 +60,10 @@ vi.mock("./ReferenceViewport", async () => {
       return (
         <div>
           Visible faces {p.regions.flatMap((r: any) => r.faceIndices).join(",")}
+          {p.onLockedPick && <>
+            <button onClick={() => p.onLockedPick([.7, .4])}>Test pick adjacent surface</button>
+            <button onClick={() => p.onLockedPick([.4, .5])}>Test pick wall</button>
+          </>}
         </div>
       );
     }),
@@ -133,6 +142,50 @@ beforeEach(() => {
   });
   stubs.binding.mockResolvedValue({ mesh, revision: 11, hidden: [] });
   stubs.local.mockReturnValue(response);
+  stubs.manualWall.mockReset();
+});
+
+it("previews the left inner wall without references, then combines only explicit picks across locked views", async () => {
+  stubs.binding.mockResolvedValue({ mesh, revision: 11, hidden: [], authoredAssembly: [{}] });
+  stubs.assembly.mockResolvedValue({ ...mesh, faceCount: 7 });
+  const lock = (faces: number[]) => ({ proposal: { point: [.4,.5], faceIndices: faces },
+    acceptsPick: ([x]: number[], face: number) => x === .4 && face === 1 });
+  stubs.manualWall.mockResolvedValueOnce(lock([0, 1])).mockResolvedValueOnce(lock([1, 2]));
+  const { container } = render(<ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={() => {}} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Show assembly placement" }));
+  await screen.findByRole("button", { name: "Back to print layout" });
+  fireEvent.change(screen.getByLabelText("Parts to look for"), { target: { value: "Left inner wall" } });
+  const apply = screen.getByRole<HTMLButtonElement>("button", { name: "Confirm selected regions" });
+  const choose = () => screen.getByRole("checkbox", { name: "Left inner wall (manual)" });
+  fireEvent.click(screen.getByRole("button", { name: "Locate left inner wall on model" }));
+  await screen.findByRole("button", { name: "Select highlighted left inner wall" });
+  expect(apply.disabled).toBe(true);
+  expect(screen.queryByRole("checkbox", { name: "Left inner wall (manual)" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Test pick adjacent surface" }));
+  expect(apply.disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Test pick wall" }));
+  expect(choose()).toBeTruthy();
+  expect(apply.disabled).toBe(false);
+  expect(screen.getByText("2 faces")).toBeTruthy();
+  fireEvent.change(container.querySelector("input[type=file]")!, {
+    target: { files: [new File(["a"], "extra.png", { type: "image/png" })] },
+  });
+  await screen.findByAltText("extra.png");
+  expect(choose()).toBeTruthy();
+  expect(apply.disabled).toBe(false);
+
+  fireEvent.click(screen.getByRole("button", { name: "Add visible left wall from this view" }));
+  await screen.findByRole("button", { name: "Select highlighted left inner wall" });
+  expect(apply.disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Select highlighted left inner wall" }));
+  expect(screen.getByText("3 faces")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Show evidence" })).toBeNull();
+  fireEvent.click(apply);
+  await waitFor(() => expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
+    tabId: 5, revision: 11, regions: [{ name: "Left inner wall (manual)", faceIndices: [0, 1, 2] }],
+  }));
+  expect(stubs.relief).not.toHaveBeenCalled();
+  expect(stubs.parity).not.toHaveBeenCalled();
 });
 it("keeps cutout opacity for local tracing while sending a white-backed preview", async () => {
   let flattened = false;

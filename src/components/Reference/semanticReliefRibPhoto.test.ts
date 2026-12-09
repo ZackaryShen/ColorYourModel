@@ -41,8 +41,43 @@ test("requires a directly identified photo and a nearby hint", () => {
   expect(verifySemanticReliefRibPhotoEvidence(raw, { ...left, hint: [.11, .80] })).toBeNull();
 });
 
+test("accepts a displaced hint only when seven measured lines support the same bank", () => {
+  const dense = photo({ lines: 4 });
+  const sparse = photo({ lines: 3 });
+  const span = frame.lower[1] - frame.upper[1];
+  const displaced: RibPhotoOptions = { ...left, hint: [.45, .52] };
+  const evidence = verifySemanticReliefRibPhotoEvidence(dense, displaced);
+  expect(evidence?.lineCount).toBe(7);
+  if (!evidence) return;
+  const distance = Math.hypot(evidence.point[0] - displaced.hint[0], evidence.point[1] - displaced.hint[1]);
+  expect(distance).toBeGreaterThan(.42 * span);
+  expect(distance).toBeLessThanOrEqual(.82 * span);
+  expect(verifySemanticReliefRibPhotoEvidence(dense, { ...left, hint: [.56, .52] })).toBeNull();
+  expect(verifySemanticReliefRibPhotoEvidence(sparse, { ...left, hint: [.36, .52] })?.lineCount).toBe(5);
+  expect(verifySemanticReliefRibPhotoEvidence(sparse, displaced)).toBeNull();
+});
+
+test("keeps a reliable nearby match even when the same bank offers farther evidence", () => {
+  const evidence = verifySemanticReliefRibPhotoEvidence(photo({ lines: 4 }), left);
+  expect(evidence).not.toBeNull();
+  if (!evidence) return;
+  expect(Math.hypot(evidence.point[0] - left.hint[0], evidence.point[1] - left.hint[1]))
+    .toBeLessThanOrEqual(.42 * (frame.lower[1] - frame.upper[1]));
+});
+
 test("does not infer a hidden bank or promote one line to a bank", () => {
   expect(verifySemanticReliefRibPhotoEvidence(photo({ hideLeft: true }), left)).toBeNull();
   expect(verifySemanticReliefRibPhotoEvidence(photo({ hideLeft: true }), right)).not.toBeNull();
   expect(verifySemanticReliefRibPhotoEvidence(photo({ lines: 1 }), left)).toBeNull();
+});
+
+test("requires two wider searches to agree when a verified frame stops above the bank", () => {
+  const clipped: RibPhotoOptions = { ...right, frame: { upper: [.5, .34], lower: [.5, .46] }, hint: [.72, .53] };
+  expect(verifySemanticReliefRibPhotoEvidence(photo(), clipped)).toBeNull();
+  const extended = { ...clipped, allowExtendedWindow: true };
+  const evidence = verifySemanticReliefRibPhotoEvidence(photo(), extended);
+  expect(evidence?.lineCount).toBeGreaterThanOrEqual(7);
+  expect(evidence?.point[0]).toBeGreaterThan(.67);
+  expect(verifySemanticReliefRibPhotoEvidence(photo({ lines: 1 }), extended)).toBeNull();
+  expect(verifySemanticReliefRibPhotoEvidence(photo(), { ...extended, hint: left.hint })).toBeNull();
 });

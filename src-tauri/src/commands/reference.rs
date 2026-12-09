@@ -235,6 +235,10 @@ pub(crate) struct RegisteredAssemblyWitness {
     confidence: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     compact_bounds: Option<[f64; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recessed_top: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_region: Option<super::reference_assembly_registration::AssemblySourceRegion>,
 }
 
 #[derive(Serialize)]
@@ -244,10 +248,19 @@ pub(crate) struct RegisteredAssemblyView {
     toward_camera: [f64; 2],
 }
 
+#[derive(Serialize)]
+struct CompactAssemblyRange {
+    start: u32,
+    end: u32,
+    images: Vec<usize>,
+}
+
 #[derive(Default, Serialize)]
 pub(crate) struct RegisteredAssemblyProof {
     witnesses: Vec<RegisteredAssemblyWitness>,
     viewpoints: Vec<RegisteredAssemblyView>,
+    #[serde(rename = "compactRanges", skip_serializing_if = "Vec::is_empty")]
+    compact_ranges: Vec<CompactAssemblyRange>,
     #[serde(rename = "directImageSlots", skip_serializing_if = "Vec::is_empty")]
     direct_image_slots: Vec<usize>,
     #[serde(rename = "bracketReliefs", skip_serializing_if = "Vec::is_empty")]
@@ -269,6 +282,8 @@ fn assembly_witness(
         color: format!("#{r:02x}{g:02x}{b:02x}"),
         confidence,
         compact_bounds: None,
+        recessed_top: None,
+        source_region: None,
     }
 }
 
@@ -315,11 +330,11 @@ fn register_source_assembly_mode(
     use super::reference_assembly_badge::BadgeLock;
     use super::reference_assembly_bracket::{find_bracket_relief, find_chin_relief, BracketAssembly};
     use super::reference_assembly_pair::{
-        match_direct_origin_mapping, match_pair_origin, AssemblyPair, PairAnchor, PairPhoto,
+        certifies_direct_origin, match_pair_origin, AssemblyPair, PairAnchor, PairPhoto,
         PairPlacement,
     };
     use super::reference_assembly_registration::{
-        AssemblyAnchor, AssemblyRegistration, PhotoParity,
+        recessed_assembly_top, AssemblyAnchor, AssemblyRegistration, PhotoParity,
     };
     use super::reference_parity::{match_reference, ReferenceParity, ReferenceThumbnail};
 
@@ -329,7 +344,8 @@ fn register_source_assembly_mode(
     if !layout.applies_to(&source.path) || !(2..=12).contains(&source.count) {
         return Ok(RegisteredAssemblyProof::default());
     }
-    let gallery_resolution = if local_relief && camera.is_some() {
+    let locked_relief = local_relief && camera.is_some();
+    let gallery_resolution = if locked_relief {
         GalleryResolution::LocalRelief
     } else {
         GalleryResolution::Preview
@@ -356,7 +372,7 @@ fn register_source_assembly_mode(
         })
         .collect::<Vec<_>>();
     let holds_direct = photos.iter().any(|(_, _, direct)| *direct);
-    if photos.is_empty() || (!holds_direct && photos.len() < 2 && camera.is_none()) {
+    if !locked_relief && (photos.is_empty() || (!holds_direct && photos.len() < 2 && camera.is_none())) {
         return Ok(RegisteredAssemblyProof::default());
     }
 
@@ -441,6 +457,8 @@ fn register_source_assembly_mode(
     let placements: HashMap<_, _> = active_placements.iter().map(|p| (p.object_id, p)).collect();
     let mut witnesses = Vec::new();
     let mut viewpoints = Vec::new();
+    let mut compact_ranges = Vec::new();
+    let mut paired_origins = HashSet::new();
     let mut established = HashSet::new();
     if holds_direct {
         if let Ok(registration) =
@@ -461,13 +479,17 @@ fn register_source_assembly_mode(
                     let Some(placement) = placements.get(&evidence.owner_id) else {
                         continue;
                     };
-                    witnesses.push(assembly_witness(
+                    let mut witness = assembly_witness(
                         placement,
                         *slot,
                         evidence.point,
                         evidence.rgb,
                         evidence.overlap,
-                    ));
+                    );
+                    if !local_relief {
+                        witness.source_region = Some(evidence.source_region);
+                    }
+                    witnesses.push(witness);
                     established.insert(evidence.owner_id);
                 }
             }
@@ -494,6 +516,7 @@ fn register_source_assembly_mode(
                     })
                 })
                 .collect();
+            paired_origins.extend(verified.iter().map(|photo| photo.source_slot));
             for evidence in matcher.match_photos(&verified) {
                 let Some(placement) = placements.get(&evidence.owner_id) else {
                     continue;
@@ -507,6 +530,16 @@ fn register_source_assembly_mode(
                         1.0 - evidence.hue_distance / 180.0,
                     ));
                     established.insert(evidence.owner_id);
+                }
+            }
+        }
+    }
+    if !local_relief && !witnesses.is_empty() {
+        let top = recessed_assembly_top(&model.vertices, &model.faces, &owners, &targets);
+        if let Some(placement) = top.and_then(|id| placements.get(&id)) {
+            for witness in &mut witnesses {
+                if witness.start == placement.first_face && witness.end == placement.end_face {
+                    witness.recessed_top = Some(true);
                 }
             }
         }
@@ -531,6 +564,29 @@ fn register_source_assembly_mode(
                 &targets,
                 &anchor_materials,
             ) {
+                if let Some(placement) = placements.get(&locked.owner_id()) {
+                    // The lock marks the compact mesh even when its local source is unverified.
+                    // Scope that distinction to author photographs rather than new reference colors.
+                    let images: Vec<_> = photos
+                        .iter()
+                        .filter_map(|(slot, photo, direct)| {
+                            (*direct
+                                || paired_origins.contains(slot)
+                                || matches!(
+                                    match_pair_origin(photo, &gallery),
+                                    Some((_, PhotoParity::Direct))
+                                ))
+                            .then_some(*slot)
+                        })
+                        .collect();
+                    if !images.is_empty() {
+                        compact_ranges.push(CompactAssemblyRange {
+                            start: placement.first_face,
+                            end: placement.end_face,
+                            images,
+                        });
+                    }
+                }
                 for (slot, image, _) in &photos {
                     let Some(evidence) = locked.match_photo(image, &gallery) else {
                         continue;
@@ -582,7 +638,7 @@ fn register_source_assembly_mode(
         photos
             .iter()
             .filter_map(|(slot, image, _)| {
-                match_direct_origin_mapping(image, &gallery).map(|_| *slot)
+                certifies_direct_origin(image, &gallery).then_some(*slot)
             })
             .collect()
     } else {
@@ -591,6 +647,7 @@ fn register_source_assembly_mode(
     Ok(RegisteredAssemblyProof {
         witnesses,
         viewpoints,
+        compact_ranges,
         direct_image_slots,
         bracket_reliefs,
     })
@@ -743,6 +800,81 @@ pub(crate) async fn apply_reference_regions(
     let dto = ws.dto()?;
     drop(ws);
     mesh_response(dto)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CavityRearPhotoProof {
+    size: [usize; 2],
+    mask: String,
+    point: [f64; 2],
+}
+
+fn verify_cavity_rear_photo(
+    source: &std::path::Path,
+    image: &str,
+    proof: CavityRearPhotoProof,
+) -> Result<bool, String> {
+    use crate::threemf::assembly_hints::{model_gallery, GalleryResolution};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let [width, height] = proof.size;
+    if !(120..=720).contains(&width)
+        || !(120..=720).contains(&height)
+        || !proof.point.iter().all(|value| (0.0..=1.0).contains(value))
+    {
+        return Ok(false);
+    }
+    let count = width * height;
+    let packed_size = count.div_ceil(8);
+    if proof.mask.len() != packed_size.div_ceil(3) * 4 {
+        return Ok(false);
+    }
+    let Ok(bits) = STANDARD.decode(proof.mask) else {
+        return Ok(false);
+    };
+    if bits.len() != packed_size {
+        return Ok(false);
+    }
+    super::vision::validate_image(image)?;
+    let photo = super::vision::decode_primary(image)?;
+    let gallery = model_gallery(source, GalleryResolution::LocalRelief)?;
+    let mask: Vec<_> = (0..count).map(|i| (bits[i / 8] >> (i % 8)) & 1).collect();
+    Ok(super::reference_assembly_badge::check_archive_region_at_pin(
+        &photo, &gallery, proof.size, &mask, proof.point,
+    ))
+}
+
+#[tauri::command]
+pub(crate) async fn check_cavity_rear_reference(
+    tab_id: u64,
+    revision: u64,
+    image: String,
+    proof: CavityRearPhotoProof,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let source = {
+        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        if binding(&ws, tab_id)? != revision {
+            return Err("The target view changed".into());
+        }
+        let tab = &ws.tabs[ws.validate_active(tab_id)?];
+        let (Some(source), Some(layout)) = (&tab.source, &ws.source_layout) else {
+            return Ok(false);
+        };
+        let authored = tab.mesh.as_ref().and_then(|mesh| mesh.authored_assembly.as_ref()?.for_mesh(mesh));
+        if !layout.applies_to(&source.path) || authored.is_none() {
+            return Ok(false);
+        }
+        source.path.clone()
+    };
+    let matches = tauri::async_runtime::spawn_blocking(move || verify_cavity_rear_photo(&source, &image, proof))
+        .await
+        .map_err(|error| error.to_string())??;
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    if binding(&ws, tab_id)? != revision {
+        return Err("The target view changed".into());
+    }
+    Ok(matches)
 }
 
 #[cfg(test)]
@@ -906,6 +1038,12 @@ mod source_registration_tests {
         let wire = std::env::var_os("CYM_REGISTRATION_WIRE").map(|path| {
             serde_json::from_slice::<serde_json::Value>(&std::fs::read(path).unwrap()).unwrap()
         });
+        if let Some(request) = wire.as_ref().filter(|value| value["mode"] == "cavity-rear") {
+            let proof = serde_json::from_value(request["proof"].clone()).unwrap();
+            let photo = request["image"].as_str().unwrap();
+            eprintln!("Exaid assembly witnesses {}", verify_cavity_rear_photo(&source_path, photo, proof).unwrap());
+            return;
+        }
         let progress = &|_, _: &str| {};
         let (index, _, layout) = crate::threemf::open_active_plate(&source_path, progress).unwrap();
         let layout = layout.unwrap();

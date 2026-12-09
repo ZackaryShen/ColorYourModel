@@ -1,6 +1,7 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{imageops, RgbImage};
 use rayon::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -36,6 +37,14 @@ pub(crate) struct AssemblyCrop {
     pub overlap: f64,
     pub pose_margin: f64,
     pub stability: f64,
+    pub source_region: AssemblySourceRegion,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct AssemblySourceRegion {
+    size: [usize; 2],
+    bounds: [usize; 4],
+    mask: String,
 }
 
 pub(crate) struct PhotoRegistration {
@@ -512,6 +521,113 @@ fn raster_triangle<T: Copy>(
             }
         }
     }
+}
+
+/// Identify a separate upper piece spanning a broad body with a sustained recess.
+pub(super) fn recessed_assembly_top(
+    vertices: &[[f32; 3]],
+    faces: &[[u32; 3]],
+    owners: &[u32],
+    targets: &[u32],
+) -> Option<u32> {
+    let mut bounds = BTreeMap::<u32, ([f32; 3], [f32; 3])>::new();
+    for (face, &owner) in faces.iter().zip(owners) {
+        let (min, max) = bounds
+            .entry(owner)
+            .or_insert(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]));
+        for &index in face {
+            let vertex = vertices.get(index as usize)?;
+            for axis in 0..3 {
+                min[axis] = min[axis].min(vertex[axis]);
+                max[axis] = max[axis].max(vertex[axis]);
+            }
+        }
+    }
+    let (&top, &(low, high)) = bounds
+        .iter()
+        .max_by(|(_, (lo_a, _)), (_, (lo_b, _))| lo_a[2].total_cmp(&lo_b[2]))?;
+    if !targets.contains(&top)
+        || bounds
+            .iter()
+            .any(|(&id, (_, limit))| id != top && limit[2] >= low[2])
+    {
+        return None;
+    }
+    let footprint = |(lo, hi): &([f32; 3], [f32; 3])| (hi[0] - lo[0]) * (hi[1] - lo[1]);
+    let (_, (body_low, body_high)) = bounds
+        .iter()
+        .filter(|(&id, _)| id != top)
+        .max_by(|a, b| footprint(a.1).total_cmp(&footprint(b.1)))?;
+    let body_height = body_high[2] - body_low[2];
+    let size: [f32; 3] = std::array::from_fn(|i| high[i] - low[i]);
+    // Allow a small exploded-view gap while requiring overlap along both body axes.
+    if body_height <= 0.0
+        || size.iter().any(|&extent| extent <= 0.0)
+        || low[2] - body_high[2] > 0.35 * body_height
+        || !(0..2).all(|i| {
+            let width = body_high[i] - body_low[i];
+            let overlap = high[i].min(body_high[i]) - low[i].max(body_low[i]);
+            width > 0.0 && overlap >= 0.55 * width
+        })
+    {
+        return None;
+    }
+
+    const SIDE: usize = 64;
+    let grid = Size {
+        width: SIDE,
+        height: SIDE,
+    };
+    let mut depth = vec![f64::NEG_INFINITY; grid.len()];
+    let mut labels = vec![false; grid.len()];
+    for (face, _) in faces.iter().zip(owners).filter(|(_, owner)| **owner == top) {
+        let triangle = face.map(|index| {
+            let [x, y, z] = vertices[index as usize];
+            [
+                f64::from((x - low[0]) / size[0]) * SIDE as f64,
+                f64::from((y - low[1]) / size[1]) * SIDE as f64,
+                f64::from(z),
+            ]
+        });
+        raster_triangle(triangle, true, grid, &mut depth, &mut labels);
+    }
+    let min_drop = f64::from(size[2]) * 0.2;
+    // Compare the middle band of the grid with both shoulders over consecutive sections.
+    [false, true]
+        .into_iter()
+        .any(|transposed| {
+            let mut run = 0;
+            (8..SIDE - 8).any(|row| {
+                let read = |column| {
+                    if transposed {
+                        depth[column * SIDE + row]
+                    } else {
+                        depth[row * SIDE + column]
+                    }
+                };
+                let left = [16, 19, 22]
+                    .into_iter()
+                    .map(read)
+                    .fold(f64::INFINITY, f64::min);
+                let right = [41, 44, 47]
+                    .into_iter()
+                    .map(read)
+                    .fold(f64::INFINITY, f64::min);
+                let center = [27, 31, 36].into_iter().map(read);
+                if left.is_finite()
+                    && right.is_finite()
+                    && center
+                        .into_iter()
+                        .all(|value| value.is_finite() && left.min(right) - value >= min_drop)
+                {
+                    run += 1;
+                } else {
+                    run = 0;
+                }
+                run >= SIDE / 5
+            })
+        })
+        .then_some(top)
 }
 
 #[derive(Clone, Copy)]
@@ -1073,6 +1189,15 @@ fn corroborated_crop(
     ];
     let x = (point[0] * f64::from(image.width() - 1)).round() as u32;
     let y = (point[1] * f64::from(image.height() - 1)).round() as u32;
+    // The component has survived owner association and the pose stability check.
+    // Keep its exact material pixels so points on background inside its bounds cannot substitute.
+    let width = bounds.width();
+    let height = bounds.height();
+    let mut bits = vec![0u8; (width * height).div_ceil(8)];
+    for &i in &selected.members {
+        let bit = (i / size.width - bounds.top) * width + i % size.width - bounds.left;
+        bits[bit >> 3] |= 1 << (bit & 7);
+    }
     Some((
         index,
         AssemblyCrop {
@@ -1083,6 +1208,11 @@ fn corroborated_crop(
             overlap,
             pose_margin,
             stability,
+            source_region: AssemblySourceRegion {
+                size: [size.width, size.height],
+                bounds: [bounds.left, bounds.top, width, height],
+                mask: STANDARD.encode(bits),
+            },
         },
     ))
 }
@@ -1284,11 +1414,62 @@ mod tests {
             overlap: 0.51,
             pose_margin: 0.09,
             stability: 1.0,
+            source_region: AssemblySourceRegion {
+                size: [1, 1],
+                bounds: [0, 0, 1, 1],
+                mask: "AQ==".into(),
+            },
         };
         let valid = distinct_claims(vec![(2, crop(11)), (3, crop(12)), (2, crop(13))]);
         assert_eq!(
             valid.iter().map(|crop| crop.owner_id).collect::<Vec<_>>(),
             [12]
+        );
+    }
+
+    #[test]
+    fn finds_the_recessed_top_above_the_main_body_without_selecting_the_side_caps() {
+        let mut vertices = Vec::new();
+        let mut faces = Vec::new();
+        let mut owners = Vec::new();
+        let mut add_panel = |owner, [left, right]: [f32; 2], [bottom, top]: [f32; 2], z| {
+            let i = vertices.len() as u32;
+            vertices.extend([
+                [left, bottom, z],
+                [right, bottom, z],
+                [right, top, z],
+                [left, top, z],
+            ]);
+            faces.extend([[i, i + 1, i + 2], [i, i + 2, i + 3]]);
+            owners.extend([owner; 2]);
+        };
+        add_panel(1, [-45., 45.], [-32., 32.], 0.);
+        add_panel(1, [-45., 45.], [-32., 32.], 30.);
+        add_panel(2, [-34., -10.], [-23., 23.], 48.);
+        add_panel(2, [-10., 10.], [-23., 23.], 39.);
+        add_panel(2, [10., 34.], [-23., 23.], 48.);
+        add_panel(3, [-60., -48.], [17., 28.], 23.);
+        add_panel(4, [48., 60.], [17., 28.], 22.);
+        assert_eq!(
+            recessed_assembly_top(&vertices, &faces, &owners, &[2]),
+            Some(2)
+        );
+        assert_eq!(
+            recessed_assembly_top(&vertices, &faces, &owners, &[3, 4]),
+            None
+        );
+        let i = vertices.len() as u32;
+        vertices.extend([
+            [-34., -23., 48.],
+            [34., -23., 48.],
+            [34., 23., 48.],
+            [-34., 23., 48.],
+        ]);
+        faces.extend([[i, i + 1, i + 2], [i, i + 2, i + 3]]);
+        owners.extend([2; 2]);
+        assert_eq!(
+            recessed_assembly_top(&vertices, &faces, &owners, &[2]),
+            None
         );
     }
 }

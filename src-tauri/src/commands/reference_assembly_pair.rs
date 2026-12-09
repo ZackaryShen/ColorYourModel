@@ -800,6 +800,56 @@ pub(super) fn match_direct_origin_mapping(
     })
 }
 
+/// Resolve only the exposure's handedness. Local geometry still needs its own witness.
+pub(super) fn certifies_direct_origin(photo: &RgbImage, gallery: &[RgbImage]) -> bool {
+    if let Some(evidence) = match_gallery(photo, gallery, true) {
+        return evidence.parity == PhotoParity::Direct;
+    }
+    if !(1..=24).contains(&gallery.len()) {
+        return false;
+    }
+
+    let (normalized, exposure) = provenance_exposure(photo);
+    let (normalized_gallery, exposure_levels): (Vec<_>, Vec<_>) =
+        gallery.iter().map(provenance_exposure).unzip();
+    let Some(evidence) = match_gallery(&normalized, &normalized_gallery, true) else {
+        return false;
+    };
+    let archived = exposure_levels[evidence.index];
+    let gain = exposure / archived;
+    // Exposure compensation keeps the strict color-error limit. Require stronger
+    // edge and direction agreement than for an unchanged photo.
+    evidence.parity == PhotoParity::Direct
+        && (0.75..=1.25).contains(&gain)
+        && evidence.fit.error <= MAX_ORIGIN_ERROR
+        && evidence.agreement >= 0.90
+        && evidence.parity_margin >= 15.0
+        && evidence.gallery_margin >= 12.0
+}
+
+fn provenance_exposure(photo: &RgbImage) -> (RgbImage, f64) {
+    const SAMPLE_PERCENTILE: usize = 85;
+    const NORMALIZED_HIGHLIGHT: f64 = 160.0;
+    let (mut image, _) = thumbnail(photo, PROVENANCE_SIDE);
+    let mut luminance: Vec<_> = image
+        .pixels()
+        .map(|pixel| grid_luma(pixel.0.map(f64::from)))
+        .collect();
+    if luminance.is_empty() {
+        return (image, 0.0);
+    }
+    let rank = luminance.len() * SAMPLE_PERCENTILE / 100;
+    let level = *luminance.select_nth_unstable_by(rank, f64::total_cmp).1;
+    // Scale every channel by the same factor, preserving color ratios and gradient signs.
+    let scale = NORMALIZED_HIGHLIGHT / level.max(64.0);
+    for pixel in image.pixels_mut() {
+        pixel.0 = pixel
+            .0
+            .map(|channel| (f64::from(channel) * scale).round() as u8);
+    }
+    (image, level)
+}
+
 const PROVENANCE_SIDE: u32 = 84;
 const MAX_ORIGIN_ERROR: f64 = 8.0;
 const MIN_ORIGIN_MARGIN: f64 = 5.0;
@@ -1061,6 +1111,9 @@ struct OriginMatch {
     parity: PhotoParity,
     index: usize,
     fit: ImageFit,
+    agreement: f64,
+    parity_margin: f64,
+    gallery_margin: f64,
 }
 
 fn match_gallery(photo: &RgbImage, gallery: &[RgbImage], refine: bool) -> Option<OriginMatch> {
@@ -1140,6 +1193,9 @@ fn match_gallery(photo: &RgbImage, gallery: &[RgbImage], refine: bool) -> Option
         },
         index,
         fit,
+        agreement,
+        parity_margin,
+        gallery_margin,
     })
 }
 
@@ -1226,6 +1282,45 @@ mod tests {
             }
         }
         result
+    }
+
+    #[test]
+    fn direct_origin_recognizes_moderate_exposure_changes_without_overriding_handedness() {
+        let mut original = RgbImage::from_pixel(256, 220, image::Rgb([211, 219, 223]));
+        for (x, y, pixel) in original.enumerate_pixels_mut() {
+            let left = (19..125).contains(&x) && (28..142).contains(&y);
+            let right = (154..234).contains(&x) && (73..196).contains(&y);
+            let notch = (107..177).contains(&x) && (20..56).contains(&y);
+            if left || right || notch {
+                let value = ((x / 11 + y / 13) % 4 * 20) as u8;
+                *pixel = if left {
+                    image::Rgb([100 + value, 42 + value, 30 + value])
+                } else if right {
+                    image::Rgb([20 + value, 59 + value, 113 + value])
+                } else {
+                    image::Rgb([58 + value, 88 + value, 36 + value])
+                };
+            }
+        }
+        let gallery = [original.clone()];
+        let exposed = |gain: f64| {
+            RgbImage::from_fn(original.width(), original.height(), |x, y| {
+                image::Rgb(
+                    original[(x, y)]
+                        .0
+                        .map(|v| (f64::from(v) * gain).round() as u8),
+                )
+            })
+        };
+        let darkened = exposed(0.81);
+
+        assert!(certifies_direct_origin(&original, &gallery));
+        assert!(certifies_direct_origin(&darkened, &gallery));
+        assert!(!certifies_direct_origin(
+            &imageops::flip_horizontal(&darkened),
+            &gallery
+        ));
+        assert!(!certifies_direct_origin(&exposed(0.55), &gallery));
     }
 
     #[test]

@@ -97,6 +97,7 @@ fn named_profile(focus: &str, name: &str, declared: Option<&str>) -> Option<&'st
     let excludes = ["排除", "不含", "不包含", "exclude ", "without "];
     let lists_features = [
         "分别",
+        "、",
         "以及",
         "和",
         "与",
@@ -527,6 +528,24 @@ mod tests {
         assert_eq!(
             named_profile("只识别盾形上方细长横槽。", "底面", Some("recess")),
             Some("slot")
+        );
+    }
+
+    #[test]
+    fn a_chinese_enumeration_preserves_each_observed_profile() {
+        let focus = "识别盒身后视实体表面：左侧斜肋组、右侧斜肋组、中央盾形凸台、倒三角标记、横向凹槽的实体槽底。分别报告。";
+        for (name, profile) in [
+            ("左侧斜肋组", "strip"),
+            ("右侧斜肋组", "strip"),
+            ("中央盾形凸台", "panel"),
+            ("倒三角标记", "triangle"),
+            ("横向凹槽槽底", "slot"),
+        ] {
+            assert_eq!(named_profile(focus, name, Some(profile)), Some(profile));
+        }
+        assert_eq!(
+            named_profile("只识别盾形上方横向凹槽。排除左肋、右肋。", "倒三角标记", Some("triangle")),
+            None
         );
     }
 

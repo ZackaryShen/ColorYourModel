@@ -1,4 +1,5 @@
 import { Ray, Vector3 } from "three";
+import type { Point } from "./referenceGeometry";
 import type { SemanticReliefProposal, SemanticReliefRaster } from "./semanticReliefGeometry";
 
 type Axis = readonly [number, number, number];
@@ -275,10 +276,9 @@ export function cavityMaskInterior(mask: Uint8Array, width: number, height: numb
   return { count: biggest, left, top, right, bottom, distances, radius: peak, point };
 }
 
-/** A side assignment only owns the triangles first hit by the user's locked camera. */
-export function prepareVisibleCavitySide(
+function visibleCavityPatch(
   faceIds: readonly number[], raster: SemanticReliefRaster, id: number,
-): SemanticReliefProposal | null {
+) {
   const { width, height, firstHit } = raster;
   if (!faceIds.length || firstHit.length !== width * height) return null;
   const allowed = new Set(faceIds);
@@ -288,15 +288,71 @@ export function prepareVisibleCavitySide(
       region.radius < Math.max(2, .005 * Math.min(width, height))) return null;
   const visible = new Set<number>();
   for (let i = 0; i < firstHit.length; i++) if (region.distances[i]) visible.add(firstHit[i]);
-  return { id, faceIndices: [...visible].sort((a, b) => a - b),
+  const proposal: SemanticReliefProposal = { id, faceIndices: [...visible].sort((a, b) => a - b),
     bbox: [region.left / width, region.top / height, region.right / width, region.bottom / height],
     point: [(region.point % width + .5) / width, (Math.floor(region.point / width) + .5) / height],
     pixels: region.count, polygon: [], angles: [] };
+  return { proposal, region, visible };
+}
+
+/** A side assignment only owns the triangles first hit by the user's locked camera. */
+export function prepareVisibleCavitySide(
+  faceIds: readonly number[], raster: SemanticReliefRaster, id: number,
+): SemanticReliefProposal | null {
+  return visibleCavityPatch(faceIds, raster, id)?.proposal ?? null;
+}
+
+export function prepareManualCavitySide(faceIds: readonly number[], raster: SemanticReliefRaster, id: number) {
+  const patch = visibleCavityPatch(faceIds, raster, id);
+  if (!patch) return null;
+  const { width, height } = raster;
+  const { proposal, region, visible } = patch;
+  const radius = 4;
+  const acceptsPixel = (x: number, y: number) => {
+    if (x < radius || y < radius || x >= width - radius || y >= height - radius) return false;
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (dx * dx + dy * dy <= radius * radius && !region.distances[(y + dy) * width + x + dx]) return false;
+      }
+    }
+    return true;
+  };
+  let cue = region.point;
+  if (!acceptsPixel(cue % width, Math.floor(cue / width))) {
+    cue = region.distances.findIndex((distance, i) =>
+      distance > radius && acceptsPixel(i % width, Math.floor(i / width)));
+    if (cue < 0) return null;
+    proposal.point = [(cue % width + .5) / width, (Math.floor(cue / width) + .5) / height];
+  }
+  return {
+    proposal,
+    acceptsPick(point: Point, face: number | null) {
+      // Adjacent triangles can differ between BVH and raster at their common edge.
+      return face !== null && visible.has(face) && point.every(value => value >= 0 && value < 1) &&
+        acceptsPixel(Math.floor(point[0] * width), Math.floor(point[1] * height));
+    },
+  };
+}
+
+export function requestsCavityRear(focus: string): boolean {
+  const requested = focus.split(/排除|不包括|不包含|避免|避开|\bexclud(?:e[sd]?|ing)\b|\bwithout\b|\bavoid\b/i, 1)[0];
+  return /后(?:侧|方)?的?(?:内壁|槽壁)|(?:内壁|槽壁)后(?:侧|方)|\b(?:rear|back)\s+(?:(?:inner|interior|recess)\s+)?walls?\b|\b(?:inner|interior)\s+walls?\s+(?:at|on)\s+(?:the\s+)?(?:rear|back)\b/i.test(requested);
+}
+
+/** Pick the largest existing wall proposal made entirely of visible physical rear faces. */
+export function chooseCavityRearProposal(
+  rearFaces: readonly number[], proposals: readonly SemanticReliefProposal[], raster: SemanticReliefRaster,
+): SemanticReliefProposal | undefined {
+  const visible = prepareVisibleCavitySide(rearFaces, raster, 0);
+  if (!visible) return undefined;
+  const rear = new Set(visible.faceIndices);
+  return proposals.filter(proposal => proposal.faceIndices.length && proposal.faceIndices.every(face => rear.has(face)))
+    .sort((a, b) => b.pixels - a.pixels)[0];
 }
 
 /** Keep directional wall requests separate from a general recess request. */
 export function requestedCavitySides(focus: string): readonly ("left" | "right")[] {
-  const text = focus.toLowerCase().split(/排除|不包括|不包含|\bexclude\b|\bwithout\b/, 1)[0];
+  const text = focus.toLowerCase().split(/排除|不包括|不包含|避免|避开|\bexclud(?:e[sd]?|ing)\b|\bwithout\b|\bavoid\b/, 1)[0];
   const walls = /内壁|側壁|侧壁|槽壁|\b(?:inner|interior|side)\s+walls?\b|\bwalls?\s+(?:of|in)\s+(?:the\s+)?(?:cavity|recess)\b/;
   if (!walls.test(text)) return [];
   if (/左右\s*(?:两侧|两边|侧)?\s*(?:内壁|側壁|侧壁|槽壁)|\b(?:left and right|right and left)\s+(?:inner\s+|interior\s+|side\s+)?walls?\b/.test(text)) {
