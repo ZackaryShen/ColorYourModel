@@ -44,6 +44,7 @@ pub fn run() {
             commands::vision_credentials::save_vision_credential,
             commands::vision::analyze_reference_vision,
             commands::vision_semantic::analyze_semantic_reference,
+            commands::vision_semantic::name_registered_assembly_part,
             commands::vision_relief::observe_semantic_reliefs,
             commands::vision_relief::choose_semantic_relief,
             commands::projection::begin_projection,

@@ -1,6 +1,9 @@
 import { expect, it, vi } from "vitest";
-import { bindSemanticRegions, parseSemanticAnalysis, partitionSemanticCandidates, mergeRegisteredAssembly } from "./semanticReference";
+import { bindSemanticRegions, parseSemanticAnalysis, partitionSemanticCandidates, mergeRegisteredAssembly, recoverRegisteredWholeName } from "./semanticReference";
+import { invoke } from "@tauri-apps/api/core";
 import type { Point } from "./referenceGeometry";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 const contour: Point[] = [[.2,.2],[.7,.2],[.7,.7],[.2,.7]];
 const proposal = (name: string, partIds: number[], shape: Point[] = []) => ({
@@ -14,6 +17,37 @@ const proposal = (name: string, partIds: number[], shape: Point[] = []) => ({
 });
 const result = (...regions: unknown[]) => ({
   subject: "Exaid tissue box", category: "object", message: "", regions,
+});
+
+it("names a certified dark whole part without inheriting a photographed detail's label or point", async () => {
+  const references = [{ dataUrl: "photo", view: "front" as const }];
+  const target = { parts: new Map([[7,[42,43]]]), wholePartIds: new Set([7]) };
+  const witness = { start: 42, end: 44, image: 1, point: [.4,.5] as Point, color: "#191817",
+    confidence: .9, sourceRegion: { size: [8,8] as [number,number], bounds: [0,0,8,8] as [number,number,number,number],
+      mask: "//////////8=" } };
+  const [detail] = parseSemanticAnalysis(result(proposal("Orange eye", [7], contour)), new Set([7]), 1).regions;
+  const config = { endpoint: "", model: "", apiKey: "" };
+  const request = { config, references, targetDataUrl: "locked", target, witnesses: [witness],
+    regions: [detail], language: "en" };
+  vi.mocked(invoke).mockReset().mockResolvedValueOnce({ name: "Black angular visor", point: [.43,.52] });
+
+  expect(await recoverRegisteredWholeName(request)).toEqual({
+    name: "Black angular visor", kind: "part", color: "#191817", evidence: { image: 1, point: witness.point },
+    partIds: [7], contour: [], anchor: null,
+  });
+  expect(invoke).toHaveBeenCalledTimes(1);
+
+  vi.mocked(invoke).mockResolvedValueOnce({ name: "Orange eye", point: [.43,.52] });
+  expect(await recoverRegisteredWholeName(request)).toBeUndefined();
+  vi.mocked(invoke).mockResolvedValueOnce({ name: "Black angular visor", point: [.01,.01] });
+  expect(await recoverRegisteredWholeName(request)).toBeUndefined();
+
+  vi.mocked(invoke).mockClear();
+  const [known] = parseSemanticAnalysis(result(proposal("Black angular visor", [7])), new Set([7]), 1).regions;
+  expect(await recoverRegisteredWholeName({ ...request, regions: [known] })).toBeUndefined();
+  expect(await recoverRegisteredWholeName({ ...request, target: { ...target, wholePartIds: new Set<number>() } })).toBeUndefined();
+  expect(await recoverRegisteredWholeName({ ...request, witnesses: [{ ...witness, sourceRegion: undefined }] })).toBeUndefined();
+  expect(invoke).not.toHaveBeenCalled();
 });
 
 it("keeps recognized parts besides a fabricated ID, bad evidence and invalid contours", () => {
@@ -157,6 +191,25 @@ it("replaces a contradicted whole-part color label with its verified photo evide
   expect(run("Green and pink accent").name).toBe("Green and pink accent");
   expect(run(region.name, "#B889A3").name).toBe(region.name);
   expect(run(region.name, "#74887F").name).toBe(region.name);
+});
+
+it("requires appearance evidence on a registered side even when AI assigns the correct part", () => {
+  const target = { parts: new Map([[2, [692, 693]], [3, [694, 695]]]), wholePartIds: new Set([2, 3]) };
+  const [claim] = parseSemanticAnalysis(result({
+    ...proposal("Yellow front guard", [2, 3]), color: "#DCAD16",
+  }), new Set([2, 3]), 1).regions;
+  const scoped = [{ start: 692, end: 694, images: [claim.evidence.image] }];
+  const witness = { ...scoped[0], image: claim.evidence.image, point: [.16, .64] as Point,
+    color: "#000a60", confidence: .38 };
+  const name = (id: number, label?: string) => label === "registered-side" ? `Side part ${id}` : `Part ${id}`;
+
+  expect(mergeRegisteredAssembly([claim], [], target, name, 1, [], [], scoped))
+    .toEqual([{ ...claim, partIds: [3] }]);
+  expect(mergeRegisteredAssembly([claim], [witness], target, name, 1, [], [], scoped)).toEqual([
+    { ...claim, partIds: [3] },
+    { name: "Side part 2", kind: "part", color: witness.color,
+      evidence: { image: witness.image, point: witness.point }, partIds: [2], contour: [], anchor: null },
+  ]);
 });
 
 it("uses the name evidenced by the compact component and drops a competing adjacent label", () => {
@@ -309,4 +362,26 @@ it("preserves a reviewed whole-part point only inside its native material compon
   expect(run({ ...region, evidence: { ...region.evidence, image: 2 } }).evidence).toEqual(original);
   expect(run(region, { ...witness, sourceRegion: { ...witness.sourceRegion, mask: "bad" } }).evidence).toEqual(original);
   expect(run({ ...region, partIds: [2] }).evidence).toEqual(region.evidence);
+});
+
+it("uses the registered point for a certified dark whole part even when the model names it correctly", () => {
+  const target = { parts: new Map([[1, [0, 1]]]), wholePartIds: new Set([1]) };
+  const [region] = parseSemanticAnalysis(result({ ...proposal("Black faceplate", [1]),
+    color: "#1A1A1A", evidence: { image: 1, point: [.49, .55] } }), new Set([1]), 2).regions;
+  const witness = { start: 0, end: 2, image: 1, point: [.49, .59] as Point, color: "#1C1C1A",
+    confidence: .92, sourceRegion: { size: [8, 8] as [number, number], bounds: [0, 0, 8, 8] as [number, number, number, number],
+      mask: "//////////8=" } };
+
+  const [merged] = mergeRegisteredAssembly([region], [witness], target, String, 2);
+  expect(merged).toMatchObject({
+    name: region.name, partIds: [1], color: witness.color, evidence: { image: 1, point: witness.point },
+  });
+  const wholeLabel = (name: string, kind = region.kind) =>
+    mergeRegisteredAssembly([{ ...region, name, kind }], [witness], target, String, 2)[0].name;
+  expect(wholeLabel("黑色面罩眼部区域")).toBe("黑色面罩");
+  expect(wholeLabel("黑色面罩上的橙色眼状图案")).toBe("黑色面罩");
+  expect(wholeLabel("黑色面罩上的橙色眼状图案", "detail")).toBe("黑色面罩上的橙色眼状图案");
+  expect(wholeLabel("Black visor eye area")).toBe("Black visor");
+  expect(wholeLabel("黑色面罩眼部区域", "detail")).toBe("黑色面罩眼部区域");
+  expect(wholeLabel("黑色装饰面板")).toBe("黑色装饰面板");
 });

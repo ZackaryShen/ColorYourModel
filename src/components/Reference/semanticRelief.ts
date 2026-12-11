@@ -561,7 +561,7 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
   await target.decode();
   if (!active()) return [];
   async function wallAtRegisteredTarget(observation: Observation,
-    view: RegisteredAssemblyView | undefined, ranked: SemanticReliefProposal[],
+    view: RegisteredAssemblyView | undefined, ranked: SemanticReliefProposal[] | null,
   ) {
     const cavity = model.cavity;
     if (!cavity || !view || observation.profile !== "recess-wall" || !observation.targetPoint) return undefined;
@@ -569,12 +569,12 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
     const [x, y] = observation.targetPoint;
     if (x < 0 || x >= 1 || y < 0 || y >= 1) return undefined;
     const face = firstHit[Math.floor(y * height) * width + Math.floor(x * width)];
-    if (ranked.some(proposal => proposal.faceIndices.includes(face))) return undefined;
+    if (ranked?.some(proposal => proposal.faceIndices.includes(face))) return undefined;
     const owner = [...input.partIds.values()].find(faces => faces.includes(face));
     if (!owner || !input.cavityHosts?.some(host => host.image === view.image &&
       owner.length === host.end - host.start && owner.every(id => id >= host.start && id < host.end))) return undefined;
     const proposal = ordinaryProposals.filter(({ surface, faceIndices }) =>
-      surface && surface.rimAlignment >= .75 && hasInsetWallDepth(surface) && faceIndices.includes(face))
+      surface && (!ranked || surface.rimAlignment >= .75) && hasInsetWallDepth(surface) && faceIndices.includes(face))
       .sort((a, b) => b.pixels - a.pixels)[0];
     if (!proposal) return undefined;
     // The foreground edge can dominate the visible rim normal. In that case use the
@@ -832,9 +832,68 @@ export async function suggestSemanticReliefs(input: ReliefRecognition, active: (
       job.observation.profile === "triangle" && invertedTriangleLabel.test(job.observation.name)) &&
     !(seatScope && job.bracketKinds.includes("upper")) &&
     !job.bracketKinds.some(kind => requiredBrackets.has(kind)));
-  const mapped = await Promise.allSettled(ordinaryJobs
-    .filter(job => !job.side && !job.scopedWall && !covered.has(job.index))
-    .map(job => select(job.observation, job.index)));
+  const ordinarySelections = ordinaryJobs.filter(job => !job.side && !job.scopedWall && !covered.has(job.index));
+  const hosts = input.cavityHosts ?? [];
+  const wallGroups = new Map<string, typeof ordinarySelections>();
+  const toward = model.raster.towardCamera;
+  const span = toward ? Math.hypot(toward[0], toward[1]) : 0;
+  const alignedSources = model.cavity && !requestsRear && !requestedWalls.length &&
+    references.length > 1 && hosts.length && toward && span >= .35 &&
+    ordinarySelections.some(({ observation }) => observation.profile === "recess-wall")
+    ? input.viewpoints?.filter(({ image, towardCamera: [x, y] }) =>
+      references[image - 1] && hosts.some(host => host.image === image) &&
+      (toward[0] * x + toward[1] * y) / (span * Math.hypot(x, y)) >= .94)
+    : undefined;
+  const recoveryView = alignedSources?.length === 1 ? alignedSources[0] : undefined;
+  let recoveryObservations: Promise<Observation[]> | undefined;
+  const selectedWallSurfaces = new Set<number>();
+  async function selectRegisteredCandidate(observation: Observation, view: RegisteredAssemblyView, index: number) {
+    const proposal = await wallAtRegisteredTarget(observation, view, null);
+    if (!proposal || !active()) return undefined;
+    if (selectedWallSurfaces.has(proposal.id)) return null;
+    selectedWallSurfaces.add(proposal.id);
+    const result = await select(observation, index, proposal);
+    return result && { ...result, registeredWall: true };
+  }
+  async function selectRegisteredWall(view: RegisteredAssemblyView, reports: typeof ordinarySelections) {
+    const { observation, index } = reports[0];
+    const image = view.image;
+    for (const report of reports) {
+      if (!active()) return null;
+      if (report.observation.image !== image) continue;
+      const confirmed = await selectRegisteredCandidate(report.observation, view, index);
+      if (confirmed !== undefined) return confirmed;
+    }
+    if (!active()) return null;
+    const reference = references[image - 1];
+    // Keep the new photo point in its own image. A registered host can still lack a visible wall.
+    recoveryObservations ??= invoke<Observation[]>("observe_semantic_reliefs", {
+      config, references: [reference], targetDataUrl, focus, language,
+    });
+    const identity = reliefIdentity(observation.name);
+    for (const hit of await recoveryObservations) {
+      if (!active()) return null;
+      if (hit.image !== 1 || hit.profile !== "recess-wall") continue;
+      const name = observedWallLabel(hit.name, focus);
+      const alternative = reliefIdentity(name);
+      if (!identity || !alternative || (!identity.includes(alternative) && !alternative.includes(identity))) continue;
+      const result = await selectRegisteredCandidate({ ...hit, image, name }, view, index);
+      if (result !== undefined) return result;
+    }
+    return null;
+  }
+  const ordinaryRequests = ordinarySelections.flatMap(job => {
+    if (!recoveryView || job.observation.profile !== "recess-wall") return [select(job.observation, job.index)];
+    // A broad request can produce several synonymous guesses for one physical wall.
+    const identity = reliefIdentity(job.observation.name);
+    const group = wallGroups.get(identity) ?? [];
+    group.push(job);
+    wallGroups.set(identity, group);
+    return [];
+  });
+  const registeredRequests = recoveryView
+    ? [...wallGroups.values()].map(group => selectRegisteredWall(recoveryView, group)) : [];
+  const mapped = await Promise.allSettled([...ordinaryRequests, ...registeredRequests]);
   if (!active()) return [];
   const fulfilled = (results: PromiseSettledResult<MatchedRelief | null>[]) => results.flatMap(result =>
     result.status === "fulfilled" && result.value ? [result.value] : []);

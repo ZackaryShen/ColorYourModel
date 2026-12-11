@@ -50,6 +50,14 @@ pub(crate) struct AssemblySourceRegion {
 pub(crate) struct PhotoRegistration {
     pub toward_camera: [f64; 2],
     pub parts: Vec<AssemblyCrop>,
+    pub side_crop_overlap: Option<f64>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct SideCrop {
+    pub owner_id: u32,
+    pub point: [f64; 2],
+    pub bounds: [f64; 4],
 }
 
 const RASTER_SIZE: Size = Size {
@@ -173,7 +181,7 @@ impl AssemblyRegistration {
 
     #[cfg(test)]
     pub(crate) fn match_photo(&self, photo: &RgbImage, parity: PhotoParity) -> Vec<AssemblyCrop> {
-        self.register_photo(photo, parity)
+        self.register_photo(photo, parity, None, false)
             .map_or_else(Vec::new, |proof| proof.parts)
     }
 
@@ -181,6 +189,8 @@ impl AssemblyRegistration {
         &self,
         photo: &RgbImage,
         parity: PhotoParity,
+        side_crop: Option<SideCrop>,
+        match_dark_part: bool,
     ) -> Option<PhotoRegistration> {
         if parity != PhotoParity::Direct || photo.width().min(photo.height()) < 16 {
             return None;
@@ -210,12 +220,17 @@ impl AssemblyRegistration {
         }
         let yaw = f64::from(best.view.yaw).to_radians();
         let toward_camera = [yaw.sin(), -yaw.cos()];
+        let side_crop_overlap = side_crop.and_then(|crop| {
+            let &(_, label) = self.targets.iter().find(|&&(id, _)| id == crop.owner_id)?;
+            stable_side_crop(&poses, prepared.size, label, crop)
+        });
         // A strong silhouette plus one swatch can rule out the opposite view.
         // Locating an individual part still needs two independent material cues.
         if best.supported_materials < 2 {
             return Some(PhotoRegistration {
                 toward_camera,
                 parts: Vec::new(),
+                side_crop_overlap,
             });
         }
         let plausible: Vec<_> = poses
@@ -242,9 +257,23 @@ impl AssemblyRegistration {
                 )
             })
             .collect();
+        let mut parts = distinct_claims(claims);
+        if parts.is_empty() && match_dark_part {
+            if let &[(owner, label)] = self.targets.as_slice() {
+                parts.extend(corroborated_dark_crop(
+                    photo,
+                    &prepared,
+                    owner,
+                    label,
+                    &plausible,
+                    pose_margin,
+                ));
+            }
+        }
         Some(PhotoRegistration {
             toward_camera,
-            parts: distinct_claims(claims),
+            parts,
+            side_crop_overlap,
         })
     }
 }
@@ -255,6 +284,50 @@ fn can_locate_view(score: f64, margin: f64, supported_materials: usize) -> bool 
         1 => score >= 0.69 && margin >= 0.12,
         _ => margin >= MIN_ORIENTATION_MARGIN,
     }
+}
+
+fn stable_side_crop(poses: &[Pose<'_>], size: Size, label: u16, crop: SideCrop) -> Option<f64> {
+    let best = poses.first()?;
+    // The two neighboring views may be off by one bank step. Require the photo's
+    // whole crop and its exact sample to agree with the same owner at both poses.
+    let mut overlaps = poses
+        .iter()
+        .take(MAX_PLAUSIBLE_POSES)
+        .take_while(|pose| pose.score >= best.score - 0.045)
+        .filter(|pose| angular_distance(pose.view.yaw, best.view.yaw) <= 20)
+        .filter_map(|pose| side_crop_overlap(&pose.warp(size), size, label, crop))
+        .collect::<Vec<_>>();
+    overlaps.sort_by(|a, b| b.total_cmp(a));
+    overlaps.get(1).copied()
+}
+
+fn side_crop_overlap(labels: &[u16], size: Size, label: u16, crop: SideCrop) -> Option<f64> {
+    let [x, y] = [
+        (crop.point[0] * size.width.saturating_sub(1) as f64).round() as usize,
+        (crop.point[1] * size.height.saturating_sub(1) as f64).round() as usize,
+    ];
+    if x == 0 || y == 0 || x + 1 >= size.width || y + 1 >= size.height {
+        return None;
+    }
+    let support = (y - 1..=y + 1)
+        .flat_map(|row| &labels[row * size.width + x - 1..=row * size.width + x + 1])
+        .filter(|&&owner| owner == label)
+        .count();
+    if labels[y * size.width + x] != label || support < 5 {
+        return None;
+    }
+    let [left, top, right, bottom] = std::array::from_fn(|i| {
+        let dimension = if i % 2 == 0 { size.width } else { size.height };
+        (crop.bounds[i] * dimension as f64).round() as usize
+    });
+    let common = (top..bottom)
+        .flat_map(|row| &labels[row * size.width + left..row * size.width + right])
+        .filter(|&&owner| owner == label)
+        .count();
+    let projected = labels.iter().filter(|&&owner| owner == label).count();
+    let area = (right - left) * (bottom - top);
+    let overlap = ratio(common, area + projected - common);
+    (overlap >= MIN_OVERLAP && common * 2 >= area).then_some(overlap)
 }
 
 // One visible patch cannot serve as the witness for two distinct objects.
@@ -1177,12 +1250,31 @@ fn corroborated_crop(
         return None;
     }
 
-    let bounds = Bounds::from_indices(selected.members.iter().copied(), size)?;
     let mut observed = vec![0; size.len()];
     for &i in &selected.members {
         observed[i] = u8::from(best[i] == label);
     }
-    let i = interior_sample(&observed, size)?;
+    let crop = assembly_crop(
+        image,
+        size,
+        owner_id,
+        &selected.members,
+        &observed,
+        [overlap, pose_margin, stability],
+    )?;
+    Some((index, crop))
+}
+
+fn assembly_crop(
+    image: &RgbImage,
+    size: Size,
+    owner_id: u32,
+    material: &[usize],
+    observed: &[u8],
+    [overlap, pose_margin, stability]: [f64; 3],
+) -> Option<AssemblyCrop> {
+    let bounds = Bounds::from_indices(material.iter().copied(), size)?;
+    let i = interior_sample(observed, size)?;
     let point = [
         (i % size.width) as f64 / (size.width - 1).max(1) as f64,
         (i / size.width) as f64 / (size.height - 1).max(1) as f64,
@@ -1194,27 +1286,150 @@ fn corroborated_crop(
     let width = bounds.width();
     let height = bounds.height();
     let mut bits = vec![0u8; (width * height).div_ceil(8)];
-    for &i in &selected.members {
+    for &i in material {
         let bit = (i / size.width - bounds.top) * width + i % size.width - bounds.left;
         bits[bit >> 3] |= 1 << (bit & 7);
     }
-    Some((
-        index,
-        AssemblyCrop {
-            owner_id,
-            point,
-            rgb: image[(x, y)].0,
-            bounds: bounds.normalized(size),
-            overlap,
-            pose_margin,
-            stability,
-            source_region: AssemblySourceRegion {
-                size: [size.width, size.height],
-                bounds: [bounds.left, bounds.top, width, height],
-                mask: STANDARD.encode(bits),
-            },
+    Some(AssemblyCrop {
+        owner_id,
+        point,
+        rgb: image[(x, y)].0,
+        bounds: bounds.normalized(size),
+        overlap,
+        pose_margin,
+        stability,
+        source_region: AssemblySourceRegion {
+            size: [size.width, size.height],
+            bounds: [bounds.left, bounds.top, width, height],
+            mask: STANDARD.encode(bits),
         },
-    ))
+    })
+}
+
+struct FilledOutline {
+    pixels: Vec<u8>,
+    normalized: Vec<u8>,
+    bounds: Bounds,
+}
+
+impl FilledOutline {
+    fn new(mask: &[u8], size: Size) -> Option<Self> {
+        let pixels = largest_filled_component(mask, size);
+        let bounds = Bounds::from_mask(&pixels, size)?;
+        let normalized = (0..32)
+            .flat_map(|y| {
+                let row = (bounds.top + (2 * y + 1) * bounds.height() / 64) * size.width;
+                let pixels = &pixels;
+                (0..64).map(move |x| pixels[row + bounds.left + (2 * x + 1) * bounds.width() / 128])
+            })
+            .collect();
+        Some(Self {
+            pixels,
+            normalized,
+            bounds,
+        })
+    }
+
+    fn compare(&self, candidate: &Self) -> Option<f64> {
+        let ratio_ok = |a: usize, b: usize| (0.60..=1.65).contains(&(a as f64 / b as f64));
+        if !ratio_ok(self.bounds.width(), candidate.bounds.width())
+            || !ratio_ok(self.bounds.height(), candidate.bounds.height())
+            || mask_iou(&self.pixels, &candidate.pixels) < 0.32
+        {
+            return None;
+        }
+        let aligned = mask_iou(&self.normalized, &candidate.normalized);
+        (aligned >= 0.86).then_some(aligned)
+    }
+}
+
+fn mask_iou(a: &[u8], b: &[u8]) -> f64 {
+    let (mut common, mut union) = (0, 0);
+    for (&x, &y) in a.iter().zip(b) {
+        common += usize::from(x != 0 && y != 0);
+        union += usize::from(x != 0 || y != 0);
+    }
+    ratio(common, union)
+}
+
+fn corroborated_dark_crop(
+    image: &RgbImage,
+    photo: &PreparedPhoto,
+    owner: u32,
+    label: u16,
+    poses: &[Vec<u16>],
+    pose_margin: f64,
+) -> Option<AssemblyCrop> {
+    let size = photo.size;
+    // The camera bank already matched independent materials. Allow local perspective scale
+    // differences, but require the dark outline to match several nearby visible poses.
+    let outlines: Vec<_> = poses
+        .iter()
+        .map(|pose| {
+            if !pose.contains(&label) {
+                return None;
+            }
+            let visible: Vec<_> = pose.iter().map(|&owner| u8::from(owner == label)).collect();
+            FilledOutline::new(&visible, size)
+        })
+        .collect();
+    let dark: Vec<_> = photo
+        .hsv
+        .iter()
+        .map(|p| u8::from(p.s <= 110.0 && p.v <= 88.0))
+        .collect();
+    let mut remaining = close(&dark, size, 1);
+    let mut queue = Vec::new();
+    let mut crop = None;
+    for i in 0..remaining.len() {
+        if remaining[i] == 0 {
+            continue;
+        }
+        connected_component(i, &mut remaining, size, &mut queue, true);
+        if !(size.len() / 60..=size.len() / 7).contains(&queue.len()) {
+            continue;
+        }
+        let bounds = Bounds::from_indices(queue.iter().copied(), size)?;
+        if bounds.left < 2
+            || bounds.top < 2
+            || bounds.right > size.width - 2
+            || bounds.bottom > size.height - 2
+        {
+            continue;
+        }
+        let mut component = vec![0; size.len()];
+        for &i in &queue {
+            component[i] = 1;
+        }
+        let outline = FilledOutline::new(&component, size)?;
+        let matches: Vec<_> = outlines
+            .iter()
+            .flatten()
+            .filter_map(|projection| projection.compare(&outline))
+            .collect();
+        let stability = ratio(matches.len(), poses.len());
+        if matches.len() < 2 || stability < MIN_STABILITY {
+            continue;
+        }
+        if crop.is_some() {
+            return None;
+        }
+        let material: Vec<_> = queue.iter().copied().filter(|&i| dark[i] != 0).collect();
+        let mut core = vec![0; size.len()];
+        for &i in &material {
+            core[i] = u8::from(photo.hsv[i].v <= 66.0);
+        }
+        let overlap = matches.into_iter().fold(0.0, f64::max);
+        crop = assembly_crop(
+            image,
+            size,
+            owner,
+            &material,
+            &core,
+            [overlap, pose_margin, stability],
+        );
+    }
+    crop
 }
 
 fn interior_sample(mask: &[u8], size: Size) -> Option<usize> {
@@ -1312,6 +1527,31 @@ mod tests {
     }
 
     #[test]
+    fn side_crop_requires_the_same_visible_owner_at_the_sample_and_across_the_crop() {
+        let size = Size { width: 24, height: 20 };
+        let crop = SideCrop {
+            owner_id: 77,
+            point: [0.34, 0.47],
+            bounds: [0.25, 0.30, 0.46, 0.65],
+        };
+        let mut labels = vec![0; size.len()];
+        for y in 6..13 {
+            for x in 6..11 {
+                labels[y * size.width + x] = 2;
+            }
+        }
+        assert_eq!(side_crop_overlap(&labels, size, 2, crop), Some(1.0));
+        assert!(side_crop_overlap(&labels, size, 3, crop).is_none());
+        for y in 8..=10 {
+            for x in 7..=9 {
+                labels[y * size.width + x] = 3;
+            }
+        }
+        assert!(side_crop_overlap(&labels, size, 2, crop).is_none());
+        assert!(side_crop_overlap(&labels, size, 3, crop).is_none());
+    }
+
+    #[test]
     fn target_material_is_not_an_anchor() {
         let anchors = [
             AssemblyAnchor {
@@ -1402,6 +1642,53 @@ mod tests {
         assert_eq!(safe.owner_id, 140);
         assert_eq!(safe.rgb, [155, 110, 4]);
         assert!(safe.point[0] > 4.0 / 29.0 && safe.point[0] < 10.0 / 29.0);
+    }
+
+    #[test]
+    fn dark_material_pin_requires_a_matching_visible_outline_and_avoids_bright_holes() {
+        let size = Size {
+            width: 110,
+            height: 80,
+        };
+        let image = RgbImage::from_fn(110, 80, |x, y| {
+            let outline = (12..65).contains(&x) && (20..47).contains(&y);
+            let bright_inset = (29..43).contains(&x) && (26..41).contains(&y);
+            let decoy = (73..95).contains(&x) && (46..63).contains(&y);
+            image::Rgb(if outline && !bright_inset || decoy {
+                [38, 36, 34]
+            } else {
+                [233, 226, 220]
+            })
+        });
+        let photo = PreparedPhoto::new(&image, &[]);
+        let projected: Vec<u16> = image
+            .enumerate_pixels()
+            .map(|(x, y, _)| {
+                if (19..61).contains(&x) && (24..45).contains(&y) {
+                    4
+                } else {
+                    0
+                }
+            })
+            .collect();
+        let poses = vec![projected.clone(), projected, vec![0; size.len()]];
+        let result = corroborated_dark_crop(&image, &photo, 16, 4, &poses, 0.08).unwrap();
+        assert_eq!(result.owner_id, 16);
+        assert_eq!(result.rgb, [38, 36, 34]);
+        assert!(
+            (0.12..=0.64).contains(&result.point[0]) && (0.28..=0.67).contains(&result.point[1])
+        );
+        assert!(corroborated_dark_crop(&image, &photo, 18, 1, &poses, 0.08).is_none());
+        let flat = RgbImage::from_pixel(110, 80, image::Rgb([195, 191, 188]));
+        assert!(corroborated_dark_crop(
+            &flat,
+            &PreparedPhoto::new(&flat, &[]),
+            16,
+            4,
+            &poses,
+            0.08
+        )
+        .is_none());
     }
 
     #[test]

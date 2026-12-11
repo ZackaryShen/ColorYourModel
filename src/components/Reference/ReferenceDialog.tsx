@@ -29,7 +29,7 @@ import {
 } from "./vision";
 import { refineVisionOutlines } from "./localPatches";
 import {
-  analyzeSemanticReference, bindSemanticRegions, mergeRegisteredAssembly, partitionSemanticCandidates,
+  analyzeSemanticReference, bindSemanticRegions, mergeRegisteredAssembly, partitionSemanticCandidates, recoverRegisteredWholeName,
   readRegisteredAssembly, semanticHighlight, wholePartFaces,
   type SemanticAnalysis, type SemanticCandidate,
 } from "./semanticReference";
@@ -453,11 +453,19 @@ export function ReferenceDialog({
               .catch(() => result.regions.filter(region => !region.projection))
           : result.regions;
         if (!stillCurrent()) return;
-        const observed = mergeRegisteredAssembly(grounded, registered?.witnesses ?? [], frame.semantic, (id, description) => {
+        const witnesses = registered?.witnesses ?? [];
+        const recoveredName = !focus.trim() && witnesses.length ? await recoverRegisteredWholeName({
+          config, references: sources, targetDataUrl: frame.semantic.image, target: frame.semantic, regions: grounded,
+          witnesses, language,
+        }).catch(() => undefined) : undefined;
+        if (!stillCurrent()) return;
+        const observed = mergeRegisteredAssembly(recoveredName ? [...grounded, recoveredName] : grounded,
+          witnesses, frame.semantic, (id, description) => {
           if (description === "green") return l("绿色小部件", "Small green part");
           if (description === "recessed-yellow-top") return l("顶部黄色带槽部件", "Recessed yellow top piece");
+          if (description === "registered-side") return l("侧边零件 " + id, "Side part " + id);
           return l("装配零件 " + id, "Assembly part " + id);
-        }, sources.length, registered?.compactRanges, result.duplicateRegions);
+        }, sources.length, registered?.compactRanges, result.duplicateRegions, registered?.sideRanges);
         const mapped = observed.map(region => ({
           ...region,
           evidence: { ...region.evidence, image: sourceSlots[region.evidence.image - 1] + 1 },

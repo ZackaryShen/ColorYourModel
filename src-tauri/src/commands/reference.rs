@@ -249,7 +249,7 @@ pub(crate) struct RegisteredAssemblyView {
 }
 
 #[derive(Serialize)]
-struct CompactAssemblyRange {
+struct RegisteredAssemblyRange {
     start: u32,
     end: u32,
     images: Vec<usize>,
@@ -260,7 +260,9 @@ pub(crate) struct RegisteredAssemblyProof {
     witnesses: Vec<RegisteredAssemblyWitness>,
     viewpoints: Vec<RegisteredAssemblyView>,
     #[serde(rename = "compactRanges", skip_serializing_if = "Vec::is_empty")]
-    compact_ranges: Vec<CompactAssemblyRange>,
+    compact_ranges: Vec<RegisteredAssemblyRange>,
+    #[serde(rename = "sideRanges", skip_serializing_if = "Vec::is_empty")]
+    side_ranges: Vec<RegisteredAssemblyRange>,
     #[serde(rename = "directImageSlots", skip_serializing_if = "Vec::is_empty")]
     direct_image_slots: Vec<usize>,
     #[serde(rename = "bracketReliefs", skip_serializing_if = "Vec::is_empty")]
@@ -334,7 +336,7 @@ fn register_source_assembly_mode(
         PairPlacement,
     };
     use super::reference_assembly_registration::{
-        recessed_assembly_top, AssemblyAnchor, AssemblyRegistration, PhotoParity,
+        recessed_assembly_top, AssemblyAnchor, AssemblyRegistration, PhotoParity, SideCrop,
     };
     use super::reference_parity::{match_reference, ReferenceParity, ReferenceThumbnail};
 
@@ -383,6 +385,8 @@ fn register_source_assembly_mode(
     let mut targets = Vec::new();
     let mut pair_placements = Vec::new();
     let mut active_range = None;
+    let check_single_side =
+        !local_relief && holds_direct && photos.len() == 1 && active_placements.len() >= 2;
     for index in 0..source.count as usize {
         let original = layout.load(&source.path, index, &|_, _| {})?.mesh;
         let Some(placements) = original
@@ -435,7 +439,7 @@ fn register_source_assembly_mode(
         if active {
             active_range = Some(offset..model.faces.len());
         }
-        if photos.len() >= 2 {
+        if photos.len() >= 2 || check_single_side {
             for placement in placements {
                 if let Some(center) = assembly_part_center(
                     &model,
@@ -458,8 +462,21 @@ fn register_source_assembly_mode(
     let mut witnesses = Vec::new();
     let mut viewpoints = Vec::new();
     let mut compact_ranges = Vec::new();
+    let mut side_ranges = Vec::new();
     let mut paired_origins = HashSet::new();
     let mut established = HashSet::new();
+    let pair_matcher = if !pair_placements.is_empty() {
+        let pair_anchors: Vec<_> = anchors
+            .iter()
+            .map(|anchor| PairAnchor {
+                owner_id: anchor.owner_id,
+                rgb: anchor.rgb,
+            })
+            .collect();
+        AssemblyPair::new(&pair_placements, &targets, &pair_anchors).ok()
+    } else {
+        None
+    };
     if holds_direct {
         if let Ok(registration) =
             AssemblyRegistration::new(&model.vertices, &model.faces, &owners, &targets, &anchors)
@@ -468,7 +485,23 @@ fn register_source_assembly_mode(
                 if !direct {
                     continue;
                 }
-                let Some(proof) = registration.register_photo(image, PhotoParity::Direct) else {
+                let side = pair_matcher.as_ref().filter(|_| check_single_side)
+                    .and_then(|matcher| matcher.registered_side(image, *slot, &gallery));
+                let side_placement = side.as_ref().and_then(|side| placements.get(&side.owner_id));
+                if let Some(placement) = side_placement {
+                    side_ranges.push(RegisteredAssemblyRange {
+                        start: placement.first_face,
+                        end: placement.end_face,
+                        images: vec![*slot],
+                    });
+                }
+                let observed = side.and_then(|side| side.observed_crop);
+                let side_crop = observed.as_ref().map(|c| SideCrop {
+                    owner_id: c.owner_id,
+                    point: c.point,
+                    bounds: c.bounds,
+                });
+                let Some(proof) = registration.register_photo(image, PhotoParity::Direct, side_crop, !local_relief) else {
                     continue;
                 };
                 viewpoints.push(RegisteredAssemblyView {
@@ -479,6 +512,9 @@ fn register_source_assembly_mode(
                     let Some(placement) = placements.get(&evidence.owner_id) else {
                         continue;
                     };
+                    if side_placement.is_some_and(|side| side.object_id == evidence.owner_id) {
+                        continue;
+                    }
                     let mut witness = assembly_witness(
                         placement,
                         *slot,
@@ -492,18 +528,19 @@ fn register_source_assembly_mode(
                     witnesses.push(witness);
                     established.insert(evidence.owner_id);
                 }
+                if let (Some(placement), Some(evidence), Some(overlap)) =
+                    (side_placement, observed, proof.side_crop_overlap)
+                {
+                    witnesses.push(assembly_witness(
+                        placement, *slot, evidence.point, evidence.rgb, overlap,
+                    ));
+                    established.insert(evidence.owner_id);
+                }
             }
         }
     }
     if photos.len() >= 2 && established.len() < targets.len() {
-        let pair_anchors: Vec<_> = anchors
-            .iter()
-            .map(|anchor| PairAnchor {
-                owner_id: anchor.owner_id,
-                rgb: anchor.rgb,
-            })
-            .collect();
-        if let Ok(matcher) = AssemblyPair::new(&pair_placements, &targets, &pair_anchors) {
+        if let Some(matcher) = pair_matcher {
             let verified: Vec<_> = photos
                 .iter()
                 .filter_map(|(slot, image, _)| {
@@ -580,7 +617,7 @@ fn register_source_assembly_mode(
                         })
                         .collect();
                     if !images.is_empty() {
-                        compact_ranges.push(CompactAssemblyRange {
+                        compact_ranges.push(RegisteredAssemblyRange {
                             start: placement.first_face,
                             end: placement.end_face,
                             images,
@@ -648,6 +685,7 @@ fn register_source_assembly_mode(
         witnesses,
         viewpoints,
         compact_ranges,
+        side_ranges,
         direct_image_slots,
         bracket_reliefs,
     })

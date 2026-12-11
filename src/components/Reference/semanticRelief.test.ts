@@ -256,6 +256,99 @@ it("keeps the visible cavity wall in a straight-on view when the raised edge ske
   expect((await suggest())[0].faceIndices).toEqual([40]);
 });
 
+it("rechecks the registered cavity photo before using a wall reported in another view", async () => {
+  stubReliefRendering();
+  const wall: SemanticReliefProposal = {
+    id: 1, faceIndices: [30, 31], bbox: [.4, .3, .6, .4], point: [.5, .35],
+    polygon: [[.4,.3],[.6,.3],[.6,.4],[.4,.4]], angles: [8, 15, 24], pixels: 200,
+    surface: { rimAlignment: .87, insetFraction: .43, insetCoverage: 1 },
+  };
+  const trim: SemanticReliefProposal = {
+    ...wall, id: 11, faceIndices: [40], point: [.22, .74],
+    surface: { rimAlignment: .42, insetFraction: .12, insetCoverage: .68 },
+  };
+  const firstHit = new Int32Array(10000).fill(-1);
+  firstHit[35 * 100 + 50] = 30;
+  firstHit[74 * 100 + 22] = 40;
+  const front = { dataUrl: "data:image/jpeg;base64,AA==", view: "front" as const };
+  const oblique = { dataUrl: "data:image/jpeg;base64,AQ==", view: "oblique" as const };
+  const opposite = { dataUrl: "data:image/jpeg;base64,Ag==", view: "back" as const };
+  const targetDataUrl = front.dataUrl;
+  const focus = "Find the recess inner wall";
+  const wrong = { name: "Inner wall", focus, profile: "recess-wall", image: 1, point: [.65,.32], targetPoint: null };
+  const verified = { ...wrong, point: [.46,.37], targetPoint: wall.point };
+  let physical = true;
+  let confirmed = true;
+  let supplementFindsWall = true;
+  let observedInRegistered = false;
+  let surplusObservations = false;
+  invoke.mockImplementation(async (method: string, args) => {
+    if (method === "observe_semantic_reliefs") {
+      if (args.references.length > 1) return [
+        observedInRegistered ? { ...verified, image: 2 } : wrong,
+        ...(surplusObservations ? [
+          { ...wrong, name: "Left inner wall" },
+          { ...wrong, name: "Rear inner wall", image: 2, targetPoint: trim.point },
+          { ...wrong, name: "Right inner wall" },
+        ] : []),
+      ];
+      expect(args.references).toEqual([front]);
+      return supplementFindsWall ? [verified] : [];
+    }
+    if (args.ids[0] === 11) return { id: 11, point: wrong.point };
+    expect(args.reference).toEqual(front);
+    expect(args.observation).toEqual({ ...verified, image: 2 });
+    return confirmed ? { id: 1, point: [.47,.38] } : null;
+  });
+  const owner = Array.from({ length: 23 }, (_, i) => i + 18);
+  const suggest = () => suggestSemanticReliefs({
+    config: { endpoint: "", model: "", apiKey: "" },
+    references: [oblique, front, opposite], targetDataUrl, focus, language: "en",
+    viewpoints: [{ image: 3, towardCamera: [0, 1] }, { image: 2, towardCamera: [0, -1] }],
+    cavityHosts: [2, 3].map(image => ({ start: 18, end: 41, image, point: [.35,.4] })),
+    partIds: new Map([[1, owner]]),
+    reliefModel: async () => ({ proposals: [trim, wall],
+      raster: { width: 100, height: 100, firstHit, towardCamera: [0, -1, 0] },
+      cavity: { mesh: { vertices: [], faces: [] }, find: async () => physical ? {
+        left: [18], right: [19], rear: [30, 31, 32],
+        axes: { inward: [0, -1, 0], lateral: [1, 0, 0], up: [0, 0, 1] },
+      } : null },
+    }),
+  }, () => true);
+  expect(await suggest()).toMatchObject([{ faceIndices: [30, 31], evidence: { image: 2, point: [.47,.38] } }]);
+  expect(invoke.mock.calls.filter(([method]) => method === "observe_semantic_reliefs")).toHaveLength(2);
+
+  invoke.mockClear();
+  observedInRegistered = true;
+  expect(await suggest()).toMatchObject([{ faceIndices: [30, 31] }]);
+  expect(invoke.mock.calls.filter(([method]) => method === "observe_semantic_reliefs")).toHaveLength(1);
+
+  observedInRegistered = false;
+  physical = false;
+  expect(await suggest()).toEqual([]);
+  physical = true;
+  confirmed = false;
+  expect(await suggest()).toEqual([]);
+  confirmed = true;
+  supplementFindsWall = false;
+  expect(await suggest()).toEqual([]);
+
+  invoke.mockClear();
+  supplementFindsWall = true;
+  surplusObservations = true;
+  expect(await suggest()).toMatchObject([{ faceIndices: [30, 31], evidence: { image: 2, point: [.47,.38] } }]);
+  expect(invoke.mock.calls.filter(([method]) => method === "choose_semantic_relief").map(([, args]) => args.ids))
+    .toEqual([[1]]);
+  expect(invoke.mock.calls.filter(([method]) => method === "observe_semantic_reliefs")).toHaveLength(2);
+
+  invoke.mockClear();
+  observedInRegistered = true;
+  expect(await suggest()).toMatchObject([{ faceIndices: [30, 31] }]);
+  expect(invoke.mock.calls.filter(([method]) => method === "choose_semantic_relief").map(([, args]) => args.ids))
+    .toEqual([[1]]);
+  expect(invoke.mock.calls.filter(([method]) => method === "observe_semantic_reliefs")).toHaveLength(1);
+});
+
 it("requires a visible rear inverted triangle even when the same mesh region wins", async () => {
   stubReliefRendering();
   const triangle: SemanticReliefProposal = {

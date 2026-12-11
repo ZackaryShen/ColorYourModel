@@ -45,6 +45,7 @@ enum ReviewKind {
     Guided,
     Detached(&'static str),
     Assembly { language: &'static str, focus: Arc<str> },
+    RegisteredWhole(&'static str),
 }
 
 const REVIEW_GUIDED_PART: &str = r#"Act as an independent geometry verifier. Image 1 is the colored photo and Image 2 shows a detached part rendered in neutral gray from multiple angles. Does the photo VISIBLY contain this exact part? Compare the shape and surface relief of the actual candidate area, not the model's gray color. Similar edges, wings, symmetry, a mounting recess, adjacent shell, a rear view of a different piece, or the surrounding trim are not proof. A valid match needs at least two matching landmarks visible in both images on the same physical component, such as the relative position and spacing of a recess, rib banks, or a protruding edge. The assembly or viewing angle can hide a hole or underside; do not require a hidden feature if the exposed landmarks independently match. Allow a part to be absent. If the target is absent or the proposal describes a different piece, return match false even when the proposed color exists somewhere in the photo.
@@ -283,6 +284,10 @@ async fn review_guided_region(
             }
             prompt
         }
+        ReviewKind::RegisteredWhole(language) => format!(
+            "{REVIEW_ASSEMBLY_PART} In photo 1 the registered sample {} marks the continuous base material of target {}. Compare the full highlighted outline, including the position of any cutouts or inserts. Name the whole physical piece in {language}, using a recognizable part name if the outline supports it. The sampled color and point are only evidence for the base. Do not name an inset, pupil, decal, paint stripe or adjacent shell. Return a referencePoint inside that same continuous base.",
+            region["evidence"]["point"], region["partIds"]
+        ),
         ReviewKind::Guided => {
             let proposal = json!({
         "name": region["name"],
@@ -339,6 +344,38 @@ async fn review_guided_region(
     region["name"] = json!(name);
     region["evidence"]["point"] = json!(point);
     Ok(Some(region))
+}
+
+#[tauri::command]
+pub async fn name_registered_assembly_part(
+    config: VisionConfig,
+    reference: VisionReference,
+    target_data_url: String,
+    part_id: u32,
+    sample: Point,
+    color: String,
+    language: String,
+) -> Result<Option<Value>, String> {
+    if part_id == 0 || !sample.iter().all(|value| (0.0..=1.0).contains(value))
+        || !valid_color(&json!(color)) {
+        return Err("Invalid registered assembly sample.".into());
+    }
+    let (source, view) = reference.image_and_view();
+    super::vision::validate_image(source)?;
+    super::vision::validate_image(&target_data_url)?;
+    let photo = decode_primary(source)?;
+    if !color_supported(&photo, sample, material_rgb(&color)) {
+        return Ok(None);
+    }
+    let language = if language == "zh" { "Simplified Chinese" } else { "English" };
+    let choice = json!({
+        "partIds": [part_id], "anchor": null, "color": color,
+        "evidence": {"image": 1, "point": sample}
+    });
+    Ok(review_guided_region(&config, choice, source, view, &target_data_url,
+        ReviewKind::RegisteredWhole(language), None).await?.map(|region| json!({
+            "name": region["name"], "point": region["evidence"]["point"]
+        })))
 }
 
 async fn review_guided_analysis(

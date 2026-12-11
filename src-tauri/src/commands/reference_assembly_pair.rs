@@ -1,4 +1,4 @@
-use image::{imageops, RgbImage};
+use image::{imageops, GrayImage, Luma, RgbImage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -34,6 +34,11 @@ pub(crate) struct PairedWitness {
     pub hue_distance: f64,
 }
 
+pub(super) struct RegisteredSide {
+    pub owner_id: u32,
+    pub observed_crop: Option<PairedWitness>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PairRegistrationError {
     InvalidPlacements,
@@ -44,6 +49,8 @@ pub(crate) enum PairRegistrationError {
 }
 
 const PHOTO_SIDE: u32 = 900;
+// Re-encodes retain the same material footprint. A nearby swatch can still fall inside its rectangle.
+const MIN_SAME_EXPOSURE_IOU: f64 = 2.0 / 3.0;
 const TARGET_HUE_RADIUS: f64 = 9.0;
 const CROSS_PHOTO_HUE_RADIUS: f64 = 8.0;
 
@@ -280,6 +287,59 @@ impl AssemblyPair {
             .collect()
     }
 
+    pub(super) fn registered_side(
+        &self,
+        image: &RgbImage,
+        source_slot: usize,
+        gallery: &[RgbImage],
+    ) -> Option<RegisteredSide> {
+        let mapping = match_direct_origin_mapping(image, gallery)?;
+        let archive = gallery.get(mapping.gallery_index)?;
+        let crop = |image| {
+            self.side_crop(&PairPhoto {
+                image,
+                source_slot,
+                origin_id: mapping.origin,
+                parity: PhotoParity::Direct,
+            })
+        };
+        let archived = crop(archive)?;
+        // Compare position in the same authenticated exposure. The color must still
+        // come from the upload, so a repaint can pass but a moved patch cannot.
+        let observed_crop = crop(image)
+            .filter(|observed| {
+                observed.witness.owner_id == archived.witness.owner_id
+                    && same_exposure_crop(observed, &archived, mapping)
+            })
+            .map(|observed| observed.witness);
+        Some(RegisteredSide {
+            owner_id: archived.witness.owner_id,
+            observed_crop,
+        })
+    }
+
+    fn side_crop(&self, photo: &PairPhoto<'_>) -> Option<SideMaterial> {
+        let view = self.analyze(photo)?;
+        let mut candidates = view.candidates.iter().filter(|candidate| {
+            self.families
+                .iter()
+                .all(|anchor| hue_gap(candidate.hue, anchor.hue) > CROSS_PHOTO_HUE_RADIUS)
+        });
+        let region = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        let witness = view.witness(self.side_owner[usize::from(view.side > 0)], region, 0.0)?;
+        let mut footprint = GrayImage::new(view.size.width as u32, view.size.height as u32);
+        let width = view.crop.size().width;
+        for &member in &region.members {
+            let x = (view.crop.left + member % width) as u32;
+            let y = (view.crop.top + member / width) as u32;
+            footprint.put_pixel(x, y, Luma([1]));
+        }
+        Some(SideMaterial { witness, footprint })
+    }
+
     fn analyze<'a>(&self, photo: &'a PairPhoto<'a>) -> Option<PartnerView<'a>> {
         if photo.parity != PhotoParity::Direct
             || photo.source_slot == 0
@@ -312,6 +372,53 @@ impl AssemblyPair {
             candidates,
         })
     }
+}
+
+struct SideMaterial {
+    witness: PairedWitness,
+    footprint: GrayImage,
+}
+
+fn same_exposure_crop(observed: &SideMaterial, archived: &SideMaterial, mapping: DirectOriginMapping) -> bool {
+    let image = &observed.footprint;
+    let archive = &archived.footprint;
+    let uploaded_side = f64::from(image.width().max(image.height()));
+    let archive_side = f64::from(archive.width().max(archive.height()));
+    // The exposure transform is centered on the full photo, not on the colored region.
+    let map_axis = |uploaded: u32, source: u32, offset: f64| -> Vec<u32> {
+        let center = f64::from(uploaded - 1) * 0.5;
+        let source_center = f64::from(source - 1) * 0.5;
+        (0..uploaded)
+            .map(|pixel| {
+                let centered = (f64::from(pixel) - center) / uploaded_side;
+                (((centered - offset) / mapping.scale) * archive_side + source_center).round()
+                    as i32 as u32
+            })
+            .collect()
+    };
+    let columns = map_axis(image.width(), archive.width(), mapping.offset[0]);
+    let rows = map_axis(image.height(), archive.height(), mapping.offset[1]);
+    let archived_has = |x: u32, y: u32| {
+        archive
+            .get_pixel_checked(columns[x as usize], rows[y as usize])
+            .is_some_and(|pixel| pixel.0[0] != 0)
+    };
+    let [x, y] = observed.witness.point;
+    let x = (x * f64::from(image.width() - 1)).round() as u32;
+    let y = (y * f64::from(image.height() - 1)).round() as u32;
+    if x == 0 || y == 0 || x + 1 >= image.width() || y + 1 >= image.height()
+        || !(y - 1..=y + 1).all(|row| (x - 1..=x + 1).all(|column| archived_has(column, row)))
+    {
+        return false;
+    }
+    let (mut intersection, mut union) = (0, 0);
+    for (x, y, pixel) in image.enumerate_pixels() {
+        let uploaded = pixel.0[0] != 0;
+        let archived = archived_has(x, y);
+        intersection += u32::from(uploaded && archived);
+        union += u32::from(uploaded || archived);
+    }
+    union > 0 && f64::from(intersection) >= MIN_SAME_EXPOSURE_IOU * f64::from(union)
 }
 
 fn minus(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -1282,6 +1389,26 @@ mod tests {
             }
         }
         result
+    }
+
+    #[test]
+    fn single_side_needs_the_archived_footprint_even_with_the_same_bounds() {
+        let analyzer = AssemblyPair::new(&PLACEMENTS, &[100, 200, 300], &PALETTE).unwrap();
+        let blue = [48, 104, 214];
+        let archive = photo(PALETTE[0].rgb, blue);
+        let gallery = [archive.clone()];
+        let mut changed = archive.clone();
+        for x in 38..47 {
+            for y in 134..176 {
+                changed.put_pixel(x, y, image::Rgb([238, 238, 236]));
+            }
+        }
+
+        let original = analyzer.registered_side(&archive, 1, &gallery).unwrap();
+        assert_eq!(original.observed_crop.unwrap().rgb, blue);
+        let changed = analyzer.registered_side(&changed, 1, &gallery).unwrap();
+        assert_eq!(changed.owner_id, original.owner_id);
+        assert!(changed.observed_crop.is_none());
     }
 
     #[test]
