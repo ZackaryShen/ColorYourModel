@@ -39,6 +39,9 @@ import { requestedCavitySides, requestsCavityRear } from "./semanticReliefCavity
 import { bindRegisteredDetails, readFilledModelGuide } from "./referenceDetailBinding";
 import { bindPhotoMaterials, readPhotoMaterials, reviewObliqueDetails } from "./photoMaterials";
 import { bindTireBands } from "./referenceTires";
+import { matchEvidence } from "./geometryEvidence";
+import { geometryAtlas } from "./geometryAtlas";
+import { adjacentRegions, bindClasses, connectedClass } from "./geometryClasses";
 import { GeometryReview, useGeometryReview } from "./GeometryReview";
 import type { TireJob, TireResult } from "./referenceTires.worker";
 import type { ReferenceBandJob, RimMaskJob } from "./band.worker";
@@ -114,7 +117,8 @@ export function ReferenceDialog({
     viewport = useRef<ReferenceViewportHandle>(null);
   const serial = useRef(0),
     live = useRef(false);
-  const appendingView = useRef(false);
+  const preserveOnStop = useRef(false);
+  const geometrySources = useRef<number[]>([]);
   const [mode, setMode] = useState<"semantic" | "panda">("semantic");
   const isSemantic = mode === "semantic";
   const [focus, setFocus] = useState("");
@@ -257,10 +261,11 @@ export function ReferenceDialog({
 
   function clearResult(keepManualWall = false) {
     serial.current++;
-    appendingView.current = false;
+    preserveOnStop.current = false;
     setItems([]);
     setSemanticItems([]);
     geometry.reset();
+    geometrySources.current = [];
     setRimFit(undefined);
     setSemanticSubject(null);
     setSemanticActive("");
@@ -395,7 +400,7 @@ export function ReferenceDialog({
     const retained = previousView ? selectedSemanticItems : [];
     if (retained.length) {
       serial.current++;
-      appendingView.current = true;
+      preserveOnStop.current = true;
       setError("");
       setNote("");
       setEdit(false);
@@ -618,7 +623,10 @@ export function ReferenceDialog({
           analysisNote = [analysisNote, l("CYM 几何分区不可用，仅显示语义候选。",
             "Geometry unavailable. Showing semantic candidates only.")].filter(Boolean).join(" ");
         }
-        if (!retained.length) geometry.setLabels(labels ?? undefined);
+        if (!retained.length) {
+          geometry.setLabels(labels ?? undefined);
+          geometrySources.current = sourceSlots;
+        }
         setSemanticItems(combined);
         setSemanticActive(additions[0]?.id ?? retained[0]?.id ?? "");
         setNote([analysisNote, reflected > 0
@@ -692,7 +700,62 @@ export function ReferenceDialog({
       }
     } finally {
       if (request === serial.current) {
-        appendingView.current = false;
+        preserveOnStop.current = false;
+        setBusy(false);
+      }
+    }
+  }
+  async function classifyGeometry() {
+    if (busy || saving || !viewport.current || !bound || !geometry.eligible.length) return;
+    if (!providerConfigured) { setProviderOpen(true); return; }
+    const request = ++serial.current;
+    const current = () => live.current && request === serial.current;
+    const slots = geometrySources.current;
+    preserveOnStop.current = true;
+    setBusy(true);
+    setError("");
+    setPickParts(false);
+    setEdit(false);
+    geometry.setPicking(false);
+    setVisionStartedAt(performance.now());
+    setAnalysisStatus(l("正在为可见几何区编号…", "Numbering visible geometry regions…"));
+    try {
+      await afterPaint();
+      if (!current()) return;
+      const frame = await viewport.current.capture("geometry", current);
+      const { targetDataUrl, regionIds, byId, visible } = await geometryAtlas(frame, geometry.eligible, current);
+      if (!current()) return;
+      if (!regionIds.length) {
+        setError(l("当前视角没有足够大的可见分区，请旋转或放大模型。",
+          "No region is large enough to label. Rotate or zoom in."));
+        return;
+      }
+      setAnalysisStatus(l(`AI 正在核对 ${regionIds.length} 个几何区…`, `Checking ${regionIds.length} geometry regions…`));
+      const pairs = adjacentRegions(byId, geometry.eligible, bound.mesh.faces, bound.mesh.vertices.length / 3);
+      const reply = await invoke<Parameters<typeof bindClasses>[0]>("classify_geometry_regions", {
+        config, language, targetDataUrl, regionIds, adjacentPairs: pairs,
+        references: slots.map(i => ({ dataUrl: orderedReferences[i].url, view: orderedReferences[i].view })),
+      });
+      if (!current()) return;
+      const matches = new Map<number, ReturnType<typeof matchEvidence>>();
+      const classes = bindClasses(reply, byId, geometry.eligible, slots).filter(c => {
+        if (!connectedClass(c.numbers, pairs)) return false;
+        const i = c.evidence.image - 1;
+        if (visible && !matches.has(i)) matches.set(i, matchEvidence(visible, orderedReferences[i].pixels));
+        return matches.get(i)?.(c) ?? true;
+      });
+      if (!classes.length) {
+        setError(l("当前视角没有可靠匹配，已保留原分区。", "No reliable match. Kept the current regions."));
+        return;
+      }
+      geometry.setClassification({ classes, guide: targetDataUrl });
+      geometry.setMerge(true);
+    } catch (err) {
+      if (current()) setError(l("归类失败，已保留原分区。", "Grouping failed. Kept the current regions. ") + String(err));
+    } finally {
+      if (current()) {
+        preserveOnStop.current = false;
+        setVisionStartedAt(undefined);
         setBusy(false);
       }
     }
@@ -1183,9 +1246,9 @@ export function ReferenceDialog({
               />
               {visionStartedAt !== undefined && (
                 <button type="button" className="cym-btn" onClick={() => {
-                  if (appendingView.current) {
+                  if (preserveOnStop.current) {
                     serial.current++;
-                    appendingView.current = false;
+                    preserveOnStop.current = false;
                     setBusy(false);
                     setVisionStartedAt(undefined);
                   } else {
@@ -1211,7 +1274,8 @@ export function ReferenceDialog({
               )}
             </div>
           )}
-          {geometry.preview && <GeometryReview review={geometry} items={partitioned} zh={language === "zh"}
+          {geometry.preview && <GeometryReview review={geometry} items={partitioned}
+            references={orderedReferences} onClassify={() => void classifyGeometry()} zh={language === "zh"}
             disabled={busy || saving} onPickStart={() => { setPickParts(false); setEdit(false); }} />}
           {rimFit && <label className="reference-geometry-review">
             {l("轮心留白 · OpenSCAD", "Hub clearance · OpenSCAD")}

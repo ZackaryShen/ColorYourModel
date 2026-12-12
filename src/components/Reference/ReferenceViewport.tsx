@@ -71,7 +71,7 @@ export interface LockedView {
   };
 }
 export interface ReferenceViewportHandle {
-  capture: (mode?: "semantic", active?: () => boolean) => Promise<LockedView>;
+  capture: (mode?: "semantic" | "geometry", active?: () => boolean) => Promise<LockedView>;
   shapeGuide?: () => string | undefined;
 }
 interface Props {
@@ -279,7 +279,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
           locked.updateMatrixWorld();
           const side = Math.min(640, canvas.width);
           const image = await new Promise<string>((resolve, reject) => {
-            if (editableFaceCount === undefined) object.material = neutralMaterial;
+            if (editableFaceCount === undefined || mode === "geometry") object.material = neutralMaterial;
             else setBaseColors(assemblyTarget);
             draw();
             try {
