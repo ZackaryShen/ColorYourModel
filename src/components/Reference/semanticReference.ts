@@ -273,17 +273,40 @@ function reviewedPointIsInsideMaterial(
   return true;
 }
 
+function neutralDark(color: string | null): boolean {
+  return color !== null && /^#[0-9a-f]{6}$/i.test(color) && Math.max(...hexLevels(color)) <= 66 && !chromaticHex(color);
+}
+
 function certifiedDarkSample(witness: RegisteredAssemblyWitness): boolean {
-  const { color } = witness;
-  return /^#[0-9a-f]{6}$/i.test(color) && Math.max(...hexLevels(color)) <= 66 && !chromaticHex(color) &&
-    reviewedPointIsInsideMaterial({ color, evidence: witness }, witness);
+  return neutralDark(witness.color) && reviewedPointIsInsideMaterial({ color: witness.color, evidence: witness }, witness);
 }
 
 function darkWholePartLabel(name: string): string {
-  return name.replace(/(面罩|护罩|外壳|盖板)的?(?:眼部|眼周|眼睛)(?:区域|部分|涂装)$/, "$1")
+  return name.replace(/(面罩|护罩|外壳|盖板)的?(?:眼部|眼周|眼睛|眼眶)(?:区域|部分|涂装|装饰|图案)$/, "$1")
     .replace(/(面罩|护罩|外壳|盖板)(?:上|表面)的?.*(?:图案|涂装|贴花|条纹|标记)$/, "$1")
     .replace(/\b(faceplate|visor|shroud|shell)(?:['’]s)?\s+(?:eye|ocular)\s+(?:area|region|section)$/i, "$1");
 }
+
+function claimsWholeFacialFrame(region: SemanticRegion): boolean {
+  return wholeClaim(region) && /(?:护目镜框|面罩(?:外)?框|\b(?:visor|goggles?|faceplate) frame)$/i.test(region.name);
+}
+
+function claimsWholeFaceplateDecal(region: SemanticRegion): boolean {
+  return region.kind === "part" && wholeClaim(region) &&
+    /(?:面罩.{0,12}(?:贴纸|贴花)|\b(?:visor|faceplate) (?:decal|sticker))$/i.test(region.name);
+}
+
+function namedDecorationHost(region: SemanticRegion): string | undefined {
+  if (wholeClaim(region)) return;
+  return region.name.match(/^(黑色(?:眼部|前脸|面部)?(?:面板|面罩))(?:上|表面)的.+(?:图案|涂装|装饰|贴花)$/)?.[1] ??
+    region.name.match(/\b(?:pattern|paint|decoration|decal) on (?:the |a )?(black (?:eye panel|faceplate|visor))$/i)?.[1];
+}
+
+export function needsWholePanelShapeCheck(region: SemanticRegion): boolean {
+  return claimsWholeFacialFrame(region) || claimsWholeFaceplateDecal(region) || namedDecorationHost(region) !== undefined;
+}
+
+const blackFaceplateName = (name: string) => /\p{Script=Han}/u.test(name) ? "黑色面罩" : "Black visor";
 
 export async function recoverRegisteredWholeName(input: {
   config: VisionConfig;
@@ -293,8 +316,9 @@ export async function recoverRegisteredWholeName(input: {
   regions: readonly SemanticRegion[];
   witnesses: readonly RegisteredAssemblyWitness[];
   language: string;
+  filledProfile?: boolean;
 }): Promise<SemanticRegion | undefined> {
-  const { config, references, targetDataUrl, target, witnesses, regions, language } = input;
+  const { config, references, targetDataUrl, target, witnesses, regions, language, filledProfile } = input;
   const partId = [...target.wholePartIds ?? []][0];
   if (target.wholePartIds?.size !== 1 || target.parts.size !== 1 ||
       regions.some(region => wholeClaim(region) && region.partIds.includes(partId))) return;
@@ -303,6 +327,19 @@ export async function recoverRegisteredWholeName(input: {
       wholePartInRange(target, item) === partId && certifiedDarkSample(item);
   });
   if (!witness) return;
+  const whole = (name: string): SemanticRegion => ({
+    name, kind: "part", color: witness.color, evidence: { image: witness.image, point: witness.point },
+    partIds: [partId], contour: [], anchor: null,
+  });
+  if (filledProfile) {
+    // An explicit visual description of the decorated host can name the same verified part.
+    const hosts = new Set(regions.flatMap(region => {
+      if (region.partIds.length !== 1 || region.partIds[0] !== partId || region.evidence.image !== witness.image) return [];
+      const host = namedDecorationHost(region);
+      return host ? [host] : [];
+    }));
+    if (hosts.size === 1) return whole([...hosts][0]);
+  }
   const suggestion = await invoke<unknown>("name_registered_assembly_part", {
     config, reference: references[witness.image - 1], targetDataUrl, partId,
     sample: witness.point, color: witness.color, language,
@@ -314,8 +351,7 @@ export async function recoverRegisteredWholeName(input: {
       /^(?:(?:黑色)?(?:装配)?(?:零件|部件)|(?:black )?(?:assembly )?(?:part|component))(?:\s*[0-9]+)?$/i.test(name)) return;
   const evidence = { image: witness.image, point: point(response.point) };
   if (!reviewedPointIsInsideMaterial({ evidence, color: witness.color }, witness)) return;
-  return { name, kind: "part", color: witness.color, evidence: { ...evidence, point: witness.point },
-    partIds: [partId], contour: [], anchor: null };
+  return whole(name);
 }
 
 function compactLabelMaterialMatches(region: SemanticRegion, color: string): boolean {
@@ -342,7 +378,7 @@ function nearbyCompactLabel(witness: RegisteredAssemblyWitness, bounds: NonNulla
 }
 
 export function mergeRegisteredAssembly(
-  regions: SemanticRegion[],
+  inputRegions: SemanticRegion[],
   witnesses: readonly RegisteredAssemblyWitness[],
   target: Pick<SemanticTarget, "parts" | "wholePartIds">,
   name: (part: number, description?: "green" | "recessed-yellow-top" | "registered-side") => string,
@@ -350,8 +386,14 @@ export function mergeRegisteredAssembly(
   compactRanges: readonly RegisteredAssemblyRange[] = [],
   duplicateRegions: readonly SemanticRegion[] = [],
   sideRanges: readonly RegisteredAssemblyRange[] = [],
+  filledProfile = false,
 ): SemanticRegion[] {
   const { wholePartIds } = target;
+  const regions = filledProfile && target.parts.size === 1 && wholePartIds?.size === 1
+    ? inputRegions.map(region => region.partIds.length === 1 && wholePartIds.has(region.partIds[0]) &&
+        neutralDark(region.color) && claimsWholeFaceplateDecal(region)
+        ? { ...region, name: blackFaceplateName(region.name) } : region)
+    : inputRegions;
   if (!wholePartIds || (!witnesses.length && !compactRanges.length && !sideRanges.length)) return regions;
   const partInRange = (range: AssemblyFaceRange) => wholePartInRange(target, range);
   const compactParts = new Map(compactRanges.map(range => [partInRange(range), range.images]));
@@ -411,7 +453,11 @@ export function mergeRegisteredAssembly(
       else if (conflictingLabel) label = name(id);
       // The broad dark component can include nearby shadows. Keep the measured sample for an isolated part.
       const preferMeasuredPoint = target.parts.size === 1 && certifiedDarkSample(witness);
-      if (preferMeasuredPoint) label = darkWholePartLabel(label);
+      if (preferMeasuredPoint) {
+        label = filledProfile && claimsWholeFacialFrame(candidate)
+          ? blackFaceplateName(label)
+          : darkWholePartLabel(label);
+      }
       output[index] = { ...candidate, name: label, color, evidence: reviewed && !preferMeasuredPoint ? candidate.evidence : evidence };
     } else if (!output.some(coversWholePart)) {
       output.push({ name: name(id, recessedYellow ? "recessed-yellow-top" : undefined),

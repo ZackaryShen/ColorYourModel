@@ -332,8 +332,8 @@ fn register_source_assembly_mode(
     use super::reference_assembly_badge::BadgeLock;
     use super::reference_assembly_bracket::{find_bracket_relief, find_chin_relief, BracketAssembly};
     use super::reference_assembly_pair::{
-        certifies_direct_origin, match_pair_origin, AssemblyPair, PairAnchor, PairPhoto,
-        PairPlacement,
+        certifies_direct_origin, match_direct_origin_mapping, match_pair_origin, AssemblyPair,
+        PairAnchor, PairPhoto, PairPlacement,
     };
     use super::reference_assembly_registration::{
         recessed_assembly_top, AssemblyAnchor, AssemblyRegistration, PhotoParity, SideCrop,
@@ -360,6 +360,7 @@ fn register_source_assembly_mode(
         .iter()
         .filter_map(ReferenceThumbnail::from_image)
         .collect();
+    let mut archived_direct = HashMap::new();
     let photos = images
         .iter()
         .enumerate()
@@ -368,6 +369,13 @@ fn register_source_assembly_mode(
             let pixels = super::vision::decode_primary(image).ok()?;
             match match_reference(&pixels, &thumbnails) {
                 ReferenceParity::Direct(_) => Some((index + 1, pixels, true)),
+                ReferenceParity::Unknown if !local_relief && active_placements.len() == 2 => {
+                    let mapping = match_direct_origin_mapping(&pixels, &gallery);
+                    if let Some(mapping) = mapping {
+                        archived_direct.insert(index + 1, mapping);
+                    }
+                    Some((index + 1, pixels, mapping.is_some()))
+                }
                 ReferenceParity::Unknown => Some((index + 1, pixels, false)),
                 ReferenceParity::Reflected(_) => None,
             }
@@ -501,7 +509,29 @@ fn register_source_assembly_mode(
                     point: c.point,
                     bounds: c.bounds,
                 });
-                let Some(proof) = registration.register_photo(image, PhotoParity::Direct, side_crop, !local_relief) else {
+                let mapping = archived_direct.get(slot);
+                let mut proof = registration.register_photo(
+                    image,
+                    PhotoParity::Direct,
+                    side_crop,
+                    !local_relief,
+                    mapping.is_some(),
+                );
+                if proof.as_ref().is_none_or(|evidence| {
+                    evidence.parts.is_empty() && evidence.side_crop_overlap.is_none()
+                }) {
+                    if let Some(mapped) = mapping.and_then(|mapping| {
+                        registration.register_archived_side(
+                            image,
+                            gallery.get(mapping.gallery_index)?,
+                            mapping.scale,
+                            mapping.offset,
+                        )
+                    }) {
+                        proof = Some(mapped);
+                    }
+                }
+                let Some(proof) = proof else {
                     continue;
                 };
                 viewpoints.push(RegisteredAssemblyView {

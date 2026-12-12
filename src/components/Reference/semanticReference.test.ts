@@ -48,6 +48,15 @@ it("names a certified dark whole part without inheriting a photographed detail's
   expect(await recoverRegisteredWholeName({ ...request, target: { ...target, wholePartIds: new Set<number>() } })).toBeUndefined();
   expect(await recoverRegisteredWholeName({ ...request, witnesses: [{ ...witness, sourceRegion: undefined }] })).toBeUndefined();
   expect(invoke).not.toHaveBeenCalled();
+
+  const mappedDecoration = { ...detail, name: "黑色眼部面板上的橙色眼部图案" };
+  expect(await recoverRegisteredWholeName({ ...request, regions: [mappedDecoration], filledProfile: true }))
+    .toMatchObject({ name: "黑色眼部面板", kind: "part", evidence: { image: 1, point: witness.point }, partIds: [7] });
+  expect(invoke).not.toHaveBeenCalled();
+  vi.mocked(invoke).mockResolvedValueOnce(null);
+  const differentPhoto = { ...mappedDecoration, evidence: { ...mappedDecoration.evidence, image: 2 } };
+  expect(await recoverRegisteredWholeName({ ...request, regions: [differentPhoto], filledProfile: true })).toBeUndefined();
+  expect(invoke).toHaveBeenCalledTimes(1);
 });
 
 it("keeps recognized parts besides a fabricated ID, bad evidence and invalid contours", () => {
@@ -379,9 +388,29 @@ it("uses the registered point for a certified dark whole part even when the mode
   const wholeLabel = (name: string, kind = region.kind) =>
     mergeRegisteredAssembly([{ ...region, name, kind }], [witness], target, String, 2)[0].name;
   expect(wholeLabel("黑色面罩眼部区域")).toBe("黑色面罩");
+  expect(wholeLabel("黑色面罩眼部装饰")).toBe("黑色面罩");
+  expect(wholeLabel("黑色面罩眼部装饰", "detail")).toBe("黑色面罩眼部装饰");
   expect(wholeLabel("黑色面罩上的橙色眼状图案")).toBe("黑色面罩");
   expect(wholeLabel("黑色面罩上的橙色眼状图案", "detail")).toBe("黑色面罩上的橙色眼状图案");
   expect(wholeLabel("Black visor eye area")).toBe("Black visor");
   expect(wholeLabel("黑色面罩眼部区域", "detail")).toBe("黑色面罩眼部区域");
   expect(wholeLabel("黑色装饰面板")).toBe("黑色装饰面板");
+  const goggles = { ...region, name: "面部黑色护目镜框" };
+  const verifyFilledPanel = (candidate = goggles, proof = witness, filled = true) =>
+    mergeRegisteredAssembly([candidate], [proof], target, String, 2, [], [], [], filled)[0];
+  expect(verifyFilledPanel()).toMatchObject({
+    name: "黑色面罩", partIds: [1], evidence: { image: 1, point: witness.point },
+  });
+  expect(verifyFilledPanel({ ...goggles, name: "Black visor frame" }).name).toBe("Black visor");
+  expect(verifyFilledPanel({ ...goggles, name: "黑色安装框" }).name).toBe("黑色安装框");
+  expect(verifyFilledPanel(goggles, witness, false).name).toBe(goggles.name);
+  expect(verifyFilledPanel(goggles, { ...witness, sourceRegion: undefined }).name).toBe(goggles.name);
+  expect(verifyFilledPanel({ ...goggles, kind: "detail" }).name).toBe(goggles.name);
+  const decal = { ...region, name: "正面橙色眼睛黑色面罩贴纸" };
+  const verifiedLowResolutionLabel = (candidate = decal, filled = true) =>
+    mergeRegisteredAssembly([candidate], [], target, String, 2, [], [], [], filled)[0];
+  expect(verifiedLowResolutionLabel()).toMatchObject({ name: "黑色面罩", evidence: decal.evidence });
+  expect(verifiedLowResolutionLabel(decal, false).name).toBe(decal.name);
+  expect(verifiedLowResolutionLabel({ ...decal, color: "#F37216" }).name).toBe(decal.name);
+  expect(verifiedLowResolutionLabel({ ...decal, name: "左侧警示贴纸" }).name).toBe("左侧警示贴纸");
 });

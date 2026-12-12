@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { modelDetailMasks, photoDetailCarriers, photoDetailMaterial } from "./referenceDetailMasks";
+import { modelDetailMasks, modelGuideHasFilledProfile, photoDetailCarriers, photoDetailMaterial } from "./referenceDetailMasks";
 import { detailMaskBounds } from "./referenceDetailRegistration";
 
 function raster(size: number, rgb: (x: number, y: number) => [number, number, number]) {
@@ -11,6 +11,20 @@ function raster(size: number, rgb: (x: number, y: number) => [number, number, nu
 }
 
 describe("detail evidence masks", () => {
+  it("requires a filled silhouette in both broad-side views of an isolated panel", () => {
+    const model = raster(80, (x, y) =>
+      x % 40 >= 4 && x % 40 < 36 && y >= 10 && y < 27 ? [205, 208, 210] : [52, 60, 70]);
+    expect(modelGuideHasFilledProfile(model)).toBe(true);
+
+    for (let y = 14; y < 23; y++) {
+      for (const left of [49, 61]) {
+        for (let x = left; x < left + 9; x++) model.data.set([52, 60, 70, 255], (y * 80 + x) * 4);
+      }
+    }
+    expect(modelGuideHasFilledProfile(model)).toBe(false);
+    expect(modelGuideHasFilledProfile(raster(80, () => [52, 60, 70]))).toBe(false);
+  });
+
   it("finds the continuous shape of a reference component that contains separate paint", () => {
     const source = raster(80, (x, y) => x >= 9 && x < 70 && y >= 23 && y < 55
       ? x > 21 && x < 38 && y > 30 && y < 48 ? [243, 114, 24] : [33, 31, 30]

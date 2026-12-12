@@ -1,5 +1,6 @@
 import type { SemanticRegion } from "./semanticReference";
 import type { DetailRegistrationRequest } from "./referenceDetail.worker";
+import { modelGuideHasFilledProfile } from "./referenceDetailMasks";
 
 const MAX_SIZE = 420;
 
@@ -18,6 +19,10 @@ async function readImage(url: string): Promise<ImageData> {
   } finally {
     bitmap.close();
   }
+}
+
+export async function readFilledModelGuide(url: string): Promise<boolean> {
+  return modelGuideHasFilledProfile(await readImage(url));
 }
 
 export async function bindRegisteredDetails(

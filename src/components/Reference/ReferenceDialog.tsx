@@ -30,13 +30,13 @@ import {
 import { refineVisionOutlines } from "./localPatches";
 import {
   analyzeSemanticReference, bindSemanticRegions, mergeRegisteredAssembly, partitionSemanticCandidates, recoverRegisteredWholeName,
-  readRegisteredAssembly, semanticHighlight, wholePartFaces,
+  needsWholePanelShapeCheck, readRegisteredAssembly, semanticHighlight, wholePartFaces,
   type SemanticAnalysis, type SemanticCandidate,
 } from "./semanticReference";
 import { SemanticCandidates } from "./SemanticCandidates";
 import { prepareManualCavityLeftWall, suggestSemanticReliefs } from "./semanticRelief";
 import { requestedCavitySides, requestsCavityRear } from "./semanticReliefCavity";
-import { bindRegisteredDetails } from "./referenceDetailBinding";
+import { bindRegisteredDetails, readFilledModelGuide } from "./referenceDetailBinding";
 import { ReferenceImages, loadReferenceImages, type ReferenceImage } from "./ReferenceImages";
 import { editProvider, loadProvider, loadProviderId, restoreSavedProvider, saveProvider } from "./visionProviders";
 import { afterPaint, ReferenceProgress } from "./ReferenceProgress";
@@ -437,10 +437,11 @@ export function ReferenceDialog({
           if (reflected) setNote(l(`已跳过 ${reflected} 张左右镜像参考图。`, `Skipped ${reflected} mirrored reference images.`));
           return;
         }
+        const shapeGuide = assemblyMesh && frame.semantic.parts.size === 1 ? assembly?.shapeGuide : frame.semantic.shapeGuide;
         const [result, registered] = await Promise.all([
           analyzeSemanticReference(config, sources, frame.semantic.image,
             Array.from(frame.semantic.parts.keys()), language, focus.trim(),
-            assemblyMesh && frame.semantic.parts.size === 1 ? assembly?.shapeGuide : frame.semantic.shapeGuide,
+            shapeGuide,
             !!assemblyMesh, frame.semantic.wholePartIds),
           registration,
         ]);
@@ -454,18 +455,24 @@ export function ReferenceDialog({
           : result.regions;
         if (!stillCurrent()) return;
         const witnesses = registered?.witnesses ?? [];
+        const checkedShape = shapeGuide && !focus.trim() && grounded.some(needsWholePanelShapeCheck);
+        const filledProfile = checkedShape ? await readFilledModelGuide(shapeGuide).catch(() => false) : false;
+        if (!stillCurrent()) return;
         const recoveredName = !focus.trim() && witnesses.length ? await recoverRegisteredWholeName({
           config, references: sources, targetDataUrl: frame.semantic.image, target: frame.semantic, regions: grounded,
-          witnesses, language,
+          witnesses, language, filledProfile,
         }).catch(() => undefined) : undefined;
+        const namedRegions = recoveredName ? [...grounded, recoveredName] : grounded;
+        const recoveredFilledProfile = shapeGuide && !checkedShape && recoveredName && needsWholePanelShapeCheck(recoveredName)
+          ? await readFilledModelGuide(shapeGuide).catch(() => false) : false;
         if (!stillCurrent()) return;
-        const observed = mergeRegisteredAssembly(recoveredName ? [...grounded, recoveredName] : grounded,
+        const observed = mergeRegisteredAssembly(namedRegions,
           witnesses, frame.semantic, (id, description) => {
           if (description === "green") return l("绿色小部件", "Small green part");
           if (description === "recessed-yellow-top") return l("顶部黄色带槽部件", "Recessed yellow top piece");
           if (description === "registered-side") return l("侧边零件 " + id, "Side part " + id);
           return l("装配零件 " + id, "Assembly part " + id);
-        }, sources.length, registered?.compactRanges, result.duplicateRegions, registered?.sideRanges);
+        }, sources.length, registered?.compactRanges, result.duplicateRegions, registered?.sideRanges, filledProfile || recoveredFilledProfile);
         const mapped = observed.map(region => ({
           ...region,
           evidence: { ...region.evidence, image: sourceSlots[region.evidence.image - 1] + 1 },

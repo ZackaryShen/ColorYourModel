@@ -1162,6 +1162,56 @@ fn isolated_detail_returns_source_evidence_for_geometry_registration() {
 }
 
 #[test]
+fn isolated_assembly_validates_the_black_whole_part_name_against_the_photo() {
+    for has_dark_base in [false, true] {
+        let photo = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(80, 80, |x, y| {
+            if has_dark_base && (47..64).contains(&x) && (34..56).contains(&y) {
+                image::Rgb([39, 36, 34])
+            } else {
+                image::Rgb([245, 241, 238])
+            }
+        }));
+        let mut bytes = Cursor::new(Vec::new());
+        photo.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let photo = format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+        );
+        let (guide, _) = probe_image(61).unwrap();
+        let (target, _) = probe_image(62).unwrap();
+        let (config, server) = test_endpoint(2, |index, _| {
+            let answer = if index == 0 {
+                json!({"subject":"model","category":"part","message":"","regions":[{
+                    "name":"White panel","kind":"part","color":"#F5F1EE","partIds":[1],
+                    "evidence":{"image":1,"point":[0.5,0.5]},"contour":[],"anchor":null
+                }]})
+            } else {
+                json!({
+                    "match":true,"verifiedName":"黑色面罩","referencePoint":[0.5,0.5],
+                    "alternatePoints":[[0.58,0.55],[0.7,0.55]]
+                })
+            };
+            ("200 OK", completion(&answer.to_string()))
+        });
+        let result = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(super::super::vision_semantic::analyze_semantic_reference(
+                config,
+                vec![VisionReference { data_url: photo, view: ReferenceView::Oblique }],
+                target, vec![1], "zh".into(), String::new(), Some(guide), Some(true), Some(vec![1]),
+            ))
+            .unwrap();
+        server.join().unwrap();
+        if has_dark_base {
+            assert_eq!(result["regions"][0]["color"], "#272422");
+            assert_eq!(result["regions"][0]["evidence"]["point"], json!([0.7, 0.55]));
+        } else {
+            assert_eq!(result["regions"], json!([]));
+        }
+    }
+}
+
+#[test]
 fn authored_layout_rejects_a_proposal_for_the_neighboring_part() {
     let white = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(30, 30, |x, _| {
         if x < 15 {

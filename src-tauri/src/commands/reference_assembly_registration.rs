@@ -72,6 +72,7 @@ const POSE_BAND: f64 = 0.035;
 const MIN_STABLE_OVERLAP: f64 = 0.20;
 const MIN_STABILITY: f64 = 0.60;
 const MAX_PLAUSIBLE_POSES: usize = 20;
+const CLOSE_PAIR_SCORE_BAND: f64 = 0.025;
 
 impl fmt::Display for RegistrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -88,19 +89,21 @@ impl std::error::Error for RegistrationError {}
 
 /// An upright, direct photograph of the original assembly is required. A photo's
 /// source and parity belong to the caller; the bank compares camera poses.
-pub(crate) struct AssemblyRegistration {
+pub(crate) struct AssemblyRegistration<'a> {
     targets: Vec<(u32, u16)>,
     materials: Vec<[u8; 3]>,
     label_materials: Vec<Option<usize>>,
     views: Vec<RenderedView>,
+    mesh: (&'a [[f32; 3]], &'a [[u32; 3]]),
+    dense_faces: Vec<u16>,
 }
 
-impl AssemblyRegistration {
+impl<'a> AssemblyRegistration<'a> {
     /// Build the neutral z-buffer bank from the original Z-up assembly.
     /// Owner labels are source object IDs, independent of rendered UI ordinals.
     pub(crate) fn new(
-        vertices: &[[f32; 3]],
-        faces: &[[u32; 3]],
+        vertices: &'a [[f32; 3]],
+        faces: &'a [[u32; 3]],
         face_owners: &[u32],
         target_owners: &[u32],
         anchors: &[AssemblyAnchor],
@@ -159,15 +162,7 @@ impl AssemblyRegistration {
             return Err(RegistrationError::InvalidAnchors);
         }
 
-        let angles: Vec<_> = (-180..180)
-            .step_by(10)
-            .flat_map(|yaw| {
-                [4, 12, 20, 28, 36]
-                    .into_iter()
-                    .map(move |pitch| (yaw, pitch))
-            })
-            .collect();
-        let views = angles
+        let views = registration_angles()
             .par_iter()
             .filter_map(|&(yaw, pitch)| render_view(vertices, faces, &dense_faces, yaw, pitch))
             .collect();
@@ -176,12 +171,14 @@ impl AssemblyRegistration {
             materials,
             label_materials,
             views,
+            mesh: (vertices, faces),
+            dense_faces,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn match_photo(&self, photo: &RgbImage, parity: PhotoParity) -> Vec<AssemblyCrop> {
-        self.register_photo(photo, parity, None, false)
+        self.register_photo(photo, parity, None, false, false)
             .map_or_else(Vec::new, |proof| proof.parts)
     }
 
@@ -190,7 +187,8 @@ impl AssemblyRegistration {
         photo: &RgbImage,
         parity: PhotoParity,
         side_crop: Option<SideCrop>,
-        match_dark_part: bool,
+        allow_whole_fallbacks: bool,
+        archived_direct: bool,
     ) -> Option<PhotoRegistration> {
         if parity != PhotoParity::Direct || photo.width().min(photo.height()) < 16 {
             return None;
@@ -216,7 +214,15 @@ impl AssemblyRegistration {
         };
         let pose_margin = best.score - rival.score;
         if !can_locate_view(best.score, pose_margin, best.supported_materials) {
-            return None;
+            if archived_direct {
+                let single = self.archive_visible_side(photo, &prepared, &poses, pose_margin);
+                if single.is_some() {
+                    return single;
+                }
+            }
+            return allow_whole_fallbacks
+                .then(|| self.register_close_pair(photo, &prepared, bounds, best))
+                .flatten();
         }
         let yaw = f64::from(best.view.yaw).to_radians();
         let toward_camera = [yaw.sin(), -yaw.cos()];
@@ -258,7 +264,7 @@ impl AssemblyRegistration {
             })
             .collect();
         let mut parts = distinct_claims(claims);
-        if parts.is_empty() && match_dark_part {
+        if parts.is_empty() && allow_whole_fallbacks {
             if let &[(owner, label)] = self.targets.as_slice() {
                 parts.extend(corroborated_dark_crop(
                     photo,
@@ -276,6 +282,237 @@ impl AssemblyRegistration {
             side_crop_overlap,
         })
     }
+
+    fn archive_visible_side(
+        &self,
+        image: &RgbImage,
+        photo: &PreparedPhoto,
+        poses: &[Pose<'_>],
+        margin: f64,
+    ) -> Option<PhotoRegistration> {
+        let best = poses.first()?;
+        // Archive authentication establishes handedness. An independent pose and
+        // at least four neighboring swatches must still locate a single visible part.
+        if self.targets.len() != 2 || best.supported_materials < 4 || margin < 0.02 {
+            return None;
+        }
+        let near: Vec<_> = poses
+            .iter()
+            .take_while(|p| p.score >= best.score - CLOSE_PAIR_SCORE_BAND)
+            .filter(|p| {
+                angular_distance(p.view.yaw, best.view.yaw) <= 20 && p.supported_materials >= 4
+            })
+            .map(|p| p.warp(photo.size))
+            .collect();
+        if near.len() < 2 {
+            return None;
+        }
+        let regions = chromatic_regions(&photo.hsv, photo.size);
+        let parts = distinct_claims(
+            self.targets
+                .iter()
+                .filter_map(|&(owner, label)| {
+                    corroborated_crop(image, photo.size, owner, label, &regions, &near, margin)
+                })
+                .collect(),
+        );
+        if parts.len() != 1 {
+            return None;
+        }
+        let yaw = f64::from(best.view.yaw).to_radians();
+        Some(PhotoRegistration {
+            toward_camera: [yaw.sin(), -yaw.cos()],
+            parts,
+            side_crop_overlap: None,
+        })
+    }
+
+    pub(super) fn register_archived_side(
+        &self,
+        image: &RgbImage,
+        archive: &RgbImage,
+        scale: f64,
+        offset: [f64; 2],
+    ) -> Option<PhotoRegistration> {
+        let matched = self.register_photo(archive, PhotoParity::Direct, None, false, true)?;
+        let [part] = matched.parts.as_slice() else {
+            return None;
+        };
+        let source = &part.source_region;
+        let mask = STANDARD.decode(&source.mask).ok()?;
+        let [left, top, width, height] = source.bounds;
+        let prepared = PreparedPhoto::new(image, &[]);
+        let size = prepared.size;
+        let old_side = source.size[0].max(source.size[1]) as f64;
+        let new_side = size.width.max(size.height) as f64;
+        let archive_axis = |axis: usize, pixels: usize| {
+            let center = (pixels - 1) as f64 * 0.5;
+            let origin = (source.size[axis] - 1) as f64 * 0.5;
+            (0..pixels)
+                .map(|pixel| {
+                    let normalized = (pixel as f64 - center) / new_side;
+                    ((normalized - offset[axis]) * old_side / scale + origin).round() as isize
+                })
+                .collect::<Vec<_>>()
+        };
+        let columns = archive_axis(0, size.width);
+        let rows = archive_axis(1, size.height);
+        let color = hsv(part.rgb);
+        let mut observed = vec![0; size.len()];
+        let mut pixels = Vec::new();
+        for (i, pixel) in prepared.hsv.iter().enumerate() {
+            let x = columns[i % size.width] - left as isize;
+            let y = rows[i / size.width] - top as isize;
+            if !(0..width as isize).contains(&x) || !(0..height as isize).contains(&y) {
+                continue;
+            }
+            let bit = y as usize * width + x as usize;
+            if mask[bit >> 3] & (1 << (bit & 7)) != 0
+                && hue_distance(color.h, pixel.h) <= 9.0
+                && pixel.s >= 53.0
+                && pixel.v >= 56.0
+            {
+                pixels.push(i);
+                observed[i] = 1;
+            }
+        }
+        // A matching exposure is insufficient if the user hid or repainted the local region.
+        let expected_area: u32 = mask.iter().map(|byte| byte.count_ones()).sum();
+        let expected_area = f64::from(expected_area) * (scale * new_side / old_side).powi(2);
+        if (pixels.len() as f64) < expected_area * (2.0 / 3.0) {
+            return None;
+        }
+        let part = assembly_crop(
+            image,
+            size,
+            part.owner_id,
+            &pixels,
+            &observed,
+            [part.overlap, part.pose_margin, part.stability],
+        )?;
+        Some(PhotoRegistration {
+            toward_camera: matched.toward_camera,
+            parts: vec![part],
+            side_crop_overlap: None,
+        })
+    }
+
+    fn register_close_pair(
+        &self,
+        photo: &RgbImage,
+        prepared: &PreparedPhoto,
+        bounds: Bounds,
+        best_orthographic: &Pose<'_>,
+    ) -> Option<PhotoRegistration> {
+        let &[first, second] = self.targets.as_slice() else {
+            return None;
+        };
+        if best_orthographic.supported_materials < 2 {
+            return None;
+        }
+        let regions = hue_regions(&prepared.hsv, prepared.size, 16.0, 70.0);
+        if regions.len() < 2 {
+            return None;
+        }
+        let centers: Vec<_> = regions
+            .iter()
+            .map(|region| center_of_pixels(&region.members, prepared.size))
+            .collect();
+        let hues: Vec<_> = regions
+            .iter()
+            .map(|region| region_hue(region, &prepared.hsv))
+            .collect();
+        let (vertices, faces) = self.mesh;
+        let lenses = close_pair_lenses(vertices);
+        // Drop each raster after scoring. Only views with paired evidence require a retained projection.
+        let candidates: Vec<_> = registration_angles()
+            .into_par_iter()
+            .flat_map_iter(|(yaw, pitch)| lenses.into_iter().map(move |lens| (yaw, pitch, lens)))
+            .filter_map(|(yaw, pitch, lens)| {
+                let view = render_assembly_view(
+                    vertices,
+                    faces,
+                    &self.dense_faces,
+                    yaw,
+                    pitch,
+                    Some(lens),
+                )?;
+                let pose = fit_pose(&view, prepared, bounds, &self.label_materials)?;
+                if pose.supported_materials < 2
+                    || pose.score < best_orthographic.score - CLOSE_PAIR_SCORE_BAND
+                {
+                    return None;
+                }
+                let pair = match_close_pair(
+                    &pose,
+                    prepared,
+                    [first.1, second.1],
+                    &regions,
+                    &centers,
+                    &hues,
+                );
+                Some((pose.score, pair))
+            })
+            .collect();
+        let score = candidates
+            .iter()
+            .map(|(score, _)| *score)
+            .fold(best_orthographic.score, f64::max);
+        let mut pairs: Vec<_> = candidates
+            .into_iter()
+            .filter(|(raw, _)| *raw >= score - CLOSE_PAIR_SCORE_BAND)
+            .filter_map(|(_, pair)| pair)
+            .collect();
+        pairs.sort_by(|a, b| b.rank.total_cmp(&a.rank));
+        let best = pairs.first()?;
+        if pairs.len() < 2
+            || pairs.iter().any(|pair| {
+                pair.indices != best.indices || angular_distance(pair.yaw, best.yaw) > 20
+            })
+        {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(2);
+        for (index, (owner, label)) in [first, second].into_iter().enumerate() {
+            let common: Vec<_> = regions[best.indices[index]]
+                .members
+                .iter()
+                .copied()
+                .filter(|&pixel| pairs.iter().all(|pair| pair.labels[pixel] == label))
+                .collect();
+            let bright = bright_interior_mask(&prepared.hsv, prepared.size, &common)?;
+            let pixels = bright
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &v)| (v != 0).then_some(i))
+                .collect::<Vec<_>>();
+            parts.push(assembly_crop(
+                photo,
+                prepared.size,
+                owner,
+                &pixels,
+                &bright,
+                [best.overlaps[index], 0.0, 1.0],
+            )?);
+        }
+        let yaw = f64::from(best.yaw).to_radians();
+        Some(PhotoRegistration {
+            toward_camera: [yaw.sin(), -yaw.cos()],
+            parts,
+            side_crop_overlap: None,
+        })
+    }
+}
+
+fn registration_angles() -> Vec<(i32, i32)> {
+    (-180..180)
+        .step_by(10)
+        .flat_map(|yaw| {
+            [4, 12, 20, 28, 36]
+                .into_iter()
+                .map(move |pitch| (yaw, pitch))
+        })
+        .collect()
 }
 
 fn can_locate_view(score: f64, margin: f64, supported_materials: usize) -> bool {
@@ -503,19 +740,63 @@ fn render_view(
     yaw: i32,
     pitch: i32,
 ) -> Option<RenderedView> {
+    render_assembly_view(vertices, faces, owners, yaw, pitch, None)
+}
+
+#[derive(Clone, Copy)]
+struct AssemblyLens {
+    aim: [f64; 3],
+    distance: f64,
+}
+
+fn close_pair_lenses(vertices: &[[f32; 3]]) -> [AssemblyLens; 3] {
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for vertex in vertices {
+        for (axis, value) in vertex.map(f64::from).into_iter().enumerate() {
+            min[axis] = min[axis].min(value);
+            max[axis] = max[axis].max(value);
+        }
+    }
+    let aim = std::array::from_fn(|axis| (min[axis] + max[axis]) * 0.5);
+    let longest = (0..3).map(|axis| max[axis] - min[axis]).fold(0.0, f64::max);
+    // Cover close product photography without entering the assembly bounds.
+    [1.05, 1.35, 1.75].map(|scale| AssemblyLens {
+        aim,
+        distance: longest * scale,
+    })
+}
+
+fn render_assembly_view(
+    vertices: &[[f32; 3]],
+    faces: &[[u32; 3]],
+    owners: &[u16],
+    yaw: i32,
+    pitch: i32,
+    lens: Option<AssemblyLens>,
+) -> Option<RenderedView> {
     let (sin_yaw, cos_yaw) = f64::from(yaw).to_radians().sin_cos();
     let (sin_pitch, cos_pitch) = f64::from(pitch).to_radians().sin_cos();
     let mut projected = Vec::with_capacity(vertices.len());
     let mut min = [f64::INFINITY; 2];
     let mut max = [f64::NEG_INFINITY; 2];
     for vertex in vertices {
-        let [x, y, z] = vertex.map(f64::from);
+        let aim = lens.map_or([0.0; 3], |lens| lens.aim);
+        let [x, y, z] = std::array::from_fn(|axis| f64::from(vertex[axis]) - aim[axis]);
         let plane = -x * sin_yaw + y * cos_yaw;
-        let p = [
+        let mut p = [
             x * cos_yaw + y * sin_yaw,
             -plane * sin_pitch - z * cos_pitch,
             -plane * cos_pitch + z * sin_pitch,
         ];
+        if let Some(lens) = lens {
+            let distance = lens.distance - p[2];
+            if distance <= 1e-9 {
+                return None;
+            }
+            let scale = lens.distance / distance;
+            p = [p[0] * scale, p[1] * scale, distance.recip()];
+        }
         for j in 0..2 {
             min[j] = min[j].min(p[j]);
             max[j] = max[j].max(p[j]);
@@ -1112,14 +1393,159 @@ struct ColorRegion {
     closed_area: usize,
 }
 
+struct ClosePairMatch {
+    yaw: i32,
+    rank: f64,
+    indices: [usize; 2],
+    overlaps: [f64; 2],
+    labels: Vec<u16>,
+}
+
+fn center_of_pixels(pixels: &[usize], size: Size) -> [f64; 2] {
+    let sums = pixels.iter().fold([0, 0], |[x, y], pixel| {
+        [x + pixel % size.width, y + pixel / size.width]
+    });
+    sums.map(|total| total as f64 / pixels.len().max(1) as f64)
+}
+
+fn region_hue(region: &ColorRegion, photo: &[Hsv]) -> f64 {
+    let [sin, cos] = region.members.iter().fold([0.0, 0.0], |[s, c], &pixel| {
+        let (sin, cos) = (photo[pixel].h * 2.0).to_radians().sin_cos();
+        [s + sin, c + cos]
+    });
+    (sin.atan2(cos).to_degrees() * 0.5).rem_euclid(180.0)
+}
+
+fn match_close_pair(
+    pose: &Pose<'_>,
+    photo: &PreparedPhoto,
+    owners: [u16; 2],
+    regions: &[ColorRegion],
+    centers: &[[f64; 2]],
+    hues: &[f64],
+) -> Option<ClosePairMatch> {
+    let labels = pose.warp(photo.size);
+    let projected = owners.map(|owner| {
+        labels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &value)| (value == owner).then_some(i))
+            .collect::<Vec<_>>()
+    });
+    if projected.iter().any(Vec::is_empty) {
+        return None;
+    }
+    let [a, b] = projected
+        .each_ref()
+        .map(|pixels| center_of_pixels(pixels, photo.size));
+    let [dx, dy] = [b[0] - a[0], b[1] - a[1]];
+    let gap = dx.hypot(dy);
+    if gap == 0.0 {
+        return None;
+    }
+    let overlaps: Vec<[f64; 2]> = regions
+        .iter()
+        .map(|region| {
+            let mut common = [0, 0];
+            for &i in &region.members {
+                common[0] += usize::from(labels[i] == owners[0]);
+                common[1] += usize::from(labels[i] == owners[1]);
+            }
+            std::array::from_fn(|i| {
+                ratio(
+                    common[i],
+                    projected[i].len() + region.members.len() - common[i],
+                )
+            })
+        })
+        .collect();
+
+    let mut best = None;
+    for (first, &[first_iou, first_cross]) in overlaps.iter().enumerate() {
+        if first_iou < 0.25 {
+            continue;
+        }
+        for (second, &[second_cross, second_iou]) in overlaps.iter().enumerate() {
+            if first == second
+                || second_iou < 0.25
+                || first_cross > 0.30 * second_iou
+                || second_cross > 0.30 * first_iou
+            {
+                continue;
+            }
+            let [u, v] = [
+                centers[second][0] - centers[first][0],
+                centers[second][1] - centers[first][1],
+            ];
+            let span = u.hypot(v);
+            if !(0.70..=1.40).contains(&(span / gap))
+                || (dx * u + dy * v) < 0.85 * gap * span
+                || hue_distance(hues[first], hues[second]) > 14.0
+            {
+                continue;
+            }
+            let rank =
+                pose.score + 0.20 * first_iou.min(second_iou) + 0.05 * (first_iou + second_iou);
+            if best.is_none_or(|(prior, _, _)| prior < rank) {
+                best = Some((rank, [first, second], [first_iou, second_iou]));
+            }
+        }
+    }
+    let (rank, indices, overlaps) = best?;
+    Some(ClosePairMatch {
+        yaw: pose.view.yaw,
+        rank,
+        indices,
+        overlaps,
+        labels,
+    })
+}
+
+fn bright_interior_mask(photo: &[Hsv], size: Size, common: &[usize]) -> Option<Vec<u8>> {
+    if common.is_empty() {
+        return None;
+    }
+    // A component can extend onto a shadowed bevel. Sample its well-lit interior.
+    let mut values: Vec<_> = common.iter().map(|&i| photo[i].v).collect();
+    let upper = values.len() * 3 / 5;
+    let threshold = *values.select_nth_unstable_by(upper, f64::total_cmp).1;
+    let mut left = vec![0; size.len()];
+    for &i in common {
+        left[i] = u8::from(photo[i].v >= threshold);
+    }
+    let mut queue = Vec::new();
+    let mut largest = Vec::new();
+    for i in 0..left.len() {
+        if left[i] != 0 {
+            connected_component(i, &mut left, size, &mut queue, false);
+            if queue.len() > largest.len() {
+                std::mem::swap(&mut largest, &mut queue);
+            }
+        }
+    }
+    for i in largest {
+        left[i] = 1;
+    }
+    interior_sample(&left, size)?;
+    Some(left)
+}
+
 fn chromatic_regions(photo: &[Hsv], size: Size) -> Vec<ColorRegion> {
+    hue_regions(photo, size, 9.0, 53.0)
+}
+
+fn hue_regions(photo: &[Hsv], size: Size, half_band: f64, saturation: f64) -> Vec<ColorRegion> {
     let mut regions = Vec::new();
     let mut queue = Vec::new();
     for hue in (0..180).step_by(6) {
         let matching: Vec<_> = photo
             .iter()
             .map(|p| {
-                u8::from(hue_distance(p.h, f64::from(hue)) <= 9.0 && p.s >= 53.0 && p.v >= 56.0)
+                u8::from(
+                    hue_distance(p.h, f64::from(hue)) <= half_band
+                        && p.s >= saturation
+                        && p.v >= 56.0,
+                )
             })
             .collect();
         let mut remaining = close(&matching, size, 1);
@@ -1485,6 +1911,28 @@ mod tests {
     const OWNERS: [u32; 3] = [70_004, 77, 900];
 
     #[test]
+    fn paired_sample_uses_lit_interior_instead_of_the_deeper_shadow() {
+        let size = Size {
+            width: 24,
+            height: 16,
+        };
+        let photo = (0..size.len())
+            .map(|i| Hsv {
+                h: 28.0,
+                s: 210.0,
+                v: if i % size.width < 10 { 220.0 } else { 110.0 },
+            })
+            .collect::<Vec<_>>();
+        let members = (2..14)
+            .flat_map(|y| (2..22).map(move |x| y * size.width + x))
+            .collect::<Vec<_>>();
+        let selected = bright_interior_mask(&photo, size, &members).unwrap();
+        assert!(interior_sample(&selected, size).unwrap() % size.width < 10);
+        assert!(members.iter().any(|&i| selected[i] == 0));
+        assert!(interior_sample(&selected, size).is_some());
+    }
+
+    #[test]
     fn locked_raster_uses_image_coordinates_depth_and_original_owners() {
         let clip_from_world = [
             1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
@@ -1528,7 +1976,10 @@ mod tests {
 
     #[test]
     fn side_crop_requires_the_same_visible_owner_at_the_sample_and_across_the_crop() {
-        let size = Size { width: 24, height: 20 };
+        let size = Size {
+            width: 24,
+            height: 20,
+        };
         let crop = SideCrop {
             owner_id: 77,
             point: [0.34, 0.47],

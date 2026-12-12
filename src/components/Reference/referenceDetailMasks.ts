@@ -102,7 +102,7 @@ function aspect(bounds: Bounds) {
   return (bounds.right - bounds.left + 1) / (bounds.bottom - bounds.top + 1);
 }
 
-export function modelDetailMasks(image: Raster): { carrier: DetailMask; relief: DetailMask } | undefined {
+function modelComponent(image: Raster) {
   const { width, height, data } = image;
   const sample = [0, (width - 1) * 4, (height - 1) * width * 4, (width * height - 1) * 4];
   const background = [0, 1, 2].map(channel =>
@@ -114,7 +114,33 @@ export function modelDetailMasks(image: Raster): { carrier: DetailMask; relief: 
       (data[k + 2] - background[2]) ** 2;
     foreground.pixels[i] = Number(distance > 48 ** 2);
   }
-  const main = components(foreground, Math.ceil(width * height * .03))[0];
+  return components(foreground, Math.ceil(width * height * .03))[0];
+}
+
+export function modelGuideHasFilledProfile(guide: Raster): boolean {
+  const side = guide.width / 2;
+  if (!Number.isInteger(side) || side < 32 || (guide.height !== side && guide.height !== side * 2)) return false;
+  // The guide's top row shows opposite broad faces. A real frame leaves large areas of empty
+  // background inside the part, even when ridges or paint look like rims in the photograph.
+  return [0, side].every(left => {
+    const data = new Uint8ClampedArray(side * side * 4);
+    for (let y = 0; y < side; y++) {
+      const start = (y * guide.width + left) * 4;
+      data.set(guide.data.subarray(start, start + side * 4), y * side * 4);
+    }
+    const main = modelComponent({ data, width: side, height: side });
+    if (!main) return false;
+    const boxArea = (main.right - main.left + 1) * (main.bottom - main.top + 1);
+    if (main.members.length * 2 < boxArea) return false;
+    const enclosed = componentMask(main, side, side, true).pixels.reduce((sum, pixel) => sum + pixel, 0);
+    // Allow tiny holes and compression gaps, which do not make a plate into a frame.
+    return (enclosed - main.members.length) * 25 <= enclosed;
+  });
+}
+
+export function modelDetailMasks(image: Raster): { carrier: DetailMask; relief: DetailMask } | undefined {
+  const { width, height } = image;
+  const main = modelComponent(image);
   if (!main) return;
   const carrier = componentMask(main, width, height, true);
   const inside = morphology(carrier, Math.max(2, Math.round(Math.min(width, height) * .012)), false);
