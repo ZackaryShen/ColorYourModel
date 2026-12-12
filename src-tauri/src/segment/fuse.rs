@@ -150,6 +150,30 @@ pub fn fuse_region_sets(
     cut_threshold: i32,
     min_region_faces: usize,
 ) -> Result<FuseResult, String> {
+    fuse_with_policy(
+        mesh, planar_sets, multiview_sets, dihedral_sets, eye_sets,
+        cut_threshold, MergePolicy::Standard(min_region_faces),
+    )
+}
+
+pub(super) enum MergePolicy {
+    Standard(usize),
+    Reference,
+}
+
+pub(super) fn fuse_with_policy(
+    mesh: &mut MeshModel,
+    planar_sets: &[Vec<u32>],
+    multiview_sets: &[Vec<u32>],
+    dihedral_sets: &[Vec<u32>],
+    eye_sets: &[Vec<u32>],
+    cut_threshold: i32,
+    policy: MergePolicy,
+) -> Result<FuseResult, String> {
+    let min_region_faces = match policy {
+        MergePolicy::Standard(minimum) => minimum,
+        MergePolicy::Reference => 0,
+    };
     let n = mesh.faces.len();
     if n == 0 {
         return Err("mesh has no faces".into());
@@ -306,6 +330,7 @@ pub fn fuse_region_sets(
         cut_edges.len()
     );
 
+    let raw = matches!(policy, MergePolicy::Reference).then(|| region.clone());
     // ── 3. Merge tiny regions into their largest neighbour ────────────────
     let min_faces = if min_region_faces > 0 {
         min_region_faces
@@ -435,6 +460,10 @@ pub fn fuse_region_sets(
         if merged_this_pass == 0 {
             break;
         }
+    }
+
+    if let Some(raw) = raw {
+        super::reference_parts::refine(mesh, &raw, &mut region, region_count as usize, min_faces);
     }
 
     // ── 3b. Merge diagnostics ─────────────────────────────────────────────

@@ -20,6 +20,7 @@ pub mod cross_section;
 pub mod face_frame;
 pub mod fuse;
 pub(crate) mod geometry_fusion;
+mod reference_parts;
 pub mod template;
 
 use serde::{Deserialize, Serialize};

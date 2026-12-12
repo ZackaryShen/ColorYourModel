@@ -1,6 +1,6 @@
 use super::{
     dihedral::segment_by_dihedral_angle,
-    fuse::{fuse_region_sets, FuseResult},
+    fuse::{fuse_with_policy, FuseResult, MergePolicy},
     multiview::{detect_multiview_regions_with_progress, MultiViewParams},
     planar::{detect_planar_regions, PlanarParams},
 };
@@ -12,6 +12,29 @@ pub(crate) fn run_geometry_fusion(
     mesh: &mut MeshModel,
     cut_threshold: i32,
     min_region_faces: u32,
+    dihedral_deg: f32,
+    eye_sets: &[Vec<u32>],
+    emit_progress: impl Fn(f32, &str) + Clone + Send + Sync + 'static,
+) -> Result<(FuseResult, [usize; 3], [u64; 5]), String> {
+    run_with_policy(
+        mesh,
+        cut_threshold,
+        MergePolicy::Standard(min_region_faces as usize),
+        dihedral_deg,
+        eye_sets,
+        emit_progress,
+    )
+}
+
+pub(crate) fn reference_partition(mesh: &mut MeshModel) -> Result<Vec<u32>, String> {
+    let (result, _, _) = run_with_policy(mesh, 2, MergePolicy::Reference, 5., &[], |_, _| {})?;
+    Ok(result.segment_labels)
+}
+
+fn run_with_policy(
+    mesh: &mut MeshModel,
+    cut_threshold: i32,
+    policy: MergePolicy,
     dihedral_deg: f32,
     eye_sets: &[Vec<u32>],
     emit_progress: impl Fn(f32, &str) + Clone + Send + Sync + 'static,
@@ -111,14 +134,14 @@ pub(crate) fn run_geometry_fusion(
     // internal progress), but the key flips the ProgressBar to its animated
     // stripe instead of a frozen percentage.
     emit_progress(0.92, "fuse:vote");
-    let result = fuse_region_sets(
+    let result = fuse_with_policy(
         mesh,
         &planar_sets,
         &multiview_sets,
         &dihedral_sets,
         eye_sets,
         cut_threshold,
-        min_region_faces as usize,
+        policy,
     )
     .map_err(|e| e.to_string())?;
     let vote_ms = t_stage.elapsed().as_millis() as u64;

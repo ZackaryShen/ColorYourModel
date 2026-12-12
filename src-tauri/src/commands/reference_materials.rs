@@ -257,11 +257,21 @@ fn area([a, b, c]: [[f32; 3]; 3]) -> f64 {
         * 0.5
 }
 
-pub(super) fn geometry_labels(mut plate: MeshModel) -> Result<Vec<u32>, String> {
+fn prepare(mut plate: MeshModel) -> MeshModel {
     plate.compute_normals();
     plate.compute_bbox();
     plate.build_adjacency();
     plate.segment_labels.resize(plate.faces.len(), 0);
+    plate
+}
+
+pub(super) fn geometry_labels(plate: MeshModel) -> Result<Vec<u32>, String> {
+    crate::segment::geometry_fusion::reference_partition(&mut prepare(plate))
+}
+
+// Photo votes and opposite-side matching rely on the original CYM patches.
+fn material_labels(plate: MeshModel) -> Result<Vec<u32>, String> {
+    let mut plate = prepare(plate);
     let (geometry, _, _) =
         crate::segment::geometry_fusion::run_geometry_fusion(&mut plate, 2, 0, 5., &[], |_, _| {})?;
     Ok(geometry.segment_labels)
@@ -282,7 +292,7 @@ pub(super) fn suggestions(
     let Some(angles) = register(&assembly, &photo) else {
         return Ok(vec![]);
     };
-    let labels = geometry_labels(plate)?;
+    let labels = material_labels(plate)?;
     let (w, h) = photo.pixels.dimensions();
     let size = Size {
         width: w as usize,
