@@ -40,9 +40,9 @@ import { bindRegisteredDetails, readFilledModelGuide } from "./referenceDetailBi
 import { bindPhotoMaterials, readPhotoMaterials, reviewObliqueDetails } from "./photoMaterials";
 import { bindTireBands } from "./referenceTires";
 import { shallowSeam } from "./geometrySeam";
-import { matchEvidence } from "./geometryEvidence";
+import { matchEvidence, regionBounds } from "./geometryEvidence";
 import { geometryAtlas } from "./geometryAtlas";
-import { adjacentRegions, bindClasses, pairClasses } from "./geometryClasses";
+import { adjacentRegions, bindClasses, pairClasses, reviewViews, type ViewHistory } from "./geometryClasses";
 import { GeometryReview, useGeometryReview } from "./GeometryReview";
 import type { TireJob, TireResult } from "./referenceTires.worker";
 import type { ReferenceBandJob, RimMaskJob } from "./band.worker";
@@ -181,6 +181,8 @@ export function ReferenceDialog({
   const pairPending = accepted.length === 2 && accepted.some((item) => !item.target);
   const semanticChosen = semanticItems.find(item => item.id === semanticActive);
   const partitioned = useMemo(() => partitionSemanticCandidates(semanticItems), [semanticItems]);
+  const viewHistory = useMemo<ViewHistory>(() => new Map(),
+    [tab, mesh, bound, language, config.model, config.endpoint]);
   const geometry = useGeometryReview(partitioned, bound?.authoredAssembly, language === "zh");
   const [rimFit, setRimFit] = useState<{ tire: TireResult; original: SemanticCandidate[]; ratio: number }>();
   const selected = useMemo(() => geometry.selected
@@ -734,23 +736,27 @@ export function ReferenceDialog({
       setAnalysisStatus(l(`AI 正在核对 ${regionIds.length} 个几何区…`, `Checking ${regionIds.length} geometry regions…`));
       const pairs = adjacentRegions(byId, geometry.eligible, bound.mesh.faces, bound.mesh.vertices.length / 3);
       const reply = await invoke<Parameters<typeof bindClasses>[0]>("classify_geometry_regions", {
-        config, language, targetDataUrl, regionIds, adjacentPairs: pairs,
+        config, language, targetDataUrl, regionIds, adjacentPairs: pairs, regionBounds: visible && regionBounds(visible),
         references: slots.map(i => ({ dataUrl: orderedReferences[i].url, view: orderedReferences[i].view })),
       });
       if (!current()) return;
       const matches = new Map<number, ReturnType<typeof matchEvidence>>();
-      const names = bindClasses(reply, byId, geometry.eligible, slots).filter(c => {
+      const candidates = bindClasses(reply, byId, geometry.eligible, slots);
+      const { names, conflicts } = reviewViews(candidates, orderedReferences, c => {
         const i = c.evidence.image - 1;
         if (visible && !matches.has(i)) matches.set(i, matchEvidence(visible, orderedReferences[i].pixels));
         return matches.get(i)?.(c) ?? true;
+      }, viewHistory, slots);
+      const classes = pairClasses(names, reply.merges, pairs, (a,b) => {
+        // Historical observations may flag a name conflict, never erase a seam.
+        if (slots.length > 1 && (!a.other || a.other.previous || !b.other || b.other.previous)) return false;
+        return !!matches.get(a.evidence.image - 1)?.supportsMerge(a,b) && shallowSeam(bound.mesh, a,b);
       });
-      const classes = pairClasses(names, reply.merges, pairs, (a,b) =>
-        !!matches.get(a.evidence.image - 1)?.supportsMerge(a,b) && shallowSeam(bound.mesh, a,b));
-      if (!classes.length) {
+      if (!classes.length && !conflicts.length) {
         setError(l("当前视角没有可靠匹配，已保留原分区。", "No reliable match. Kept the current regions."));
         return;
       }
-      geometry.setClassification({ classes, guide: targetDataUrl });
+      geometry.setClassification({ classes, conflicts, guide: targetDataUrl });
     } catch (err) {
       if (current()) setError(l("归类失败，已保留原分区。", "Grouping failed. Kept the current regions. ") + String(err));
     } finally {

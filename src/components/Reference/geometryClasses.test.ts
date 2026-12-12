@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { adjacentRegions, connectedClass, bindClasses, pairClasses, classifiedSelection, validClasses } from "./geometryClasses";
+import { adjacentRegions, connectedClass, bindClasses, reviewViews, pairClasses, classifiedSelection, validClasses } from "./geometryClasses";
 
 const rows = ["a", "b", "c", "tire"].map((id, i) => ({
   id, name: id, color: "red", faceIndices: [i * 2, i * 2 + 1], source: i === 0 || i === 3 ? i : null,
@@ -88,4 +88,64 @@ it("editing one partner invalidates the union without deleting the other name", 
   const pair = pairClasses(singles.slice(0,2), [[1,2]], [[1,2]], () => true);
   const retained = validClasses(pair, [{...parts[0],faceIndices:[77]},parts[1]]);
   expect(retained).toEqual([singles[1]]);
+});
+
+const photos = [{ id: 10, url: "side", view: "side" }, { id: 11, url: "back", view: "back" },
+  { id: 12, url: "a", view: "oblique" }];
+const observed = (name = "Fork", image = 2) => bindClasses({ groups: [{
+  name: "fork", regionIds: [1], evidence: { image: 1, point: [.2,.5] },
+  other: { name, image, point: [.7,.3] },
+}] }, byId, eligible, [2,0]);
+
+it("checks each point in its own original photo after reordering", () => {
+  const seen: number[] = [];
+  const { names } = reviewViews(observed(), photos, c => !!seen.push(c.evidence.image));
+  expect(seen).toEqual([3,1]);
+  expect(names[0].other).toEqual({ image:1, name:"Fork", point:[.7,.3] });
+  expect(reviewViews(observed(), photos, c => c.evidence.image === 1).names).toEqual([]);
+  expect(reviewViews(observed(), photos, c => c.evidence.image === 3).names[0].other).toBeUndefined();
+});
+
+it("keeps conflicting names out of the selection and merges", () => {
+  const { names, conflicts } = reviewViews(observed("hub"), photos, () => true);
+  expect(conflicts.map(c => c.other?.name)).toEqual(["hub"]);
+  expect(names).toEqual([]);
+  expect(classifiedSelection(rows, names, false, new Map()).selected).toEqual([rows[0],rows[3]]);
+});
+
+it("does not count duplicate photos, unknown views or missing evidence as agreement", () => {
+  for (const change of [{ url: "a" }, { view: "unknown" }, { view: "oblique" }]) {
+    const refs = [{...photos[0], ...change}, ...photos.slice(1)];
+    expect(reviewViews(observed(), refs, () => true).names).toEqual(bind([1]).map(c=>({...c,
+      name:"fork", evidence:{image:3,point:[.2,.5]}})));
+  }
+  for (const i of [0,1,3,1.2]) expect(observed("fork",i)[0].other).toBeUndefined();
+  expect(reviewViews(bind([1]), photos, () => true).names).toEqual(bind([1]));
+});
+
+it("carries each member's own second view through a pair and subsequent split", () => {
+  const [a] = observed();
+  const b = {...a, members:[rows[1]], numbers:[2], other:{...a.other!,image:2}};
+  const [left,right] = [a,b].map(c=>({...c, members:c.members.map(m=>({...m,id:"geometry:0:8:"+m.id}))}));
+  const pair = pairClasses([left,right],[[1,2]],[[1,2]],()=>false);
+  expect(pair[0].partnerOther).toEqual(b.other);
+  expect(validClasses(pair, right.members)).toEqual([right]);
+});
+
+it("compares the same faces across renumbered maps and remaps the previous photo", () => {
+  const history = new Map();
+  const [first] = bind([1]);
+  reviewViews([first], photos, () => true, history);
+  const next = {...first, numbers:[7], members:[{...rows[0], id:"new", faceIndices:[1,0]}],
+    evidence:{...first.evidence, image:1}};
+  const reordered = [photos[0],photos[2],photos[1]];
+  const agree = reviewViews([next], reordered, () => true, history);
+  expect(agree.names[0].other).toMatchObject({image:2, previous:true});
+  const dispute = reviewViews([{...next,name:"hub"}], reordered, () => true, history);
+  expect(dispute.names).toEqual([]);
+  expect(dispute.conflicts[0].other?.name).toBe("front fork");
+  const changed = {...next, members:[{...rows[0],faceIndices:[0,4]}]};
+  expect(reviewViews([changed], reordered, () => true, history).names[0].other).toBeUndefined();
+  expect(reviewViews([next], reordered, () => true, history, [0,2]).names[0].other).toBeUndefined();
+  expect(history.has(photos[2].id)).toBe(false);
 });

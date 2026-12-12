@@ -6,7 +6,7 @@ import { semanticHighlight, type SemanticCandidate } from "./semanticReference";
 
 type Range = { firstFace: number; endFace: number };
 type Review = ReturnType<typeof useGeometryReview>;
-type Classification = { classes: GeometryClass[]; guide: string };
+type Classification = { classes: GeometryClass[]; conflicts: GeometryClass[]; guide: string };
 
 export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | undefined, zh: boolean) {
   const [labels, setLabels] = useState<number[]>();
@@ -15,14 +15,24 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
   const [overrides, setOverrides] = useState<Map<string, boolean>>(new Map());
   const [picking, setPicking] = useState(false);
   const [classification, setClassification] = useState<Classification>();
+  const [choices, setChoices] = useState(new Map<GeometryClass, string>());
   const [approved, setApproved] = useState(new Set<GeometryClass>());
   const [useNames, setUseNames] = useState(true);
   const preview = useMemo(() => labels && ranges ? geometryPreview(items, labels, ranges, zh) : null,
     [items, labels, ranges, zh]);
   const eligible = useMemo(() => preview?.groups.filter(g =>
     g.source === null || g.id !== items[g.source].id) ?? [], [preview, items]);
-  const classes = useMemo(() => classification ? validClasses(classification.classes, eligible) : [],
+  const matches = useMemo(() => classification ? validClasses(classification.classes, eligible) : [],
     [classification, eligible]);
+  const conflicts = useMemo(() => classification ? validClasses(classification.conflicts, eligible) : [],
+    [classification, eligible]);
+  const classes = useMemo<GeometryClass[]>(() => [...matches, ...conflicts.flatMap(c => {
+    const choice = choices.get(c);
+    if (!choice || !c.other) return [];
+    const evidence = choice === "current" ? c.evidence : c.other;
+    return [{ name: choice === "current" ? c.name : c.other.name,
+      members: c.members, numbers: c.numbers, evidence }];
+  })], [matches, conflicts, choices]);
   const membership = useMemo(() => {
     const map = new Map<string, number>();
     if (useNames) classes.forEach((c, i) => c.members.forEach(m => map.set(m.id, i)));
@@ -61,6 +71,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     setOverrides(new Map());
     setIncludePending(false);
     setPicking(false);
+    setChoices(new Map());
     setClassification(undefined);
     setApproved(new Set());
     setUseNames(true);
@@ -70,8 +81,10 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     if (group) toggle(group);
   }
   return { groups, selected: result?.selected, chosen, toggle, preview, enabled, setEnabled, setLabels, reset,
-    remaining, setPending, picking, setPicking, pick, eligible, classes, classification, approved, setApproved,
+    remaining, setPending, picking, setPicking, pick, eligible, classes, conflicts, classification, approved, setApproved,
+    choices, setChoices,
     setClassification(next: Classification) {
+      setChoices(new Map());
       setApproved(new Set(next.classes.filter(c => c.autoMerge)));
       setUseNames(true);
       setClassification(next);
@@ -86,6 +99,15 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
   const preview = r.preview;
   if (!preview || !(preview.split || preview.pending)) return null;
   const named = r.classes.reduce((n, c) => n + c.members.length, 0);
+  const confirmed = r.classes.reduce((n, c) => n + Number(!!c.other) + Number(!!c.partnerOther), 0);
+  function marker(evidence: (GeometryClass["evidence"] & { previous?: boolean }) | undefined) {
+    const photo = evidence && references[evidence.image - 1];
+    return photo && evidence && <figure className="reference-semantic-evidence"><div>
+      <img src={photo.url} alt={photo.name} />
+      <span aria-hidden style={{ left: evidence.point[0] * 100 + "%", top: evidence.point[1] * 100 + "%" }} />
+    </div><figcaption style={{ overflowWrap: "anywhere" }}>{photo.name}{evidence.previous && (zh ? " · 上次识别" : " · Earlier result")}</figcaption></figure>;
+  }
+  const manual = r.conflicts.filter(c => r.choices.get(c)).length;
   const pending = r.remaining.length;
   const count = r.remaining.filter(g => r.chosen.has(g.id)).length;
   return <fieldset className="reference-geometry-review" disabled={disabled}>
@@ -102,7 +124,31 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
       </button>
       <small>{zh ? "将参考图和当前视角的分区编号图发送给视觉服务。"
         : "Sends references and a numbered map of the current view to the vision provider."}</small>
-      {r.classification && !!r.classes.length && <>
+      {r.classification && !!(named || r.conflicts.length) && <>
+        {!!r.conflicts.length && <details>
+          <summary>{zh ? `图间命名冲突（已选 ${manual} / ${r.conflicts.length}）`
+            : `Conflicting names (${manual} / ${r.conflicts.length} chosen)`}</summary>
+          <div className="reference-geometry-list">{r.conflicts.map(c =>
+            <div key={c.members[0].id}>
+              <label>#{c.numbers[0]}
+                <select disabled={!r.useNames} value={r.choices.get(c) ?? ""}
+                  aria-label={zh ? `选择 #${c.numbers[0]} 的名称` : `Choose name for #${c.numbers[0]}`}
+                  onChange={e => r.setChoices(new Map(r.choices).set(c, e.target.value))}>
+                  <option value="">{zh ? "保留原名" : "Keep original"}</option>
+                  <option value="current">{c.name}</option>
+                  <option value="other">{c.other?.name}</option>
+                </select>
+              </label>
+              <details>
+                <summary>{c.name} / {c.other?.name}</summary>
+                {marker(c.evidence)}{marker(c.other)}
+              </details>
+            </div>)}</div>
+        </details>}
+        {!!named && references.length > 1 && <small>{zh
+          ? `多视角同名 ${confirmed} 区 · 单视角 ${named - confirmed - manual} 区 · 手选 ${manual} 区`
+          : `Matching across views: ${confirmed} · Single view: ${named - confirmed - manual} · Manual: ${manual}`}</small>}
+        {!!named && <>
         <label><input type="checkbox" checked={r.useNames} onChange={e => r.setUseNames(e.target.checked)} />
           {zh ? `使用 AI 命名（${named} 区）` : `Use AI names (${named})`}</label>
         {r.useNames && <small>{zh
@@ -136,21 +182,19 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
               <details><summary>{zh ? "核对编号" : "Review IDs"} · {c.numbers.join(", ")}</summary>
                 {c.members.map((m, i) => {
                   const evidence = i === 0 ? c.evidence : c.partnerEvidence;
-                  const photo = evidence && references[evidence.image - 1];
+                  const other = i === 0 ? c.other : c.partnerOther;
                   return <div key={m.id}>
                     <label><input type="checkbox" checked={r.chosen.has(m.id)} onChange={() => r.toggle(m)} />
                       #{c.numbers[i]} · {m.name}
                     </label>
-                    {photo && evidence && <figure className="reference-semantic-evidence"><div>
-                      <img src={photo.url} alt={photo.name} />
-                      <span aria-hidden style={{ left: evidence.point[0] * 100 + "%", top: evidence.point[1] * 100 + "%" }} />
-                    </div></figure>}
+                    {marker(evidence)}{marker(other)}
                   </div>;
                 })}
               </details>
             </div>;
           })}
         </div>}
+        </>}
         <details><summary>{zh ? "查看分区编号图" : "Show numbered map"}</summary>
           <img style={{ width: "100%" }} src={r.classification.guide} alt={zh ? "分区编号图" : "Region map"} />
         </details>

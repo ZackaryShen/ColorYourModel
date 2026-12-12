@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { matchEvidence } from "./geometryEvidence";
+import { matchEvidence, regionBounds } from "./geometryEvidence";
 import type { GeometryClass } from "./geometryClasses";
 
 it("checks the photo point only when the silhouette distinguishes the visible side", () => {
@@ -32,4 +32,11 @@ it("keeps tolerant naming but requires two distinct aligned masks and consistent
   expect(check.supportsMerge(a,{...b,evidence:{...b.evidence,image:2}})).toBe(false);
   data.fill(255,20000);
   expect(check.supportsMerge(a,b)).toBe(false);
+});
+
+it("reports full extents in the silhouette frame irrespective of blank borders", () => {
+  const silhouette = Uint8Array.from([0,0,0,0,0, 0,1,1,1,0, 0,1,1,1,0]);
+  const numbers = Uint8Array.from([0,0,0,0,0, 0,2,0,2,0, 0,0,1,0,0]);
+  expect(regionBounds({ columns:5, numbers, silhouette })).toEqual([[2,0,0,1000,500],[1,333,500,667,1000]]);
+  expect(regionBounds({ columns:5, numbers, silhouette:silhouette.fill(0) })).toEqual([]);
 });

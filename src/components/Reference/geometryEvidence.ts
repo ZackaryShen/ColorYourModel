@@ -116,3 +116,28 @@ function sampleColor(photo: ImageData, mask: Uint8Array, x: number, y: number) {
   }
   return channels.map(channel => channel.sort((a,b) => a-b)[4]);
 }
+
+// Record the entire visible mask, even when the badge sits on a narrow end.
+// Coordinates follow the silhouette, so padding around the render has no effect.
+export function regionBounds(view: VisibleRegions) {
+  const { numbers, columns } = view;
+  const box = bounds(view.silhouette, columns);
+  if (box.width <= 0 || box.height <= 0) return [];
+  const extents = new Map<number, number[]>();
+  for (let i = 0; i < numbers.length; i++) {
+    const id = numbers[i];
+    if (!id) continue;
+    const x = i % columns - box.left, y = Math.floor(i / columns) - box.top;
+    const rect = extents.get(id);
+    if (!rect) extents.set(id, [x, y, x+1, y+1]);
+    else {
+      rect[0] = Math.min(rect[0], x);
+      rect[1] = Math.min(rect[1], y);
+      rect[2] = Math.max(rect[2], x+1);
+      rect[3] = Math.max(rect[3], y+1);
+    }
+  }
+  return [...extents].map(([id, [x,y,r,b]]) => [id,
+    Math.floor(1000*x/box.width), Math.floor(1000*y/box.height),
+    Math.ceil(1000*r/box.width), Math.ceil(1000*b/box.height)]);
+}

@@ -1,7 +1,12 @@
 import type { GeometryPreviewGroup } from "./geometryPreview";
 import type { SemanticRegion } from "./semanticReference";
 
+type Observation = SemanticRegion["evidence"] & { name: string; previous?: boolean };
+type Photo = { url: string; view: string; id: number };
+
 export interface GeometryClass {
+  other?: Observation;
+  partnerOther?: Observation;
   name: string;
   members: GeometryPreviewGroup[];
   numbers: number[];
@@ -12,7 +17,7 @@ export interface GeometryClass {
 
 type Reply = {
   merges?: [number, number][];
-  groups: { name: string; regionIds: number[]; evidence: SemanticRegion["evidence"] }[];
+  groups: { name: string; regionIds: number[]; other?: Observation; evidence: SemanticRegion["evidence"] }[];
 };
 
 // Only IDs drawn on the guide can designate surfaces. Never accept face indexes from vision.
@@ -22,7 +27,7 @@ export function bindClasses(reply: Reply, byId: Map<number, string>, eligible: G
   const used = new Set<string>();
   const conflicts = new Set<string>();
   const classes: GeometryClass[] = [];
-  for (const { name, regionIds, evidence } of reply.groups) {
+  for (const { name, regionIds, evidence, other } of reply.groups) {
     const { image, point } = evidence;
     if (!name.trim() || [...name].length > 64 || !Number.isInteger(image) ||
         sourceSlots[image - 1] === undefined || point.length !== 2 ||
@@ -32,10 +37,71 @@ export function bindClasses(reply: Reply, byId: Map<number, string>, eligible: G
     if (!member) continue;
     if (used.has(member.id)) conflicts.add(member.id);
     used.add(member.id);
-    classes.push({ name: name.trim(), numbers: regionIds, members: [member],
-      evidence: { image: sourceSlots[image - 1] + 1, point } });
+    const entry: GeometryClass = { name: name.trim(), numbers: regionIds, members: [member],
+      evidence: { image: sourceSlots[image - 1] + 1, point } };
+    if (other && other.name.trim() && [...other.name].length <= 64 && Number.isInteger(other.image) &&
+        sourceSlots[other.image - 1] !== undefined && sourceSlots[other.image - 1] !== sourceSlots[image - 1] &&
+        other.point.length === 2 && other.point.every(p => Number.isFinite(p) && p >= 0 && p <= 1)) {
+      entry.other = { point: other.point, name: other.name.trim(), image: sourceSlots[other.image - 1] + 1 };
+    }
+    classes.push(entry);
   }
   return classes.filter(c => !c.members.some(m => conflicts.has(m.id)));
+}
+
+type SavedView = { view: string; entries: { faces: number[]; name: string; point: Observation["point"] }[] };
+export type ViewHistory = Map<number, SavedView>;
+
+function sameFaces(a: number[], b: number[]) {
+  if (a.length !== b.length) return false;
+  if (a.every((f,i) => b[i] === f)) return true;
+  const faces = new Set(a);
+  return b.every(f => faces.has(f));
+}
+
+function nameKey(name: string) {
+  return name.normalize("NFKC").toLowerCase().replace(/ +/g, " ");
+}
+
+// One last result per photo, scoped to the open model. Atlas numbers may
+// change between views, so compare the actual faces before reusing a point.
+export function reviewViews(candidates: GeometryClass[], photos: Photo[],
+  matches: (candidate: GeometryClass) => boolean, history: ViewHistory = new Map(),
+  slots = photos.map((_,i) => i)) {
+  const names: GeometryClass[] = [], conflicts: GeometryClass[] = [];
+  const updates: ViewHistory = new Map();
+  const active = new Set(slots.map(i => photos[i].id));
+  for (const id of history.keys()) if (!active.has(id)) history.delete(id);
+  for (const { other, ...primary } of candidates) {
+    const a = photos[primary.evidence.image - 1];
+    if (!a || !active.has(a.id) || !matches(primary)) continue;
+    const faces = primary.members[0].faceIndices;
+    const saved: SavedView = updates.get(a.id) ?? { view: a.view, entries: [] };
+    saved.entries.push({ faces, name: primary.name, point: primary.evidence.point });
+    updates.set(a.id, saved);
+    const observations: Observation[] = other ? [other] : [];
+    for (const slot of slots) {
+      const b = photos[slot], prior = history.get(b.id);
+      if (!prior || prior.view !== b.view || a.id === b.id || other?.image === slot+1) continue;
+      const old = prior.entries.find(entry => sameFaces(entry.faces, faces));
+      if (old) observations.push({ image: slot+1, point: old.point, name: old.name, previous: true });
+    }
+    let support: Observation | undefined, conflict: Observation | undefined;
+    for (const observation of observations) {
+      const b = photos[observation.image - 1];
+      if (!b || !active.has(b.id) || a.url === b.url ||
+          !matches({ ...primary, name: observation.name, evidence: observation })) continue;
+      if (nameKey(primary.name) !== nameKey(observation.name)) {
+        conflict = observation;
+        break;
+      }
+      if (a.view !== b.view && a.view !== "unknown" && b.view !== "unknown") support ??= observation;
+    }
+    if (conflict) conflicts.push({ ...primary, other: conflict });
+    else names.push(support ? { ...primary, other: support } : primary);
+  }
+  for (const [id, saved] of updates) history.set(id, saved);
+  return { names, conflicts };
 }
 
 // A name never authorizes a union. Even explicit pair suggestions must be
@@ -66,7 +132,7 @@ export function pairClasses(names: GeometryClass[], merges: Reply["merges"], edg
     const b = partnersOfA[0], y = byNumber.get(b)!;
     paired.add(b);
     classes.push({ ...x, numbers: [a,b], members: [x.members[0], y.members[0]],
-      partnerEvidence: y.evidence, autoMerge: verify(x, y) });
+      partnerEvidence: y.evidence, partnerOther: y.other, autoMerge: verify(x, y) });
   }
   return classes;
 }
@@ -90,7 +156,9 @@ export function validClasses(classes: GeometryClass[], eligible: GeometryPreview
     if (!valid.length) return [];
     const i = c.members.indexOf(valid[0]);
     const evidence = i === 0 ? c.evidence : c.partnerEvidence;
-    return evidence ? [{ name: c.name, members: valid, numbers: [c.numbers[i]], evidence }] : [];
+    const other = i === 0 ? c.other : c.partnerOther;
+    return evidence ? [{ name: c.name, members: valid, numbers: [c.numbers[i]], evidence,
+      ...(other && { other }) }] : [];
   });
 }
 
