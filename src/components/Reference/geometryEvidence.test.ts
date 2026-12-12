@@ -16,3 +16,20 @@ it("checks the photo point only when the silhouette distinguishes the visible si
   data.fill(255);
   expect(matchEvidence(view, image)).toBeUndefined();
 });
+
+it("keeps tolerant naming but requires two distinct aligned masks and consistent material to merge", () => {
+  const silhouette = Uint8Array.from({length:10000},(_,i)=>+(i%100<40 || i>8000));
+  const numbers = Uint8Array.from(silhouette,(s,i)=>s ? (i<5000?1:2) : 0);
+  const data = new Uint8ClampedArray(40000);
+  silhouette.forEach((pixel,i)=>data[4*i+3]=pixel*255);
+  const check=matchEvidence({columns:100,silhouette,numbers},{width:100,height:100,data} as ImageData)!;
+  const a: GeometryClass={members:[],name:"panel",numbers:[1],evidence:{image:1,point:[.2,.49]}};
+  const b: GeometryClass={...a,numbers:[2],evidence:{image:1,point:[.2,.6]}};
+  expect(check.supportsMerge(a,b)).toBe(true);
+  const near={...b,evidence:a.evidence};
+  expect(check(near)).toBe(true);
+  expect(check.supportsMerge(a,near)).toBe(false);
+  expect(check.supportsMerge(a,{...b,evidence:{...b.evidence,image:2}})).toBe(false);
+  data.fill(255,20000);
+  expect(check.supportsMerge(a,b)).toBe(false);
+});

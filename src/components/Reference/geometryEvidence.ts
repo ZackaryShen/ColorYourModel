@@ -69,9 +69,14 @@ export function matchEvidence(view: VisibleRegions, photo: ImageData) {
   }
   const iou = common / (area - common);
   if (iou < .78 || iou - reflected / (area - reflected) <= .06) return;
-  return ({ evidence, numbers }: GeometryClass) => {
+  function project({ evidence }: GeometryClass) {
     const x = target.left + (evidence.point[0] * photo.width - source.left) / source.width * target.width;
     const y = target.top + (evidence.point[1] * photo.height - source.top) / source.height * target.height;
+    return { x, y };
+  }
+  const matches = (group: GeometryClass) => {
+    const { x, y } = project(group);
+    const { numbers } = group;
     // Allow a local offset of 1/20 of the longer axis for perspective and marker error.
     const radius = Math.max(target.width, target.height) / 20;
     for (let j = Math.max(0, Math.floor(y-radius)); j <= Math.ceil(y+radius); j++) {
@@ -81,4 +86,33 @@ export function matchEvidence(view: VisibleRegions, photo: ImageData) {
     }
     return false;
   };
+  const sample = (group: GeometryClass) => {
+    const { x, y } = project(group);
+    if (x < 0 || x >= view.columns || y < 0 ||
+        view.numbers[Math.floor(y)*view.columns + Math.floor(x)] !== group.numbers[0]) return;
+    const [u,v] = group.evidence.point;
+    return sampleColor(photo, mask, Math.floor(u*photo.width), Math.floor(v*photo.height));
+  };
+  return Object.assign(matches, {
+    supportsMerge(a: GeometryClass, b: GeometryClass) {
+      if (a.evidence.image !== b.evidence.image) return false;
+      const left = sample(a), right = sample(b);
+      // Allow at most 1/8 of the channel range for shading variation.
+      return !!left && !!right && left.every((v,i) => Math.abs(v - right[i]) <= 32);
+    },
+  });
+}
+
+// Stronger than the naming tolerance. Each point must project inside its own
+// mask. Compare the median of a 3×3 patch so an isolated highlight has no vote.
+function sampleColor(photo: ImageData, mask: Uint8Array, x: number, y: number) {
+  const channels: number[][] = [[], [], []];
+  for (let j = y - 1; j <= y + 1; j++) {
+    for (let i = x - 1; i <= x + 1; i++) {
+      const k = j * photo.width + i;
+      if (i < 0 || i >= photo.width || !mask[k]) return;
+      channels.forEach((channel, c) => channel.push(photo.data[4*k+c]));
+    }
+  }
+  return channels.map(channel => channel.sort((a,b) => a-b)[4]);
 }

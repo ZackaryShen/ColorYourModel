@@ -39,9 +39,10 @@ import { requestedCavitySides, requestsCavityRear } from "./semanticReliefCavity
 import { bindRegisteredDetails, readFilledModelGuide } from "./referenceDetailBinding";
 import { bindPhotoMaterials, readPhotoMaterials, reviewObliqueDetails } from "./photoMaterials";
 import { bindTireBands } from "./referenceTires";
+import { shallowSeam } from "./geometrySeam";
 import { matchEvidence } from "./geometryEvidence";
 import { geometryAtlas } from "./geometryAtlas";
-import { adjacentRegions, bindClasses, connectedClass } from "./geometryClasses";
+import { adjacentRegions, bindClasses, pairClasses } from "./geometryClasses";
 import { GeometryReview, useGeometryReview } from "./GeometryReview";
 import type { TireJob, TireResult } from "./referenceTires.worker";
 import type { ReferenceBandJob, RimMaskJob } from "./band.worker";
@@ -738,18 +739,18 @@ export function ReferenceDialog({
       });
       if (!current()) return;
       const matches = new Map<number, ReturnType<typeof matchEvidence>>();
-      const classes = bindClasses(reply, byId, geometry.eligible, slots).filter(c => {
-        if (!connectedClass(c.numbers, pairs)) return false;
+      const names = bindClasses(reply, byId, geometry.eligible, slots).filter(c => {
         const i = c.evidence.image - 1;
         if (visible && !matches.has(i)) matches.set(i, matchEvidence(visible, orderedReferences[i].pixels));
         return matches.get(i)?.(c) ?? true;
       });
+      const classes = pairClasses(names, reply.merges, pairs, (a,b) =>
+        !!matches.get(a.evidence.image - 1)?.supportsMerge(a,b) && shallowSeam(bound.mesh, a,b));
       if (!classes.length) {
         setError(l("当前视角没有可靠匹配，已保留原分区。", "No reliable match. Kept the current regions."));
         return;
       }
       geometry.setClassification({ classes, guide: targetDataUrl });
-      geometry.setMerge(true);
     } catch (err) {
       if (current()) setError(l("归类失败，已保留原分区。", "Grouping failed. Kept the current regions. ") + String(err));
     } finally {

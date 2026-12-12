@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { geometryPreview, type GeometryPreviewGroup } from "./geometryPreview";
-import { classifiedSelection, validClasses, type GeometryClass } from "./geometryClasses";
+import { classifiedSelection, memberName, validClasses, type GeometryClass } from "./geometryClasses";
 import type { ReferenceImage } from "./ReferenceImages";
 import { semanticHighlight, type SemanticCandidate } from "./semanticReference";
 
@@ -15,8 +15,8 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
   const [overrides, setOverrides] = useState<Map<string, boolean>>(new Map());
   const [picking, setPicking] = useState(false);
   const [classification, setClassification] = useState<Classification>();
-  const [split, setSplit] = useState(new Set<GeometryClass>());
-  const [merge, setMerge] = useState(true);
+  const [approved, setApproved] = useState(new Set<GeometryClass>());
+  const [useNames, setUseNames] = useState(true);
   const preview = useMemo(() => labels && ranges ? geometryPreview(items, labels, ranges, zh) : null,
     [items, labels, ranges, zh]);
   const eligible = useMemo(() => preview?.groups.filter(g =>
@@ -25,22 +25,22 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     [classification, eligible]);
   const membership = useMemo(() => {
     const map = new Map<string, number>();
-    if (merge) classes.forEach((c, i) => c.members.forEach(m => map.set(m.id, i)));
+    if (useNames) classes.forEach((c, i) => c.members.forEach(m => map.set(m.id, i)));
     return map;
-  }, [merge, classes]);
+  }, [useNames, classes]);
   const separate = useMemo(() => new Set(classes.filter(c =>
-    split.has(c) || c.members.some(m => overrides.get(m.id) === false))), [classes, split, overrides]);
+    !approved.has(c) || c.members.some(m => overrides.get(m.id) === false))), [classes, approved, overrides]);
   const groups = useMemo(() => (preview?.groups ?? []).map((g, i) => {
     const index = membership.get(g.id);
     const swatch = index === undefined || separate.has(classes[index]) ? i : (preview?.groups.length ?? 0) + index;
     const color = g.source !== null && g.id === items[g.source].id
       ? semanticHighlight(g.source) : `hsl(${(137 * swatch + 27) % 360}, 58%, 59%)`;
-    return { ...g, color };
+    return { ...g, name: index === undefined ? g.name : memberName(classes[index], g.id), color };
   }), [preview, items, membership, classes, separate]);
   const remaining = groups.filter(g => g.source === null && !membership.has(g.id));
   const result = useMemo(() => enabled && preview ?
-    classifiedSelection(groups, merge ? classes : [], includePending, overrides, split) : null,
-    [enabled, preview, groups, merge, classes, includePending, overrides, split]);
+    classifiedSelection(groups, useNames ? classes : [], includePending, overrides, approved) : null,
+    [enabled, preview, groups, useNames, classes, includePending, overrides, approved]);
   const chosen = result?.chosen ?? new Set<string>();
   function toggle(group: GeometryPreviewGroup) {
     setOverrides(old => {
@@ -62,20 +62,21 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     setIncludePending(false);
     setPicking(false);
     setClassification(undefined);
-    setSplit(new Set());
-    setMerge(true);
+    setApproved(new Set());
+    setUseNames(true);
   }
   function pick(face: number) {
     const group = groups.find(g => g.faceIndices.includes(face));
     if (group) toggle(group);
   }
   return { groups, selected: result?.selected, chosen, toggle, preview, enabled, setEnabled, setLabels, reset,
-    remaining, setPending, picking, setPicking, pick, eligible, classes, classification, split, setSplit,
+    remaining, setPending, picking, setPicking, pick, eligible, classes, classification, approved, setApproved,
     setClassification(next: Classification) {
-      setSplit(new Set());
+      setApproved(new Set(next.classes.filter(c => c.autoMerge)));
+      setUseNames(true);
       setClassification(next);
     },
-    merge, setMerge };
+    useNames, setUseNames };
 }
 
 export function GeometryReview({ review: r, zh, disabled, onPickStart, items, onClassify, references }: {
@@ -84,6 +85,7 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
 }) {
   const preview = r.preview;
   if (!preview || !(preview.split || preview.pending)) return null;
+  const named = r.classes.reduce((n, c) => n + c.members.length, 0);
   const pending = r.remaining.length;
   const count = r.remaining.filter(g => r.chosen.has(g.id)).length;
   return <fieldset className="reference-geometry-review" disabled={disabled}>
@@ -93,24 +95,23 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
     }} />{zh ? "保留棱线分区" : "Keep crease boundaries"}</label>
     {r.enabled && <>
       {preview.split > 0 && <small>{zh
-        ? `${preview.split} 个整件已按几何细分。AI 名称仅作分组提示。`
-        : `${preview.split} components split. AI names describe groups only.`}</small>}
+        ? `${preview.split} 个整件已按几何细分。未核实的合并默认保留边界。`
+        : `${preview.split} components split. Unverified merges keep their boundaries.`}</small>}
       <button className="cym-btn" type="button" onClick={onClassify}>
-        {zh ? "AI 归类并合并几何区" : "Group geometry regions with AI"}
+        {zh ? "AI 命名与合并建议" : "Suggest names and merges"}
       </button>
       <small>{zh ? "将参考图和当前视角的分区编号图发送给视觉服务。"
         : "Sends references and a numbered map of the current view to the vision provider."}</small>
       {r.classification && !!r.classes.length && <>
-        <label><input type="checkbox" checked={r.merge} onChange={e => r.setMerge(e.target.checked)} />
-          {zh ? `使用 AI 归类（${r.classes.length} 组）` : `Use AI groups (${r.classes.length})`}</label>
-        {r.merge && <small>{zh
-          ? `确认后写入 ${r.selected?.length} 个分区。取消合并可保留原边界。`
-          : `Will save ${r.selected?.length} regions. Uncheck a merge to keep original boundaries.`}</small>}
-        {r.merge && <div className="reference-geometry-list">
+        <label><input type="checkbox" checked={r.useNames} onChange={e => r.setUseNames(e.target.checked)} />
+          {zh ? `使用 AI 命名（${named} 区）` : `Use AI names (${named})`}</label>
+        {r.useNames && <small>{zh
+          ? `确认后写入 ${r.selected?.length} 个分区。取消合并可保留名称和边界。`
+          : `Will save ${r.selected?.length} regions. Uncheck a merge to keep names and boundaries.`}</small>}
+        {r.useNames && <div className="reference-geometry-list">
           {r.classes.map(c => {
             const selected = c.members.filter(m => r.chosen.has(m.id)).length;
-            const photo = references[c.evidence.image - 1];
-            const [x,y] = c.evidence.point;
+
             return <div key={c.members[0].id}>
               <label><input type="checkbox" checked={selected === c.members.length}
                 ref={el => { if (el) el.indeterminate = selected > 0 && selected < c.members.length; }}
@@ -121,25 +122,31 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
                 {c.name} · {selected}/{c.members.length}
               </label>
               {c.members.length > 1 && <label>
-                <input type="checkbox" checked={!r.split.has(c) && selected === c.members.length}
+                <input type="checkbox" checked={r.approved.has(c) && selected === c.members.length}
                   disabled={selected !== c.members.length}
                   onChange={e => {
-                    const next = new Set(r.split);
-                    if (e.target.checked) next.delete(c);
-                    else next.add(c);
-                    r.setSplit(next);
+                    const next = new Set(r.approved);
+                    if (e.target.checked) next.add(c);
+                    else next.delete(c);
+                    r.setApproved(next);
                   }} />
                 {zh ? "合并为一个分区" : "Merge into one region"}
+                {c.autoMerge ? (zh ? "（自动建议）" : " (auto)") : (zh ? "（请核对后勾选）" : " (review)") }
               </label>}
               <details><summary>{zh ? "核对编号" : "Review IDs"} · {c.numbers.join(", ")}</summary>
-                {c.members.map((m, i) => <label key={m.id}>
-                  <input type="checkbox" checked={r.chosen.has(m.id)} onChange={() => r.toggle(m)} />
-                  #{c.numbers[i]} · {m.name}
-                </label>)}
-                {photo && <figure className="reference-semantic-evidence"><div>
-                  <img src={photo.url} alt={photo.name} />
-                  <span aria-hidden style={{ left: x * 100 + "%", top: y * 100 + "%" }} />
-                </div></figure>}
+                {c.members.map((m, i) => {
+                  const evidence = i === 0 ? c.evidence : c.partnerEvidence;
+                  const photo = evidence && references[evidence.image - 1];
+                  return <div key={m.id}>
+                    <label><input type="checkbox" checked={r.chosen.has(m.id)} onChange={() => r.toggle(m)} />
+                      #{c.numbers[i]} · {m.name}
+                    </label>
+                    {photo && evidence && <figure className="reference-semantic-evidence"><div>
+                      <img src={photo.url} alt={photo.name} />
+                      <span aria-hidden style={{ left: evidence.point[0] * 100 + "%", top: evidence.point[1] * 100 + "%" }} />
+                    </div></figure>}
+                  </div>;
+                })}
               </details>
             </div>;
           })}
