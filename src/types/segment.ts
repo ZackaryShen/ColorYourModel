@@ -38,7 +38,8 @@ import type { Segment } from "./mesh";
  */
 export type SplitMethod =
   | { type: "plane"; point: [number, number, number]; normal: [number, number, number] }
-  | { type: "crease"; thresholdDeg: number };
+  | { type: "crease"; thresholdDeg: number }
+  | { type: "geometryFusion" };
 
 /** Result of a split, mirroring the Rust `SplitResult`. */
 export type SplitResult = {

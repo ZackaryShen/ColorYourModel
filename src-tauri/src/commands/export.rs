@@ -514,6 +514,62 @@ pub(crate) async fn export_mesh_command(
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "round-trip manual study operations on isolated copies of real CYM projects"]
+    fn replay_operator_repairs() {
+        use crate::segment::split::{split_segment, SplitMethod};
+        use std::{fs, path::PathBuf};
+
+        #[derive(serde::Deserialize)]
+        struct Trial {
+            source: PathBuf,
+            output: PathBuf,
+            labels: PathBuf,
+            split: Option<(u32, SplitMethod)>,
+            merges: Vec<(u32, Vec<u32>)>,
+        }
+
+        let trials = fs::read(std::env::var_os("CYM_REPAIR_REPLAY").unwrap()).unwrap();
+        for trial in serde_json::from_slice::<Vec<Trial>>(&trials).unwrap() {
+            // Never save over a study input or an operator's ongoing trial.
+            let temp = tempfile::tempdir().unwrap();
+            let copy = temp.path().join("trial.3mf");
+            fs::copy(&trial.source, &copy).unwrap();
+            let mut ws = Workspace::new();
+            let progress = |_, _: &str| {};
+            ws.open_project(&copy, &progress).unwrap();
+            assert_eq!(ws.project_path.as_deref(), Some(copy.as_path()));
+            let mesh = ws.tabs[0].mesh.as_mut().unwrap();
+            let faces = mesh.faces.clone();
+            let vertices = mesh.vertices.clone();
+            if let Some((label, method)) = trial.split {
+                let original = mesh.segment_labels.clone();
+                let paint = mesh.face_colors.clone();
+                let result = split_segment(mesh, label, &method).unwrap();
+                assert!(mesh.history.undo(&mut mesh.face_colors, &mut mesh.segment_labels).is_some());
+                assert_eq!(mesh.segment_labels, original);
+                assert!(mesh.history.redo(&mut mesh.face_colors, &mut mesh.segment_labels).is_some());
+                assert_eq!(mesh.segment_labels, result.segment_labels);
+                assert_eq!(mesh.face_colors, paint);
+            }
+            for (target, sources) in trial.merges {
+                mesh.merge_segments(target, &sources).unwrap();
+            }
+            let expected = mesh.segment_labels.clone();
+            ws.tabs[0].dirty = true;
+            save_workspace(&mut ws, &copy, None, true, &progress).unwrap();
+            let mut restored = Workspace::new();
+            restored.open_project(&copy, &progress).unwrap();
+            let saved = restored.tabs[0].mesh.as_ref().unwrap();
+            assert_eq!(saved.segment_labels, expected);
+            assert_eq!(saved.faces, faces);
+            assert!(saved.vertices.len() == vertices.len() && saved.vertices.iter().zip(vertices).all(|(a,b)|
+                a.iter().zip(b).all(|(x,y)| (x-y).abs() < 0.0001)));
+            fs::copy(copy, trial.output).unwrap();
+            serde_json::to_writer(fs::File::create(trial.labels).unwrap(), &expected).unwrap();
+        }
+    }
+
     fn textured_mesh(color: [u8; 4], slot: u8) -> crate::mesh::model::MeshModel {
         use crate::export::texture_mapping::TextureColorAssignment;
         let mut mesh = crate::mesh::model::MeshModel::new();

@@ -12,7 +12,7 @@
 //! frontend gesture (backlog: it needs a viewport cut interaction that
 //! constructs the plane in model-local space — see the adversarial review notes).
 
-use std::collections::HashMap;
+
 
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +42,8 @@ pub enum SplitMethod {
     /// disconnected; each connected piece becomes its own region.
     #[serde(rename_all = "camelCase")]
     Crease { threshold_deg: f32 },
+    /// Intersect this label with the whole neutral plate's fused regions.
+    GeometryFusion,
 }
 
 /// What the frontend has to replace after a split.
@@ -72,47 +74,51 @@ pub fn split_segment(
     label: u32,
     method: &SplitMethod,
 ) -> Result<SplitResult, String> {
-    // Plane is reserved for a future viewport gesture; see enum docs.
-    let threshold_deg = match method {
-        SplitMethod::Plane { .. } => {
-            return Err(
-                "plane-cut split is not implemented yet (needs a viewport cut gesture)".to_string(),
-            )
-        }
-        SplitMethod::Crease { threshold_deg } => *threshold_deg,
-    };
+    split_segment_with_progress(mesh, label, method, |_, _| {})
+}
 
+pub(crate) fn split_segment_with_progress(
+    mesh: &mut MeshModel,
+    label: u32,
+    method: &SplitMethod,
+    progress: impl Fn(f32, &str) + Clone + Send + Sync + 'static,
+) -> Result<SplitResult, String> {
     if !mesh.segments.contains_key(&label) {
         return Err(format!("Segment {} does not exist", label));
     }
-    // A non-positive threshold would make every edge a crease (crease_strength_deg
-    // is always >= 0, so `>= 0` is trivially true), exploding the region into one
-    // face per component. Require a strictly positive angle.
-    if threshold_deg <= 0.0 {
-        return Err("crease threshold must be greater than 0 degrees".to_string());
-    }
-
-    let region_faces: Vec<u32> = (0..mesh.segment_labels.len() as u32)
-        .filter(|&i| mesh.segment_labels[i as usize] == label)
-        .collect();
+    let region_faces: Vec<_> = mesh.segment_labels.iter().enumerate()
+        .filter_map(|(i, &l)| (l == label).then_some(i as u32)).collect();
     if region_faces.is_empty() {
         return Err(format!("Segment {} has no faces", label));
     }
-
-    // Orientation-correct normals first — `oriented_normals` clones `mesh.normals`,
-    // so it must exist. Recompute defensively; it is cheap for a user gesture and
-    // guarantees the clone below is the right length.
-    mesh.compute_normals();
-    let normals = oriented_normals(mesh);
-
-    // Reuse the segmentation's own crease partitioner so split boundaries match
-    // what the user already sees. It grows only within the target label and never
-    // crosses a crease >= threshold, yielding one component id per sub-region.
-    let components =
-        split_connected_components(mesh, &mesh.segment_labels, Some((&normals, threshold_deg)));
+    let components = match method {
+        SplitMethod::Plane { .. } => return Err("plane-cut split is not implemented yet (needs a viewport cut gesture)".into()),
+        SplitMethod::Crease { threshold_deg } => {
+            if !threshold_deg.is_finite() || *threshold_deg <= 0. {
+                return Err("crease threshold must be greater than 0 degrees".into());
+            }
+            mesh.compute_normals();
+            let normals = oriented_normals(mesh);
+            split_connected_components(mesh, &mesh.segment_labels, Some((&normals, *threshold_deg)))
+        }
+        SplitMethod::GeometryFusion => {
+            // The reference stage and geometry baseline use this complete neutral mesh.
+            // Cutting out the selected faces first would introduce artificial creases.
+            let mut neutral = MeshModel::new();
+            neutral.vertices.clone_from(&mesh.vertices);
+            neutral.faces.clone_from(&mesh.faces);
+            neutral.compute_bbox();
+            neutral.compute_normals();
+            neutral.build_adjacency();
+            neutral.segment_labels.resize(neutral.faces.len(), 0);
+            let (result, _, _) = super::geometry_fusion::run_geometry_fusion(
+                &mut neutral, 2, 0, 5., &[], progress)?;
+            result.segment_labels
+        }
+    };
 
     // Group region faces by component id.
-    let mut comp_to_faces: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut comp_to_faces = std::collections::BTreeMap::<u32, Vec<u32>>::new();
     for &f in &region_faces {
         comp_to_faces
             .entry(components[f as usize])
@@ -120,10 +126,10 @@ pub fn split_segment(
             .push(f);
     }
     if comp_to_faces.len() <= 1 {
-        return Err(format!(
-            "no crease above {:.0}° splits this region",
-            threshold_deg
-        ));
+        return Err(match method {
+            SplitMethod::Crease { threshold_deg } => format!("no crease above {:.0}° splits this region", threshold_deg),
+            _ => "Geometry fusion found no internal boundary in this region".into(),
+        });
     }
 
     // Keep the largest component on `label`; its faces keep their label unless the

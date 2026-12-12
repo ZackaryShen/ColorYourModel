@@ -633,6 +633,10 @@ fn import_plate(
         for hint in &mut authored_placements {
             let translated = model::Transform(hint.to_assembly).apply(origin);
             hint.to_assembly[9..].copy_from_slice(&translated);
+            if let Some(transform) = &mut hint.to_object_space {
+                let translated = model::Transform(*transform).apply(origin);
+                transform[9..].copy_from_slice(&translated);
+            }
         }
         assembly_hints::AssemblyHints::seal(&mesh, authored_placements)
     } else {
@@ -1126,6 +1130,74 @@ pub(crate) fn bed_size(bytes: &[u8]) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn flat_build_positions_retain_a_separate_original_object_pose() {
+        use test_support::{mesh_object, model_xml, Fixture};
+        let faces = [[0, 1, 2]];
+        let a = mesh_object(12, "A", &[[1., 2., 0.], [2., 2., 0.], [1., 3., 0.]], &faces, &[None]);
+        let b = mesh_object(14, "B", &[[7., 8., 0.], [8., 8., 0.], [7., 9., 0.]], &faces, &[None]);
+        let model = model_xml("millimeter", &(a + &b), r#"
+          <item objectid="12" transform="0 1 0 -1 0 0 0 0 1 25 1 0"/>
+          <item objectid="14" transform="1 0 0 0 1 0 0 0 1 50 5 0"/>"#);
+        let config = br#"<config>
+          <plate><metadata key="plater_id" value="1"/>
+            <model_instance><metadata key="object_id" value="12"/></model_instance>
+            <model_instance><metadata key="object_id" value="14"/></model_instance>
+          </plate>
+          <assemble>
+            <assemble_item object_id="12" instance_id="0" transform="0 1 0 -1 0 0 0 0 1 25 1 0"/>
+            <assemble_item object_id="14" instance_id="0" transform="1 0 0 0 1 0 0 0 1 50 5 0"/>
+          </assemble>
+        </config>"#;
+        let fixture = Fixture::new(&[
+            ("3D/3dmodel.model", model),
+            ("Metadata/model_settings.config", config.to_vec()),
+        ]);
+        let mesh = super::load_plate(fixture.path(), 0, &|_, _| {}).unwrap().mesh;
+        let poses = mesh.authored_assembly.as_ref().unwrap().for_mesh(&mesh).unwrap();
+        for (index, (printed, original)) in [([23., 2., 0.], [1., 2., 0.]), ([57., 13., 0.], [7., 8., 0.])].into_iter().enumerate() {
+            let vertex = mesh.vertices[mesh.faces[index][0] as usize];
+            assert_eq!(vertex, printed);
+            assert_eq!(super::model::Transform(poses[index].to_assembly).apply(vertex), printed);
+            let serialized = serde_json::to_value(&poses[index]).unwrap();
+            let candidate: [f32; 12] = serde_json::from_value(serialized["toObjectSpace"].clone())
+                .expect("a flat duplicate assembly keeps the raw object-space transform");
+            assert_eq!(super::model::Transform(candidate).apply(vertex), original);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the original SB-555V engineering fixture"]
+    fn object_space_recovers_real_vehicle_without_reordering_faces() {
+        let path = std::env::var_os("CYM_REGISTRATION_REAL_3MF").expect("vehicle fixture path");
+        let mesh = super::load_plate(std::path::Path::new(&path), 0, &|_, _| {}).unwrap().mesh;
+        let poses = mesh.authored_assembly.as_ref().unwrap().for_mesh(&mesh).unwrap();
+        assert_eq!(poses.len(), 14);
+        assert_eq!(mesh.faces.len(), 287_620);
+        let mut low = [f32::INFINITY; 3];
+        let mut high = [f32::NEG_INFINITY; 3];
+        let mut out = Vec::new();
+        for pose in poses {
+            let transform = super::model::Transform(pose.to_object_space.expect("shared object coordinates"));
+            for face in &mesh.faces[pose.first_face as usize..pose.end_face as usize] {
+                let original = face.map(|vertex| transform.apply(mesh.vertices[vertex as usize]));
+                for vertex in original {
+                    for axis in 0..3 {
+                        low[axis] = low[axis].min(vertex[axis]);
+                        high[axis] = high[axis].max(vertex[axis]);
+                    }
+                }
+                out.push(original);
+            }
+        }
+        for (axis, expected) in [175.043, 73.677, 110.849].into_iter().enumerate() {
+            assert!((high[axis] - low[axis] - expected).abs() < 0.002);
+        }
+        if let Some(evidence) = std::env::var_os("CYM_OBJECT_SPACE_READBACK") {
+            serde_json::to_writer(std::fs::File::create(evidence).unwrap(), &out).unwrap();
+        }
+    }
+
+    #[test]
     fn authored_assembly_poses_are_detached_from_print_layout_and_survive_save() {
         use crate::export::threemf::{write_project_3mf, ProjectPlate, ProjectWritePurpose};
         use test_support::{mesh_object, model_xml, Fixture};
@@ -1164,12 +1236,14 @@ mod tests {
                 first_face: 0,
                 end_face: 1,
                 to_assembly: [1., 0., 0., 0., 1., 0., 0., 0., 1., -36., -1., 0.],
+                to_object_space: None,
             },
             assembly_hints::AuthoredPlacement {
                 object_id: 14,
                 first_face: 1,
                 end_face: 2,
                 to_assembly: [1., 0., 0., 0., 1., 0., 0., 0., 1., 6., -1., 0.],
+                to_object_space: None,
             },
         ];
         assert_eq!(

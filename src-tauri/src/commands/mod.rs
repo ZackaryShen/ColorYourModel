@@ -19,6 +19,8 @@ mod reference_assembly_bracket;
 mod reference_assembly_pair;
 mod reference_assembly_registration;
 mod reference_parity;
+mod reference_materials;
+mod reference_materials_mirror;
 pub mod vision;
 pub mod vision_credentials;
 pub mod vision_relief;

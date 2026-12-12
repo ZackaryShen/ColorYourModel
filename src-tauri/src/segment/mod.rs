@@ -19,6 +19,7 @@ pub mod multiview;
 pub mod cross_section;
 pub mod face_frame;
 pub mod fuse;
+pub(crate) mod geometry_fusion;
 pub mod template;
 
 use serde::{Deserialize, Serialize};

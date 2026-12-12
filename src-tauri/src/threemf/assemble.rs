@@ -211,6 +211,7 @@ fn assemble_with_budget(
                 Transform::identity(),
                 0,
                 mesh.faces.len(),
+                false,
             )
             .into_iter()
             .collect(),
@@ -315,6 +316,11 @@ fn bake_and_merge(
                 item.transform,
                 out.faces.len(),
                 count,
+                group.item_indices.len() > 1
+                    && pieces.len() == 1
+                    && pieces[0].object_id == item.object_id
+                    && pieces[0].part == part
+                    && scene.parts[part][&item.object_id].components.is_empty(),
             )
         }) {
             out.authored_placements.push(hint);
@@ -336,17 +342,25 @@ fn authored_placement(
     print: Transform,
     first_face: usize,
     face_count: usize,
+    inline_object: bool,
 ) -> Option<AuthoredPlacement> {
     let mut assembly = *settings.authored_transforms.get(&object_id)?;
     for translation in &mut assembly.0[9..] {
         *translation *= unit_scale(&scene.unit);
     }
-    let to_assembly = assembly.compose(print.inverse()?);
+    let inverse_print = print.inverse()?;
+    let to_assembly = assembly.compose(inverse_print);
+    // Exporters may repeat the build poses with slight decimal rounding.
+    let repeats_print = assembly.0[..9].iter().zip(&print.0[..9])
+        .all(|(a, b)| (a - b).abs() <= 1e-5)
+        && assembly.0[9..].iter().zip(&print.0[9..])
+            .all(|(a, b)| (a - b).abs() <= 1e-3);
     Some(AuthoredPlacement {
         object_id,
         first_face: u32::try_from(first_face).ok()?,
         end_face: u32::try_from(first_face.checked_add(face_count)?).ok()?,
         to_assembly: to_assembly.0,
+        to_object_space: (inline_object && repeats_print).then_some(inverse_print.0),
     })
 }
 

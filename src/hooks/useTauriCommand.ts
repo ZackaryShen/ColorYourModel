@@ -178,6 +178,8 @@ export function useTauriCommand() {
     segmentId: number,
     method: SplitMethod
   ): Promise<SplitResult | null> => {
+    const fused = method.type === "geometryFusion";
+    if (fused) setLoading(true);
     try {
       const result = await invoke<SplitResult>("split_segment", {
         label: segmentId,
@@ -192,6 +194,8 @@ export function useTauriCommand() {
       log.error("useTauriCommand", "splitSegment failed", { segmentId, error: String(e) });
       setStatusMessage(t("cmd.split.failed", String(e)));
       return null;
+    } finally {
+      if (fused) setLoading(false);
     }
   };
 

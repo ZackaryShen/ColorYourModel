@@ -5,7 +5,10 @@ use super::mesh::{mesh_response, mesh_response_with_details, AppState};
 use super::reference_assembly_registration::LockedAssemblyCamera;
 use super::workspace::{SourcePlate, Workspace};
 use crate::mesh::model::{MeshDataDto, MeshModel, MANUAL_SEGMENT_OFFSET, MAX_SEGMENT_NAME_CHARS};
-use crate::threemf::{assembly_hints::append_plate, load_plate, ProjectLayout};
+use crate::threemf::{
+    assembly_hints::{append_plate, assembly_placements},
+    load_plate, ProjectLayout,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +54,7 @@ pub(crate) async fn begin_reference(
 struct AssemblyBinding {
     revision: u64,
     editable_faces: usize,
+    original_objects: bool,
 }
 
 struct AssemblyPreview {
@@ -64,12 +68,19 @@ fn snapshot_assembly(
     ws: &Workspace,
     tab_id: u64,
     revision: u64,
+    original_objects: bool,
 ) -> Result<AssemblyPreview, String> {
     if binding(ws, tab_id)? != revision {
         return Err("The target view changed".into());
     }
     let tab = &ws.tabs[ws.validate_active(tab_id)?];
     let selected = tab.mesh.as_ref().ok_or("No mesh loaded")?;
+    if original_objects {
+        let mesh = crate::threemf::assembly_hints::object_space_preview(selected)?;
+        return Ok(AssemblyPreview {
+            editable_faces: mesh.faces.len(), mesh, unloaded_context: Vec::new(), layout: None,
+        });
+    }
     let mut mesh = MeshModel::new();
     append_plate(&mut mesh, selected, true)?;
     let editable_faces = mesh.faces.len();
@@ -130,11 +141,13 @@ impl AssemblyPreview {
 pub(crate) async fn reference_assembly(
     tab_id: u64,
     revision: u64,
+    original_objects: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<Response, String> {
+    let original_objects = original_objects.unwrap_or(false);
     let preview = {
         let ws = state.workspace.lock().map_err(|e| e.to_string())?;
-        snapshot_assembly(&ws, tab_id, revision)?
+        snapshot_assembly(&ws, tab_id, revision, original_objects)?
     };
     let editable_faces = preview.editable_faces;
     let dto = tauri::async_runtime::spawn_blocking(move || preview.finish(tab_id))
@@ -150,8 +163,106 @@ pub(crate) async fn reference_assembly(
         Some(AssemblyBinding {
             revision,
             editable_faces,
+            original_objects,
         }),
     )
+}
+
+fn material_meshes(
+    ws: &Workspace,
+    tab: u64,
+    revision: u64,
+) -> Result<(MeshModel, MeshModel), String> {
+    let assembly = snapshot_assembly(ws, tab, revision, true)?.mesh;
+    let active = ws.tabs[ws.validate_active(tab)?]
+        .mesh
+        .as_ref()
+        .ok_or("No mesh loaded")?;
+    Ok((plate_geometry(active), assembly))
+}
+
+fn plate_geometry(active: &MeshModel) -> MeshModel {
+    let mut plate = MeshModel::new();
+    plate.vertices.clone_from(&active.vertices);
+    plate.faces.clone_from(&active.faces);
+    plate
+}
+
+fn geometry_label_mesh(ws: &Workspace, tab_id: u64, revision: u64) -> Result<MeshModel, String> {
+    if binding(ws, tab_id)? != revision {
+        return Err("The target view changed".into());
+    }
+    let active = ws.tabs[ws.validate_active(tab_id)?]
+        .mesh
+        .as_ref()
+        .ok_or("No mesh loaded")?;
+    if !active.hidden_labels.is_empty()
+        && active
+            .segment_labels
+            .iter()
+            .any(|label| active.hidden_labels.contains(label))
+    {
+        return Err("Show all faces before generating geometry labels".into());
+    }
+    assembly_placements(active, true)?;
+    Ok(plate_geometry(active))
+}
+
+#[tauri::command]
+pub(crate) async fn reference_geometry_labels(
+    tab_id: u64,
+    revision: u64,
+    state: State<'_, AppState>,
+) -> Result<Vec<u32>, String> {
+    let plate = {
+        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        geometry_label_mesh(&ws, tab_id, revision)?
+    };
+    let labels =
+        tauri::async_runtime::spawn_blocking(move || super::reference_materials::geometry_labels(plate))
+            .await
+            .map_err(|error| error.to_string())??;
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    if binding(&ws, tab_id)? != revision {
+        return Err("The target view changed".into());
+    }
+    Ok(labels)
+}
+
+#[tauri::command]
+pub(crate) async fn reference_photo_materials(
+    tab_id: u64,
+    revision: u64,
+    image: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<super::reference_materials::MaterialPatch>, String> {
+    let (plate, assembly) = {
+        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        material_meshes(&ws, tab_id, revision)?
+    };
+    let patches = tauri::async_runtime::spawn_blocking(move || {
+        use base64::Engine;
+        super::vision::validate_image(&image)?;
+        let encoded = image
+            .strip_prefix("data:image/png;base64,")
+            .ok_or("Expected a PNG reference")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| "Invalid PNG")?;
+        let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        if decoded.width().max(decoded.height()) > 960 {
+            return Err("Resize the reference before analysis".into());
+        }
+        super::reference_materials::suggestions(plate, assembly, &decoded.to_rgba8())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    if binding(&ws, tab_id)? != revision {
+        return Err("The target view changed".into());
+    }
+    Ok(patches)
 }
 
 fn source_photo_parity(
@@ -801,6 +912,14 @@ fn commit_regions(
     let index = ws.validate_active(tab)?;
     let slot = &mut ws.tabs[index];
     let mesh = slot.mesh.as_mut().ok_or("No mesh loaded")?;
+    assign_regions(mesh, regions)?;
+    slot.dirty = true;
+    slot.color_histogram = None;
+    ws.bump_revision();
+    Ok(())
+}
+
+fn assign_regions(mesh: &mut MeshModel, regions: &[ReferenceRegion]) -> Result<(), String> {
     if regions.is_empty() || regions.len() > mesh.faces.len() {
         return Err("Select at least one nonempty region".into());
     }
@@ -850,9 +969,6 @@ fn commit_regions(
         }
     }
     mesh.rebuild_segments();
-    slot.dirty = true;
-    slot.color_histogram = None;
-    ws.bump_revision();
     Ok(())
 }
 
@@ -865,6 +981,148 @@ pub(crate) async fn apply_reference_regions(
 ) -> Result<Response, String> {
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
     commit_regions(&mut ws, tab_id, revision, &regions)?;
+    let dto = ws.dto()?;
+    drop(ws);
+    mesh_response(dto)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct VertexEdit {
+    vertex: u32,
+    position: [f32; 3],
+}
+
+fn build_local_variant(
+    mut mesh: MeshModel,
+    moves: &[VertexEdit],
+    region: &ReferenceRegion,
+) -> Result<MeshModel, String> {
+    use nalgebra::Vector3;
+    use petgraph::graph::NodeIndex;
+    use std::collections::VecDeque;
+
+    let mut vertices = mesh.vertices.clone();
+    let mut changed = vec![false; vertices.len()];
+    if moves.is_empty() {
+        return Err("The preview has no geometry changes".into());
+    }
+    for edit in moves {
+        let i = edit.vertex as usize;
+        let point = vertices.get_mut(i).ok_or("Unknown geometry vertex")?;
+        if !edit.position.iter().all(|p| p.is_finite())
+            || *point == edit.position
+            || std::mem::replace(&mut changed[i], true)
+        {
+            return Err("Invalid geometry edit".into());
+        }
+        *point = edit.position;
+    }
+
+    let normal = |points: &[[f32; 3]], face: [u32; 3]| {
+        let [a, b, c] = face.map(|i| Vector3::from(points[i as usize]).cast::<f64>());
+        (b - a).cross(&(c - a))
+    };
+    let mut touched = vec![false; mesh.faces.len()];
+    let mut used = vec![false; vertices.len()];
+    for (face, &triangle) in mesh.faces.iter().enumerate() {
+        if !triangle.iter().any(|&i| changed[i as usize]) {
+            continue;
+        }
+        if mesh.hidden_labels.contains(&mesh.segment_labels[face]) {
+            return Err("The edit touches a hidden face".into());
+        }
+        // Reject faces that flipped or collapsed compared with the source.
+        let before = normal(&mesh.vertices, triangle);
+        let after = normal(&vertices, triangle);
+        if before.dot(&after) <= 1e-4 * before.norm_squared() {
+            return Err("The edit folds or collapses a face".into());
+        }
+        touched[face] = true;
+        for i in triangle {
+            used[i as usize] = true;
+        }
+    }
+    if moves.iter().any(|edit| !used[edit.vertex as usize]) {
+        return Err("The edit moves a vertex outside the surface".into());
+    }
+
+    assign_regions(&mut mesh, std::slice::from_ref(region))?;
+    mesh.vertices = vertices;
+    mesh.source_path = None;
+    mesh.source_plate_count = 1;
+    mesh.compute_normals();
+    mesh.compute_bbox();
+    crate::mesh::loader::build_mesh_indices(&mut mesh, &|_, _| {});
+
+    // A transition face can keep its old label. Every affected patch still needs
+    // an edge path to a face in the generated region.
+    let mut queue = VecDeque::new();
+    for &face in &region.face_indices {
+        if std::mem::take(&mut touched[face as usize]) {
+            queue.push_back(NodeIndex::new(face as usize));
+        }
+    }
+    while let Some(face) = queue.pop_front() {
+        for adjacent in mesh.face_adjacency.neighbors(face) {
+            if std::mem::take(&mut touched[adjacent.index()]) {
+                queue.push_back(adjacent);
+            }
+        }
+    }
+    if touched.contains(&true) {
+        return Err("The edit contains geometry disconnected from the selected region".into());
+    }
+    Ok(mesh)
+}
+
+fn append_local_variant(
+    ws: &mut Workspace,
+    tab_id: u64,
+    revision: u64,
+    mesh: MeshModel,
+) -> Result<u64, String> {
+    if binding(ws, tab_id)? != revision {
+        return Err(
+            "The source model changed. Generate a new preview before applying geometry.".into(),
+        );
+    }
+    let old_name = &ws.tabs[ws.validate_active(tab_id)?].name;
+    let name = format!(
+        "{} · OpenSCAD",
+        old_name.chars().take(116).collect::<String>()
+    );
+    ws.append(mesh, name)
+}
+
+#[tauri::command]
+pub(crate) async fn apply_reference_geometry_variant(
+    tab_id: u64,
+    revision: u64,
+    moves: Vec<VertexEdit>,
+    region: ReferenceRegion,
+    state: State<'_, AppState>,
+) -> Result<Response, String> {
+    let snapshot = {
+        let ws = state.workspace.lock().map_err(|error| error.to_string())?;
+        if binding(&ws, tab_id)? != revision {
+            return Err(
+                "The source model changed. Generate a new preview before applying geometry.".into(),
+            );
+        }
+        let plate = &ws.tabs[ws.validate_active(tab_id)?];
+        plate
+            .mesh
+            .as_ref()
+            .ok_or("No mesh loaded")?
+            .projection_snapshot()
+    };
+    let variant = tauri::async_runtime::spawn_blocking(move || {
+        build_local_variant(snapshot, &moves, &region)
+    })
+    .await
+    .map_err(|error| format!("Could not build the local geometry variant: {error}"))??;
+    let mut ws = state.workspace.lock().map_err(|error| error.to_string())?;
+    append_local_variant(&mut ws, tab_id, revision, variant)?;
     let dto = ws.dto()?;
     drop(ws);
     mesh_response(dto)
@@ -969,6 +1227,229 @@ mod tests {
         ReferenceRegion {
             name: name.into(),
             face_indices: faces.into(),
+        }
+    }
+
+    #[test]
+    fn reference_geometry_labels_use_print_plate_geometry_without_editing_the_workspace() {
+        use crate::threemf::assembly_hints::{AssemblyHints, AuthoredPlacement};
+
+        let (mut ws, tab) = fixture();
+        let revision = binding(&ws, tab).unwrap();
+        assert_eq!(
+            geometry_label_mesh(&ws, tab, revision).err().unwrap(),
+            "The plate has no usable assembly placements"
+        );
+
+        let mesh = ws.tabs[0].mesh.as_mut().unwrap();
+        let vertices: Vec<_> = mesh.vertices.iter().map(|&[x, y, z]| [x + 4., y, z]).collect();
+        let faces: Vec<_> = mesh
+            .faces
+            .iter()
+            .map(|face| face.map(|index| index + 4))
+            .collect();
+        mesh.vertices.extend(vertices);
+        mesh.faces.extend(faces);
+        mesh.segment_labels.extend([8, 7, 8, 8]);
+        mesh.face_colors.extend([[25, 75, 150, 255]; 4]);
+        let identity = [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.];
+        let mut pose = identity;
+        pose[9] = -2.;
+        mesh.authored_assembly = AssemblyHints::seal(
+            mesh,
+            vec![
+                AuthoredPlacement {
+                    object_id: 1,
+                    first_face: 0,
+                    end_face: 4,
+                    to_assembly: identity,
+                    to_object_space: Some(identity),
+                },
+                AuthoredPlacement {
+                    object_id: 2,
+                    first_face: 4,
+                    end_face: 8,
+                    to_assembly: identity,
+                    to_object_space: Some(pose),
+                },
+            ],
+        );
+        assert!(mesh.authored_assembly.is_some());
+        let original_labels = mesh.segment_labels.clone();
+        let original_colors = mesh.face_colors.clone();
+        let original_faces = mesh.faces.clone();
+        let original_vertices = mesh.vertices.clone();
+
+        let plate = geometry_label_mesh(&ws, tab, revision).unwrap();
+        let (photo_plate, assembly) = material_meshes(&ws, tab, revision).unwrap();
+        assert_eq!(plate.faces, original_faces);
+        assert_eq!(plate.vertices, original_vertices);
+        assert_eq!(plate.faces, photo_plate.faces);
+        assert_eq!(plate.vertices, photo_plate.vertices);
+        assert_ne!(plate.vertices, assembly.vertices);
+        assert!(plate.face_colors.is_empty());
+        assert!(plate.segment_labels.is_empty());
+
+        let labels = super::super::reference_materials::geometry_labels(plate).unwrap();
+        assert_eq!(labels.len(), 8);
+        assert!(labels[..4].iter().all(|label| !labels[4..].contains(label)));
+        let mesh = ws.tabs[0].mesh.as_ref().unwrap();
+        assert_eq!(mesh.face_colors, original_colors);
+        assert_eq!(mesh.segment_labels, original_labels);
+        assert_eq!(mesh.faces, original_faces);
+        assert_eq!(mesh.vertices, original_vertices);
+        assert!(!ws.tabs[0].dirty);
+        assert_eq!(binding(&ws, tab).unwrap(), revision);
+
+        ws.tabs[0].mesh.as_mut().unwrap().hidden_labels.insert(8);
+        ws.bump_revision();
+        assert_eq!(
+            geometry_label_mesh(&ws, tab, revision).err().unwrap(),
+            "The target view changed"
+        );
+        assert_eq!(
+            geometry_label_mesh(&ws, tab, ws.edit_revision).err().unwrap(),
+            "Show all faces before generating geometry labels"
+        );
+        let (mut other, _) = fixture();
+        ws.append(other.tabs[0].mesh.take().unwrap(), "Other tab".into())
+            .unwrap();
+        assert!(geometry_label_mesh(&ws, tab, ws.edit_revision).is_err());
+    }
+
+    #[test]
+    fn local_geometry_variant_preserves_source_and_rejects_inverted_faces() {
+        let (mut ws, tab) = fixture();
+        let revision = binding(&ws, tab).unwrap();
+        let mesh = ws.tabs[0].mesh.as_ref().unwrap();
+        let original_vertices = mesh.vertices.clone();
+        let original_faces = mesh.faces.clone();
+        let original_colors = mesh.face_colors.clone();
+        let original_labels = mesh.segment_labels.clone();
+
+        let inverted = [VertexEdit {
+            vertex: 2,
+            position: [0., -1., 0.],
+        }];
+        assert!(
+            build_local_variant(mesh.projection_snapshot(), &inverted, &region("Lip", &[0]))
+                .is_err()
+        );
+        let unrelated = [VertexEdit {
+            vertex: 3,
+            position: [0., 0., 1.5],
+        }];
+        assert!(
+            build_local_variant(mesh.projection_snapshot(), &unrelated, &region("Lip", &[0]))
+                .is_err()
+        );
+
+        let moves = [VertexEdit {
+            vertex: 2,
+            position: [0., 1.1, 0.],
+        }];
+        let variant =
+            build_local_variant(mesh.projection_snapshot(), &moves, &region("Lip", &[0])).unwrap();
+        let variant_tab = append_local_variant(&mut ws, tab, revision, variant).unwrap();
+
+        assert_eq!(ws.active_id(), Some(variant_tab));
+        let source = ws.tabs[0].mesh.as_ref().unwrap();
+        assert_eq!(source.vertices, original_vertices);
+        assert_eq!(source.segment_labels, original_labels);
+        assert!(!ws.tabs[0].dirty);
+        let edited = ws.tabs[1].mesh.as_ref().unwrap();
+        assert_eq!(edited.vertices[2], [0., 1.1, 0.]);
+        assert_eq!(edited.faces, original_faces);
+        assert_eq!(edited.face_colors, original_colors);
+        assert_eq!(edited.segment_labels[1..], original_labels[1..]);
+        assert_eq!(edited.segments[&edited.segment_labels[0]].name, "Lip");
+        assert_eq!(edited.normals.len(), original_faces.len());
+    }
+
+    #[test]
+    #[ignore = "requires the benchmark cup and the OpenSCAD rim previews"]
+    fn read_back_local_rim_variants() {
+        read_back_local_variants("CYM_RIM", &["height", "thickness"], "rim", None);
+    }
+
+    #[test]
+    #[ignore = "requires the Exaid project and the OpenSCAD slot previews"]
+    fn read_back_local_recess_variants() {
+        read_back_local_variants("CYM_RECESS", &["width", "depth"], "recess", Some(0));
+    }
+
+    fn read_back_local_variants(prefix: &str, names: &[&str], file: &str, source_plate: Option<usize>) {
+        use crate::export::threemf::{write_project_3mf, ProjectPlate, ProjectWritePurpose};
+        use std::path::PathBuf;
+
+        #[derive(Deserialize)]
+        struct Preview {
+            moves: Vec<VertexEdit>,
+            region: ReferenceRegion,
+        }
+        let source = PathBuf::from(std::env::var_os(format!("{prefix}_SOURCE")).unwrap());
+        let evidence = PathBuf::from(std::env::var_os(format!("{prefix}_EVIDENCE")).unwrap());
+        let progress = |_, _: &str| {};
+        for name in names {
+            let wire = std::fs::read(evidence.join(format!("{name}.json"))).unwrap();
+            let preview: Preview = serde_json::from_slice(&wire).unwrap();
+            let mut ws = Workspace::new();
+            let tab = if let Some(index) = source_plate {
+                ws.open_project(&source, &progress).unwrap();
+                let tab = ws.tabs[index].id;
+                ws.switch(tab).unwrap();
+                tab
+            } else {
+                let mesh = crate::mesh::loader::load_stl(&source, &progress).unwrap();
+                ws.append(mesh, "圆口杯".into()).unwrap()
+            };
+            let source_index = ws.index(tab).unwrap();
+            let revision = binding(&ws, tab).unwrap();
+            let original = ws.tabs[source_index].mesh.as_ref().unwrap();
+            let variant = build_local_variant(original.projection_snapshot(), &preview.moves, &preview.region).unwrap();
+            let selected: std::collections::HashSet<_> =
+                preview.region.face_indices.iter().map(|&face| face as usize).collect();
+            let moved: std::collections::HashSet<_> =
+                preview.moves.iter().map(|edit| edit.vertex as usize).collect();
+            assert_eq!(original.face_colors, variant.face_colors);
+            assert!(original.segment_labels.iter().zip(&variant.segment_labels).enumerate()
+                .all(|(index, (a, b))| a == b || selected.contains(&index)));
+            assert!(original.vertices.iter().zip(&variant.vertices).enumerate()
+                .all(|(index, (a, b))| a == b || moved.contains(&index)));
+            let id = append_local_variant(&mut ws, tab, revision, variant).unwrap();
+            assert_eq!(ws.active_id(), Some(id));
+            let variant_index = ws.index(id).unwrap();
+            for index in 0..ws.tabs.len() {
+                ws.ensure_resident(index).unwrap();
+            }
+            let path = evidence.join(format!("{file}-{name}.3mf"));
+            let plates: Vec<_> = ws.tabs.iter().map(|plate| ProjectPlate {
+                name: plate.name.clone(),
+                mesh: plate.mesh.as_ref().unwrap(),
+            }).collect();
+            write_project_3mf(
+                &plates, variant_index, &path, None, None, ProjectWritePurpose::EngineeringSave, &progress
+            ).unwrap();
+            for (index, plate) in plates.iter().enumerate() {
+                let loaded = crate::threemf::load_plate(&path, index, &progress).unwrap().mesh;
+                let expected = plate.mesh;
+                assert_eq!(loaded.faces, expected.faces);
+                assert_eq!(loaded.segment_labels, expected.segment_labels);
+                assert_eq!(loaded.face_colors, expected.face_colors);
+                assert_eq!(loaded.segment_names, expected.segment_names);
+                assert_eq!(loaded.vertices.len(), expected.vertices.len());
+                let error = loaded.vertices.iter().zip(&expected.vertices)
+                    .flat_map(|(v, e)| v.iter().zip(e).map(|(x, y)| (x - y).abs()))
+                    .fold(0.0_f32, f32::max);
+                assert!(error < 0.0001, "3MF position error: {error} mm");
+                if index == variant_index {
+                    let label = loaded.segment_labels[preview.region.face_indices[0] as usize];
+                    assert_eq!(loaded.segments[&label].name, preview.region.name);
+                    assert_eq!(loaded.segments[&label].face_count as usize, preview.region.face_indices.len());
+                }
+            }
+            println!("{name}: {} vertices moved, {} faces relabelled, {} plates saved and reopened",
+                preview.moves.len(), preview.region.face_indices.len(), plates.len());
         }
     }
 
@@ -1097,6 +1578,83 @@ mod tests {
 mod source_registration_tests {
     use super::*;
     use base64::Engine;
+
+    #[test]
+    #[ignore = "set CYM_REFERENCE_SOURCE and CYM_REFERENCE_GEOMETRY_OUTPUT for a real 3MF"]
+    fn record_reference_geometry_labels() {
+        use std::{env, fs::File, io::BufWriter, path::PathBuf};
+
+        let path = PathBuf::from(env::var_os("CYM_REFERENCE_SOURCE").unwrap());
+        let output = PathBuf::from(env::var_os("CYM_REFERENCE_GEOMETRY_OUTPUT").unwrap());
+        let mut ws = Workspace::new();
+        ws.open_project(&path, &|_, _| {}).unwrap();
+        if let Ok(index) = env::var("CYM_REFERENCE_PLATE") {
+            let index = index.parse::<usize>().unwrap();
+            ws.switch(ws.tabs[index].id).unwrap();
+        }
+        let id = ws.active_id().unwrap();
+        let revision = binding(&ws, id).unwrap();
+        let plate = geometry_label_mesh(&ws, id, revision).unwrap();
+        let face_count = plate.faces.len();
+        let labels = super::super::reference_materials::geometry_labels(plate).unwrap();
+        assert_eq!(labels.len(), face_count);
+        assert_eq!(binding(&ws, id).unwrap(), revision);
+        serde_json::to_writer(BufWriter::new(File::create(output).unwrap()), &labels).unwrap();
+    }
+
+    #[test]
+    #[ignore = "evaluates a real 3MF with an alpha reference"]
+    fn record_reference_materials() {
+        let path = std::path::PathBuf::from(std::env::var_os("CYM_REFERENCE_SOURCE").unwrap());
+        let photo = image::open(std::env::var_os("CYM_REFERENCE_MATERIAL_IMAGE").unwrap())
+            .unwrap()
+            .to_rgba8();
+        let mut ws = Workspace::new();
+        ws.open_project(&path, &|_, _| {}).unwrap();
+        let id = ws.active_id().unwrap();
+        let (plate, assembly) = material_meshes(&ws, id, binding(&ws, id).unwrap()).unwrap();
+        let patches =
+            crate::commands::reference_materials::suggestions(plate, assembly, &photo).unwrap();
+        serde_json::to_writer(
+            std::fs::File::create(std::env::var_os("CYM_REFERENCE_MATERIAL_OUTPUT").unwrap()).unwrap(),
+            &patches,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[ignore = "records the real reference-dialog fixtures for benchmark capture"]
+    fn record_reference_fixture() {
+        use std::{io::BufWriter, path::PathBuf};
+
+        let path = PathBuf::from(std::env::var_os("CYM_REFERENCE_SOURCE").unwrap());
+        let target = PathBuf::from(std::env::var_os("CYM_REFERENCE_FIXTURE").unwrap());
+        let progress = |_, _: &str| {};
+        let mut ws = Workspace::new();
+        if path.extension().is_some_and(|s| s.eq_ignore_ascii_case("stl")) {
+            let mesh = crate::mesh::loader::load_stl(&path, &progress).unwrap();
+            ws.append(mesh, "Reference test".into()).unwrap();
+        } else {
+            ws.open_project(&path, &progress).unwrap();
+            let source_plate = std::env::var("CYM_REFERENCE_PLATE").map_or(0, |v| v.parse().unwrap());
+            ws.switch(ws.tabs[source_plate].id).unwrap();
+        }
+        let id = ws.active_id().unwrap();
+        let revision = binding(&ws, id).unwrap();
+        let mesh = ws.tabs[ws.validate_active(id).unwrap()].mesh.as_ref().unwrap();
+        let placements = mesh.authored_assembly.as_ref().and_then(|hints| hints.for_mesh(mesh));
+        let project = ws.dto().unwrap();
+        let assembly = placements.map(|_| snapshot_assembly(&ws, id, revision, false).unwrap().finish(id).unwrap());
+        let original_objects = placements.filter(|items| items.len() > 1 && items.iter().all(|item| item.to_object_space.is_some()))
+            .map(|_| snapshot_assembly(&ws, id, revision, true).unwrap().finish(id).unwrap());
+        let writer = BufWriter::new(std::fs::File::create(target).unwrap());
+        serde_json::to_writer(writer, &serde_json::json!({
+            "plate": project,
+            "assembly": assembly,
+            "originalObjects": original_objects,
+            "authoredAssembly": placements,
+        })).unwrap();
+    }
 
     #[test]
     #[ignore = "requires the original six-plate Exaid 3MF and its rear photo"]

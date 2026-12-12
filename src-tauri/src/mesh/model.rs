@@ -652,7 +652,9 @@ impl MeshModel {
     /// Build face adjacency graph using edge sharing
     pub fn build_adjacency(&mut self) {
         let t_edge_map = std::time::Instant::now();
-        let mut edge_to_face: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        // Preserve input edge order so planar growth visits tied neighbours consistently.
+        let mut edge_index = HashMap::new();
+        let mut edge_faces = Vec::<Vec<u32>>::new();
 
         for (face_idx, face) in self.faces.iter().enumerate() {
             let edges = [
@@ -661,7 +663,11 @@ impl MeshModel {
                 (face[0].min(face[2]), face[0].max(face[2])),
             ];
             for edge in edges {
-                edge_to_face.entry(edge).or_default().push(face_idx as u32);
+                let index = *edge_index.entry(edge).or_insert_with(|| {
+                    edge_faces.push(Vec::new());
+                    edge_faces.len() - 1
+                });
+                edge_faces[index].push(face_idx as u32);
             }
         }
         let t_edge_map_done = t_edge_map.elapsed();
@@ -678,7 +684,7 @@ impl MeshModel {
         // non-manifold edges (faces.len() > 2). A surface graph that drops
         // non-manifold edges breaks geodesic paths and bounded flood-fill used by
         // manual closed-loop segmentation. Pairwise-connect all sharers.
-        for faces in edge_to_face.values() {
+        for faces in &edge_faces {
             if faces.len() >= 2 {
                 for i in 0..faces.len() {
                     for j in (i + 1)..faces.len() {
@@ -700,7 +706,7 @@ impl MeshModel {
             "[build_adjacency] edge_map={:?} graph_build={:?} unique_edges={}, manifold_edges={}, non_manifold={}, graph_nodes={}, graph_edges={}",
             t_edge_map_done,
             t_edge_map.elapsed(),
-            edge_to_face.len(),
+            edge_faces.len(),
             edge_count,
             non_manifold,
             self.face_adjacency.node_count(),

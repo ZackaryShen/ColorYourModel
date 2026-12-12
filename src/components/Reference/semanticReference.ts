@@ -27,6 +27,9 @@ export interface SemanticCandidate extends SemanticRegion {
   accepted: boolean;
   faceIndices: number[];
   geometryRelief?: boolean;
+  subdividesWholeParts?: boolean;
+  oppositeFaces?: number[];
+  includeOpposite?: boolean;
 }
 interface SemanticTarget {
   parts: ReadonlyMap<number, number[]>;
@@ -494,7 +497,9 @@ export async function bindSemanticRegions(
   return result;
 }
 
-export function partitionSemanticCandidates(items: SemanticCandidate[]): SemanticCandidate[] {
+export function partitionSemanticCandidates(candidates: SemanticCandidate[]): SemanticCandidate[] {
+  const items = candidates.map(item => item.accepted && item.includeOpposite && item.oppositeFaces?.length
+    ? { ...item, faceIndices: [...item.faceIndices, ...item.oppositeFaces] } : item);
   const details = items.filter(item => item.accepted && (item.contour.length || item.geometryRelief) && item.faceIndices.length);
   if (!details.length) return items;
   return items.map(item => {
@@ -502,7 +507,9 @@ export function partitionSemanticCandidates(items: SemanticCandidate[]): Semanti
     const faces = new Set(item.faceIndices);
     const assigned = new Set<number>();
     for (const detail of details) {
-      if (detail.partIds.every(id => item.partIds.includes(id)) &&
+      if (detail.subdividesWholeParts) {
+        for (const face of detail.faceIndices) if (faces.has(face)) assigned.add(face);
+      } else if (detail.partIds.every(id => item.partIds.includes(id)) &&
           detail.faceIndices.every(face => faces.has(face))) {
         for (const face of detail.faceIndices) assigned.add(face);
       }

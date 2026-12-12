@@ -9,6 +9,15 @@ const { mockInvoke, calls } = vi.hoisted(() => {
   const calls: { cmd: string; args: unknown }[] = [];
   const mockInvoke = vi.fn(async (cmd: string, args: unknown) => {
     calls.push({ cmd, args });
+    if (cmd === "split_segment") {
+      return {
+        segments: useAppStore.getState().segments,
+        segmentLabels: [1, 2, 3],
+        keptLabel: 2,
+        newLabel: 3,
+        movedFaces: 1,
+      };
+    }
     if (cmd === "merge_segments") {
       // r2 (id 2) absorbed into r1 (id 1): one region left in the mocked result.
       return {
@@ -111,5 +120,31 @@ describe("SegmentsPanel merge multi-select (store-backed picked)", () => {
     // Clicking the only picked row again clears the merge selection.
     await user.click(screen.getByText("r3"));
     expect(useAppStore.getState().mergePicked).toEqual([]);
+  });
+});
+
+
+describe("reference-guided region repair", () => {
+  it("offers geometry fusion only in experimental mode and splits the chosen row", async () => {
+    const user = userEvent.setup();
+    const features = useAppStore.getState().experimentalFeatures;
+    const setFeature = (enabled: boolean) => useAppStore.setState({
+      experimentalFeatures: { ...features, referenceRegions: enabled },
+    });
+    setFeature(false);
+    try {
+      const first = render(<SegmentsPanel />);
+      await user.click(screen.getAllByRole("button", { name: "拆分" })[1]);
+      expect(screen.queryByRole("button", { name: "按几何初筛拆分" })).toBeNull();
+      first.unmount();
+      setFeature(true);
+      render(<SegmentsPanel />);
+      await user.click(screen.getAllByRole("button", { name: "拆分" })[1]);
+      await user.click(screen.getByRole("button", { name: "按几何初筛拆分" }));
+      expect(calls.find((call) => call.cmd === "split_segment")?.args)
+        .toMatchObject({ label: 2, method: { type: "geometryFusion" } });
+    } finally {
+      useAppStore.setState({ experimentalFeatures: features });
+    }
   });
 });

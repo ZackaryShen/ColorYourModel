@@ -1,6 +1,6 @@
 import React from "react";
-import { act, render, fireEvent, screen, waitFor } from "@testing-library/react";
-import { beforeEach, expect, it, vi } from "vitest";
+import { act, render, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ReferenceDialog } from "./ReferenceDialog";
 import { useAppStore } from "../../store/appStore";
 import { editProvider } from "./visionProviders";
@@ -143,6 +143,101 @@ beforeEach(() => {
   stubs.binding.mockResolvedValue({ mesh, revision: 11, hidden: [] });
   stubs.local.mockReturnValue(response);
   stubs.manualWall.mockReset();
+});
+afterEach(() => vi.unstubAllGlobals());
+
+async function previewMotorcycle(primaryView: "side" | "oblique" | "back", extraPhotos: string[],
+    parity: ("direct" | "reflected" | "unknown")[], tireSlot: number | null) {
+  const paintPhoto = vi.fn();
+  vi.mocked(HTMLCanvasElement.prototype.getContext).mockImplementation(() => ({
+    drawImage() {},
+    fillRect() {},
+    putImageData: paintPhoto,
+    getImageData: () => ({ width: 1, height: 1, data: new Uint8ClampedArray(4) }),
+  }) as any);
+  stubs.binding.mockResolvedValue({ mesh, revision: 11, hidden: [], authoredAssembly: [
+    { firstFace: 0, endFace: 2, toObjectSpace: [] },
+    { firstFace: 2, endFace: 3, toObjectSpace: [] },
+  ] });
+  stubs.assembly.mockResolvedValue(mesh);
+  stubs.parity.mockResolvedValue(parity);
+  const runTires = vi.fn();
+  vi.stubGlobal("Worker", class {
+    onmessage?: (event: unknown) => void;
+    postMessage(job: unknown) {
+      runTires(job);
+      const band = tireSlot === null ? null : {
+        slot: tireSlot, faces: [0], rgb: [20, 20, 20], point: [.5, .6], inner: .7, spacing: 4,
+      };
+      this.onmessage?.({ data: { band } });
+    }
+    terminate() {}
+  });
+  editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "" });
+  const original = stubs.invoke.getMockImplementation()!;
+  stubs.invoke.mockImplementation((cmd, params) => {
+    if (cmd === "analyze_semantic_reference") return Promise.resolve({
+      subject: "Motorcycle", category: "vehicle", message: "",
+      regions: [{ name: "Front wheel", kind: "part", color: "#303030", evidence: { image: 1, point: [.5, .6] },
+        partIds: [1], contour: [], anchor: null }],
+    });
+    if (cmd === "reference_photo_materials") return Promise.resolve([
+      { faceIndices: [2], rgb: [200, 35, 30], point: [.6, .5], light: false },
+    ]);
+    return original(cmd, params);
+  });
+  start("semantic");
+  await screen.findByAltText("panda.png");
+  fireEvent.change(screen.getByLabelText("View for panda.png"), { target: { value: primaryView } });
+  fireEvent.change(document.querySelector("input[type=file]")!, {
+    target: { files: extraPhotos.map(name => new File(["photo"], name, { type: "image/png" })) },
+  });
+  for (const name of extraPhotos) await screen.findByAltText(name);
+  fireEvent.click(await screen.findByRole("button", { name: "Preview source positions" }));
+  await screen.findByRole("button", { name: "Back to print layout" });
+  fireEvent.click(screen.getByRole("button", { name: "Suggest semantic regions" }));
+  await screen.findByText(/AI matched \d+ semantic candidates/);
+  return { paintPhoto, runTires };
+}
+
+it("uses a confirmed secondary side photo for panel evidence when an oblique photo is primary", async () => {
+  const { paintPhoto, runTires } = await previewMotorcycle("oblique", ["side.png"], ["unknown", "direct"], 1);
+  const panel = screen.getByRole("checkbox", { name: "Red panel surfaces" });
+  expect(within(panel.closest(".reference-candidate") as HTMLElement).getByText(/· side\.png$/)).toBeTruthy();
+  expect(screen.getByText(/Panel candidates follow colors in side\.png/)).toBeTruthy();
+  expect(paintPhoto.mock.calls[0][0]).toBe(runTires.mock.calls[0][0].images[0].pixels);
+});
+
+it("skips a mirrored side photo and keeps the original slot of the usable side photo", async () => {
+  const { paintPhoto, runTires } = await previewMotorcycle("back", ["mirror-side.png", "side.png"],
+    ["unknown", "reflected", "direct"], 2);
+  expect(runTires.mock.calls[0][0].images.map((image: { slot: number }) => image.slot)).toEqual([2]);
+  expect(screen.getByText(/Skipped 1 mirrored reference images/)).toBeTruthy();
+  const panel = screen.getByRole("checkbox", { name: "Red panel surfaces" });
+  expect(within(panel.closest(".reference-candidate") as HTMLElement).getByText(/· side\.png$/)).toBeTruthy();
+  expect(screen.getByText(/Panel candidates follow colors in side\.png/)).toBeTruthy();
+  expect(paintPhoto.mock.calls[0][0]).toBe(runTires.mock.calls[0][0].images[0].pixels);
+});
+
+it("keeps the primary side photo available for panel evidence when tire matching fails", async () => {
+  const { paintPhoto } = await previewMotorcycle("side", ["back.png"], ["direct", "unknown"], null);
+  expect(screen.getByRole("checkbox", { name: "Red panel surfaces" })).toBeTruthy();
+  expect(screen.getByText(/Panel candidates follow colors in panda\.png/)).toBeTruthy();
+  expect(paintPhoto).toHaveBeenCalledOnce();
+});
+
+it.each([null, 0])("skips panel sampling with a back primary and no usable side result (%s)", async (tireSlot) => {
+  const { paintPhoto } = await previewMotorcycle("back", ["side.png"], ["unknown", "direct"], tireSlot);
+  expect(screen.queryByRole("checkbox", { name: "Red panel surfaces" })).toBeNull();
+  expect(screen.queryByRole("checkbox", { name: "Front and rear tire bands" })).toBeNull();
+  expect(paintPhoto).not.toHaveBeenCalled();
+});
+
+it("does not run side-photo checks for a back photo and an oblique photo", async () => {
+  const { paintPhoto, runTires } = await previewMotorcycle("back", ["oblique.png"], ["unknown", "unknown"], null);
+  expect(stubs.parity).not.toHaveBeenCalled();
+  expect(runTires).not.toHaveBeenCalled();
+  expect(paintPhoto).not.toHaveBeenCalled();
 });
 
 it("previews the left inner wall without references, then combines only explicit picks across locked views", async () => {
@@ -525,7 +620,7 @@ it("stops a confirmed mirrored project photo from entering the assembly recognit
   await waitFor(() => expect((analyze as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(analyze);
   await screen.findByText("The reference is a mirror of the original project photo. Use the original orientation.");
-  expect(stubs.assembly).toHaveBeenCalledWith(5, 11, 3);
+  expect(stubs.assembly).toHaveBeenCalledWith(5, 11, 3, false);
   expect(stubs.parity).toHaveBeenCalledWith(5, 11, ["data:image/png;base64,abc"]);
   expect(stubs.invoke).not.toHaveBeenCalledWith("analyze_semantic_reference", expect.anything());
 });
@@ -586,4 +681,21 @@ it("confirms a relief suggestion using only its exact returned mesh faces", asyn
   await waitFor(() => expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", expect.objectContaining({
     regions: [{ name: "Central recess", faceIndices: [1] }],
   })));
+});
+
+it("can recognize a split model from its source positions without using print-layout camera evidence", async () => {
+  stubs.binding.mockResolvedValue({ mesh, revision: 11, hidden: [], authoredAssembly: [
+    { toObjectSpace: Array(12).fill(0) }, { toObjectSpace: Array(12).fill(0) },
+  ] });
+  stubs.assembly.mockResolvedValue(mesh);
+  editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "" });
+  start("semantic");
+  fireEvent.click(await screen.findByRole("button", { name: "Preview source positions" }));
+  await screen.findByRole("button", { name: "Back to print layout" });
+  expect(stubs.assembly).toHaveBeenCalledWith(5, 11, 3, true);
+  const analyze = screen.getByRole<HTMLButtonElement>("button", { name: "Suggest semantic regions" });
+  await waitFor(() => expect(analyze.disabled).toBe(false));
+  fireEvent.click(analyze);
+  await waitFor(() => expect(stubs.invoke).toHaveBeenCalledWith("analyze_semantic_reference", expect.anything()));
+  expect(stubs.parity).not.toHaveBeenCalled();
 });

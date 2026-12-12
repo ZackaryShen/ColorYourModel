@@ -15,6 +15,9 @@ pub(crate) struct AuthoredPlacement {
     pub end_face: u32,
     /// Maps this face range from plate-local editable coordinates into author space.
     pub to_assembly: [f32; 12],
+    /// Separate pose hypothesis when the supplied assembly repeats the print layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_object_space: Option<[f32; 12]>,
 }
 
 pub(crate) struct AssemblyHints {
@@ -52,6 +55,10 @@ fn validate(items: &[AuthoredPlacement], total: usize) -> bool {
             || super::model::Transform(item.to_assembly)
                 .inverse()
                 .is_none()
+            || item.to_object_space.is_some_and(|values| {
+                values.iter().any(|v| !v.is_finite() || v.abs() > 1e9)
+                    || super::model::Transform(values).inverse().is_none()
+            })
         {
             return false;
         }
@@ -127,14 +134,45 @@ pub(crate) fn append_plate(
     plate: &MeshModel,
     active: bool,
 ) -> Result<(), String> {
-    use crate::mesh::model::DEFAULT_FACE_COLOR;
-    use std::collections::HashMap;
+    append_in_space(preview, plate, active, false)
+}
 
+pub(crate) fn object_space_preview(plate: &MeshModel) -> Result<MeshModel, String> {
+    let mut preview = MeshModel::new();
+    append_in_space(&mut preview, plate, true, true)?;
+    Ok(preview)
+}
+
+pub(crate) fn assembly_placements(
+    plate: &MeshModel,
+    original_objects: bool,
+) -> Result<&[AuthoredPlacement], String> {
     let placements = plate
         .authored_assembly
         .as_ref()
         .and_then(|binding| binding.for_mesh(plate))
         .ok_or("The plate has no usable assembly placements")?;
+    if original_objects {
+        if placements.len() < 2 {
+            return Err("Object-space preview needs multiple source objects".into());
+        }
+        if placements.iter().any(|placement| placement.to_object_space.is_none()) {
+            return Err("Missing source object placement".into());
+        }
+    }
+    Ok(placements)
+}
+
+fn append_in_space(
+    preview: &mut MeshModel,
+    plate: &MeshModel,
+    active: bool,
+    original_objects: bool,
+) -> Result<(), String> {
+    use crate::mesh::model::DEFAULT_FACE_COLOR;
+    use std::collections::HashMap;
+
+    let placements = assembly_placements(plate, original_objects)?;
     let total = preview
         .faces
         .len()
@@ -143,7 +181,11 @@ pub(crate) fn append_plate(
         .ok_or("The assembly exceeds the editor face limit")?;
     preview.faces.reserve(total - preview.faces.len());
     for placement in placements {
-        let transform = super::model::Transform(placement.to_assembly);
+        let transform = super::model::Transform(if original_objects {
+            placement.to_object_space.ok_or("Missing source object placement")?
+        } else {
+            placement.to_assembly
+        });
         let mut remapped = HashMap::new();
         for face_index in placement.first_face as usize..placement.end_face as usize {
             let mut face = plate.faces[face_index];
@@ -292,6 +334,7 @@ mod reference_view_tests {
                 first_face: 0,
                 end_face: 1,
                 to_assembly: [0., 1., 0., -1., 0., 0., 0., 0., 1., -5., -10., 2.],
+                to_object_space: None,
             }],
         );
         let mut preview = MeshModel::new();

@@ -358,3 +358,23 @@
   box-shadow: 0 0 0 2px #232930;
   transform: translate(-50%, -50%);
 }
+
+.reference-geometry-review {
+  min-width: 0;
+  display: grid;
+  gap: 7px;
+  padding: 8px 10px;
+  margin: 0;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+}
+.reference-geometry-review legend { font-weight: 600; }
+.reference-geometry-review label { display: flex; gap: 5px; align-items: center; }
+.reference-geometry-review summary { cursor: pointer; }
+.reference-geometry-list {
+  max-height: 190px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 12px;
+}
+.reference-geometry-list label { padding-block: 3px; overflow-wrap: anywhere; }

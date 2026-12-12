@@ -363,7 +363,7 @@ pub fn fuse_region_sets(
             break;
         }
         // Sort by size ascending so smaller crumbs merge first.
-        tiny.sort_by_key(|&r| counts[&r]);
+        tiny.sort_by_key(|&r| (counts[&r], r));
         // Iteration 84 — the global-largest region ("giant") is the crumb
         // sink. Preferring it as the merge target guarantees every small
         // region eventually flows INTO the giant instead of stalling in a
@@ -373,7 +373,7 @@ pub fn fuse_region_sets(
         // giant it is pulled in on the next pass and its former neighbours
         // become adjacent to the giant too — chains collapse in O(length)
         // passes.
-        let giant = counts.iter().max_by_key(|(_, &c)| c).map(|(&r, _)| r);
+        let giant = counts.iter().max_by_key(|(&id, &c)| (c, std::cmp::Reverse(id))).map(|(&r, _)| r);
         let mut merged_this_pass = 0usize;
         for small_id in tiny {
             // Already absorbed earlier this pass (its id now points at a
@@ -413,7 +413,7 @@ pub fn fuse_region_sets(
             // local neighbour.
             let target = match giant {
                 Some(g) if neighbour.contains_key(&g) => g,
-                _ => *neighbour.iter().max_by_key(|(_, &c)| c).unwrap().0,
+                _ => *neighbour.iter().max_by_key(|(&id, &c)| (c, std::cmp::Reverse(id))).unwrap().0,
             };
             if target == small_id {
                 continue;

@@ -6,6 +6,7 @@ export interface AuthoredAssemblyPlacement {
   objectId: number;
   firstFace: number;
   endFace: number;
+  toObjectSpace?: AuthoredAssemblyPlacement["toAssembly"];
   toAssembly: readonly [number, number, number, number, number, number, number, number, number, number, number, number];
 }
 
@@ -37,13 +38,16 @@ export async function captureReference(tab: number): Promise<{
   };
 }
 
-export async function captureAssemblyReference(tab: number, revision: number, faceCount: number): Promise<MeshData> {
-  const response = await invoke<ArrayBuffer | MeshData>("reference_assembly", { tabId: tab, revision });
+export async function captureAssemblyReference(tab: number, revision: number, faceCount: number, originalObjects = false): Promise<MeshData> {
+  const response = await invoke<ArrayBuffer | MeshData>("reference_assembly", {
+    tabId: tab, revision, ...(originalObjects ? { originalObjects } : {}),
+  });
   const mesh = decodeMeshResponse(response) as (MeshData & {
-    details?: { revision: number; editableFaces: number };
+    details?: { revision: number; editableFaces: number; originalObjects?: boolean };
   }) | null;
   if (mesh?.tabId !== tab || mesh.details?.revision !== revision ||
-      mesh.details.editableFaces !== faceCount || mesh.faceCount < faceCount) {
+      mesh.details.editableFaces !== faceCount || mesh.faceCount < faceCount ||
+      (mesh.details.originalObjects === true) !== originalObjects || (originalObjects && mesh.faceCount !== faceCount)) {
     throw new Error("Incomplete assembly reference snapshot");
   }
   return mesh;

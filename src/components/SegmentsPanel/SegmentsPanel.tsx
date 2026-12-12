@@ -14,11 +14,13 @@ import {
   DEFAULT_ALGORITHM_PARAMS,
   ALGORITHM_KINDS,
   type AlgorithmKind,
+  type SplitMethod,
   type AlgorithmParams,
 } from "../../types/segment";
 
 export function SegmentsPanel() {
   const t = useT();
+  const referenceRegions = useAppStore((s) => s.experimentalFeatures.referenceRegions);
   const segments = useAppStore((s) => s.segments);
   const selectedSegment = useAppStore((s) => s.selectedSegment);
   const setSelectedSegment = useAppStore((s) => s.setSelectedSegment);
@@ -194,11 +196,11 @@ export function SegmentsPanel() {
     toggleMergePicked(id);
   };
 
-  const runSplit = async (id: number) => {
+  const runSplit = async (id: number, method: SplitMethod) => {
     if (splitting) return;
     setSplitting(true);
-    const result = await splitSegment(id, { type: "crease", thresholdDeg: splitThreshold });
-      if (!isCurrentTabResult(result)) return;
+    const result = await splitSegment(id, method);
+    if (!isCurrentTabResult(result)) return;
     setSplitting(false);
     setSplitFor(null);
     if (!result) return;
@@ -443,12 +445,22 @@ export function SegmentsPanel() {
                   />
                   <span style={styles.splitThreshVal}>{splitThreshold}°</span>
                   <button
-                    onClick={() => void runSplit(seg.id)}
+                    onClick={() => void runSplit(seg.id, { type: "crease", thresholdDeg: splitThreshold })}
                     disabled={splitting}
                     style={styles.splitGo}
                   >
                     {t("segments.splitAlongCreases")}
                   </button>
+                  {referenceRegions && (
+                    <button
+                      onClick={() => void runSplit(seg.id, { type: "geometryFusion" })}
+                      disabled={splitting}
+                      title={t("segments.splitGeometryHint")}
+                      style={styles.splitGo}
+                    >
+                      {t("segments.splitGeometry")}
+                    </button>
+                  )}
                   <button onClick={() => setSplitFor(null)} style={styles.splitCancel}>
                     ×
                   </button>
@@ -650,6 +662,7 @@ const styles: Record<string, React.CSSProperties> = {
   // row (not inline in the main row) keeps the name/flex layout from shifting.
   splitForm: {
     display: "flex",
+    flexWrap: "wrap",
     alignItems: "center",
     gap: 6,
     padding: "4px 8px",

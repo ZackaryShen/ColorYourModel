@@ -37,6 +37,12 @@ import { SemanticCandidates } from "./SemanticCandidates";
 import { prepareManualCavityLeftWall, suggestSemanticReliefs } from "./semanticRelief";
 import { requestedCavitySides, requestsCavityRear } from "./semanticReliefCavity";
 import { bindRegisteredDetails, readFilledModelGuide } from "./referenceDetailBinding";
+import { bindPhotoMaterials, readPhotoMaterials, reviewObliqueDetails } from "./photoMaterials";
+import { bindTireBands } from "./referenceTires";
+import { GeometryReview, useGeometryReview } from "./GeometryReview";
+import type { TireJob, TireResult } from "./referenceTires.worker";
+import type { ReferenceBandJob, RimMaskJob } from "./band.worker";
+import type { findReferenceRimBand } from "./referenceRim";
 import { ReferenceImages, loadReferenceImages, type ReferenceImage } from "./ReferenceImages";
 import { editProvider, loadProvider, loadProviderId, restoreSavedProvider, saveProvider } from "./visionProviders";
 import { afterPaint, ReferenceProgress } from "./ReferenceProgress";
@@ -56,6 +62,33 @@ import {
 import { circle, inside, isSimple, type Point } from "./referenceGeometry";
 import "../Projection/projection.css";
 import "./reference.css";
+
+async function requestReferenceBand<T>(createWorker: () => Worker, job: ReferenceBandJob | TireJob | RimMaskJob, active: () => boolean): Promise<T | null> {
+  try {
+    const worker = createWorker();
+    return await new Promise<T | null>(resolve => {
+      const finish = (result: T | null) => {
+        window.clearInterval(check);
+        worker.terminate();
+        resolve(result);
+      };
+      const started = performance.now();
+      const check = window.setInterval(() => {
+        if (!active() || performance.now() - started > 20000) finish(null);
+      }, 100);
+      worker.onmessage = ({ data }) => finish(data.band ?? null);
+      worker.onerror = () => finish(null);
+      try { worker.postMessage(job); } catch { finish(null); }
+    });
+  } catch { return null; }
+}
+
+function requestRimBand(mesh: MeshData, images: ReferenceImage[], active: () => boolean) {
+  return requestReferenceBand<NonNullable<Awaited<ReturnType<typeof findReferenceRimBand>>>>(
+    () => new Worker(new URL("./band.worker.ts", import.meta.url), { type: "module" }),
+    { mode: "reference", mesh: { vertices: mesh.vertices, faces: mesh.faces, segmentLabels: mesh.segmentLabels },
+      images: images.map(({ pixels }) => pixels) }, active);
+}
 
 type ManualWallPreview = NonNullable<Awaited<ReturnType<typeof prepareManualCavityLeftWall>>>;
 
@@ -101,7 +134,7 @@ export function ReferenceDialog({
       ReturnType<typeof captureReference>
     > | null>(null);
   const revision = bound?.revision ?? null;
-  const [assembly, setAssembly] = useState<{ revision: number; mesh: MeshData; shapeGuide?: string } | null>(null);
+  const [assembly, setAssembly] = useState<{ revision: number; mesh: MeshData; originalObjects: boolean; shapeGuide?: string } | null>(null);
   const assemblyMesh = isSemantic && assembly?.revision === revision ? assembly.mesh : undefined;
   const hidden = useMemo(() => new Set(bound?.hidden ?? []), [bound]);
   const [manualLock, setManualLock] = useState<{
@@ -112,7 +145,8 @@ export function ReferenceDialog({
   }>();
   const wallLock = manualLock?.revision === revision && manualLock.mesh === assemblyMesh ? manualLock : undefined;
   const wall = manualWall?.revision === revision && manualWall.mesh === assemblyMesh ? manualWall : undefined;
-  const canLocateWall = !!assemblyMesh && !hidden.size && requestedCavitySides(focus).includes("left");
+  const authoredPreview = !!assemblyMesh && !assembly?.originalObjects;
+  const canLocateWall = authoredPreview && !hidden.size && requestedCavitySides(focus).includes("left");
   const manualWallName = l("凹腔左侧内壁（白模手动确认）", "Left inner wall (manual)");
   const [view, setView] = useState<LockedView | null>(null),
     [items, setItems] = useState<Candidate[]>([]);
@@ -142,7 +176,11 @@ export function ReferenceDialog({
   const pairPending = accepted.length === 2 && accepted.some((item) => !item.target);
   const semanticChosen = semanticItems.find(item => item.id === semanticActive);
   const partitioned = useMemo(() => partitionSemanticCandidates(semanticItems), [semanticItems]);
-  const selected = useMemo(() => isSemantic
+  const geometry = useGeometryReview(partitioned, bound?.authoredAssembly, language === "zh");
+  const [rimFit, setRimFit] = useState<{ tire: TireResult; original: SemanticCandidate[]; ratio: number }>();
+  const selected = useMemo(() => geometry.selected
+    ? geometry.selected.map(({ name, faceIndices }) => ({ name, faceIndices }))
+    : isSemantic
     ? [
         ...partitioned.filter(c => c.accepted && c.faceIndices.length).map(c => ({ name: c.name, faceIndices: c.faceIndices })),
         ...(wall?.accepted ? [{ name: manualWallName, faceIndices: wall.faceIndices }] : []),
@@ -150,15 +188,15 @@ export function ReferenceDialog({
     : accepted.map(c => ({
         name: c.source.side === "left" ? (language === "zh" ? "左眼圈" : "Left eye patch") : (language === "zh" ? "右眼圈" : "Right eye patch"),
         faceIndices: c.faceIndices,
-      })), [accepted, isSemantic, language, partitioned, wall, manualWallName]);
-  const highlights = useMemo(() => isSemantic
+      })), [accepted, isSemantic, language, partitioned, wall, manualWallName, geometry.selected]);
+  const highlights = useMemo(() => geometry.selected ?? (isSemantic
     ? [
         ...partitioned.flatMap((c, i) => c.accepted && c.faceIndices.length ? [{ faceIndices: c.faceIndices, color: semanticHighlight(i) }] : []),
         ...(wall?.accepted ? [{ faceIndices: wall.faceIndices, color: semanticHighlight(partitioned.length) }] : []),
         ...(wallLock ? [{ faceIndices: wallLock.preview.proposal.faceIndices, color: "#65e9ff" }] : []),
       ]
-    : accepted.map(c => ({ faceIndices: c.faceIndices, color: sideColor(c.source.side) })),
-  [accepted, isSemantic, partitioned, wall, wallLock]);
+    : accepted.map(c => ({ faceIndices: c.faceIndices, color: sideColor(c.source.side) }))),
+  [accepted, isSemantic, partitioned, wall, wallLock, geometry.selected]);
   const overlap = useMemo(() => {
     const seen = new Set<number>();
     for (const region of selected) for (const face of region.faceIndices) {
@@ -222,6 +260,8 @@ export function ReferenceDialog({
     appendingView.current = false;
     setItems([]);
     setSemanticItems([]);
+    geometry.reset();
+    setRimFit(undefined);
     setSemanticSubject(null);
     setSemanticActive("");
     setPickParts(false);
@@ -236,7 +276,7 @@ export function ReferenceDialog({
     setVisionResult(undefined);
     setBusy(false);
   }
-  async function toggleAssemblyView() {
+  async function toggleAssemblyView(originalObjects = false) {
     if (!bound || busy || saving) return;
     clearResult();
     if (assemblyMesh) {
@@ -248,8 +288,8 @@ export function ReferenceDialog({
     setAnalysisStatus(l("正在读取原始装配…", "Loading the authored assembly…"));
     try {
       const shapeGuide = bound.authoredAssembly?.length === 1 ? viewport.current?.shapeGuide?.() : undefined;
-      const mesh = await captureAssemblyReference(tab, bound.revision, bound.mesh.faceCount);
-      if (request === serial.current) setAssembly({ revision: bound.revision, mesh, shapeGuide });
+      const mesh = await captureAssemblyReference(tab, bound.revision, bound.mesh.faceCount, originalObjects);
+      if (request === serial.current) setAssembly({ revision: bound.revision, mesh, shapeGuide, originalObjects });
     } catch (failure) {
       if (request === serial.current) setError(String(failure));
     } finally {
@@ -383,7 +423,11 @@ export function ReferenceDialog({
       const references = orderedReferences.map(({ url, view }) => ({ dataUrl: url, view }));
       if (isSemantic) {
         if (!frame.semantic) throw Error(l("无法准备白模零件视图。", "Could not prepare the numbered model view."));
-        const parity = assemblyMesh && revision !== null
+        const sideSlots = references.flatMap(({ view }, slot) => view === "side" || view === "unknown" ? [slot] : []);
+        const sourceObjectMaterials = assembly?.originalObjects && !!assemblyMesh &&
+          strategy !== "relief" && !focus.trim() && !hidden.size && !retained.length;
+        const checkSidePhotoParity = sourceObjectMaterials && references.length > 1 && sideSlots.length > 0;
+        const parity = (authoredPreview || checkSidePhotoParity) && revision !== null
           ? await readAssemblyPhotoParity(tab, revision, references.map(reference => reference.dataUrl))
               .catch(() => undefined)
           : undefined;
@@ -395,7 +439,7 @@ export function ReferenceDialog({
           return;
         }
         const sources = sourceSlots.map(index => references[index]);
-        const assemblyCamera = (strategy === "relief" || !focus.trim()) && !hidden.size
+        const assemblyCamera = authoredPreview && (strategy === "relief" || !focus.trim()) && !hidden.size
           ? frame.semantic.assemblyCamera : undefined;
         const cavityRequest = requestsCavityRear(focus) || requestedCavitySides(focus).length > 0;
         const verifyArchiveSource = strategy === "relief" && assemblyMesh && assemblyCamera &&
@@ -403,7 +447,7 @@ export function ReferenceDialog({
             size: [number, number]; mask: string; point: Point;
           }) => invoke<boolean>("check_cavity_rear_reference", { tabId: tab, revision, image, proof }) : undefined;
         const certifyDirectOrigins = strategy === "relief" && !!assemblyCamera && cavityRequest;
-        const registration = assemblyMesh && revision !== null && (strategy === "relief" || !focus.trim()) &&
+        const registration = authoredPreview && revision !== null && (strategy === "relief" || !focus.trim()) &&
           (assemblyCamera || sources.length > 1 || sourceSlots.some(index => parity?.[index] === "direct"))
           ? readRegisteredAssembly(tab, revision, sources.map(source => source.dataUrl), assemblyCamera,
             strategy === "relief", certifyDirectOrigins)
@@ -438,12 +482,15 @@ export function ReferenceDialog({
           return;
         }
         const shapeGuide = assemblyMesh && frame.semantic.parts.size === 1 ? assembly?.shapeGuide : frame.semantic.shapeGuide;
-        const [result, registered] = await Promise.all([
+        const [result, registered, labels] = await Promise.all([
           analyzeSemanticReference(config, sources, frame.semantic.image,
             Array.from(frame.semantic.parts.keys()), language, focus.trim(),
             shapeGuide,
             !!assemblyMesh, frame.semantic.wholePartIds),
           registration,
+          sourceObjectMaterials && bound?.authoredAssembly
+            ? invoke<number[]>("reference_geometry_labels", { tabId: tab, revision }).catch(() => null)
+            : undefined,
         ]);
         if (!stillCurrent()) return;
         setAnalysisStatus(l("正在匹配白模部件和表面…", "Matching model parts and surfaces…"));
@@ -477,8 +524,82 @@ export function ReferenceDialog({
           ...region,
           evidence: { ...region.evidence, image: sourceSlots[region.evidence.image - 1] + 1 },
         }));
-        const candidates = await bindSemanticRegions(mapped, frame.semantic, stillCurrent);
+        let candidates = await bindSemanticRegions(mapped, frame.semantic, stillCurrent);
         if (!stillCurrent()) return;
+        const [onlyPart] = frame.semantic.parts.entries();
+        const nativeMesh = bound?.mesh;
+        let analysisNote = result.message;
+        const vessel = /杯|桶|容器|罐|花盆|\b(?:cup|mug|tumbler|goblet|bucket|container|pot|jar)\b/i.test(
+          result.subject + " " + result.category,
+        );
+        if (vessel && nativeMesh && !assemblyMesh && !hidden.size && !focus.trim() && !retained.length &&
+            candidates.filter(candidate => candidate.accepted).length <= 2 &&
+            frame.semantic.parts.size === 1 && onlyPart[1].length === nativeMesh.faceCount) {
+          setAnalysisStatus(l("正在拟合杯口色带…", "Fitting the rim band…"));
+          const rim = await requestRimBand(nativeMesh, sourceSlots.map(index => orderedReferences[index]), stillCurrent);
+          if (!stillCurrent()) return;
+          if (rim) {
+            const ref = rim.reference;
+            const region = (id: string, name: string, faces: number[], point: Point, rgb: number[]): SemanticCandidate => ({
+              id, name, kind: "material", accepted: true, faceIndices: faces, geometryRelief: true,
+              color: "#" + rgb.map(value => value.toString(16).padStart(2, "0")).join(""),
+              evidence: { image: sourceSlots[ref.image - 1] + 1, point },
+              partIds: [onlyPart[0]], contour: [], anchor: null,
+            });
+            candidates = [
+              region("rim-band", l("杯口色带", "Rim band"), rim.band, ref.stripePoint, ref.stripe),
+              region("rim-body", l("杯身", "Cup body"), rim.body, ref.bodyPoint, ref.body),
+            ];
+            analysisNote = l("已沿圆形杯口拟合整圈色带，可旋转模型核对背面。",
+              "The band was fitted around the rim. Rotate the model to check the back.");
+          }
+        }
+        const bike = /摩托|机车|电单车|motorcycle|motorbike|dirt bike/i.test(result.subject + " " + result.category);
+        if (bike && sourceObjectMaterials && assemblyMesh && bound?.authoredAssembly) {
+          const reviewed = reviewObliqueDetails(candidates, references.map(ref => ref.view));
+          const needsReview = reviewed.some((item, index) => item.accepted !== candidates[index].accepted);
+          candidates = reviewed;
+          const sideImages = sideSlots.filter(slot => sourceSlots.includes(slot));
+          if (sideImages.length) {
+            setAnalysisStatus(l("正在核对轮胎与轮毂的边界…", "Checking tire and rim boundaries…"));
+            const ranges = bound.authoredAssembly.map(({ firstFace, endFace }) => ({ firstFace, endFace }));
+            const tireResult = await requestReferenceBand<TireResult>(
+              () => new Worker(new URL("./referenceTires.worker.ts", import.meta.url), { type: "module" }),
+              { mesh: { vertices: assemblyMesh.vertices, faces: assemblyMesh.faces }, ranges,
+                images: sideImages.map(slot => ({ slot, pixels: orderedReferences[slot].pixels })) }, stillCurrent);
+            if (!stillCurrent()) return;
+            const tire = tireResult && sideImages.includes(tireResult.slot) ? tireResult : null;
+            const refined = tire && bindTireBands(candidates, tire, ranges, frame.semantic.parts, language === "zh");
+            if (refined) {
+              if (tire && refined.some(c => c.id === "paired-rims")) {
+                setRimFit({ tire, original: candidates, ratio: 50 });
+              }
+              candidates = refined;
+              analysisNote = refined.some(item => item.id === "paired-rims")
+                ? l("已分开轮胎外圈和轮辋。轮辋未指定颜色，轮心和边缘请单独核对。",
+                    "Tire bands and rims are separate. Rim color is unset. Check the hubs and edges.")
+                : l("已按侧图提取前后轮胎外圈，轮内表面可单独复核。",
+                    "Tire bands follow the side photo. Review the inner wheel surfaces separately.");
+            }
+            const materialSlot = tire?.slot ?? (sideImages.includes(0) ? 0 : undefined);
+            if (materialSlot !== undefined && revision !== null) {
+              const photo = orderedReferences[materialSlot];
+              setAnalysisStatus(l("正在按侧图核对几何分区的颜色…", "Matching photo colors to geometric regions…"));
+              const patches = await readPhotoMaterials(tab, revision, photo.pixels).catch(() => []);
+              if (!stillCurrent()) return;
+              const withPanels = bindPhotoMaterials(candidates, patches, materialSlot, frame.semantic.parts, language === "zh");
+              if (withPanels.length > candidates.length) {
+                candidates = withPanels;
+                analysisNote = [analysisNote, l(`已根据 ${photo.name} 中的颜色和几何边界补充饰面候选。`,
+                  `Panel candidates follow colors in ${photo.name} and geometric boundaries.`)].filter(Boolean).join(" ");
+              }
+            }
+          }
+          if (needsReview) analysisNote = [analysisNote, l(
+            "斜侧图上的局部轮廓尚未对齐，请先点「修边」核对，再勾选。",
+            "Check the outline from the oblique photo with Edit outline before selecting it.",
+          )].filter(Boolean).join(" ");
+        }
         const rejected = result.rejected + result.regions.length - grounded.length;
         const retainedFaces = new Set(retained.flatMap(candidate => candidate.faceIndices));
         const additions = retained.length ? candidates
@@ -493,9 +614,14 @@ export function ReferenceDialog({
         if (!retained.length || additions.length) {
           setSemanticSubject({ subject: result.subject, category: result.category });
         }
+        if (labels === null) {
+          analysisNote = [analysisNote, l("CYM 几何分区不可用，仅显示语义候选。",
+            "Geometry unavailable. Showing semantic candidates only.")].filter(Boolean).join(" ");
+        }
+        if (!retained.length) geometry.setLabels(labels ?? undefined);
         setSemanticItems(combined);
         setSemanticActive(additions[0]?.id ?? retained[0]?.id ?? "");
-        setNote([result.message, reflected > 0
+        setNote([analysisNote, reflected > 0
           ? l(`已跳过 ${reflected} 张左右镜像参考图。`, `Skipped ${reflected} mirrored reference images.`) : "",
         rejected > 0
           ? l(`已略过 ${rejected} 个无法核对的候选。`, `Skipped ${rejected} unverified suggestions.`)
@@ -569,6 +695,34 @@ export function ReferenceDialog({
         appendingView.current = false;
         setBusy(false);
       }
+    }
+  }
+  async function changeHubRatio(ratio: number) {
+    if (busy || saving || !rimFit || !assemblyMesh || !bound?.authoredAssembly || !view?.semantic) return;
+    const request = ++serial.current;
+    const active = () => request === serial.current && live.current;
+    const { tire, original } = rimFit;
+    const ranges = bound.authoredAssembly;
+    setBusy(true);
+    setError("");
+    setAnalysisStatus(l("OpenSCAD 正在重算轮辋内边界…", "Recomputing the inner rim with OpenSCAD…"));
+    try {
+      const rimFaces = ratio === 50 ? tire.rimFaces : await requestReferenceBand<number[]>(
+        () => new Worker(new URL("./band.worker.ts", import.meta.url), { type: "module" }),
+        { mode: "rim-mask", mesh: { vertices: assemblyMesh.vertices, faces: assemblyMesh.faces },
+          ranges, inner: tire.inner, spacing: tire.spacing, hubRatio: ratio / 100 }, active);
+      if (!active()) return;
+      const next = rimFaces && bindTireBands(original, { ...tire, rimFaces }, ranges, view.semantic.parts, language === "zh");
+      if (!next?.some(c => c.id === "paired-rims")) {
+        setError(l("未能拟合轮辋，已保留原选区。", "Could not fit rims. Previous selection kept."));
+        return;
+      }
+      // Refresh only the derived wheel patches. Keep edited contours, paint and all checkbox choices.
+      const updates = new Map(next.filter(c => c.geometryRelief && !original.includes(c)).map(c => [c.id, c.faceIndices]));
+      setSemanticItems(items => items.map(c => updates.has(c.id) ? { ...c, faceIndices: updates.get(c.id)! } : c));
+      setRimFit({ ...rimFit, ratio });
+    } finally {
+      if (active()) setBusy(false);
     }
   }
   function locate(p: Point) {
@@ -814,9 +968,17 @@ export function ReferenceDialog({
                 : l("模型预览", "Model preview")}
             </strong>
             {isSemantic && bound?.authoredAssembly && (
-              <button className="cym-btn" type="button" onClick={toggleAssemblyView}
+              <button className="cym-btn" type="button" onClick={() => toggleAssemblyView()}
                 disabled={busy || saving || !!wallLock} aria-pressed={!!assemblyMesh}>
                 {assemblyMesh ? l("返回打印盘", "Back to print layout") : l("查看装配位置", "Show assembly placement")}
+              </button>
+            )}
+            {isSemantic && !assemblyMesh && bound?.authoredAssembly && bound.authoredAssembly.length > 1 &&
+              bound.authoredAssembly.every(placement => placement.toObjectSpace) && (
+              <button className="cym-btn" type="button" disabled={busy || saving}
+                onClick={() => toggleAssemblyView(true)}
+                title={l("按 3MF 内各零件的原始坐标预览，请核对位置后再识别。", "Preview source object coordinates and check the placement before recognition.")}>
+                {l("试看零件原位", "Preview source positions")}
               </button>
             )}
             {view && hasCandidates && (!isSemantic || semanticItems.some(c => c.contour.length > 0)) && (
@@ -854,7 +1016,8 @@ export function ReferenceDialog({
                   orbit={!busy && !saving && !wallLock}
                   regions={highlights}
                   onLockedPick={wallLock ? pickManualWall : undefined}
-                  onPick={isSemantic && pickParts ? pickSemanticPart : undefined}
+                  onPick={isSemantic && pickParts ? pickSemanticPart
+                    : geometry.picking && !busy && !saving ? geometry.pick : undefined}
                   onError={setViewError}
                 />
               )}
@@ -1048,6 +1211,17 @@ export function ReferenceDialog({
               )}
             </div>
           )}
+          {geometry.preview && <GeometryReview review={geometry} items={partitioned} zh={language === "zh"}
+            disabled={busy || saving} onPickStart={() => { setPickParts(false); setEdit(false); }} />}
+          {rimFit && <label className="reference-geometry-review">
+            {l("轮心留白 · OpenSCAD", "Hub clearance · OpenSCAD")}
+            <select value={rimFit.ratio} disabled={busy || saving}
+              onChange={e => void changeHubRatio(Number(e.target.value))}>
+              {[40, 45, 50, 55, 60, 65, 70].map(r =>
+                <option value={r} key={r}>{r}%{r === 50 ? l("（初始）", " (initial)") : ""}</option>)}
+            </select>
+            <small>{l("比例越大，轮辋选区越窄。仅调整分区。", "Higher values narrow the rim selection. Geometry stays unchanged.")}</small>
+          </label>}
           {note && <small>{note}</small>}
           {placing && edit && (
             <small>{l("请在左侧白模上点选，选中后会标记眼位并切换到下一侧。", "Click the model on the left. An eye marker appears and the next side becomes active.")}</small>
@@ -1070,7 +1244,11 @@ export function ReferenceDialog({
                 setSemanticActive(id);
                 setSemanticItems(list => list.map(c => c.id === id ? { ...c, accepted: checked } : c));
               }}
+              onOpposite={(id, includeOpposite) => {
+                setSemanticItems(list => list.map(item => item.id === id ? { ...item, includeOpposite } : item));
+              }}
               onEdit={item => {
+                geometry.setPicking(false);
                 setSemanticActive(item.id);
                 setEdit(item.contour.length > 0);
                 setPickParts(item.contour.length === 0 && !item.geometryRelief);

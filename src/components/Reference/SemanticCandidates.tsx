@@ -9,7 +9,7 @@ const kindLabel = {
 };
 
 export function SemanticCandidates({
-  items, faceCounts, analysis, active, editing, references, zh, disabled, onToggle, onEdit,
+  items, faceCounts, analysis, active, editing, references, zh, disabled, onToggle, onEdit, onOpposite,
 }: {
   items: SemanticCandidate[];
   faceCounts: number[];
@@ -21,6 +21,7 @@ export function SemanticCandidates({
   disabled: boolean;
   onToggle: (id: string, accepted: boolean) => void;
   onEdit: (item: SemanticCandidate) => void;
+  onOpposite: (id: string, include: boolean) => void;
 }) {
   const l = (cn: string, en: string) => zh ? cn : en;
   return <>
@@ -59,6 +60,14 @@ export function SemanticCandidates({
             </span>}
             {source && <> · {source.name}</>}
           </small>
+          {!!region.oppositeFaces?.length && (
+            <label className="reference-semantic-choice">
+              <input type="checkbox" checked={!!region.includeOpposite}
+                disabled={disabled || !region.accepted}
+                onChange={e => onOpposite(region.id, e.target.checked)} />
+              {l("按几何对称补选另一侧", "Include matching opposite surface")} · {region.oppositeFaces.length} {l("面", "faces")}
+            </label>
+          )}
           {chosen && source && (
             <figure className="reference-semantic-evidence">
               <div>

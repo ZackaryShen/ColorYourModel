@@ -580,9 +580,9 @@ fn distinct_claims(claims: Vec<(usize, AssemblyCrop)>) -> Vec<AssemblyCrop> {
 }
 
 #[derive(Clone, Copy)]
-struct Size {
-    width: usize,
-    height: usize,
+pub(super) struct Size {
+    pub(super) width: usize,
+    pub(super) height: usize,
 }
 
 impl Size {
@@ -834,7 +834,7 @@ fn render_assembly_view(
     })
 }
 
-fn raster_triangle<T: Copy>(
+pub(super) fn raster_triangle<T: Copy>(
     [a, b, c]: [[f64; 3]; 3],
     owner: T,
     size: Size,
@@ -1210,7 +1210,7 @@ fn morphology_axis(
     result
 }
 
-fn connected_component(
+pub(super) fn connected_component(
     seed: usize,
     remaining: &mut [u8],
     size: Size,

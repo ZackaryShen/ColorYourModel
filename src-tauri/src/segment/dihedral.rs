@@ -113,11 +113,13 @@ pub fn segment_by_dihedral_angle(
     on_progress(0.30, "dihedral:regions");
     let mut parent: Vec<u32> = (0..n_faces as u32).collect();
 
-    fn find(parent: &mut Vec<u32>, x: u32) -> u32 {
-        if parent[x as usize] != x {
-            parent[x as usize] = find(parent, parent[x as usize]);
+    fn find(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let next = parent[x as usize];
+            parent[x as usize] = parent[next as usize];
+            x = parent[x as usize];
         }
-        parent[x as usize]
+        x
     }
 
     for &(a, b) in &connected_pairs {
@@ -294,7 +296,7 @@ fn normal_consistency_merge(
                     // Determine direction: small → large
                     let ca = region_data[&ra].face_count;
                     let cb = region_data[&rb].face_count;
-                    let (small, large) = if ca <= cb { (ra, rb) } else { (rb, ra) };
+                    let (small, large) = if (ca, ra) < (cb, rb) { (ra, rb) } else { (rb, ra) };
                     // Use u64 key for ordering (higher dot = merge first)
                     let key = (dot * 1_000_000.0) as u64;
                     merge_candidates
@@ -314,8 +316,9 @@ fn normal_consistency_merge(
         let mut merged_this_iter = 0u32;
 
         // Process from highest similarity to lowest
-        for (_key, pairs) in &merge_candidates {
-            for &(small_id, large_id) in pairs {
+        for pairs in merge_candidates.values_mut() {
+            pairs.sort_unstable();
+            for &(small_id, large_id) in pairs.iter() {
                 // Skip if either region was already merged away
                 if !region_data.contains_key(&small_id) || !region_data.contains_key(&large_id) {
                     continue;
@@ -422,7 +425,7 @@ fn merge_small_regions_fast(
                     neighbors
                         .iter()
                         .filter(|(&n, _)| region_data.contains_key(&n))
-                        .max_by_key(|(_, &count)| count)
+                        .max_by_key(|(&id, &count)| (count, Reverse(id)))
                         .map(|(&n, _)| n)
                 });
 
@@ -481,6 +484,29 @@ fn merge_small_regions_fast(
 
         if merged_count == 0 {
             break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[test]
+    fn tied_boundary_votes_choose_the_same_neighbour() {
+        for neighbours in [[(2, 1), (1, 1)], [(1, 1), (2, 1)]] {
+            let mut labels = vec![0, 1, 1, 2, 2];
+            let mut data = [1, 2, 2].into_iter().enumerate().map(|(id, face_count)| {
+                (id as u32, RegionData { face_count, sum_normals: [0., 0., f64::from(face_count)] })
+            }).collect();
+            let mut faces = HashMap::from([(0, vec![0]), (1, vec![1, 2]), (2, vec![3, 4])]);
+            let mut adj = HashMap::from([
+                (0, HashMap::from(neighbours)),
+                (1, HashMap::from([(0, 1)])),
+                (2, HashMap::from([(0, 1)])),
+            ]);
+            merge_small_regions_fast(&mut labels, &mut data, &mut faces, &mut adj, 2);
+            assert_eq!(labels, [1, 1, 1, 2, 2]);
         }
     }
 }

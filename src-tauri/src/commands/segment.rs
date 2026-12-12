@@ -9,18 +9,17 @@ use crate::segment::cross_section::{
 };
 use crate::segment::dihedral::segment_by_dihedral_angle;
 use crate::segment::eye::{detect_eye_regions as backend_detect_eye_regions, EyeParams, EyeRegion};
-use crate::segment::fuse::fuse_region_sets;
+use crate::segment::geometry_fusion::run_geometry_fusion;
 use crate::segment::manual::{
     finalize_manual_region_with_progress as backend_finalize_manual_region_with_progress,
     snap_point_to_vertex_on_face, MANUAL_SEGMENT_OFFSET,
 };
 use crate::segment::multiview::{
     detect_multiview_regions as backend_detect_multiview_regions,
-    detect_multiview_regions_with_progress as backend_detect_multiview_regions_with_progress,
-    MultiViewParams, MultiViewRegion,
+    MultiViewRegion,
 };
 use crate::segment::planar::{
-    detect_planar_regions as backend_detect_planar_regions, PlanarParams, PlanarRegion,
+    detect_planar_regions as backend_detect_planar_regions, PlanarRegion,
 };
 use crate::segment::recommend::{
     recommend_seeds as backend_recommend_seeds, RecommendWeights, SeedSuggestion,
@@ -28,7 +27,7 @@ use crate::segment::recommend::{
 use crate::segment::resegment::resegment_region as resegment_region_impl;
 use crate::segment::sdf::segment_by_sdf;
 use crate::segment::seeded::{seed_grow as backend_seed_grow, SeedGrowParams, SeedInput};
-use crate::segment::split::{split_segment as split_segment_impl, SplitMethod, SplitResult};
+use crate::segment::split::{split_segment_with_progress as split_segment_impl, SplitMethod, SplitResult};
 use crate::segment::template::{detect_eyes_global as backend_detect_eyes_global, TemplateParams};
 use crate::segment::{run_segmentation, SegmentationAlgorithm};
 
@@ -404,32 +403,30 @@ pub fn merge_segments(
     Ok(result)
 }
 
-/// Divide one region into sub-regions along its internal creases.
-///
-/// Mirrors `merge_segments`: it returns fresh `segments` + `segment_labels`
-/// (no `face_colors` — a split moves labels and leaves the paint alone, so
-/// shipping the colour buffer back would describe a buffer that did not change).
-/// `method` is the wire-tagged [`SplitMethod`]; today only `crease` is wired,
-/// `plane` returns an explicit "not implemented" error. History is label-only via
-/// `OpKind::Split`, so the split is undoable like a merge.
+/// Split a selected region at creases or at whole-plate geometry fusion boundaries.
+/// Returns label changes only. Both methods are undoable and preserve paint.
 #[tauri::command]
-pub fn split_segment(
+pub async fn split_segment(
     label: u32,
     method: SplitMethod,
     tab_id: u64,
-    state: State<AppState>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
 ) -> Result<SplitResult, String> {
     log::info!("[cmd:split_segment] label={} method={:?}", label, method);
-    let mut mesh_guard = state.lock_mesh(tab_id)?;
-    let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
-    let result = split_segment_impl(mesh, label, &method)?;
+    let mut mesh = state.take_mesh(tab_id)?;
+    let result = split_segment_impl(&mut mesh, label, &method, move |frac, stage| {
+        emit_fuse_progress(&app, frac, stage);
+    })?;
     log::info!(
         "[cmd:split_segment] moved {} faces; kept_label={} new_label={}",
         result.moved_faces,
         result.kept_label,
         result.new_label
     );
-    mesh_guard.commit_if(result.moved_faces > 0);
+    if result.moved_faces > 0 {
+        mesh.commit();
+    }
     Ok(result)
 }
 
@@ -916,123 +913,18 @@ pub async fn fuse_segmentation(
     // concurrent sync command cannot stall on the lock.
     let mut mesh = state.take_mesh(tab_id)?;
 
-    // Per-stage wall-time instrumentation (0.2.0-P0): the Known Issues list
-    // documents multi-million-face models stalling >30min in the edge vote;
-    // these timings make that measurable per run via `fuse-debug` + the log
-    // instead of a stopwatch next to the screen. Purely observational — no
-    // control flow reads them.
-    let t_start = std::time::Instant::now();
-    let mut t_stage = std::time::Instant::now();
-
-    // Progress plan (fractions are the fuse pipeline's measured stage weights
-    // on a 1.5M-face sculpt: multiview ≈ 40%, dihedral backbone ≈ 40%, the
-    // rest is fast). The frontend resolver (segmentStages.ts) maps every
-    // `fuse:*` key to a localised stage line, so the ProgressBar moves during
-    // the run instead of freezing on "融合生成分区中…".
-    let emit_progress = |frac: f32, stage: &str| {
-        emit_fuse_progress(&app, frac, stage);
-    };
-
-    let n = mesh.faces.len();
-    let detect_min = (n / 500).max(2);
-
-    // Layer 1: geometric backbone (裁决源).
-    emit_progress(0.02, "fuse:planar");
-    let planar_regions = backend_detect_planar_regions(
-        &mesh,
-        &PlanarParams {
-            angle_thr_deg: 15.0,
-            dist_thr_factor: 1.0 / 30.0,
-            min_region_faces: detect_min,
-        },
-    );
-    let planar_ms = t_stage.elapsed().as_millis() as u64;
-    t_stage = std::time::Instant::now();
-    // Layer 3: machine-vision evidence channel — the long pole. Each rendered
-    // view reports 0.08 → 0.50. The callback must be 'static (ProgressFn), so
-    // it owns an AppHandle clone like every other command's progress wiring.
-    emit_progress(0.08, "fuse:multiview");
-    let mv_app = app.clone();
-    let multiview_regions = backend_detect_multiview_regions_with_progress(
-        &mesh,
-        &MultiViewParams {
-            view_count: 12,
-            angle_thr_deg: 20.0,
-            min_region_faces: detect_min,
-            match_threshold: 1,
-        },
-        &move |f, _| emit_fuse_progress(&mv_app, 0.08 + 0.42 * f, "fuse:multiview"),
-    );
-    let multiview_ms = t_stage.elapsed().as_millis() as u64;
-    t_stage = std::time::Instant::now();
-
-    // Layer 0: geometry backbone — dihedral crease vote. On smooth / single-
-    // colour / organic meshes planar+multiview return little or nothing, so
-    // without this the fused partition collapses to one region (cat-model
-    // diagnosis: planar=0, multiview=125 disconnected islands → 1 fused
-    // region). Dihedral creases (leg–body, ear–head, tail–base) cut regardless
-    // of colour/flatness, giving the edge vote real signal. Computed
-    // transiently: we read the per-face labels into region sets, then reset the
-    // mesh's labels so `fuse_region_sets` re-labels everything itself.
-    // The dihedral pipeline's own progress (0.05→0.95 over its four stages) is
-    // remapped into the fuse's global 0.50→0.90 window under `fuse:fold_*`
-    // keys, so the bar keeps moving through the heaviest single stage.
-    let dihedral_sets: Vec<Vec<u32>> = {
-        let fold_app = app.clone();
-        let fold_progress: Box<ProgressFn> = Box::new(move |f, stage| {
-            let key = match stage {
-                "dihedral:edges" => "fuse:fold_edges",
-                "dihedral:regions" => "fuse:fold_regions",
-                "dihedral:merge" => "fuse:fold_merge",
-                _ => "fuse:fold_finalize",
-            };
-            emit_fuse_progress(&fold_app, 0.50 + 0.40 * f, key);
-        });
-        let _segs = segment_by_dihedral_angle(&mut mesh, dihedral_deg, &*fold_progress);
-        let mut map: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-        for (i, &l) in mesh.segment_labels.iter().enumerate() {
-            map.entry(l).or_default().push(i as u32);
-        }
-        let sets: Vec<Vec<u32>> = map.into_values().collect();
-        let nfaces = mesh.segment_labels.len();
-        mesh.segment_labels = vec![0u32; nfaces];
-        mesh.segments.clear();
-        mesh.segment_names.clear();
-        sets
-    };
-    let dihedral_ms = t_stage.elapsed().as_millis() as u64;
-    t_stage = std::time::Instant::now();
-
-    let planar_sets: Vec<Vec<u32>> = planar_regions
-        .iter()
-        .map(|r| r.face_indices.clone())
-        .collect();
-    let multiview_sets: Vec<Vec<u32>> = multiview_regions
-        .iter()
-        .map(|r| r.face_indices.clone())
-        .collect();
-    // Layer 4.5: user-confirmed semantic eye regions (`detect_eye_regions`).
-    // The frontend passes the regions it has on screen; each is a per-semantic
-    // list of face indices (globe / sclera / eyelid / socket). Empty / missing
-    // means "no eye regions in scope" — the fuse stays a 3-channel vote.
-    let eye_sets: Vec<Vec<u32>> = eye_face_indices.unwrap_or_default();
-
-    // Edge vote + tiny-region merge — indeterminate (fuse_region_sets has no
-    // internal progress), but the key flips the ProgressBar to its animated
-    // stripe instead of a frozen percentage.
-    emit_progress(0.92, "fuse:vote");
-    let result = fuse_region_sets(
+    let progress_app = app.clone();
+    let eye_sets = eye_face_indices.unwrap_or_default();
+    let (result, channels, durations) = run_geometry_fusion(
         &mut mesh,
-        &planar_sets,
-        &multiview_sets,
-        &dihedral_sets,
-        &eye_sets,
         cut_threshold,
-        min_region_faces as usize,
-    )
-    .map_err(|e| e.to_string())?;
-    let vote_ms = t_stage.elapsed().as_millis() as u64;
-    let total_ms = t_start.elapsed().as_millis() as u64;
+        min_region_faces,
+        dihedral_deg,
+        &eye_sets,
+        move |fraction, stage| emit_fuse_progress(&progress_app, fraction, stage),
+    )?;
+    let [planar_ms, multiview_ms, dihedral_ms, vote_ms, total_ms] = durations;
+    let [planar_count, multiview_count, dihedral_count] = channels;
 
     let _ = app.emit(
         "segment-progress",
@@ -1057,9 +949,9 @@ pub async fn fuse_segmentation(
         serde_json::json!({
             "stage": "fuse-done",
             "channels": {
-                "planar": planar_sets.len(),
-                "multiview": multiview_sets.len(),
-                "dihedral": dihedral_sets.len(),
+                "planar": planar_count,
+                "multiview": multiview_count,
+                "dihedral": dihedral_count,
                 "eye": eye_sets.len(),
             },
             "cutThreshold": cut_threshold,
@@ -1102,10 +994,137 @@ pub async fn fuse_segmentation(
     })
 }
 
+
 #[cfg(test)]
 mod reset_tests {
     use super::*;
     use crate::mesh::model::{MeshModel, DEFAULT_FACE_COLOR};
+
+    #[test]
+    #[ignore = "set CYM_FUSION_CASES and CYM_FUSION_RESULTS to run on real input files"]
+    fn record_geometry_fusion_baseline() {
+        use std::{
+            fs,
+            io::{BufWriter, Write},
+            path::PathBuf,
+        };
+
+        #[derive(Deserialize)]
+        struct Case {
+            input: PathBuf,
+            plate: Option<usize>,
+        }
+
+        let manifest = std::env::var_os("CYM_FUSION_CASES").expect("set CYM_FUSION_CASES");
+        let results =
+            PathBuf::from(std::env::var_os("CYM_FUSION_RESULTS").expect("set CYM_FUSION_RESULTS"));
+        let cases: Vec<Case> = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+        assert!(!cases.is_empty());
+        fs::create_dir_all(&results).unwrap();
+        let progress = |_, _: &str| {};
+
+        for (index, case) in cases.into_iter().enumerate() {
+            let mut mesh = match case.plate {
+                Some(plate) => {
+                    crate::threemf::load_plate(&case.input, plate, &progress)
+                        .unwrap()
+                        .mesh
+                }
+                None => crate::mesh::loader::load_stl(&case.input, &progress).unwrap(),
+            };
+            // Keep the source face IDs and strip appearance and previous segmentation.
+            mesh.init_default_colors();
+            mesh.segment_labels.fill(0);
+            mesh.segments.clear();
+            mesh.segment_names.clear();
+            mesh.hidden_labels.clear();
+            mesh.history = Default::default();
+
+            let (result, channels, durations) =
+                run_geometry_fusion(&mut mesh, 2, 0, 5.0, &[], progress).unwrap();
+            assert_eq!(result.segment_labels.len(), mesh.faces.len());
+            let dest = results.join(format!("{index}.json"));
+            let tmp = dest.with_extension("tmp");
+            let mut writer = BufWriter::new(fs::File::create(&tmp).unwrap());
+            serde_json::to_writer(
+                &mut writer,
+                &serde_json::json!({
+                    "source": case.input,
+                    "plateIndex": case.plate,
+                    "parameters": { "cutThreshold": 2, "minRegionFaces": 0, "dihedralDeg": 5, "eyeSets": 0 },
+                    "vertices": mesh.vertices,
+                    "faces": mesh.faces,
+                    "labels": result.segment_labels,
+                    "regionCount": result.region_count,
+                    "channelCounts": channels,
+                    "computeMs": durations[4],
+                }),
+            ).unwrap();
+            writer.flush().unwrap();
+            fs::rename(tmp, dest).unwrap();
+            println!(
+                "case {index}: {} faces, {} regions, {} ms",
+                mesh.faces.len(),
+                result.region_count,
+                durations[4]
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "uses the frozen operator study cases and independent project copies"]
+    fn operator_reference_projects() {
+        use crate::export::threemf::{write_project_3mf, ProjectPlate, ProjectWritePurpose};
+        use std::{fs, path::PathBuf};
+
+        #[derive(Deserialize)]
+        struct Trial {
+            geometry: PathBuf,
+            labels: PathBuf,
+            names: Vec<String>,
+            project: PathBuf,
+            final_labels: Option<PathBuf>,
+        }
+        #[derive(Deserialize)]
+        struct Geometry {
+            vertices: Vec<[f32; 3]>,
+            faces: Vec<[u32; 3]>,
+        }
+        let path = std::env::var_os("CYM_OPERATOR_TRIALS").expect("operator trials path");
+        let trials: Vec<Trial> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let progress = |_, _: &str| {};
+        for trial in trials {
+            let geometry: Geometry = serde_json::from_slice(&fs::read(trial.geometry).unwrap()).unwrap();
+            let mut mesh = MeshModel::new();
+            mesh.vertices = geometry.vertices;
+            mesh.faces = geometry.faces;
+            if trial.final_labels.is_none() {
+                // The trial starts with the saved candidate labels on a color-neutral mesh.
+                mesh.segment_labels = serde_json::from_slice(&fs::read(&trial.labels).unwrap()).unwrap();
+                assert_eq!(mesh.segment_labels.len(), mesh.faces.len());
+                for (i, name) in trial.names.iter().enumerate() {
+                    mesh.segment_names.insert((i + 1) as u32, name.clone());
+                }
+                mesh.init_default_colors();
+                mesh.compute_bbox();
+                mesh.rebuild_segments();
+                let plate = ProjectPlate { name: "分区复核".into(), mesh: &mesh };
+                write_project_3mf(&[plate], 0, &trial.project, None, None,
+                    ProjectWritePurpose::EngineeringSave, &progress).unwrap();
+            }
+            let saved = crate::threemf::load_plate(&trial.project, 0, &progress).unwrap().mesh;
+            assert_eq!(saved.faces, mesh.faces, "operator study requires the original face ordinals");
+            assert_eq!(saved.vertices.len(), mesh.vertices.len());
+            for (a, b) in saved.vertices.iter().zip(&mesh.vertices) {
+                assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.0001));
+            }
+            if let Some(out) = trial.final_labels {
+                serde_json::to_writer(fs::File::create(out).unwrap(), &saved.segment_labels).unwrap();
+            } else {
+                assert_eq!(saved.segment_labels, mesh.segment_labels);
+            }
+        }
+    }
 
     fn tiny_mesh() -> MeshModel {
         let mut m = MeshModel::new();

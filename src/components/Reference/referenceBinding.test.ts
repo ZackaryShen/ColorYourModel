@@ -1,6 +1,6 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
-import { captureReference } from "./referenceBinding";
+import { captureAssemblyReference, captureReference } from "./referenceBinding";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 beforeEach(() => vi.mocked(invoke).mockReset());
@@ -27,4 +27,15 @@ it("keeps registration transforms bound to the editable face ranges and revision
   const mesh = { tabId: 7, faceCount: 2, details: { revision: 32, hiddenLabels: [], authoredAssembly } };
   vi.mocked(invoke).mockResolvedValue(mesh);
   await expect(captureReference(7)).resolves.toEqual({ mesh, revision: 32, hidden: [], authoredAssembly });
+});
+
+it("requires the native reply to confirm the requested object space and exact editable face count", async () => {
+  const mesh = { tabId: 7, faceCount: 2, details: { revision: 31, editableFaces: 2 } };
+  vi.mocked(invoke).mockResolvedValueOnce(mesh)
+    .mockResolvedValueOnce({ ...mesh, faceCount: 3, details: { ...mesh.details, originalObjects: true } })
+    .mockResolvedValueOnce({ ...mesh, details: { ...mesh.details, originalObjects: true } });
+  await expect(captureAssemblyReference(7, 31, 2, true)).rejects.toThrow();
+  await expect(captureAssemblyReference(7, 31, 2, true)).rejects.toThrow();
+  await expect(captureAssemblyReference(7, 31, 2, true)).resolves.toMatchObject({ faceCount: 2 });
+  expect(invoke).toHaveBeenCalledWith("reference_assembly", { tabId: 7, revision: 31, originalObjects: true });
 });
