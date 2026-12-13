@@ -168,8 +168,8 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
                 <span className="reference-semantic-swatch" style={{ background: r.groups.find(g => g.id === c.members[0].id)?.color }} />
                 {c.name} · {selected}/{c.members.length}
               </label>
-              {c.originalName && <small>{zh ? `轮轴几何修正 · AI 原名「${c.originalName}」`
-                : `Axle-based correction · AI label “${c.originalName}”`}</small>}
+              {c.originalName && <small>{zh ? `几何修正 · AI 原名「${c.originalName}」`
+                : `Geometry correction · AI label “${c.originalName}”`}</small>}
               {c.members.length > 1 && <label>
                 <input type="checkbox" checked={r.approved.has(c) && selected === c.members.length}
                   disabled={selected !== c.members.length}

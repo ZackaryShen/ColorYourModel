@@ -1,3 +1,4 @@
+import { lateralMeasure } from "./motorcyclePlane";
 import {
   forwardRef,
   useImperativeHandle,
@@ -49,6 +50,7 @@ export interface LockedView {
   image: string;
   project: (point: [number, number, number]) => Point;
   pickFace: (point: Point) => number | null;
+  lateralSpan?: (faces: number[]) => [number, number] | undefined;
   select: (
     contour: Point[],
     excluded: Set<number>,
@@ -368,11 +370,18 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
               },
             };
           }
+          let lateral: ReturnType<typeof lateralMeasure> | undefined;
           return {
             image,
             semantic,
             project: (p) => project(new T.Vector3(...p), locked),
             pickFace,
+            lateralSpan: (faces) => {
+              const axis = locked.matrixWorld.elements;
+              lateral ??= lateralMeasure(mesh, sphere.center.toArray(), sphere.radius,
+                [axis[8], axis[9], axis[10]], locked.zoom / (locked.right - locked.left));
+              return lateral(faces);
+            },
             hasEyeRelief: (center, spacing) => hasEyeRelief(center, spacing, depth),
             globeRadius: (center, range) => estimateGlobeRadius(center, range, depth),
             fitMarking: (contour, faces, eye, excluded, hole, active) => fitIsolatedMarking(

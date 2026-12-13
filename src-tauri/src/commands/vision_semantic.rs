@@ -151,14 +151,15 @@ fn axle_prompt(
             !(1..=photo_count).contains(&(image as usize))
                 || !ids.contains(&id)
                 || !seen.insert((image, id))
-                || x > 1000 || y > 1000 || role > 2
+                || x > 1000 || y > 1000 || role > 6
         })
     {
         return Err("Invalid axle registration.".into());
     }
     Ok(format!(
         r#"
-Motorcycle wheel alignment [photo,id,x,y,shape]: {}. These are approximate search centers in THOUSANDTHS of the full photo, including margins and other objects. Inspect the actual surface near each center. Never copy a center as evidence without seeing the part. Output evidence in 0..1. Shape 0 is unrestricted. Shape 1 rises from the axle above the tire (check for front fork 前叉). Shape 2 extends from the axle toward the frame (check for rear swingarm 后摇臂). Neither 1 nor 2 is a hub, tire or rim. Establish front and rear by these supports. Above the engine locate the saddle between tank and tail; distinguish lower engine side cover from finned cylinder above. The exhaust silencer runs below the tail, not through the suspension."#,
+Motorcycle wheel alignment [photo,id,x,y,shape]: {}. These are approximate search centers in THOUSANDTHS of the full photo, including margins and other objects. Inspect the actual surface near each center. Never copy a center as evidence without seeing the part. Output evidence in 0..1. Shape 0 is unrestricted. Shape 1 rises from the axle above the tire (check for front fork 前叉). Shape 2 extends from the axle toward the frame (check for rear swingarm 后摇臂). Neither 1 nor 2 is a hub, tire or rim.
+Shape 3 is a recessed midline saddle candidate (座垫). Shape 4 is the raised inboard shell ahead of the saddle (tank cover 油箱罩). Shape 5 is the outboard tank side panel (油箱侧板), shape 6 an outboard panel below the rear seat (后侧板). Check the material and neighboring edges before naming; do not label covers as internal fuel tanks. Establish front and rear by these supports. Above the engine locate the saddle between tank and tail; distinguish lower engine side cover from finned cylinder above. The exhaust silencer runs below the tail, not through the suspension."#,
         json!(hints)
     ))
 }
@@ -1004,8 +1005,11 @@ mod tests {
         let hint = [1, 3, 200, 700, 1];
         assert_eq!(axle_prompt(&[], &ids, 2).unwrap(), "");
         assert!(axle_prompt(&[hint, [2, 3, 501, 429, 1]], &ids, 2).is_ok());
+        for shape in 3..=6 {
+            assert!(axle_prompt(&[[1, 3, 550, 420, shape]], &ids, 1).is_ok());
+        }
         for bad in [hint, [0,3,1,1,0], [3,3,1,1,1], [2,4,1,1,1],
-                    [2,3,1001,1,0], [2,3,1,1001,0], [2,3,1,1,3]] {
+                    [2,3,1001,1,0], [2,3,1,1001,0], [2,3,1,1,7]] {
             assert!(axle_prompt(&[hint, bad], &ids, 2).is_err());
         }
     }

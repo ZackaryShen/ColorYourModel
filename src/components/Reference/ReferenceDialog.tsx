@@ -740,8 +740,9 @@ export function ReferenceDialog({
       }
       setAnalysisStatus(l(`AI 正在核对 ${regionIds.length} 个几何区…`, `Checking ${regionIds.length} geometry regions…`));
       const pairs = adjacentRegions(byId, geometry.eligible, bound.mesh.faces, bound.mesh.vertices.length / 3);
+      const byKey = new Map(geometry.eligible.map(group => [group.id, group.faceIndices]));
       const registration = visible && semanticSubject && isMotorcycle(semanticSubject)
-        ? axleRegistration(visible, orderedReferences, slots) : undefined;
+        ? axleRegistration(visible, orderedReferences, slots, id => frame.lateralSpan?.(byKey.get(byId.get(id)!) ?? [])) : undefined;
       const reply = await invoke<Parameters<typeof bindClasses>[0]>("classify_geometry_regions", {
         config, language, targetDataUrl, regionIds, adjacentPairs: pairs, axleHints: registration?.hints,
         regionBounds: visible && regionBounds(visible),

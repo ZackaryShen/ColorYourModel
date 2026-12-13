@@ -1,3 +1,5 @@
+import { motorcycleBody, bodyName, type LateralSpan } from "./motorcycleBody";
+import { fitOblique } from "./motorcyclePerspective";
 import type { VisibleRegions } from "./geometryEvidence";
 import type { GeometryClass } from "./geometryClasses";
 
@@ -83,7 +85,7 @@ export function findAxles(width: number, height: number, hit: (i: number) => boo
 }
 
 type Pixels = Pick<ImageData, "width" | "height" | "data">;
-function registerAxles(view: VisibleRegions, model: Axles, photo: Pixels) {
+function registerAxles(view: VisibleRegions, model: Axles, photo: Pixels, oblique: boolean) {
   const { width, height, data } = photo;
   const dark = (i: number) =>
     data[4 * i + 3] >= 128 && 0.3 * data[4 * i] + 0.6 * data[4 * i + 1] + 0.1 * data[4 * i + 2] < 128;
@@ -120,7 +122,10 @@ function registerAxles(view: VisibleRegions, model: Axles, photo: Pixels) {
   // Compare only asymmetric silhouette samples. Two wheels alone cannot
   // determine the facing direction. Withhold a fit below a 10-point lead.
   if (direct.score < 0.5 || direct.score - mirror.score < 0.1) return;
-  return { map: direct.map, radius: (wheels[0].r + wheels[1].r) / 2 };
+  return {
+    map: oblique ? fitOblique(view, model, wheels, photo) : direct.map,
+    radius: (wheels[0].r + wheels[1].r) / 2,
+  };
 }
 
 type Photo = { pixels: Pixels; view: string };
@@ -151,7 +156,7 @@ function axleRole(points: Pixel[], wheels: Axles) {
   return 0;
 }
 
-export function axleRegistration(view: VisibleRegions, photos: Photo[], slots: number[]) {
+export function axleRegistration(view: VisibleRegions, photos: Photo[], slots: number[], span?: LateralSpan) {
   const { columns, silhouette, numbers } = view;
   const wheels = findAxles(columns, silhouette.length / columns, (i) => !!silhouette[i]);
   if (!wheels) return;
@@ -175,12 +180,16 @@ export function axleRegistration(view: VisibleRegions, photos: Photo[], slots: n
   const front = centerOf(1),
     rear = centerOf(2);
   const oriented = supports.length === 2 && front && rear && front !== rear;
+  const body =
+    oriented && front && rear && span
+      ? motorcycleBody(view, regions, front, rear, span)
+      : new Map<number, number>();
   const hints: number[][] = [];
   const fits = new Map<number, NonNullable<ReturnType<typeof registerAxles>>>();
   slots.forEach((slot, index) => {
     const { view: direction, pixels } = photos[slot];
     if (direction !== "oblique" && direction !== "side") return;
-    const fit = registerAxles(view, wheels, pixels);
+    const fit = registerAxles(view, wheels, pixels, direction === "oblique");
     if (!fit) return;
     fits.set(slot, fit);
     for (const [id, points] of regions) {
@@ -189,22 +198,27 @@ export function axleRegistration(view: VisibleRegions, photos: Photo[], slots: n
       const distance = (p: Pixel) => (p.x - cx) ** 2 + (p.y - cy) ** 2;
       const point = points.reduce((a, b) => (distance(a) <= distance(b) ? a : b));
       const [x, y] = fit.map(point.x, point.y);
-      if (x < 0 || y < 0 || x >= pixels.width || y >= pixels.height) continue;
+      if (!(x >= 0 && y >= 0 && x < pixels.width && y < pixels.height)) continue;
       hints.push([
         index + 1,
         id,
         Math.round((1000 * x) / pixels.width),
         Math.round((1000 * y) / pixels.height),
-        roles.get(id)!,
+        body.get(id) ?? roles.get(id)!,
       ]);
     }
   });
   return {
     hints,
-    // Only replace a hub label with a matching axle support. Keep the
-    // original AI label visible, and never treat the correction as a vote.
+    // A structural correction keeps the raw name and cannot count as
+    // independent agreement, even if both photos repeated the same error.
     correct(group: GeometryClass, zh: boolean): GeometryClass {
-      if (!oriented || !fits.has(group.evidence.image - 1) || group.other) return group;
+      if (!oriented || !fits.has(group.evidence.image - 1)) return group;
+      if (group.other && group.other.name !== group.name) return group;
+      const corrected = bodyName(body.get(group.numbers[0]) ?? 0, group.name, zh);
+      if (corrected && corrected !== group.name)
+        return { ...group, name: corrected, originalName: group.name, other: undefined };
+      if (group.other) return group;
       const role = roles.get(group.numbers[0]);
       const fork = role === 1 && /^(前轮毂|前轮花鼓|front (wheel )?hub)$/i.test(group.name);
       const arm = role === 2 && /^(后轮毂|后轮花鼓|rear (wheel )?hub)$/i.test(group.name);
