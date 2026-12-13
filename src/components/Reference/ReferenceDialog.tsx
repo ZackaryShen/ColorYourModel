@@ -40,6 +40,7 @@ import { bindRegisteredDetails, readFilledModelGuide } from "./referenceDetailBi
 import { bindPhotoMaterials, readPhotoMaterials, reviewObliqueDetails } from "./photoMaterials";
 import { bindTireBands } from "./referenceTires";
 import { shallowSeam } from "./geometrySeam";
+import { axleRegistration } from "./geometryAxles";
 import { matchEvidence, regionBounds } from "./geometryEvidence";
 import { geometryAtlas } from "./geometryAtlas";
 import { adjacentRegions, bindClasses, pairClasses, reviewViews, type ViewHistory } from "./geometryClasses";
@@ -66,6 +67,10 @@ import {
 import { circle, inside, isSimple, type Point } from "./referenceGeometry";
 import "../Projection/projection.css";
 import "./reference.css";
+
+function isMotorcycle({ subject, category }: Pick<SemanticAnalysis, "subject" | "category">) {
+  return /摩托|机车|电单车|motorcycle|motorbike|dirt bike/i.test(subject + " " + category);
+}
 
 async function requestReferenceBand<T>(createWorker: () => Worker, job: ReferenceBandJob | TireJob | RimMaskJob, active: () => boolean): Promise<T | null> {
   try {
@@ -562,7 +567,7 @@ export function ReferenceDialog({
               "The band was fitted around the rim. Rotate the model to check the back.");
           }
         }
-        const bike = /摩托|机车|电单车|motorcycle|motorbike|dirt bike/i.test(result.subject + " " + result.category);
+        const bike = isMotorcycle(result);
         if (bike && sourceObjectMaterials && assemblyMesh && bound?.authoredAssembly) {
           const reviewed = reviewObliqueDetails(candidates, references.map(ref => ref.view));
           const needsReview = reviewed.some((item, index) => item.accepted !== candidates[index].accepted);
@@ -735,17 +740,21 @@ export function ReferenceDialog({
       }
       setAnalysisStatus(l(`AI 正在核对 ${regionIds.length} 个几何区…`, `Checking ${regionIds.length} geometry regions…`));
       const pairs = adjacentRegions(byId, geometry.eligible, bound.mesh.faces, bound.mesh.vertices.length / 3);
+      const registration = visible && semanticSubject && isMotorcycle(semanticSubject)
+        ? axleRegistration(visible, orderedReferences, slots) : undefined;
       const reply = await invoke<Parameters<typeof bindClasses>[0]>("classify_geometry_regions", {
-        config, language, targetDataUrl, regionIds, adjacentPairs: pairs, regionBounds: visible && regionBounds(visible),
+        config, language, targetDataUrl, regionIds, adjacentPairs: pairs, axleHints: registration?.hints,
+        regionBounds: visible && regionBounds(visible),
         references: slots.map(i => ({ dataUrl: orderedReferences[i].url, view: orderedReferences[i].view })),
       });
       if (!current()) return;
       const matches = new Map<number, ReturnType<typeof matchEvidence>>();
-      const candidates = bindClasses(reply, byId, geometry.eligible, slots);
+      const candidates = bindClasses(reply, byId, geometry.eligible, slots)
+        .map(group => registration?.correct(group, language === "zh") ?? group);
       const { names, conflicts } = reviewViews(candidates, orderedReferences, c => {
         const i = c.evidence.image - 1;
         if (visible && !matches.has(i)) matches.set(i, matchEvidence(visible, orderedReferences[i].pixels));
-        return matches.get(i)?.(c) ?? true;
+        return (matches.get(i)?.(c) ?? true) && (registration?.matches(c) ?? true);
       }, viewHistory, slots);
       const classes = pairClasses(names, reply.merges, pairs, (a,b) => {
         // Historical observations may flag a name conflict, never erase a seam.

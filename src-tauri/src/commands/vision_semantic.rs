@@ -137,6 +137,32 @@ fn parse_geometry_groups(
     Ok(reply)
 }
 
+fn axle_prompt(
+    hints: &[[u32; 5]],
+    ids: &BTreeSet<u32>,
+    photo_count: usize,
+) -> Result<String, String> {
+    if hints.is_empty() {
+        return Ok(String::new());
+    }
+    let mut seen = BTreeSet::new();
+    if hints.len() > ids.len() * photo_count
+        || hints.iter().any(|&[image, id, x, y, role]| {
+            !(1..=photo_count).contains(&(image as usize))
+                || !ids.contains(&id)
+                || !seen.insert((image, id))
+                || x > 1000 || y > 1000 || role > 2
+        })
+    {
+        return Err("Invalid axle registration.".into());
+    }
+    Ok(format!(
+        r#"
+Motorcycle wheel alignment [photo,id,x,y,shape]: {}. These are approximate search centers in THOUSANDTHS of the full photo, including margins and other objects. Inspect the actual surface near each center. Never copy a center as evidence without seeing the part. Output evidence in 0..1. Shape 0 is unrestricted. Shape 1 rises from the axle above the tire (check for front fork 前叉). Shape 2 extends from the axle toward the frame (check for rear swingarm 后摇臂). Neither 1 nor 2 is a hub, tire or rim. Establish front and rear by these supports. Above the engine locate the saddle between tank and tail; distinguish lower engine side cover from finned cylinder above. The exhaust silencer runs below the tail, not through the suspension."#,
+        json!(hints)
+    ))
+}
+
 #[tauri::command]
 pub async fn classify_geometry_regions(
     config: VisionConfig,
@@ -145,6 +171,7 @@ pub async fn classify_geometry_regions(
     region_ids: Vec<u32>,
     adjacent_pairs: Vec<[u32; 2]>,
     region_bounds: Option<Vec<[u32; 5]>>,
+    axle_hints: Option<Vec<[u32; 5]>>,
     language: String,
 ) -> Result<Value, String> {
     if !(1..=MAX_GEOMETRY_REGIONS as usize).contains(&region_ids.len()) {
@@ -187,9 +214,12 @@ pub async fn classify_geometry_regions(
             json!(bounds)
         ));
     }
+    if let Some(hints) = axle_hints {
+        prompt.push_str(&axle_prompt(&hints, &known_regions, references.len())?);
+    }
     if references.len() > 1 {
         prompt.push_str(r#"
-For EACH mask, check the other photos using adjacent landmarks. If the same physical surface is visible in another view, include the best second observation as an extra field on that group: "other":{"image":2,"point":[0.6,0.3],"name":"side panel"}. Locate it independently in that full photo and name it from that view. Use exactly the same wording for the same part. Report any disagreement honestly. Do not copy coordinates, use a mirrored counterpart, or infer an occluded surface. Omit other if no second view shows it."#);
+MULTIPLE PHOTOS: return an "other" field on EVERY group. Check the clearest second view independently, following the same landmarks. Example group: {"regionIds":[2],"name":"side panel","evidence":{"image":1,"point":[0.63,0.42]},"other":{"image":2,"name":"side panel","point":[0.74,0.38]}}. For an occluded or unconfirmed second view use "other":null. Never use the opposite side or copy coordinates. Use consistent names for the same part; report disagreements."#);
     }
     let images = reference_request(&references, &target_data_url, None, &mut prompt)?;
     let result = complete_semantic(&config, &prompt, &images).await?;
@@ -967,6 +997,18 @@ pub async fn analyze_semantic_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn axle_search_centers_are_bounded_and_unique_per_photo() {
+        let ids = BTreeSet::from([3]);
+        let hint = [1, 3, 200, 700, 1];
+        assert_eq!(axle_prompt(&[], &ids, 2).unwrap(), "");
+        assert!(axle_prompt(&[hint, [2, 3, 501, 429, 1]], &ids, 2).is_ok());
+        for bad in [hint, [0,3,1,1,0], [3,3,1,1,1], [2,4,1,1,1],
+                    [2,3,1001,1,0], [2,3,1,1001,0], [2,3,1,1,3]] {
+            assert!(axle_prompt(&[hint, bad], &ids, 2).is_err());
+        }
+    }
 
     #[test]
     fn geometry_names_are_independent_of_optional_pair_hints() {

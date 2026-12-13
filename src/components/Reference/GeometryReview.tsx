@@ -107,6 +107,7 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
       <span aria-hidden style={{ left: evidence.point[0] * 100 + "%", top: evidence.point[1] * 100 + "%" }} />
     </div><figcaption style={{ overflowWrap: "anywhere" }}>{photo.name}{evidence.previous && (zh ? " · 上次识别" : " · Earlier result")}</figcaption></figure>;
   }
+  const corrected = r.classes.filter(c => c.originalName).length;
   const manual = r.conflicts.filter(c => r.choices.get(c)).length;
   const pending = r.remaining.length;
   const count = r.remaining.filter(g => r.chosen.has(g.id)).length;
@@ -146,8 +147,8 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
             </div>)}</div>
         </details>}
         {!!named && references.length > 1 && <small>{zh
-          ? `多视角同名 ${confirmed} 区 · 单视角 ${named - confirmed - manual} 区 · 手选 ${manual} 区`
-          : `Matching across views: ${confirmed} · Single view: ${named - confirmed - manual} · Manual: ${manual}`}</small>}
+          ? `多视角同名 ${confirmed} 区 · 单视角 ${named - confirmed - manual - corrected} 区 · 几何修正 ${corrected} 区 · 手选 ${manual} 区`
+          : `Matching across views: ${confirmed} · Single view: ${named - confirmed - manual - corrected} · Geometry: ${corrected} · Manual: ${manual}`}</small>}
         {!!named && <>
         <label><input type="checkbox" checked={r.useNames} onChange={e => r.setUseNames(e.target.checked)} />
           {zh ? `使用 AI 命名（${named} 区）` : `Use AI names (${named})`}</label>
@@ -167,6 +168,8 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
                 <span className="reference-semantic-swatch" style={{ background: r.groups.find(g => g.id === c.members[0].id)?.color }} />
                 {c.name} · {selected}/{c.members.length}
               </label>
+              {c.originalName && <small>{zh ? `轮轴几何修正 · AI 原名「${c.originalName}」`
+                : `Axle-based correction · AI label “${c.originalName}”`}</small>}
               {c.members.length > 1 && <label>
                 <input type="checkbox" checked={r.approved.has(c) && selected === c.members.length}
                   disabled={selected !== c.members.length}

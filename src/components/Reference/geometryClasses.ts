@@ -5,6 +5,7 @@ type Observation = SemanticRegion["evidence"] & { name: string; previous?: boole
 type Photo = { url: string; view: string; id: number };
 
 export interface GeometryClass {
+  originalName?: string;
   other?: Observation;
   partnerOther?: Observation;
   name: string;
@@ -76,9 +77,11 @@ export function reviewViews(candidates: GeometryClass[], photos: Photo[],
     const a = photos[primary.evidence.image - 1];
     if (!a || !active.has(a.id) || !matches(primary)) continue;
     const faces = primary.members[0].faceIndices;
-    const saved: SavedView = updates.get(a.id) ?? { view: a.view, entries: [] };
-    saved.entries.push({ faces, name: primary.name, point: primary.evidence.point });
-    updates.set(a.id, saved);
+    if (!primary.originalName) {
+      const saved: SavedView = updates.get(a.id) ?? { view: a.view, entries: [] };
+      saved.entries.push({ faces, name: primary.name, point: primary.evidence.point });
+      updates.set(a.id, saved);
+    }
     const observations: Observation[] = other ? [other] : [];
     for (const slot of slots) {
       const b = photos[slot], prior = history.get(b.id);
@@ -98,7 +101,7 @@ export function reviewViews(candidates: GeometryClass[], photos: Photo[],
       if (a.view !== b.view && a.view !== "unknown" && b.view !== "unknown") support ??= observation;
     }
     if (conflict) conflicts.push({ ...primary, other: conflict });
-    else names.push(support ? { ...primary, other: support } : primary);
+    else names.push(support && !primary.originalName ? { ...primary, other: support } : primary);
   }
   for (const [id, saved] of updates) history.set(id, saved);
   return { names, conflicts };
@@ -114,7 +117,7 @@ export function pairClasses(names: GeometryClass[], merges: Reply["merges"], edg
   const partners = new Map<number, number[]>();
   for (const [a, b] of merges ?? []) {
     const x = byNumber.get(a), y = byNumber.get(b);
-    if (!x || !y || a === b || x.name !== y.name || !connectedClass([a,b], edges)) continue;
+    if (!x || !y || x.originalName || y.originalName || a === b || x.name !== y.name || !connectedClass([a,b], edges)) continue;
     if (!object(x) || object(x) !== object(y)) continue;
     partners.set(a, [...(partners.get(a) ?? []), b]);
     partners.set(b, [...(partners.get(b) ?? []), a]);
