@@ -44,7 +44,7 @@ export function lateralMeasure(
     candidates.some((b) => a.x * b.x + a.y * b.y + a.z * b.z < -0.99999 && Math.abs(a.d + b.d) < radius * 0.001),
   );
   const { x, y, z, d } = seam ?? { x: facing[0], y: facing[1], z: facing[2], d: 0 };
-  return (indices: number[]): [number, number] | undefined => {
+  const measure = (indices: number[]): [number, number] | undefined => {
     let min = Infinity,
       max = -Infinity;
     for (const f of indices)
@@ -56,4 +56,5 @@ export function lateralMeasure(
       }
     return min <= max ? [min * scale, max * scale] : undefined;
   };
+  return Object.assign(measure, { normal: [x, y, z] as Triple });
 }

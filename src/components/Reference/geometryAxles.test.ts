@@ -81,3 +81,25 @@ it("corrects matching hubs only with paired supports and an aligned photo", () =
   expect(axleRegistration(view, [photo(), photo(true)], [1])!.correct(fork, true)).toBe(fork);
   expect(reg.matches(region(7, "尾灯", 45, 73))).toBe(false);
 });
+
+it("rejects far-end observations by geometry even when the name is plausible", () => {
+  const refs = [{ ...photo(), view: "front" }, { ...photo(), view: "back" }, photo()];
+  const reg = axleRegistration(view, refs, [2, 1, 0])!;
+  expect(reg.matches(region(7, "panel", 45, 51))).toBe(false);
+  expect(reg.matches(region(4, "panel", 45, 51))).toBe(true);
+  const rear = region(4, "panel", 45, 51);
+  rear.evidence.image = 1;
+  expect(reg.matches(rear)).toBe(false);
+  expect(reg.endDirection(0)).toBe(-1);
+  expect(reg.endDirection(1)).toBe(1);
+  expect(reg.endDirection(2)).toBeUndefined();
+});
+
+it("distinguishes a high cowl from the fender above the front tire", () => {
+  const mask = numbers.map(
+    (v, i) => v || (i % width > 60 && i % width < 73 && i / width > 20 && i / width < 32 ? 13 : 0),
+  );
+  const reg = axleRegistration({ ...view, numbers: mask }, [photo(), photo()], [1])!;
+  expect(reg.matches(region(13, "前挡泥板", 65, 25))).toBe(false);
+  expect(reg.matches(region(13, "cowl", 65, 25))).toBe(true);
+});

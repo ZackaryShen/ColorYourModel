@@ -156,11 +156,16 @@ fn axle_prompt(
     {
         return Err("Invalid axle registration.".into());
     }
+    // Keep the projected photo coordinates local: echoed hints would otherwise
+    // pass the distance check without providing independent visual evidence.
+    let roles: Vec<_> = hints.iter().filter(|hint| hint[4] != 0)
+        .map(|h| [h[0], h[1], h[4]]).collect();
     Ok(format!(
         r#"
-Motorcycle wheel alignment [photo,id,x,y,shape]: {}. These are approximate search centers in THOUSANDTHS of the full photo, including margins and other objects. Inspect the actual surface near each center. Never copy a center as evidence without seeing the part. Output evidence in 0..1. Shape 0 is unrestricted. Shape 1 rises from the axle above the tire (check for front fork 前叉). Shape 2 extends from the axle toward the frame (check for rear swingarm 后摇臂). Neither 1 nor 2 is a hub, tire or rim.
-Shape 3 is a recessed midline saddle candidate (座垫). Shape 4 is the raised inboard shell ahead of the saddle (tank cover 油箱罩). Shape 5 is the outboard tank side panel (油箱侧板), shape 6 an outboard panel below the rear seat (后侧板). Check the material and neighboring edges before naming; do not label covers as internal fuel tanks. Establish front and rear by these supports. Above the engine locate the saddle between tank and tail; distinguish lower engine side cover from finned cylinder above. The exhaust silencer runs below the tail, not through the suspension."#,
-        json!(hints)
+Motorcycle structural hypotheses [photo,id,shape]: {}. Determine the point independently from visible edges and neighboring surfaces in the full photograph. The model mask extents are NOT photo coordinates. In a collage use the matching motorcycle, never an inset. A back view cannot confirm the front fender through the body. Use null for an obscured second observation. Do not repeat a name merely to agree.
+Shape 1 rises from the axle above the tire (check for front fork 前叉). Shape 2 extends from the axle toward the frame (check for rear swingarm 后摇臂). Neither 1 nor 2 is a hub, tire or rim.
+Shape 3 is a recessed midline saddle candidate (座垫). Shape 4 is the raised inboard shell ahead of the saddle (tank cover 油箱罩). Shape 5 is the outboard tank side panel (油箱侧板), shape 6 an outboard panel below the rear seat (后侧板). Check whether a patch touches the saddle lip above the engine before naming it an engine side cover. Check the material and neighboring edges before naming; do not label covers as internal fuel tanks. Establish front and rear by these supports. Above the engine locate the saddle between tank and tail; distinguish lower engine side cover from finned cylinder above. The exhaust silencer runs below the tail, not through the suspension."#,
+        json!(roles)
     ))
 }
 
@@ -220,7 +225,7 @@ pub async fn classify_geometry_regions(
     }
     if references.len() > 1 {
         prompt.push_str(r#"
-MULTIPLE PHOTOS: return an "other" field on EVERY group. Check the clearest second view independently, following the same landmarks. Example group: {"regionIds":[2],"name":"side panel","evidence":{"image":1,"point":[0.63,0.42]},"other":{"image":2,"name":"side panel","point":[0.74,0.38]}}. For an occluded or unconfirmed second view use "other":null. Never use the opposite side or copy coordinates. Use consistent names for the same part; report disagreements."#);
+MULTIPLE PHOTOS: default to "other":null. Only supply a second observation when the same physical surface is directly visible in a different photo. Check the clearest second view independently, following the same landmarks. Example group: {"regionIds":[2],"name":"side panel","evidence":{"image":1,"point":[0.63,0.42]},"other":{"image":2,"name":"side panel","point":[0.74,0.38]}}. For an occluded or unconfirmed second view use "other":null. Never use the opposite side or copy coordinates. Use consistent names for the same part; report disagreements."#);
     }
     let images = reference_request(&references, &target_data_url, None, &mut prompt)?;
     let result = complete_semantic(&config, &prompt, &images).await?;
@@ -998,6 +1003,15 @@ pub async fn analyze_semantic_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_a_local_search_center_cannot_change_the_model_prompt() {
+        let ids = BTreeSet::from([3]);
+        let first = axle_prompt(&[[1, 3, 591, 396, 5]], &ids, 2).unwrap();
+        let second = axle_prompt(&[[1, 3, 125, 667, 5]], &ids, 2).unwrap();
+        assert_eq!(first, second);
+        assert!(first.contains("[1,3,5]"));
+    }
 
     #[test]
     fn axle_search_centers_are_bounded_and_unique_per_photo() {

@@ -107,3 +107,9 @@ it("excludes forward fork guards and low frame trim from tank panels", () => {
   expect(roles.has(25)).toBe(false);
   expect(roles.has(28)).toBe(false);
 });
+
+it("corrects a lower engine cover label only on an identified tank flank", () => {
+  expect(bodyName(5, "发动机侧盖", true)).toBe("油箱侧板");
+  expect(bodyName(5, "engine side cover", false)).toBe("Tank side panel");
+  for (const role of [0, 3, 4, 6]) expect(bodyName(role, "发动机侧盖", true)).toBeUndefined();
+});

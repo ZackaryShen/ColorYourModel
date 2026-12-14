@@ -41,9 +41,9 @@ import { bindPhotoMaterials, readPhotoMaterials, reviewObliqueDetails } from "./
 import { bindTireBands } from "./referenceTires";
 import { shallowSeam } from "./geometrySeam";
 import { axleRegistration } from "./geometryAxles";
-import { matchEvidence, regionBounds } from "./geometryEvidence";
+import { matchEvidence, regionBounds, visibleEnd } from "./geometryEvidence";
 import { geometryAtlas } from "./geometryAtlas";
-import { adjacentRegions, bindClasses, pairClasses, reviewViews, type ViewHistory } from "./geometryClasses";
+import { adjacentRegions, bindClasses, pairClasses, reviewViews, type GeometryClass, type ViewHistory } from "./geometryClasses";
 import { GeometryReview, useGeometryReview } from "./GeometryReview";
 import type { TireJob, TireResult } from "./referenceTires.worker";
 import type { ReferenceBandJob, RimMaskJob } from "./band.worker";
@@ -741,8 +741,9 @@ export function ReferenceDialog({
       setAnalysisStatus(l(`AI 正在核对 ${regionIds.length} 个几何区…`, `Checking ${regionIds.length} geometry regions…`));
       const pairs = adjacentRegions(byId, geometry.eligible, bound.mesh.faces, bound.mesh.vertices.length / 3);
       const byKey = new Map(geometry.eligible.map(group => [group.id, group.faceIndices]));
+      const numberedFaces = new Map(Array.from(byId, ([id, key]) => [id, byKey.get(key) ?? []]));
       const registration = visible && semanticSubject && isMotorcycle(semanticSubject)
-        ? axleRegistration(visible, orderedReferences, slots, id => frame.lateralSpan?.(byKey.get(byId.get(id)!) ?? [])) : undefined;
+        ? axleRegistration(visible, orderedReferences, slots, id => frame.lateralSpan?.(numberedFaces.get(id) ?? [])) : undefined;
       const reply = await invoke<Parameters<typeof bindClasses>[0]>("classify_geometry_regions", {
         config, language, targetDataUrl, regionIds, adjacentPairs: pairs, axleHints: registration?.hints,
         regionBounds: visible && regionBounds(visible),
@@ -750,13 +751,27 @@ export function ReferenceDialog({
       });
       if (!current()) return;
       const matches = new Map<number, ReturnType<typeof matchEvidence>>();
+      const ends = new Map<number, ReturnType<typeof visibleEnd> | undefined>();
+      const accepts = (c: GeometryClass) => {
+        if (registration && !registration.matches(c)) return false;
+        const i = c.evidence.image - 1;
+        const end = registration?.endDirection(i);
+        let target = visible;
+        if (end !== undefined && visible) {
+          if (!ends.has(end)) {
+            const hits = frame.endFaces?.(end, visible.columns);
+            ends.set(end, hits && visibleEnd(hits, visible.columns, numberedFaces));
+          }
+          target = ends.get(end);
+          if (!target?.numbers.includes(c.numbers[0])) return false;
+        }
+        if (target && !matches.has(i))
+          matches.set(i, matchEvidence(target, orderedReferences[i].pixels, end !== undefined));
+        return matches.get(i)?.(c) ?? (end === undefined ? true : "unverified" as const);
+      };
       const candidates = bindClasses(reply, byId, geometry.eligible, slots)
         .map(group => registration?.correct(group, language === "zh") ?? group);
-      const { names, conflicts } = reviewViews(candidates, orderedReferences, c => {
-        const i = c.evidence.image - 1;
-        if (visible && !matches.has(i)) matches.set(i, matchEvidence(visible, orderedReferences[i].pixels));
-        return (matches.get(i)?.(c) ?? true) && (registration?.matches(c) ?? true);
-      }, viewHistory, slots);
+      const { names, conflicts } = reviewViews(candidates, orderedReferences, accepts, viewHistory, slots);
       const classes = pairClasses(names, reply.merges, pairs, (a,b) => {
         // Historical observations may flag a name conflict, never erase a seam.
         if (slots.length > 1 && (!a.other || a.other.previous || !b.other || b.other.previous)) return false;

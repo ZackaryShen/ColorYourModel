@@ -18,6 +18,18 @@ function bounds(mask: Uint8Array, width: number) {
   return { left, top, width: right - left + 1, height: bottom - top + 1 };
 }
 
+// The depth pass returns original mesh face IDs. Unnumbered surfaces still
+// occlude the numbered ones and contribute to the full vehicle silhouette.
+export function visibleEnd(hits: Int32Array | Uint32Array, columns: number, members: Map<number, number[]>): VisibleRegions {
+  const ids = new Map<number, number>();
+  for (const [id, faces] of members) for (const f of faces) ids.set(f, id);
+  return {
+    columns,
+    silhouette: Uint8Array.from(hits, f => Number(f >= 0 && f !== 0xffffffff)),
+    numbers: Uint8Array.from(hits, f => ids.get(f) ?? 0),
+  };
+}
+
 // Transparent reference images may carry a separate watermark in the margin.
 function foreground(image: ImageData) {
   const { width, height, data } = image;
@@ -49,7 +61,7 @@ function foreground(image: ImageData) {
 
 // Use the same overlap and ambiguity gates as reference_materials::register.
 // This check only rejects contradictions in aligned views. No pose is inferred.
-export function matchEvidence(view: VisibleRegions, photo: ImageData) {
+export function matchEvidence(view: VisibleRegions, photo: ImageData, knownEnd = false) {
   const mask = foreground(photo);
   if (!mask) return;
   const target = bounds(view.silhouette, view.columns);
@@ -68,7 +80,9 @@ export function matchEvidence(view: VisibleRegions, photo: ImageData) {
     }
   }
   const iou = common / (area - common);
-  if (iou < .78 || iou - reflected / (area - reflected) <= .06) return;
+  // The fork and swingarm already orient an end view, whose mirror can be nearly identical.
+  const lead = iou - reflected / (area - reflected);
+  if (iou < .78 || (knownEnd ? lead < -.06 : lead <= .06)) return;
   function project({ evidence }: GeometryClass) {
     const x = target.left + (evidence.point[0] * photo.width - source.left) / source.width * target.width;
     const y = target.top + (evidence.point[1] * photo.height - source.top) / source.height * target.height;

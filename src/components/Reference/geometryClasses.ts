@@ -67,7 +67,7 @@ function nameKey(name: string) {
 // One last result per photo, scoped to the open model. Atlas numbers may
 // change between views, so compare the actual faces before reusing a point.
 export function reviewViews(candidates: GeometryClass[], photos: Photo[],
-  matches: (candidate: GeometryClass) => boolean, history: ViewHistory = new Map(),
+  matches: (candidate: GeometryClass) => boolean | "unverified", history: ViewHistory = new Map(),
   slots = photos.map((_,i) => i)) {
   const names: GeometryClass[] = [], conflicts: GeometryClass[] = [];
   const updates: ViewHistory = new Map();
@@ -75,7 +75,15 @@ export function reviewViews(candidates: GeometryClass[], photos: Photo[],
   for (const id of history.keys()) if (!active.has(id)) history.delete(id);
   for (const { other, ...primary } of candidates) {
     const a = photos[primary.evidence.image - 1];
-    if (!a || !active.has(a.id) || !matches(primary)) continue;
+    if (!a || !active.has(a.id)) continue;
+    const status = matches(primary);
+    if (!status) continue;
+    // A visible patch with no reliable photo alignment can be a tentative
+    // label, but cannot establish agreement or become a historical witness.
+    if (status === "unverified") {
+      names.push(primary);
+      continue;
+    }
     const faces = primary.members[0].faceIndices;
     if (!primary.originalName) {
       const saved: SavedView = updates.get(a.id) ?? { view: a.view, entries: [] };
@@ -93,7 +101,7 @@ export function reviewViews(candidates: GeometryClass[], photos: Photo[],
     for (const observation of observations) {
       const b = photos[observation.image - 1];
       if (!b || !active.has(b.id) || a.url === b.url ||
-          !matches({ ...primary, name: observation.name, evidence: observation })) continue;
+          matches({ ...primary, name: observation.name, evidence: observation }) !== true) continue;
       if (nameKey(primary.name) !== nameKey(observation.name)) {
         conflict = observation;
         break;

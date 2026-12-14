@@ -149,3 +149,14 @@ it("compares the same faces across renumbered maps and remaps the previous photo
   expect(reviewViews([next], reordered, () => true, history, [0,2]).names[0].other).toBeUndefined();
   expect(history.has(photos[2].id)).toBe(false);
 });
+
+it("never credits an unregistered view as current or historical support", () => {
+  for (const unregistered of [1,3]) {
+    const history = new Map();
+    const result = reviewViews(observed(), photos,
+      c => c.evidence.image === unregistered ? "unverified" : true, history);
+    expect(result.names).toHaveLength(1);
+    expect(result.names[0].other).toBeUndefined();
+    expect(history.has(photos[unregistered-1].id)).toBe(false);
+  }
+});

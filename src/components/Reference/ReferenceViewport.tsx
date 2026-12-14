@@ -50,6 +50,7 @@ export interface LockedView {
   image: string;
   project: (point: [number, number, number]) => Point;
   pickFace: (point: Point) => number | null;
+  endFaces?: (sign: number, size: number) => Int32Array | Uint32Array | undefined;
   lateralSpan?: (faces: number[]) => [number, number] | undefined;
   select: (
     contour: Point[],
@@ -371,16 +372,33 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
             };
           }
           let lateral: ReturnType<typeof lateralMeasure> | undefined;
+          const centerPlane = () => {
+            const axis = locked.matrixWorld.elements;
+            return lateral ??= lateralMeasure(mesh, sphere.center.toArray(), sphere.radius,
+              [axis[8], axis[9], axis[10]], locked.zoom / (locked.right - locked.left));
+          };
           return {
             image,
             semantic,
             project: (p) => project(new T.Vector3(...p), locked),
             pickFace,
-            lateralSpan: (faces) => {
-              const axis = locked.matrixWorld.elements;
-              lateral ??= lateralMeasure(mesh, sphere.center.toArray(), sphere.radius,
-                [axis[8], axis[9], axis[10]], locked.zoom / (locked.right - locked.left));
-              return lateral(faces);
+            lateralSpan: (faces) => centerPlane()(faces),
+            endFaces: (sign, size) => {
+              if (ids.length >= 0xffffff) return;
+              // Project the locked screen-right axis into the chassis plane.
+              // Its sign selects the end even if the model faces screen left.
+              const end = locked.clone();
+              const normal = new T.Vector3(...centerPlane().normal);
+              const axis = new T.Vector3().setFromMatrixColumn(locked.matrixWorld, 0)
+                .projectOnPlane(normal).normalize();
+              // Side-view pitch must not roll the front/rear camera.
+              end.up.setFromMatrixColumn(locked.matrixWorld, 1).projectOnPlane(normal);
+              end.position.copy(sphere.center).addScaledVector(axis, sign * extent * 4);
+              end.lookAt(sphere.center);
+              end.zoom = 1;
+              end.updateProjectionMatrix();
+              end.updateMatrixWorld();
+              return readReferenceFaceRaster(renderer, geometry, ids, end, size, size).firstHit;
             },
             hasEyeRelief: (center, spacing) => hasEyeRelief(center, spacing, depth),
             globeRadius: (center, range) => estimateGlobeRadius(center, range, depth),

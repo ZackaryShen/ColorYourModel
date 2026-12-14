@@ -104,6 +104,9 @@ export function motorcycleBody(
 }
 
 export function bodyName(shape: number, raw: string, zh: boolean) {
+  // Only the elevated outboard patch at the saddle lip rules out a lower crankcase cover.
+  if (shape === bodyShape.tankPanel && /^(发动机侧盖|曲轴箱侧盖|(?:engine|crankcase) side cover)$/i.test(raw))
+    return zh ? "油箱侧板" : "Tank side panel";
   // Do not repurpose names outside this group, e.g. a silencer under the tail.
   if (
     !/^(座垫|坐垫|座椅|车座|油箱|燃油箱|油箱罩|油箱侧护板|燃油箱侧板|侧板下部|侧板|侧盖|侧护板|后侧板|车架|副车架|尾壳侧板|排气尾段护罩|seat|saddle|(?:fuel )?tank(?: cover| side panel)?|(?:rear )?side panel|subframe|frame)$/i.test(

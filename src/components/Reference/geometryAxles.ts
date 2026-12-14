@@ -210,6 +210,12 @@ export function axleRegistration(view: VisibleRegions, photos: Photo[], slots: n
   });
   return {
     hints,
+    // Sign along the locked camera's horizontal axis, independent of photo order.
+    endDirection(slot: number) {
+      if (!oriented || !front || !rear) return;
+      if (photos[slot]?.view === "back") return Math.sign(rear.x - front.x);
+      if (photos[slot]?.view === "front") return Math.sign(front.x - rear.x);
+    },
     // A structural correction keeps the raw name and cannot count as
     // independent agreement, even if both photos repeated the same error.
     correct(group: GeometryClass, zh: boolean): GeometryClass {
@@ -233,6 +239,25 @@ export function axleRegistration(view: VisibleRegions, photos: Photo[], slots: n
       if (oriented && front && rear && /^(尾灯|后尾灯|尾灯罩|tail ?light|rear light)$/i.test(group.name)) {
         // A rear lamp must reach the rear wheel's longitudinal envelope.
         if (!regions.get(id)?.some((p) => (p.x - rear.x) * Math.sign(rear.x - front.x) >= -rear.r)) return false;
+      }
+      if (oriented && front && rear) {
+        const points = regions.get(id);
+        if (!points?.length) return false;
+        const direction = photos[slot]?.view;
+        if (direction === "front" || direction === "back") {
+          // Require some area on the near half of the wheelbase. One stray
+          // triangle on a distant part must not turn it into corroboration.
+          const sign = (direction === "front" ? 1 : -1) * Math.sign(front.x - rear.x);
+          const middle = (front.x + rear.x) / 2;
+          if (points.filter((p) => (p.x - middle) * sign > 0).length < points.length / 10) return false;
+        }
+        if (/^(前挡泥板|前泥瓦|front (fender|mudguard))$/i.test(group.name)) {
+          // Allow a high off-road fender one tire radius of clearance above the tread.
+          const near = points.filter(
+            (p) => Math.abs(p.x - front.x) <= front.r && p.y < front.y && front.y - p.y <= 2 * front.r,
+          );
+          if (near.length < points.length / 10) return false;
+        }
       }
       const fit = fits.get(slot);
       if (!fit) return true;
