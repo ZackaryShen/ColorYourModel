@@ -1,3 +1,4 @@
+import { growTemplate } from "./templateBoundary";
 import type { SemanticCandidate } from "./semanticReference";
 import type { Point } from "./referenceGeometry";
 import type { RimReferencePixels } from "./referenceRim";
@@ -190,13 +191,20 @@ function inspectWheelPhoto(image: RimReferencePixels): PhotoBand | "conflict" | 
   };
 }
 
-export function tireBandFromPhotos(images: { slot: number; pixels: RimReferencePixels }[]) {
+type WheelPhoto = { slot: number; pixels: RimReferencePixels };
+
+export function tireBandFromPhotos(images: WheelPhoto[]) {
+  const band = inspectWheelPhotos(images);
+  return band === "conflict" ? null : band;
+}
+
+export function inspectWheelPhotos(images: WheelPhoto[]) {
   let selected: (PhotoBand & { slot: number }) | null = null;
   for (const image of images) {
     const observation = inspectWheelPhoto(image.pixels);
     if (!observation) continue;
     if (observation === "conflict" || (selected && Math.abs(selected.inner - observation.inner) > 0.1))
-      return null;
+      return "conflict" as const;
     if (!selected) selected = { ...observation, slot: image.slot };
     else if (!observation.rimPoint) selected.rimPoint = null;
   }
@@ -232,10 +240,12 @@ function roundPart(mesh: Mesh, range: FaceRange) {
 
 type Wheel = NonNullable<ReturnType<typeof roundPart>>;
 
-function sidewallCreases(mesh: Mesh, wheel: Wheel, inner: number) {
+function sidewallCreases(mesh: Mesh, wheel: Wheel, inner: number | null) {
   // The photo limit can sit on the rubber when the rim lip is partly hidden.
   // Search inward by up to 7.5% of the wheel radius for a crease present on both sides.
-  const search = 0.075;
+  // With no side image use only the outer half, leaving four samples clear of the tread.
+  const upper = inner ?? (1 - 4 * radialStep);
+  const lower = inner === null ? 0.5 : inner - 0.075;
   const tolerance = 0.004;
   const sectors = 24;
   const axes = [wheel.u, wheel.v, wheel.axle];
@@ -250,7 +260,7 @@ function sidewallCreases(mesh: Mesh, wheel: Wheel, inner: number) {
       axes.map((axis) => (mesh.vertices[id * 3 + axis] - wheel.center[axis]) / wheel.radius),
     );
     const radii = points.map(([x, y]) => Math.hypot(x, y));
-    if (!radii.some((r) => r >= inner - search && r <= inner)) continue;
+    if (!radii.some((r) => r >= lower && r <= upper)) continue;
     const [a, b, c] = points;
     const [dx, dy, dz] = b.map((value, i) => value - a[i]);
     const [ex, ey, ez] = c.map((value, i) => value - a[i]);
@@ -266,7 +276,7 @@ function sidewallCreases(mesh: Mesh, wheel: Wheel, inner: number) {
       const [x, y, z] = points[i].map((value, axis) => (value + points[j][axis]) / 2);
       const projectedLength = Math.hypot(points[i][0] - points[j][0], points[i][1] - points[j][1]);
       if (
-        radius < inner - search || radius > inner || Math.abs(z) < 0.04 ||
+        radius < lower || radius > upper || Math.abs(z) < 0.04 ||
         Math.abs(radii[i] - radii[j]) > 0.25 * projectedLength
       ) continue;
       const radialNormal = (handedness * (nx * x + ny * y)) / (length * Math.hypot(x, y));
@@ -313,7 +323,7 @@ function sidewallCreases(mesh: Mesh, wheel: Wheel, inner: number) {
 function pairedWheels(
   mesh: Mesh,
   ranges: FaceRange[],
-  spacing: number,
+  spacing: number | null,
 ) {
   const wheels = ranges.map((range) => roundPart(mesh, range)).filter((w) => w !== null);
   if (wheels.length !== 2) return null;
@@ -328,7 +338,7 @@ function pairedWheels(
     return null;
   const distance = Math.hypot(a.center[a.u] - b.center[a.u], a.center[a.v] - b.center[a.v]);
   const relativeSpacing = distance / ((a.radius + b.radius) / 2);
-  if (Math.abs(relativeSpacing / spacing - 1) > 0.2) return null;
+  if (spacing !== null && Math.abs(relativeSpacing / spacing - 1) > 0.2) return null;
   return wheels;
 }
 
@@ -431,11 +441,7 @@ export async function tireRimFacesFromGeometry(
       if (!wheelBoundaries.every(boundaries => boundaries !== null)) return null;
       for (const [i, wheel] of wheels.entries()) {
         const boundaries = wheelBoundaries[i];
-        const section = (crease: number) => ({
-          inner: wheel.radius * crease * hubRatio,
-          outer: wheel.radius * (crease - rimMargin),
-        });
-        masks.push(await buildTireRimMask(wheel.radius, [section(boundaries[0]), section(boundaries[1])], render));
+        masks.push(await wheelMask(wheel, boundaries, hubRatio, render));
       }
     }
     const result = classifyBands(mesh, wheels, inner, true, wheelBoundaries, masks)?.rimFaces;
@@ -537,4 +543,112 @@ export function bindTireBands(
     anchor: null,
   });
   return result;
+}
+
+function wheelMask(wheel: Wheel, boundaries: readonly [number, number], hubRatio: number, render: ScadRenderer) {
+  const section = (crease: number) => ({
+    inner: wheel.radius * crease * hubRatio,
+    outer: wheel.radius * (crease - rimMargin),
+  });
+  return buildTireRimMask(wheel.radius, [section(boundaries[0]), section(boundaries[1])], render);
+}
+
+export type WheelPrior = FaceRange & { tread: number[]; rim: number[]; core: number[]; shoulder: number[]; lip: number[]; web: number[] };
+
+// Without side imagery require two independent, bilateral lip fits. This is a
+// geometric proposal only. AI must still identify both original objects as wheels.
+export async function fitWheelPrior(
+  mesh: Mesh, ranges: FaceRange[], photo: PhotoBand | null, render: ScadRenderer, hubRatio = rimInner,
+): Promise<WheelPrior[] | null> {
+  if (photo && (!photo.rimPoint || !Number.isFinite(photo.spacing) || photo.spacing <= 0)) return null;
+  if (!(hubRatio >= 0.4 && hubRatio <= 0.7)) return null;
+  const wheels = pairedWheels(mesh, ranges, photo?.spacing ?? null);
+  if (!wheels) return null;
+  const fits = wheels.map(w => sidewallCreases(mesh, w, photo?.inner ?? null));
+  if (!fits.every(f => f !== null)) return null;
+  const result: WheelPrior[] = [];
+  for (const [i, wheel] of wheels.entries()) {
+    const fit = fits[i];
+    let mask: RimMask;
+    try {
+      mask = await wheelMask(wheel, fit, hubRatio, render);
+    } catch {
+      return null;
+    }
+    const bands = classifyBands(mesh, [wheel], fit[0], true, [fit], [mask]);
+    if (!bands?.rimFaces.length) return null;
+    const { firstFace, endFace, center, u, v } = wheel;
+    const used = new Set([...bands.faces, ...bands.rimFaces]);
+    const core: number[] = [], shoulder: number[] = [], web: number[] = [];
+    // Keep the narrow lip and crossing triangles separate from the centre.
+    const outer = (Math.min(...fit) - rimMargin) * wheel.radius;
+    const hub = Math.min(...fit) * wheel.radius * hubRatio;
+    for (let face = firstFace; face < endFace; face++) {
+      if (used.has(face)) continue;
+      let radius = 0, minRadius = Infinity;
+      for (let k = 0; k < 3; k++) {
+        const j = mesh.faces[face * 3 + k] * 3;
+        const r = Math.hypot(mesh.vertices[j + u] - center[u], mesh.vertices[j + v] - center[v]);
+        radius = Math.max(radius, r);
+        minRadius = Math.min(minRadius, r);
+      }
+      // Long radial faces crossing the hub cut belong to a connecting web.
+      if (radius > outer) shoulder.push(face);
+      else if (minRadius < hub && radius >= hub && radius - minRadius > hub / 2) web.push(face);
+      else core.push(face);
+    }
+    const lip = growTemplate(mesh, bands.rimFaces, shoulder);
+    result.push({ firstFace, endFace, tread: bands.faces, rim: bands.rimFaces, core, web,
+      lip: [...lip], shoulder: shoulder.filter(f => !lip.has(f)) });
+  }
+  return result;
+}
+
+const wheelName = /^(?:[前后]?(?:车轮|轮胎|轮|轮组|轮总成|轮轮胎)|(?:front |rear |back )?(?:wheel|tyre|tire)(?: assembly)?)$/i;
+
+export function bindWheelPrior(
+  items: SemanticCandidate[], wheels: WheelPrior[], zh: boolean, photo?: (PhotoBand & { slot: number }) | null,
+): SemanticCandidate[] | null {
+  if (wheels.length !== 2) return null;
+  const replacements = new Map<SemanticCandidate, SemanticCandidate[]>();
+  for (const { firstFace, endFace, tread, rim, core, shoulder, lip, web } of wheels) {
+    const inside = (face: number) => face >= firstFace && face < endFace;
+    const touching = items.filter(c => c.faceIndices.some(inside) || c.oppositeFaces?.some(inside));
+    const [item] = touching;
+    if (touching.length !== 1 || !item.accepted || item.kind !== "part" || item.contour.length ||
+        item.faceIndices.length !== endFace - firstFace || !item.faceIndices.every(inside) ||
+        !wheelName.test(item.name.trim())) return null;
+    const region = (key: string, label: string, faceIndices: number[]): SemanticCandidate => ({
+      ...item, id: `wheel:${item.id}:${key}`, name: item.name.replace(/^([前后]轮)轮胎$/, "$1") + " · " + label,
+      kind: "detail", geometryRelief: true, faceIndices,
+      color: key === "tread" && photo ? "#" + photo.rgb.map(v => v.toString(16).padStart(2, "0")).join("") : null,
+    });
+    replacements.set(item, [
+      region("tread", zh ? "轮胎外圈" : "Tire band", tread),
+      region("rim", zh ? "轮辋" : "Rim", rim),
+      region("core", zh ? "轮心区域" : "Centre", core),
+      region("web", zh ? "径向连接面" : "Radial web", web),
+      region("lip", zh ? "轮辋内缘" : "Rim lip", lip),
+      region("shoulder", zh ? "轮缘过渡区" : "Lip transition", shoulder),
+    ].filter(c => c.faceIndices.length));
+  }
+  return items.flatMap(item => replacements.get(item) ?? [item]);
+}
+
+// Changing the cut can create or remove an entire band. Replace each wheel
+// atomically so a vanished band's faces cannot remain in two candidates.
+export function refreshWheelPrior(items: SemanticCandidate[], next: SemanticCandidate[]) {
+  const parent = (id: string) => id.slice(0, id.lastIndexOf(":"));
+  const current = new Map(items.map(c => [c.id, c]));
+  const emitted = new Set<string>();
+  return items.flatMap(item => {
+    if (!item.id.startsWith("wheel:")) return [item];
+    const key = parent(item.id);
+    if (emitted.has(key)) return [];
+    emitted.add(key);
+    return next.filter(c => parent(c.id) === key).map(c => {
+      const previous = current.get(c.id);
+      return previous ? { ...previous, faceIndices: c.faceIndices } : c;
+    });
+  });
 }

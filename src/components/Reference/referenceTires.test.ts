@@ -1,6 +1,6 @@
 import { partitionSemanticCandidates, type SemanticCandidate } from "./semanticReference";
 import { expect, it } from "vitest";
-import { bindTireBands, tireBandFromPhotos, tireBandsFromGeometry, tireFacesFromGeometry } from "./referenceTires";
+import { inspectWheelPhotos, bindTireBands, tireBandFromPhotos, tireBandsFromGeometry, tireFacesFromGeometry } from "./referenceTires";
 
 const tireBandFromPhoto = (pixels: ReturnType<typeof photo>) => tireBandFromPhotos([{ slot: 0, pixels }]);
 
@@ -217,4 +217,9 @@ it("binds the paired rims only within accepted wheels and preserves independentl
   expect(bindTireBands(pending, tire, ranges, parts, false)?.map((c) => c.id)).toEqual([
     "0", "1", "paired-tires",
   ]);
+});
+
+it("distinguishes missing silhouettes from conflicting wheel evidence for template fitting", () => {
+  expect(inspectWheelPhotos([{slot: 0, pixels: photo(0.78, 2, true)}])).toBeNull();
+  expect(inspectWheelPhotos([{slot: 0, pixels: photo(0.62)}, {slot: 1, pixels: photo(0.82)}])).toBe("conflict");
 });

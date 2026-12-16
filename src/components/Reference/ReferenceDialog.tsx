@@ -38,15 +38,14 @@ import { prepareManualCavityLeftWall, suggestSemanticReliefs } from "./semanticR
 import { requestedCavitySides, requestsCavityRear } from "./semanticReliefCavity";
 import { bindRegisteredDetails, readFilledModelGuide } from "./referenceDetailBinding";
 import { bindPhotoMaterials, readPhotoMaterials, reviewObliqueDetails } from "./photoMaterials";
-import { bindTireBands } from "./referenceTires";
+import { bindTireBands, bindWheelPrior, refreshWheelPrior, type WheelPrior } from "./referenceTires";
 import { shallowSeam } from "./geometrySeam";
 import { axleRegistration } from "./geometryAxles";
 import { matchEvidence, regionBounds, visibleEnd } from "./geometryEvidence";
 import { geometryAtlas } from "./geometryAtlas";
 import { adjacentRegions, bindClasses, pairClasses, reviewViews, type GeometryClass, type ViewHistory } from "./geometryClasses";
 import { GeometryReview, useGeometryReview } from "./GeometryReview";
-import type { TireJob, TireResult } from "./referenceTires.worker";
-import type { ReferenceBandJob, RimMaskJob } from "./band.worker";
+import type { TireJob, TireResult, WheelResult, ReferenceBandJob, RimMaskJob } from "./band.worker";
 import type { findReferenceRimBand } from "./referenceRim";
 import { ReferenceImages, loadReferenceImages, type ReferenceImage } from "./ReferenceImages";
 import { editProvider, loadProvider, loadProviderId, restoreSavedProvider, saveProvider } from "./visionProviders";
@@ -189,7 +188,9 @@ export function ReferenceDialog({
   const viewHistory = useMemo<ViewHistory>(() => new Map(),
     [tab, mesh, bound, language, config.model, config.endpoint]);
   const geometry = useGeometryReview(partitioned, bound?.authoredAssembly, language === "zh");
-  const [rimFit, setRimFit] = useState<{ tire: TireResult; original: SemanticCandidate[]; ratio: number }>();
+  const [rimFit, setRimFit] = useState<{
+    original: SemanticCandidate[]; ratio: number;
+  } & ({ prior: WheelPrior[]; tire: TireResult | null } | { prior: null; tire: TireResult })>();
   const selected = useMemo(() => geometry.selected
     ? geometry.selected.map(({ name, faceIndices }) => ({ name, faceIndices }))
     : isSemantic
@@ -495,6 +496,18 @@ export function ReferenceDialog({
           return;
         }
         const shapeGuide = assemblyMesh && frame.semantic.parts.size === 1 ? assembly?.shapeGuide : frame.semantic.shapeGuide;
+        const sideImages = sideSlots.filter(slot => sourceSlots.includes(slot));
+        const ranges = bound?.authoredAssembly?.map(({ firstFace, endFace }) => ({ firstFace, endFace }));
+        // The pair test needs two complete rings on each object. Skip tiny assemblies.
+        const tryOblique = sources.some(ref => ref.view === "oblique") &&
+          ranges && ranges.filter(r => r.endFace - r.firstFace >= 2 * 24).length >= 2;
+        const allowUnmeasured = !sideImages.some(i => references[i].view === "side");
+        const wheelFit = sourceObjectMaterials && assemblyMesh && ranges && (sideImages.length || tryOblique)
+          ? requestReferenceBand<WheelResult>(
+              () => new Worker(new URL("./band.worker.ts", import.meta.url), { type: "module" }),
+              { mode: "wheels", allowUnmeasured, mesh: { vertices: assemblyMesh.vertices, faces: assemblyMesh.faces }, ranges,
+                images: sideImages.map(slot => ({ slot, pixels: orderedReferences[slot].pixels })) }, stillCurrent)
+          : null;
         const [result, registered, labels] = await Promise.all([
           analyzeSemanticReference(config, sources, frame.semantic.image,
             Array.from(frame.semantic.parts.keys()), language, focus.trim(),
@@ -572,27 +585,29 @@ export function ReferenceDialog({
           const reviewed = reviewObliqueDetails(candidates, references.map(ref => ref.view));
           const needsReview = reviewed.some((item, index) => item.accepted !== candidates[index].accepted);
           candidates = reviewed;
-          const sideImages = sideSlots.filter(slot => sourceSlots.includes(slot));
-          if (sideImages.length) {
-            setAnalysisStatus(l("正在核对轮胎与轮毂的边界…", "Checking tire and rim boundaries…"));
-            const ranges = bound.authoredAssembly.map(({ firstFace, endFace }) => ({ firstFace, endFace }));
-            const tireResult = await requestReferenceBand<TireResult>(
-              () => new Worker(new URL("./referenceTires.worker.ts", import.meta.url), { type: "module" }),
-              { mesh: { vertices: assemblyMesh.vertices, faces: assemblyMesh.faces }, ranges,
-                images: sideImages.map(slot => ({ slot, pixels: orderedReferences[slot].pixels })) }, stillCurrent);
+          if (wheelFit && ranges) {
+            setAnalysisStatus(l("正在用 OpenSCAD 核对轮胎与轮辋…", "Checking tire and rim templates with OpenSCAD…"));
+            const fit = await wheelFit;
             if (!stillCurrent()) return;
-            const tire = tireResult && sideImages.includes(tireResult.slot) ? tireResult : null;
-            const refined = tire && bindTireBands(candidates, tire, ranges, frame.semantic.parts, language === "zh");
-            if (refined) {
-              if (tire && refined.some(c => c.id === "paired-rims")) {
-                setRimFit({ tire, original: candidates, ratio: 50 });
+            const tire = fit?.tire && sideImages.includes(fit.tire.slot) ? fit.tire : null;
+            const prior = fit?.prior && (allowUnmeasured || tire) ? fit.prior : null;
+            const templated = prior && bindWheelPrior(candidates, prior, language === "zh", tire);
+            if (templated && prior) {
+              setRimFit({ prior, tire, original: candidates, ratio: 50 });
+              candidates = templated;
+              analysisNote = tire
+                ? l("OpenSCAD 已按侧图与双面折线分轮。请核对轮心和轮缘过渡区。", "OpenSCAD fitted both wheels to the side photo and lip creases. Check centres and transitions.")
+                : l("OpenSCAD 已按双面折线分轮。无正侧图，轮内边界为几何估计，未指定颜色。", "OpenSCAD used bilateral creases. Without a side view the inner boundaries are estimates. Colors are unset.");
+            } else if (tire && !prior) {
+              const refined = bindTireBands(candidates, tire, ranges, frame.semantic.parts, language === "zh");
+              if (refined) {
+                const hasRims = refined.some(c => c.id === "paired-rims");
+                if (hasRims) setRimFit({ prior: null, tire, original: candidates, ratio: 50 });
+                candidates = refined;
+                analysisNote = hasRims
+                  ? l("已按侧图分开轮胎外圈和轮辋，请核对轮心和边缘。", "Photo-based tire bands and rims. Check hubs and edges.")
+                  : l("已按侧图提取前后轮胎外圈，轮内表面可单独复核。", "Tire bands follow the side photo. Review the inner wheel surfaces separately.");
               }
-              candidates = refined;
-              analysisNote = refined.some(item => item.id === "paired-rims")
-                ? l("已分开轮胎外圈和轮辋。轮辋未指定颜色，轮心和边缘请单独核对。",
-                    "Tire bands and rims are separate. Rim color is unset. Check the hubs and edges.")
-                : l("已按侧图提取前后轮胎外圈，轮内表面可单独复核。",
-                    "Tire bands follow the side photo. Review the inner wheel surfaces separately.");
             }
             const materialSlot = tire?.slot ?? (sideImages.includes(0) ? 0 : undefined);
             if (materialSlot !== undefined && revision !== null) {
@@ -802,19 +817,33 @@ export function ReferenceDialog({
     setError("");
     setAnalysisStatus(l("OpenSCAD 正在重算轮辋内边界…", "Recomputing the inner rim with OpenSCAD…"));
     try {
-      const rimFaces = ratio === 50 ? tire.rimFaces : await requestReferenceBand<number[]>(
-        () => new Worker(new URL("./band.worker.ts", import.meta.url), { type: "module" }),
-        { mode: "rim-mask", mesh: { vertices: assemblyMesh.vertices, faces: assemblyMesh.faces },
-          ranges, inner: tire.inner, spacing: tire.spacing, hubRatio: ratio / 100 }, active);
+      const mesh = { vertices: assemblyMesh.vertices, faces: assemblyMesh.faces };
+      let next: SemanticCandidate[] | null;
+      if (rimFit.prior) {
+        const prior = ratio === 50 ? rimFit.prior : await requestReferenceBand<WheelPrior[]>(
+          () => new Worker(new URL("./band.worker.ts", import.meta.url), { type: "module" }),
+          { mode: "wheels", mesh, ranges, photo: tire, hubRatio: ratio / 100 }, active);
+        next = prior && bindWheelPrior(original, prior, language === "zh", tire);
+      } else {
+        const band = rimFit.tire;
+        const rimFaces = ratio === 50 ? band.rimFaces : await requestReferenceBand<number[]>(
+          () => new Worker(new URL("./band.worker.ts", import.meta.url), { type: "module" }),
+          { mode: "rim-mask", mesh, ranges, inner: band.inner, spacing: band.spacing, hubRatio: ratio / 100 }, active);
+        next = rimFaces && bindTireBands(original, { ...band, rimFaces }, ranges, view.semantic.parts, language === "zh");
+        if (!next?.some(c => c.id === "paired-rims")) next = null;
+      }
       if (!active()) return;
-      const next = rimFaces && bindTireBands(original, { ...tire, rimFaces }, ranges, view.semantic.parts, language === "zh");
-      if (!next?.some(c => c.id === "paired-rims")) {
+      if (!next) {
         setError(l("未能拟合轮辋，已保留原选区。", "Could not fit rims. Previous selection kept."));
         return;
       }
       // Refresh only the derived wheel patches. Keep edited contours, paint and all checkbox choices.
-      const updates = new Map(next.filter(c => c.geometryRelief && !original.includes(c)).map(c => [c.id, c.faceIndices]));
-      setSemanticItems(items => items.map(c => updates.has(c.id) ? { ...c, faceIndices: updates.get(c.id)! } : c));
+      if (rimFit.prior) {
+        setSemanticItems(items => refreshWheelPrior(items, next));
+      } else {
+        const updates = new Map(next.filter(c => c.geometryRelief && !original.includes(c)).map(c => [c.id, c.faceIndices]));
+        setSemanticItems(items => items.map(c => updates.has(c.id) ? { ...c, faceIndices: updates.get(c.id)! } : c));
+      }
       setRimFit({ ...rimFit, ratio });
     } finally {
       if (active()) setBusy(false);

@@ -15,6 +15,8 @@ const tauriConf = JSON.parse(readFileSync("./src-tauri/tauri.conf.json", "utf8")
 
 export default defineConfig({
   plugins: [react()],
+  // Avoid a Vite reload during the first worker-based reference fit.
+  optimizeDeps: { include: ["openscad-wasm"] },
   clearScreen: false,
   // Exposed to the About dialog (and anywhere else the app version shows).
   define: {

@@ -1,7 +1,8 @@
 // @vitest-environment node
+import type { SemanticCandidate } from "./semanticReference";
 import { createOpenSCAD } from "openscad-wasm";
 import { expect, it, vi } from "vitest";
-import { tireBandsFromGeometry, tireRimFacesFromGeometry } from "./referenceTires";
+import { tireBandsFromGeometry, tireRimFacesFromGeometry, fitWheelPrior, bindWheelPrior, refreshWheelPrior } from "./referenceTires";
 import { buildTireRimMask } from "./tireRimMask";
 
 async function renderInOpenSCAD(source: string) {
@@ -94,3 +95,54 @@ it("uses the two distinct cap sections of the same OpenSCAD solid", async () => 
   expect(back(Math.hypot(11, 0.3), face)).toBe(true);
   expect(front(Math.hypot(11, 0.3), face)).toBe(false);
 }, 20_000);
+
+
+it("uses the revolved mask on the initial fit even without a side photo and preserves whole faces", async () => {
+  const { mesh, ranges, strips } = wheelPair();
+  const render = vi.fn(renderInOpenSCAD);
+  const prior = await fitWheelPrior(mesh, ranges, null, render);
+  expect(prior).toHaveLength(2);
+  expect(render).toHaveBeenCalledTimes(2);
+  const flat = (key: "rim" | "tread") => prior!.flatMap(p => p[key]);
+  expect(flat("tread")).toEqual([...strips[6], ...strips[7]].sort((a, b) => a - b));
+  expect(flat("rim")).toEqual([2, 3, 4].flatMap(i => strips[i]).sort((a, b) => a - b));
+  const items: SemanticCandidate[] = ranges.map(({ firstFace, endFace }, i) => ({
+    name: i ? "后轮" : "前轮轮胎", id: String(i), kind: "part", accepted: true, color: "#202020",
+    evidence: { image: 1, point: [i ? 0.8 : 0.2, 0.65] }, partIds: [i + 1], contour: [], anchor: null,
+    faceIndices: Array.from({ length: endFace - firstFace }, (_, j) => firstFace + j),
+  }));
+  const refined = bindWheelPrior(items, prior!, true)!;
+  expect(refined.filter(c => c.name.includes("轮辋"))).toHaveLength(2);
+  expect(refined.every(c => c.color === null && c.accepted)).toBe(true);
+  expect(refined.flatMap(c => c.faceIndices).sort((a,b) => a-b)).toEqual(items.flatMap(c => c.faceIndices));
+  expect(bindWheelPrior([items[0], { ...items[1], name: "后轮挡泥板" }], prior!, true)).toBeNull();
+  expect(bindWheelPrior([items[0], { ...items[1], accepted: false }], prior!, true)).toBeNull();
+  expect(bindWheelPrior([...items, { ...items[1], id: "detail", kind: "detail", faceIndices: [0] }], prior!, true)).toBeNull();
+  const photo = { inner: 0.82, spacing, rimPoint: [0.3,0.5] as [number, number], rgb: [4,4,4], point: [0.1,0.3] as [number,number], slot: 0 };
+  const narrower = await fitWheelPrior(mesh, ranges, photo, render, 0.7);
+  expect(narrower!.flatMap(p => p.rim)).toEqual(strips[4]);
+  expect(narrower!.flatMap(p => p.tread)).toEqual(flat("tread"));
+  const changed = bindWheelPrior(items, narrower!, true)!;
+  const checked = refined.map((c,i) => i ? c : { ...c, accepted: false });
+  const refreshed = refreshWheelPrior(checked, changed);
+  expect(refreshed[0].accepted).toBe(false);
+  expect(refreshed.map(c => c.faceIndices)).toEqual(changed.map(c => c.faceIndices));
+  expect(refreshWheelPrior(refreshed, refined)).toEqual(checked);
+  // A disappearing radial web must not keep faces now assigned to the centre.
+  const [a,b,...rest] = refined;
+  const combined = [{ ...a, faceIndices: [...a.faceIndices, ...b.faceIndices] }, ...rest];
+  expect(refreshWheelPrior(refined, combined)).toEqual(combined);
+  expect(refreshWheelPrior(combined, refined)).toEqual(refined);
+  expect(await fitWheelPrior(mesh, ranges, { ...photo, spacing: 10 }, render)).toBeNull();
+  expect(await fitWheelPrior(mesh, ranges, { ...photo, rimPoint: null }, render)).toBeNull();
+}, 20000);
+
+it("rejects an incomplete pair or broken template without replacing CYM's initial selection", async () => {
+  const broken = wheelPair(true);
+  const reject = vi.fn(async () => { throw Error("unavailable"); });
+  expect(await fitWheelPrior(broken.mesh, broken.ranges, null, reject)).toBeNull();
+  expect(reject).not.toHaveBeenCalled();
+  const {mesh, ranges} = wheelPair();
+  expect(await fitWheelPrior(mesh, ranges, null, reject)).toBeNull();
+  expect(reject).toHaveBeenCalledOnce();
+});

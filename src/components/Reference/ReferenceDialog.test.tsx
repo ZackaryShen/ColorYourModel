@@ -169,7 +169,7 @@ async function previewMotorcycle(primaryView: "side" | "oblique" | "back", extra
       const band = tireSlot === null ? null : {
         slot: tireSlot, faces: [0], rgb: [20, 20, 20], point: [.5, .6], inner: .7, spacing: 4,
       };
-      this.onmessage?.({ data: { band } });
+      this.onmessage?.({ data: { band: { tire: band, prior: null } } });
     }
     terminate() {}
   });

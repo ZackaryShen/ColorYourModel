@@ -1,6 +1,7 @@
 /// <reference lib="webworker" />
-import { tireRimFacesFromGeometry } from "./referenceTires";
-import type { TireJob } from "./referenceTires.worker";
+import { type WheelPrior, type PhotoBand, inspectWheelPhotos, type tireBandFromPhotos,
+  fitWheelPrior, tireBandsFromGeometry, tireRimFacesFromGeometry } from "./referenceTires";
+import type { MeshData } from "../../types/mesh";
 import { createOpenSCAD } from "openscad-wasm";
 import {
   bandFaces,
@@ -24,6 +25,40 @@ export type BandJob = {
 
 export type ReferenceBandJob = { mode: "reference"; mesh: BandMesh; images: RimReferencePixels[] };
 
+export type TireJob = {
+  mode: "wheels";
+  mesh: Pick<MeshData, "faces" | "vertices">;
+  ranges: { firstFace: number; endFace: number }[];
+} & (
+  | { allowUnmeasured: boolean; images: { slot: number; pixels: RimReferencePixels }[] }
+  | { photo: PhotoBand | null; hubRatio: number }
+);
+
+export type TireResult = NonNullable<ReturnType<typeof tireBandFromPhotos>> & {
+  slot: number;
+  faces: number[];
+  rimFaces: number[];
+};
+
+export type WheelResult = { tire: TireResult | null; prior: WheelPrior[] | null };
+
+// Each render consumes its OpenSCAD instance.
+async function render(source: string) {
+  const scad = await createOpenSCAD({ print: () => {}, printErr: () => {} });
+  return scad.renderToStl(source);
+}
+
+async function screenWheels(data: TireJob) {
+  const { mesh, ranges } = data;
+  if ("hubRatio" in data) return fitWheelPrior(mesh, ranges, data.photo, render, data.hubRatio);
+  const band = inspectWheelPhotos(data.images);
+  if (band === "conflict") return null;
+  const prior = band || data.allowUnmeasured ? await fitWheelPrior(mesh, ranges, band, render) : null;
+  const faces = band && tireBandsFromGeometry(mesh, ranges, band.inner, band.spacing, band.rimPoint !== null);
+  const tire = faces ? { ...band, ...faces } : null;
+  return { tire, prior } satisfies WheelResult;
+}
+
 export type RimMaskJob = Pick<TireJob, "mesh" | "ranges"> & {
   mode: "rim-mask";
   inner: number;
@@ -33,15 +68,15 @@ export type RimMaskJob = Pick<TireJob, "mesh" | "ranges"> & {
 
 export type RimMaskResult = { band: number[] | null };
 
-self.onmessage = async ({ data: job }: MessageEvent<BandJob | ReferenceBandJob | RimMaskJob>) => {
+self.onmessage = async ({ data: job }: MessageEvent<BandJob | ReferenceBandJob | RimMaskJob | TireJob>) => {
+  if (job.mode === "wheels") {
+    self.postMessage({ band: await screenWheels(job).catch(() => null) });
+    return;
+  }
   if (job.mode === "rim-mask") {
     const band = await tireRimFacesFromGeometry(
       job.mesh, job.ranges, job.inner, job.spacing, job.hubRatio,
-      async (source) => {
-        // Each render consumes its OpenSCAD instance.
-        const scad = await createOpenSCAD({ print: () => {}, printErr: () => {} });
-        return scad.renderToStl(source);
-      },
+      render,
     );
     self.postMessage({ band } satisfies RimMaskResult);
     return;
