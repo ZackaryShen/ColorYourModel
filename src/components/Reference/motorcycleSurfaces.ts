@@ -1,3 +1,4 @@
+import { motorcycleGear, type GearFit } from "./motorcycleGear";
 import { Vector3 } from "three";
 import { creaseNeighbors } from "./templateBoundary";
 
@@ -5,7 +6,7 @@ type Wheel = { center: number[]; axle: number; radius: number };
 type Mesh = { vertices: ArrayLike<number>; faces: ArrayLike<number> };
 type Range = { firstFace: number; endFace: number };
 
-export type BodyFit = { saddle: number[][]; tank?: number[][]; panel?: number[][] };
+export type BodyFit = GearFit & { saddle: number[][]; tank?: number[][]; panel?: number[][] };
 
 // Find a split saddle in the original assembly. Work in wheelbase and tire-radius
 // units so the result does not depend on the camera, scale or wheel order.
@@ -160,6 +161,8 @@ export function motorcycleSurfaces(mesh: Mesh, ranges: Range[], wheels: Wheel[])
       return fit;
   }
   const direction = highStart ? 1 : -1;
+  Object.assign(fit, motorcycleGear(mesh, profiles.map(p => ranges[owner[p.faces[0]]]),
+    {x,y,z,area,radius,direction,base}));
   const lip = direction * (highStart ? p.start : p.end);
   const height = Math.max(p.roof[0], p.roof[9]);
   const seat = new Set(fit.saddle.flat());

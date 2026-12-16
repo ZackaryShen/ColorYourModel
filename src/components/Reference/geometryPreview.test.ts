@@ -129,3 +129,14 @@ it("keeps paired body fits off reserved faces and separates only broad light fin
   }
   expect(geometryPreview([],labels,ranges,true,{saddle:[[0],[1]]})!.groups.some(g=>g.fitted)).toBe(false);
 });
+
+it("keeps paired fork fits clear of protected material and manual exclusions", () => {
+  const fit = { saddle:[[0],[3]], fork:[[1],[4]], boot:[[2],[5]] };
+  const patch = candidate("finish", [1], { kind:"material", geometryRelief:true, lightPanel:true });
+  const review = (items: SemanticCandidate[]) => geometryPreview(items, labels, ranges, false, fit)!.groups;
+  expect(review([]).filter(g => g.fitted).map(g => g.name)).toContain("Fork lower · Part 2");
+  const result = review([patch, candidate("excluded", [5], { accepted:false })]);
+  expect(result.filter(g => g.fitted).map(g => g.faceIndices)).toEqual([[0],[3]]);
+  expect(result.find(g => g.id === patch.id)?.faceIndices).toEqual([1]);
+  expect(result.flatMap(g => g.faceIndices).sort()).toEqual([0,1,2,3,4,6,7]);
+});

@@ -1,3 +1,4 @@
+import { gearNames } from "./motorcycleGear";
 import type { BodyFit } from "./motorcycleSurfaces";
 import type { SemanticCandidate } from "./semanticReference";
 
@@ -117,7 +118,7 @@ export function geometryPreview(
 // covers, but decals, unchecked candidates and edited contours keep priority.
 function splitBody(groups: GeometryPreviewGroup[], items: readonly SemanticCandidate[],
   ranges: readonly FaceRange[], fit: BodyFit, zh: boolean) {
-  const requested = new Set([...fit.saddle, ...fit.tank ?? [], ...fit.panel ?? []].flat());
+  const requested = new Set(Object.values(fit).flat(2));
   const available = new Set<number>(), light = new Set<number>();
   for (const group of groups) {
     const source = group.source === null ? undefined : items[group.source];
@@ -126,13 +127,15 @@ function splitBody(groups: GeometryPreviewGroup[], items: readonly SemanticCandi
   }
   const claimed = new Set<number>();
   const additions: GeometryPreviewGroup[] = [];
-  const names = zh ? {saddle:"座垫",tank:"油箱罩",panel:"油箱侧板"}
-    : {saddle:"Saddle",tank:"Tank cover",panel:"Tank side panel"};
-  for (const key of ["saddle","tank","panel"] as const) {
+  const names = {
+    saddle: ["座垫", "Saddle"], tank: ["油箱罩", "Tank cover"], panel: ["油箱侧板", "Tank side panel"],
+    ...gearNames,
+  };
+  for (const key of Object.keys(names) as (keyof BodyFit)[]) {
     const pair = fit[key];
     if (pair?.length !== 2) continue;
     const halves = pair.map(faces => faces.filter(f => !claimed.has(f) &&
-      (available.has(f) || (key !== "saddle" && light.has(f)))));
+      (available.has(f) || ((key === "tank" || key === "panel") && light.has(f)))));
     const parts = halves.map(faces => ranges.findIndex(({firstFace,endFace}) =>
       faces.length > 0 && faces.every(f => f >= firstFace && f < endFace)));
     // Discard both sides when a competing detail takes more than a few seam triangles.
@@ -142,7 +145,7 @@ function splitBody(groups: GeometryPreviewGroup[], items: readonly SemanticCandi
       for (const f of faceIndices) claimed.add(f);
       additions.push({
         id: `body:${key}:${parts[i]}`, faceIndices, fitted: true, source: null,
-        name: names[key] + (zh ? ` · 部件 ${parts[i]+1}` : ` · Part ${parts[i]+1}`),
+        name: names[key][zh ? 0 : 1] + (zh ? ` · 部件 ${parts[i]+1}` : ` · Part ${parts[i]+1}`),
       });
     });
   }

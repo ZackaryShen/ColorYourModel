@@ -1,3 +1,4 @@
+import { matchesGearLocation } from "./motorcycleGear";
 import type { BodyFit } from "./motorcycleSurfaces";
 import {
   useEffect,
@@ -772,6 +773,8 @@ export function ReferenceDialog({
       const ends = new Map<number, ReturnType<typeof visibleEnd> | undefined>();
       const accepts = (c: GeometryClass) => {
         if (registration && !registration.matches(c)) return false;
+        if (assemblyMesh && !matchesGearLocation(assemblyMesh, geometry.eligible, c.name, c.members[0].faceIndices))
+          return false;
         const i = c.evidence.image - 1;
         const end = registration?.endDirection(i);
         let target = visible;
