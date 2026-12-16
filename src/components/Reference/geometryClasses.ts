@@ -35,7 +35,8 @@ export function bindClasses(reply: Reply, byId: Map<number, string>, eligible: G
         !point.every(p => Number.isFinite(p) && p >= 0 && p <= 1) ||
         regionIds.length !== 1) continue;
     const member = index.get(byId.get(regionIds[0]) ?? "");
-    if (!member) continue;
+    // Fitted surfaces anchor neighboring labels on the map but keep their own boundaries.
+    if (!member || member.fitted) continue;
     if (used.has(member.id)) conflicts.add(member.id);
     used.add(member.id);
     const entry: GeometryClass = { name: name.trim(), numbers: regionIds, members: [member],
@@ -183,7 +184,7 @@ export function classifiedSelection(rows: Row[], classes: GeometryClass[], inclu
   const merged = new Map<GeometryClass, Row>();
   for (const row of rows) {
     const group = membership.get(row.id);
-    const checked = overrides.get(row.id) ?? (!!group || row.source !== null || includePending);
+    const checked = overrides.get(row.id) ?? (!!group || !!row.fitted || row.source !== null || includePending);
     if (!checked) continue;
     chosen.add(row.id);
     // Only an approved pair with both members selected can erase a boundary.

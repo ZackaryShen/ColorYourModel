@@ -1,6 +1,7 @@
 /// <reference lib="webworker" />
 import { type WheelPrior, type PhotoBand, inspectWheelPhotos, type tireBandFromPhotos,
-  fitWheelPrior, tireBandsFromGeometry, tireRimFacesFromGeometry } from "./referenceTires";
+  fitWheelPrior, pairedWheels, tireBandsFromGeometry, tireRimFacesFromGeometry } from "./referenceTires";
+import { motorcycleSurfaces, type BodyFit } from "./motorcycleSurfaces";
 import type { MeshData } from "../../types/mesh";
 import { createOpenSCAD } from "openscad-wasm";
 import {
@@ -40,7 +41,7 @@ export type TireResult = NonNullable<ReturnType<typeof tireBandFromPhotos>> & {
   rimFaces: number[];
 };
 
-export type WheelResult = { tire: TireResult | null; prior: WheelPrior[] | null };
+export type WheelResult = { tire: TireResult | null; prior: WheelPrior[] | null; bodyFit?: BodyFit };
 
 // Each render consumes its OpenSCAD instance.
 async function render(source: string) {
@@ -56,7 +57,9 @@ async function screenWheels(data: TireJob) {
   const prior = band || data.allowUnmeasured ? await fitWheelPrior(mesh, ranges, band, render) : null;
   const faces = band && tireBandsFromGeometry(mesh, ranges, band.inner, band.spacing, band.rimPoint !== null);
   const tire = faces ? { ...band, ...faces } : null;
-  return { tire, prior } satisfies WheelResult;
+  const wheels = prior && ranges.length >= 4 && pairedWheels(mesh, ranges, band?.spacing ?? null);
+  const bodyFit = wheels ? motorcycleSurfaces(mesh, ranges, wheels) : undefined;
+  return { tire, prior, bodyFit } satisfies WheelResult;
 }
 
 export type RimMaskJob = Pick<TireJob, "mesh" | "ranges"> & {

@@ -2,9 +2,8 @@ import { Vector3 } from "three";
 
 type Mesh = { vertices: ArrayLike<number>; faces: ArrayLike<number> };
 
-// Grow only inside a template's uncertainty band. Require a manifold edge
-// and a normal closer to a continuation than to a perpendicular wall.
-export function growTemplate(mesh: Mesh, seeds: number[], band: number[]) {
+// Build edge incidence once for all angle tests in the same search band.
+export function creaseNeighbors(mesh: Mesh, band: number[]) {
   const { vertices, faces } = mesh;
   const n = vertices.length / 3;
   const edges = new Map<number, number[]>();
@@ -30,19 +29,29 @@ export function growTemplate(mesh: Mesh, seeds: number[], band: number[]) {
     }
     return value;
   }
-  const allowed = new Set(band), reached = new Set<number>();
-  const queue = [...seeds];
-  for (let i = 0; i < queue.length; i++) {
-    const f = queue[i];
+  return (f: number, cosine: number, visit: (next: number) => void) => {
     for (let k = 0; k < 3; k++) {
       const pair = edges.get(key(f, k));
       if (pair?.length !== 2) continue;
       const next = pair[0] === f ? pair[1] : pair[0];
-      if (allowed.has(next) && !reached.has(next) && normal(f).dot(normal(next)) > Math.SQRT1_2) {
+      if (normal(f).dot(normal(next)) > cosine) visit(next);
+    }
+  };
+}
+
+// Grow only inside a template's uncertainty band. Require a manifold edge
+// and a normal closer to a continuation than to a perpendicular wall.
+export function growTemplate(mesh: Mesh, seeds: number[], band: number[]) {
+  const neighbors = creaseNeighbors(mesh, band);
+  const allowed = new Set(band), reached = new Set<number>();
+  const queue = [...seeds];
+  for (let i = 0; i < queue.length; i++) {
+    neighbors(queue[i], Math.SQRT1_2, next => {
+      if (allowed.has(next) && !reached.has(next)) {
         reached.add(next);
         queue.push(next);
       }
-    }
+    });
   }
   return reached;
 }

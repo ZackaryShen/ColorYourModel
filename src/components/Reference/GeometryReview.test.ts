@@ -28,3 +28,16 @@ it("leaves disputed names pending until chosen, without joining or retaining sta
   expect(result.current.selected).toEqual([]);
   expect(result.current.conflicts).toEqual([]);
 });
+
+it("keeps the saddle halves selectable apart from unnamed CYM groups and ignores stale fits", () => {
+  const ranges = [{firstFace:0,endFace:3},{firstFace:3,endFace:6}];
+  const { result } = renderHook(() => useGeometryReview([], ranges, true));
+  act(() => result.current.setLabels([1,2,2,3,3,3], {saddle:[[0,1],[4,5]]}));
+  expect(result.current.selected?.map(g => g.faceIndices)).toEqual([[0,1],[4,5]]);
+  expect(result.current.remaining.map(g => g.faceIndices)).toEqual([[2],[3]]);
+  act(() => result.current.pick(0));
+  act(() => result.current.setPending(true));
+  expect(result.current.selected?.flatMap(g => g.faceIndices).sort()).toEqual([2,3,4,5]);
+  act(() => result.current.setLabels([1,2,2,3,3,3]));
+  expect(result.current.groups.some(g => g.name.includes("座垫"))).toBe(false);
+});

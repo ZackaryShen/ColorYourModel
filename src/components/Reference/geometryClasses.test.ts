@@ -160,3 +160,13 @@ it("never credits an unregistered view as current or historical support", () => 
     expect(history.has(photos[unregistered-1].id)).toBe(false);
   }
 });
+
+it("keeps fitted anchors on the guide without relabelling them or merging them into nearby panels", () => {
+  const fitted = { ...rows[1], fitted: true, name: "Saddle" };
+  const groups = bindClasses({ groups: [[1],[2]].map(regionIds => ({
+    regionIds, name: "Tank", evidence: { image: 1, point: [.4, .5] },
+  })) }, byId, [rows[0],fitted], [0]);
+  expect(groups.map(g => g.numbers)).toEqual([[1]]);
+  const { selected } = classifiedSelection([rows[0],fitted], groups, false, new Map());
+  expect(selected.map(g => g.name)).toEqual(["Tank","Saddle"]);
+});

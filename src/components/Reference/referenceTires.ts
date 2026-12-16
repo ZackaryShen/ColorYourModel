@@ -320,7 +320,7 @@ function sidewallCreases(mesh: Mesh, wheel: Wheel, inner: number | null) {
   return left !== null && right !== null && Math.abs(left - right) <= 0.025 ? [left, right] as const : null;
 }
 
-function pairedWheels(
+export function pairedWheels(
   mesh: Mesh,
   ranges: FaceRange[],
   spacing: number | null,

@@ -1,3 +1,4 @@
+import type { BodyFit } from "./motorcycleSurfaces";
 import { useMemo, useState } from "react";
 import { geometryPreview, type GeometryPreviewGroup } from "./geometryPreview";
 import { classifiedSelection, memberName, validClasses, type GeometryClass } from "./geometryClasses";
@@ -9,7 +10,8 @@ type Review = ReturnType<typeof useGeometryReview>;
 type Classification = { classes: GeometryClass[]; conflicts: GeometryClass[]; guide: string };
 
 export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | undefined, zh: boolean) {
-  const [labels, setLabels] = useState<number[]>();
+  const [{ labels, bodyFit }, setFit] = useState<{labels?: number[]; bodyFit?: BodyFit}>({});
+  function setLabels(labels?: number[], bodyFit?: BodyFit) { setFit({labels, bodyFit}); }
   const [enabled, setEnabled] = useState(true);
   const [includePending, setIncludePending] = useState(false);
   const [overrides, setOverrides] = useState<Map<string, boolean>>(new Map());
@@ -18,8 +20,8 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
   const [choices, setChoices] = useState(new Map<GeometryClass, string>());
   const [approved, setApproved] = useState(new Set<GeometryClass>());
   const [useNames, setUseNames] = useState(true);
-  const preview = useMemo(() => labels && ranges ? geometryPreview(items, labels, ranges, zh) : null,
-    [items, labels, ranges, zh]);
+  const preview = useMemo(() => labels && ranges ? geometryPreview(items, labels, ranges, zh, bodyFit) : null,
+    [items, labels, ranges, zh, bodyFit]);
   const eligible = useMemo(() => preview?.groups.filter(g =>
     g.source === null || g.id !== items[g.source].id) ?? [], [preview, items]);
   const matches = useMemo(() => classification ? validClasses(classification.classes, eligible) : [],
@@ -47,7 +49,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
       ? semanticHighlight(g.source) : `hsl(${(137 * swatch + 27) % 360}, 58%, 59%)`;
     return { ...g, name: index === undefined ? g.name : memberName(classes[index], g.id), color };
   }), [preview, items, membership, classes, separate]);
-  const remaining = groups.filter(g => g.source === null && !membership.has(g.id));
+  const remaining = groups.filter(g => g.source === null && !g.fitted && !membership.has(g.id));
   const result = useMemo(() => enabled && preview ?
     classifiedSelection(groups, useNames ? classes : [], includePending, overrides, approved) : null,
     [enabled, preview, groups, useNames, classes, includePending, overrides, approved]);
@@ -97,7 +99,7 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
   onClassify: () => void; references: ReferenceImage[];
 }) {
   const preview = r.preview;
-  if (!preview || !(preview.split || preview.pending)) return null;
+  if (!preview || !(preview.split || preview.pending || preview.groups.some(g => g.fitted))) return null;
   const named = r.classes.reduce((n, c) => n + c.members.length, 0);
   const confirmed = r.classes.reduce((n, c) => n + Number(!!c.other) + Number(!!c.partnerOther), 0);
   function marker(evidence: (GeometryClass["evidence"] & { previous?: boolean }) | undefined) {
@@ -120,6 +122,11 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
       {preview.split > 0 && <small>{zh
         ? `${preview.split} 个整件已按几何细分。未核实的合并默认保留边界。`
         : `${preview.split} components split. Unverified merges keep their boundaries.`}</small>}
+      {r.groups.filter(g => g.fitted).map(g => <label key={g.id}>
+        <input type="checkbox" checked={r.chosen.has(g.id)} onChange={() => r.toggle(g)} />
+        <span className="reference-semantic-swatch" style={{background:g.color}} />
+        {g.name} · {zh ? "几何估计" : "Geometry estimate"}
+      </label>)}
       <button className="cym-btn" type="button" onClick={onClassify}>
         {zh ? "AI 命名与合并建议" : "Suggest names and merges"}
       </button>

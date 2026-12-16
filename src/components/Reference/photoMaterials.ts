@@ -73,6 +73,7 @@ export function bindPhotoMaterials(
       accepted: true,
       geometryRelief: true,
       subdividesWholeParts: true,
+      lightPanel: patch.light,
     });
   }
   return [...candidates, ...additions];

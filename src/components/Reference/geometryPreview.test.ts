@@ -116,3 +116,16 @@ it("rejects duplicate IDs and invalid face sets, including unchecked candidates"
   expect(geometryPreview([candidate("first", [0, 1]), candidate("second", [1, 2])], labels, ranges, true)).toBeNull();
   expect(geometryPreview([candidate("same", [0]), candidate("same", [1])], labels, ranges, true)).toBeNull();
 });
+
+it("keeps paired body fits off reserved faces and separates only broad light finishes", () => {
+  const body = { saddle:[[0],[3]], tank:[[1],[4]], panel:[[2],[5]] };
+  const patch = candidate("finish", [1,2], { kind:"material", geometryRelief:true, lightPanel:true });
+  const preview = (item: SemanticCandidate) => geometryPreview([item], labels, ranges, true, body)!.groups;
+  expect(preview(patch).filter(g=>g.fitted)).toHaveLength(6);
+  for (const protectedItem of [{...patch,accepted:false},{...patch,lightPanel:false}]) {
+    const result = preview(protectedItem);
+    expect(result.filter(g=>g.fitted).map(g=>g.faceIndices)).toEqual([[0],[3]]);
+    expect(result.flatMap(g=>g.faceIndices).sort()).toEqual(protectedItem.accepted ? [0,1,2,3,4,5,6,7] : [0,3,4,5,6,7]);
+  }
+  expect(geometryPreview([],labels,ranges,true,{saddle:[[0],[1]]})!.groups.some(g=>g.fitted)).toBe(false);
+});

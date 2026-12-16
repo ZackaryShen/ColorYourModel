@@ -1,3 +1,4 @@
+import type { BodyFit } from "./motorcycleSurfaces";
 import {
   useEffect,
   useLayoutEffect,
@@ -580,6 +581,7 @@ export function ReferenceDialog({
               "The band was fitted around the rim. Rotate the model to check the back.");
           }
         }
+        let bodyFit: BodyFit | undefined;
         const bike = isMotorcycle(result);
         if (bike && sourceObjectMaterials && assemblyMesh && bound?.authoredAssembly) {
           const reviewed = reviewObliqueDetails(candidates, references.map(ref => ref.view));
@@ -593,6 +595,7 @@ export function ReferenceDialog({
             const prior = fit?.prior && (allowUnmeasured || tire) ? fit.prior : null;
             const templated = prior && bindWheelPrior(candidates, prior, language === "zh", tire);
             if (templated && prior) {
+              bodyFit = fit?.bodyFit;
               setRimFit({ prior, tire, original: candidates, ratio: 50 });
               candidates = templated;
               analysisNote = tire
@@ -647,7 +650,7 @@ export function ReferenceDialog({
             "Geometry unavailable. Showing semantic candidates only.")].filter(Boolean).join(" ");
         }
         if (!retained.length) {
-          geometry.setLabels(labels ?? undefined);
+          geometry.setLabels(labels ?? undefined, bodyFit);
           geometrySources.current = sourceSlots;
         }
         setSemanticItems(combined);

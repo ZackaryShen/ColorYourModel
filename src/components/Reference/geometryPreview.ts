@@ -1,3 +1,4 @@
+import type { BodyFit } from "./motorcycleSurfaces";
 import type { SemanticCandidate } from "./semanticReference";
 
 export interface GeometryPreviewGroup {
@@ -5,6 +6,7 @@ export interface GeometryPreviewGroup {
   name: string;
   faceIndices: number[];
   source: number | null;
+  fitted?: boolean;
 }
 
 export interface GeometryPreview {
@@ -28,6 +30,7 @@ export function geometryPreview(
   labels: readonly number[],
   ranges: readonly FaceRange[],
   zh: boolean,
+  bodyFit?: BodyFit,
 ): GeometryPreview | null {
   if (!labels.length || !ranges.length) return null;
   const faceRegion = new Uint32Array(labels.length);
@@ -105,6 +108,49 @@ export function geometryPreview(
     const { key, name } = regions[index];
     groups.push({ id: `geometry:${key}:pending`, name, faceIndices, source: null });
   }
+  if (bodyFit) splitBody(groups, items, ranges, bodyFit, zh);
   if (new Set(groups.map(({ id }) => id)).size !== groups.length) return null;
-  return { groups, split, pending: pending.size };
+  return { groups, split, pending: groups.filter(g => g.source === null && !g.fitted).length };
+}
+
+// Restrict fits to CYM groups. A broad light patch can be subdivided into
+// covers, but decals, unchecked candidates and edited contours keep priority.
+function splitBody(groups: GeometryPreviewGroup[], items: readonly SemanticCandidate[],
+  ranges: readonly FaceRange[], fit: BodyFit, zh: boolean) {
+  const requested = new Set([...fit.saddle, ...fit.tank ?? [], ...fit.panel ?? []].flat());
+  const available = new Set<number>(), light = new Set<number>();
+  for (const group of groups) {
+    const source = group.source === null ? undefined : items[group.source];
+    const target = !source || group.id !== source.id ? available : source.lightPanel && !source.contour.length ? light : null;
+    if (target) for (const f of group.faceIndices) if (requested.has(f)) target.add(f);
+  }
+  const claimed = new Set<number>();
+  const additions: GeometryPreviewGroup[] = [];
+  const names = zh ? {saddle:"座垫",tank:"油箱罩",panel:"油箱侧板"}
+    : {saddle:"Saddle",tank:"Tank cover",panel:"Tank side panel"};
+  for (const key of ["saddle","tank","panel"] as const) {
+    const pair = fit[key];
+    if (pair?.length !== 2) continue;
+    const halves = pair.map(faces => faces.filter(f => !claimed.has(f) &&
+      (available.has(f) || (key !== "saddle" && light.has(f)))));
+    const parts = halves.map(faces => ranges.findIndex(({firstFace,endFace}) =>
+      faces.length > 0 && faces.every(f => f >= firstFace && f < endFace)));
+    // Discard both sides when a competing detail takes more than a few seam triangles.
+    if (parts.includes(-1) || parts[0] === parts[1] ||
+        halves.some((faces,i) => faces.length < 0.95 * pair[i].length || new Set(faces).size !== faces.length)) continue;
+    halves.forEach((faceIndices,i) => {
+      for (const f of faceIndices) claimed.add(f);
+      additions.push({
+        id: `body:${key}:${parts[i]}`, faceIndices, fitted: true, source: null,
+        name: names[key] + (zh ? ` · 部件 ${parts[i]+1}` : ` · Part ${parts[i]+1}`),
+      });
+    });
+  }
+  for (let i = groups.length-1; i >= 0; i--) {
+    const group = groups[i];
+    if (!group.faceIndices.some(f => claimed.has(f))) continue;
+    group.faceIndices = group.faceIndices.filter(f => !claimed.has(f));
+    if (!group.faceIndices.length) groups.splice(i,1);
+  }
+  groups.push(...additions);
 }
