@@ -29,12 +29,13 @@ export function creaseNeighbors(mesh: Mesh, band: number[]) {
     }
     return value;
   }
-  return (f: number, cosine: number, visit: (next: number) => void) => {
+  return (f: number, cosine: number, visit: (next: number, edge: number, dot: number) => void) => {
     for (let k = 0; k < 3; k++) {
       const pair = edges.get(key(f, k));
       if (pair?.length !== 2) continue;
       const next = pair[0] === f ? pair[1] : pair[0];
-      if (normal(f).dot(normal(next)) > cosine) visit(next);
+      const dot = normal(f).dot(normal(next));
+      if (dot > cosine) visit(next, k, dot);
     }
   };
 }

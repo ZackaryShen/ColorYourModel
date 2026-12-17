@@ -1,5 +1,6 @@
 /// <reference lib="webworker" />
 import { editRunningGear, type GearEdit } from "./motorcycleEdit";
+import { motorcycleMaterials } from "./motorcycleMaterials";
 import { type WheelPrior, type PhotoBand, inspectWheelPhotos, type tireBandFromPhotos,
   fitWheelPrior, pairedWheels, tireBandsFromGeometry, tireRimFacesFromGeometry } from "./referenceTires";
 import { motorcycleSurfaces, type BodyFit } from "./motorcycleSurfaces";
@@ -25,6 +26,8 @@ export type BandJob = {
   | { mode: "rim"; points: Point[]; edit: RimEdit }
   | { mode: "recess"; picks: RecessPick[]; edit: RecessEdit }
 );
+
+export type FinishJob = {mode:"materials"; args: Parameters<typeof motorcycleMaterials>};
 
 export type ReferenceBandJob = { mode: "reference"; mesh: BandMesh; images: RimReferencePixels[] };
 
@@ -73,7 +76,11 @@ export type RimMaskJob = Pick<TireJob, "mesh" | "ranges"> & {
 
 export type RimMaskResult = { band: number[] | null };
 
-self.onmessage = async ({ data: job }: MessageEvent<BandJob | ReferenceBandJob | RimMaskJob | TireJob>) => {
+self.onmessage = async ({ data: job }: MessageEvent<BandJob | FinishJob | ReferenceBandJob | RimMaskJob | TireJob>) => {
+  if (job.mode === "materials") {
+    self.postMessage({band: motorcycleMaterials(...job.args)});
+    return;
+  }
   if (job.mode === "wheels") {
     self.postMessage({ band: await screenWheels(job).catch(() => null) });
     return;

@@ -1,4 +1,5 @@
-import { motorcycleMaterials } from "./motorcycleMaterials";
+import { geometryPreview } from "./geometryPreview";
+import type { motorcycleMaterials } from "./motorcycleMaterials";
 import { correctTail } from "./motorcycleTail";
 import { matchesGearLocation } from "./motorcycleGear";
 import type { BodyFit } from "./motorcycleSurfaces";
@@ -49,7 +50,7 @@ import { matchEvidence, regionBounds, visibleEnd } from "./geometryEvidence";
 import { geometryAtlas } from "./geometryAtlas";
 import { adjacentRegions, bindClasses, pairClasses, reviewViews, type GeometryClass, type ViewHistory } from "./geometryClasses";
 import { GeometryReview, useGeometryReview } from "./GeometryReview";
-import type { TireJob, TireResult, WheelResult, ReferenceBandJob, RimMaskJob } from "./band.worker";
+import type { FinishJob, TireJob, TireResult, WheelResult, ReferenceBandJob, RimMaskJob } from "./band.worker";
 import type { findReferenceRimBand } from "./referenceRim";
 import { ReferenceImages, loadReferenceImages, type ReferenceImage } from "./ReferenceImages";
 import { editProvider, loadProvider, loadProviderId, restoreSavedProvider, saveProvider } from "./visionProviders";
@@ -75,7 +76,7 @@ function isMotorcycle({ subject, category }: Pick<SemanticAnalysis, "subject" | 
   return /摩托|机车|电单车|motorcycle|motorbike|dirt bike/i.test(subject + " " + category);
 }
 
-async function requestReferenceBand<T>(createWorker: () => Worker, job: ReferenceBandJob | TireJob | RimMaskJob, active: () => boolean): Promise<T | null> {
+async function requestReferenceBand<T>(createWorker: () => Worker, job: ReferenceBandJob | TireJob | RimMaskJob | FinishJob, active: () => boolean): Promise<T | null> {
   try {
     const worker = createWorker();
     return await new Promise<T | null>(resolve => {
@@ -195,13 +196,13 @@ export function ReferenceDialog({
   const [rimFit, setRimFit] = useState<{
     original: SemanticCandidate[]; ratio: number;
   } & ({ prior: WheelPrior[]; tire: TireResult | null } | { prior: null; tire: TireResult })>();
-  const [initialBike, setInitialBike] = useState<SemanticCandidate[]>();
+  const [initialBike, setInitialBike] = useState<{
+    items: SemanticCandidate[]; finishes: ReturnType<typeof motorcycleMaterials>;
+  }>();
   const [byMaterial, setByMaterial] = useState(true);
   const [excluded, setExcluded] = useState<string[]>([]);
-  const materials = useMemo(() => initialBike === semanticItems && geometry.pristine && !wall &&
-    assemblyMesh && geometry.preview && rimFit?.prior && source
-    ? motorcycleMaterials(assemblyMesh, geometry.preview.groups, partitioned, source.pixels, language === "zh")
-    : null, [initialBike, semanticItems, geometry.pristine, wall, assemblyMesh, geometry.preview, rimFit, source, partitioned, language]);
+  const materials = initialBike?.items === semanticItems && geometry.pristine && !wall &&
+    assemblyMesh && geometry.preview && rimFit?.prior && source ? initialBike.finishes : null;
   const showMaterials = !!materials && byMaterial;
   const visibleGroups = useMemo(() => materials && byMaterial
     ? materials.filter(m => !excluded.includes(m.color)) : geometry.selected,
@@ -655,6 +656,21 @@ export function ReferenceDialog({
              !candidate.faceIndices.some(face => retainedFaces.has(face))))
           .map(candidate => ({ ...candidate, id: `${request}-${candidate.id}` })) : candidates;
         const combined = [...retained, ...additions];
+        if (bike && bodyFit && !retained.length && assemblyMesh && labels && bound?.authoredAssembly && source) {
+          const split = partitionSemanticCandidates(combined);
+          const preview = geometryPreview(split, labels, bound.authoredAssembly, language === "zh", bodyFit);
+          if (preview) {
+            setAnalysisStatus(l("正在沿车身折线核对材质…", "Checking materials along fairing creases…"));
+            const finishes = await requestReferenceBand<ReturnType<typeof motorcycleMaterials>>(
+              () => new Worker(new URL("./band.worker.ts", import.meta.url), {type:"module"}),
+              {mode:"materials", args:[{vertices:assemblyMesh.vertices,faces:assemblyMesh.faces},preview.groups,
+                split.map(({color}) => ({color})),source.pixels,language === "zh",bound.authoredAssembly]},
+              stillCurrent,
+            );
+            if (!stillCurrent()) return;
+            setInitialBike({items:combined,finishes});
+          }
+        }
         const earlierParts = previousView?.semantic?.parts;
         setView(earlierParts ? { ...frame, semantic: {
           ...frame.semantic, parts: new Map([...earlierParts, ...frame.semantic.parts]),
@@ -670,7 +686,6 @@ export function ReferenceDialog({
           geometry.setLabels(labels ?? undefined, bodyFit);
           geometrySources.current = sourceSlots;
         }
-        if (bike && bodyFit && !retained.length) setInitialBike(combined);
         setSemanticItems(combined);
         setSemanticActive(additions[0]?.id ?? retained[0]?.id ?? "");
         setNote([analysisNote, reflected > 0
@@ -1368,8 +1383,8 @@ export function ReferenceDialog({
               setPickParts(false);
             }} /> {l("按材质分区", "Group by material")}</label>
             {byMaterial && <>
-              <small>{l("按主图配色估计，含背面和待确认区。同色跨零件合并，取消勾选可按部件检查。仅生成分区。",
-                "Estimated from the primary photo, including hidden sides and pending patches. Groups span parts. Turn off to inspect individual parts. No paint applied.")}</small>
+              <small>{l("按主图配色和越野车模板估计，含背面和待确认区。同色跨零件合并，取消勾选可按部件检查。仅生成分区。",
+                "Estimated from the primary photo and dirt bike template, including hidden sides and pending patches. Groups span parts. Turn off to inspect individual parts. No paint applied.")}</small>
               {materials.map(m => <label key={m.color} className="reference-semantic-choice">
                 <input type="checkbox" checked={!excluded.includes(m.color)} onChange={e =>
                   setExcluded(e.target.checked ? excluded.filter(c => c !== m.color) : [...excluded, m.color])} />
