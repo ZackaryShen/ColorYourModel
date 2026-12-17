@@ -853,8 +853,14 @@ pub async fn check_figure_reference(
     config: VisionConfig,
     references: Vec<VisionReference>,
     clean_view: String,
+    hierarchical: bool,
 ) -> Result<Value, String> {
-    let mut prompt = include_str!("figure_match.txt").to_owned();
+    let instruction = if hierarchical {
+        include_str!("figure_layer_match.txt")
+    } else {
+        include_str!("figure_match.txt")
+    };
+    let mut prompt = instruction.to_owned();
     let images = reference_request(&references, &clean_view, None, &mut prompt)?;
     let result = parse_model_json(&complete_semantic(&config, &prompt, &images).await?)?;
     let mut checked = verify_structure(&result, references.len())?;
@@ -864,14 +870,182 @@ pub async fn check_figure_reference(
     Ok(checked)
 }
 
+#[derive(serde::Deserialize)]
+struct FigureHint {
+    layer: String,
+    zone: Option<String>,
+    sealed: bool,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct FigureRefinement {
+    dots: Vec<Option<FigureHint>>,
+    traits: Vec<String>,
+    extent: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct FigureExtent {
+    zones: Vec<String>,
+}
+
+impl FigureExtent {
+    fn allows(&self, part: &crate::segment::figure::Part) -> bool {
+        self.zones.is_empty()
+            || part
+                .zones
+                .iter()
+                .any(|z| z == "*" || self.zones.contains(z))
+    }
+}
+
+impl FigureHint {
+    fn group(&self) -> Result<String, String> {
+        if !matches!(self.layer.as_str(), "body" | "clothing" | "gear")
+            || !matches!(
+                self.zone.as_deref(),
+                None | Some("head" | "neck" | "torso" | "waist" | "arm" | "hand" | "leg" | "foot")
+            )
+        {
+            return Err("Invalid figure hint".into());
+        }
+        if self.sealed {
+            return Ok("sealed".into());
+        }
+        Ok(format!(
+            "{}/{}",
+            self.layer,
+            self.zone.as_deref().unwrap_or("unknown")
+        ))
+    }
+
+    fn allows(&self, part: &crate::segment::figure::Part) -> bool {
+        if self.sealed {
+            return part.sealed;
+        }
+        match &self.zone {
+            Some(zone) => part.zones.iter().any(|z| z == zone || z == "*"),
+            None => part.layer == self.layer,
+        }
+    }
+}
+
+// IDs stay stable between the full view and a sparse refinement request.
+fn figure_point_prompt(
+    points: &[[u16; 2]],
+    parents: Option<&FigureRefinement>,
+) -> Result<String, String> {
+    if !(1..=80).contains(&points.len())
+        || points.iter().flatten().any(|&v| v >= 640)
+        || parents.is_some_and(|p| p.dots.len() != points.len())
+    {
+        return Err("Invalid figure landmarks".into());
+    }
+    let mut groups = std::collections::BTreeMap::new();
+    for (i, &[x, y]) in points.iter().enumerate() {
+        let group = match parents {
+            None => "all".to_owned(),
+            Some(p) => match &p.dots[i] {
+                None => continue,
+                Some(hint) => hint.group()?,
+            },
+        };
+        groups
+            .entry(group)
+            .or_insert_with(Vec::new)
+            .push([i + 1, x as usize, y as usize]);
+    }
+    if groups.is_empty() {
+        return Err("No landmarks to refine".into());
+    }
+    let instruction = if let Some(plan) = parents {
+        if plan.traits.len() > 5
+            || plan.traits.iter().any(|s| {
+                !matches!(
+                    s.as_str(),
+                    "chibi" | "simplified" | "exaggerated" | "partialArmor" | "fullArmor"
+                )
+            })
+        {
+            return Err("Invalid figure traits".into());
+        }
+        let extents: std::collections::BTreeMap<String, FigureExtent> = serde_json::from_str(
+            include_str!("../../../src/components/Reference/figureExtents.json"),
+        )
+        .expect("invalid built-in figure extents");
+        let extent = plan
+            .extent
+            .as_ref()
+            .map(|key| extents.get(key).ok_or("Invalid figure extent"))
+            .transpose()?;
+        let mut regions = serde_json::Map::new();
+        let mut vocabulary = Vec::new();
+        for (key, part) in crate::segment::figure::catalog() {
+            if extent.is_none_or(|e| e.allows(part))
+                && plan.dots.iter().flatten().any(|dot| dot.allows(part))
+            {
+                regions.insert(key.clone(), json!([]));
+                vocabulary.push(format!("{}={} ({})", key, part.name[1], part.layer));
+            }
+        }
+        format!(
+            "{}Target extent: {}. Observed traits: {}. Categories: {}. JSON schema: {}. ",
+            include_str!("figure_detail.txt"),
+            plan.extent.as_deref().unwrap_or("unspecified"),
+            json!(plan.traits),
+            vocabulary.join(", "),
+            json!({"regions":regions, "paintOnly":[]})
+        )
+    } else {
+        concat!(
+            include_str!("figure_layer_prompt.txt"),
+            include_str!("figure_extent.txt")
+        )
+        .to_owned()
+    };
+    Ok(format!(
+        "{instruction}Allowed dots [ID,x,y] on 640x640 from top left, by layer/site: {}.",
+        json!(groups)
+    ))
+}
+
 #[tauri::command]
 pub async fn classify_figure_points(
     config: VisionConfig,
     references: Vec<VisionReference>,
     clean_view: String,
     marked_view: String,
+    points: Option<Vec<[u16; 2]>>,
+    parents: Option<FigureRefinement>,
+    scope: Option<String>,
+    bottom: Option<Vec<usize>>,
 ) -> Result<Value, String> {
-    let mut prompt = include_str!("figure_prompt.txt").to_owned();
+    let mut prompt = match points {
+        Some(points) => figure_point_prompt(&points, parents.as_ref())?,
+        None if parents.is_none() => concat!(
+            include_str!("figure_prompt.txt"),
+            include_str!("figure_extent.txt")
+        )
+        .to_owned(),
+        None => return Err("Missing figure landmarks".into()),
+    };
+    if parents.is_none() {
+        if let Some(extent) = scope.as_deref().filter(|&s| s != "auto") {
+            if !matches!(extent, "whole" | "head" | "bust" | "upperBody" | "partial") {
+                return Err("Invalid figure scope".into());
+            }
+            prompt.push_str(&format!(" The user confirms target extent = {extent}."));
+        }
+        if let Some(ids) = bottom {
+            if ids.len() > 80 || ids.iter().any(|id| !(1..=80).contains(id)) {
+                return Err("Invalid bottom markers".into());
+            }
+            prompt.push_str(&format!(
+                " Mesh check: IDs on the flat bottom plane: {}. Other dots near the bottom edge are NOT on this plane. A flat underside can also be a pedestal. Return integer IDs only.",
+                json!(ids)
+            ));
+        }
+    }
     let images = reference_request(&references, &marked_view, Some(&clean_view), &mut prompt)?;
     parse_model_json(&complete_semantic(&config, &prompt, &images).await?)
 }
@@ -1082,6 +1256,56 @@ pub async fn analyze_semantic_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bust_limits_even_unlocated_clothing_without_removing_sleeves() {
+        let mut plan: FigureRefinement = serde_json::from_value(json!({
+            "extent":"bust", "traits":["chibi"],
+            "dots":[{"layer":"clothing","sealed":false}]
+        }))
+        .unwrap();
+        let points = [[30, 70]];
+        let prompt = figure_point_prompt(&points, Some(&plan)).unwrap();
+        assert!(prompt.contains(r#""sleeve":[]"#) && prompt.contains(r#""jacket":[]"#));
+        assert!(!prompt.contains(r#""footwear":[]"#) && !prompt.contains(r#""pants":[]"#));
+        plan.extent = Some("partial".into());
+        assert!(figure_point_prompt(&points, Some(&plan))
+            .unwrap()
+            .contains(r#""footwear":[]"#));
+        plan.extent = Some("invented".into());
+        assert!(figure_point_prompt(&points, Some(&plan)).is_err());
+    }
+
+    #[test]
+    fn sparse_figure_hints_keep_original_ids_and_limit_the_vocabulary() {
+        let points = [[23, 80], [252, 280], [411, 300]];
+        let mut plan: FigureRefinement = serde_json::from_value(json!({
+            "traits":["chibi","partialArmor"],
+            "dots":[{"layer":"gear","zone":"head","sealed":true},null,
+                {"layer":"clothing","zone":"arm","sealed":false}]
+        }))
+        .unwrap();
+        let prompt = figure_point_prompt(&points, Some(&plan)).unwrap();
+        assert!(prompt.ends_with(r#"{"clothing/arm":[[3,411,300]],"sealed":[[1,23,80]]}."#));
+        for name in ["sleeve", "arm", "bracer", "visor"] {
+            assert!(prompt.contains(&format!(r#""{name}":[]"#)));
+        }
+        assert!(!prompt.contains(r#""eye":[]"#));
+        assert!(!prompt.contains(r#""pants":[]"#));
+        assert!(figure_point_prompt(&points, None)
+            .unwrap()
+            .contains("[2,252,280]"));
+        assert!(figure_point_prompt(&points[..1], Some(&plan)).is_err());
+        assert!(figure_point_prompt(&[[640, 0]], None).is_err());
+        plan.dots[0].as_mut().unwrap().sealed = false;
+        let open = figure_point_prompt(&points, Some(&plan)).unwrap();
+        assert!(open.contains(r#""eyebrow":[]"#) && open.contains(r#""eye":[]"#));
+        plan.dots[0].as_mut().unwrap().zone = Some("invalid".into());
+        assert!(figure_point_prompt(&points, Some(&plan)).is_err());
+        plan.dots.clear();
+        plan.dots.push(None);
+        assert!(figure_point_prompt(&[[0, 0]], Some(&plan)).is_err());
+    }
 
     #[test]
     fn structure_needs_two_distinct_landmarks_and_a_matching_image() {

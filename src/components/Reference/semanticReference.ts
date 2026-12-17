@@ -29,6 +29,8 @@ export interface SemanticCandidate extends SemanticRegion {
   faceIndices: number[];
   structural?: boolean;
   figurePart?: import("./figure").FigurePart;
+  figureZone?: import("./figure").FigureZone;
+  figureReview?: boolean;
   geometryRelief?: boolean;
   subdividesWholeParts?: boolean;
   lightPanel?: boolean;

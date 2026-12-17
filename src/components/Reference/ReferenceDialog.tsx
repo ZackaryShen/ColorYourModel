@@ -1,4 +1,5 @@
-import { FIGURE_SIDE, figureLabels, figureNames, markFigure, spacing, type FigureRegion } from "./figure";
+import figureExtents from "./figureExtents.json";
+import { bottomMarkers, unpackFigureReply, type FigureScope, FIGURE_SIDE, directFigureLabels, figureLabels, figureLayers, figureNames, markFigure, spacing, traitNames, type FigureRegion } from "./figure";
 import type { StructureGroup, StructureJob } from "./structure";
 import { geometryPreview } from "./geometryPreview";
 import type { motorcycleMaterials } from "./motorcycleMaterials";
@@ -133,6 +134,8 @@ export function ReferenceDialog({
   const geometrySources = useRef<number[]>([]);
   const [mode, setMode] = useState<"semantic" | "panda">("semantic");
   const isSemantic = mode === "semantic";
+  const [figureScope, setFigureScope] = useState<FigureScope>("auto");
+  const [hierarchical, setHierarchical] = useState(false);
   const [focus, setFocus] = useState("");
   const [semanticItems, setSemanticItems] = useState<SemanticCandidate[]>([]);
   const [semanticSubject, setSemanticSubject] = useState<Pick<SemanticAnalysis, "subject" | "category"> | null>(null);
@@ -460,9 +463,9 @@ export function ReferenceDialog({
         if (strategy === "figure" && bound) {
           const guide = frame.figureGuide?.();
           if (!guide?.points.length) throw Error(l("请放大人物，让目标清晰可见。", "Zoom in on the figure."));
-          setAnalysisStatus(l("正在核对参考图与白模（1/2）…", "Checking photos against the model (1/2)…"));
+          setAnalysisStatus(l("正在核对参考图与白模…", "Checking photos against the model…"));
           const check = await invoke<{ matched: boolean; excluded: number[] }>(
-            "check_figure_reference", { config, references, cleanView: frame.image },
+            "check_figure_reference", { config, references, cleanView: frame.image, hierarchical },
           );
           if (!stillCurrent()) return;
           const matched = references.filter((_, i) => !check.excluded.includes(i + 1));
@@ -470,14 +473,40 @@ export function ReferenceDialog({
             throw Error(l("参考图与白模不符或可见特征不足。请核对主图，散件可尝试独立件初筛。",
               "Insufficient agreement between photos and model. Check the primary photo or try separate pieces."));
           }
-          setAnalysisStatus(l("正在识别人物部位（2/2）…", "Identifying figure parts (2/2)…"));
+          setAnalysisStatus(hierarchical
+            ? l("正在区分人物、服装、装备与场景…", "Separating the figure, clothing, gear and scene…")
+            : l("正在识别人物部位…", "Identifying figure parts…"));
           const markedView = await markFigure(frame.image, guide.points);
           if (!stillCurrent()) return;
-          const result = await invoke<unknown>("classify_figure_points", {
+          const spacingWorld = guide.span * spacing / FIGURE_SIDE;
+          const bottom = bottomMarkers(bound.mesh, guide.points, axes.up, spacingWorld);
+          const requestPoints = {
+            scope: figureScope, bottom,
             config, references: matched, cleanView: frame.image, markedView,
-          });
+            points: hierarchical ? guide.points.map(({ x, y }) => [x, y]) : null,
+          };
+          const reply = await invoke<unknown>("classify_figure_points", { ...requestPoints, parents: null });
+          const result = unpackFigureReply(reply, guide.points, figureScope, { bottom, flat: guide.flat });
           if (!stillCurrent()) return;
-          const { labels, conflicts } = figureLabels(result, guide.points.length);
+          const plan = hierarchical ? figureLayers(result, guide.points.length) : null;
+          let detail: unknown;
+          if (plan?.refine.dots.some(Boolean)) {
+            setAnalysisStatus(l("正在按大类细分身体部位、衣物和装备…", "Refining body parts, garments and gear…"));
+            detail = unpackFigureReply(await invoke<unknown>("classify_figure_points",
+              { ...requestPoints, parents: plan.refine }), guide.points);
+            if (!stillCurrent()) return;
+          }
+          const { labels, conflicts, review, paintOnly, extent, cuts } = plan
+            ? figureLabels(plan, detail)
+            : directFigureLabels(result, guide.points.length);
+          if (!labels.some(Boolean) && cuts) throw Error(l(
+            "已跳过截面和装配面，未找到可分区的外表面。请旋转模型后重试。",
+            "No supported exterior after skipping cut and mating surfaces. Rotate the model and retry.",
+          ));
+          if (!labels.some(Boolean) && paintOnly) throw Error(l(
+            "参考图细节只见于涂装，白模上没有可确认的对应形状。",
+            "The reference markings have no confirmed shape on this mesh.",
+          ));
           if (!labels.some(Boolean)) throw Error(l("参考图与当前盘缺少可核对的人物特征。请换视角或尝试独立件初筛。",
             "No supported figure features. Try another angle or check separate pieces."));
           setAnalysisStatus(l("正在按曲面与折角划分人物部件…", "Growing figure regions along the surface…"));
@@ -488,33 +517,46 @@ export function ReferenceDialog({
           if (!profile) throw Error(l("人物范围模板生成失败。", "Could not build the figure envelope."));
           const groups = await invoke<FigureRegion[]>("grow_figure_regions", {
             tabId: tab, revision, input: { labels, faces: guide.points.map(p => p.face), profile,
-              spacing: guide.span * spacing / FIGURE_SIDE, direction: guide.towardCamera },
+              spacing: spacingWorld, sectionUp: extent ? axes.up : null, direction: guide.towardCamera },
           });
           if (!stillCurrent()) return;
           if (!groups.length) throw Error(l("定位点相互冲突，请调整视角。", "Conflicting landmarks. Adjust the view."));
           const counts = new Map<string, number>();
           setView(frame);
           setVisionResult({ count: groups.length, seconds: Math.round((performance.now() - startedAt) / 1000) });
-          setSemanticSubject({ subject: l("人物与场景", "Figure and scene"), category: l("候选分区", "Proposals") });
-          setSemanticItems(groups.map(({ part, faceIndices }, i) => {
+          setSemanticSubject({ subject: l("人物与场景", "Figure and scene"),
+            category: hierarchical ? l("层级识别", "Hierarchical") : l("直接识别", "Direct") });
+          const preview = groups.map<SemanticCandidate>(({ part, faceIndices, seeds }, i) => {
+            const sites = new Set(seeds.map(id => plan?.refine.dots[id - 1]?.zone));
+            const figureZone = sites.size === 1 ? plan?.refine.dots[seeds[0] - 1]?.zone ?? undefined : undefined;
+            const figureReview = seeds.some(id => review.has(id));
             const n = (counts.get(part) ?? 0) + 1;
             counts.set(part, n);
             const name = figureNames[part][language === "zh" ? 0 : 1];
             return {
-              id: "figure-" + i, kind: "part", structural: true, figurePart: part, accepted: true, faceIndices,
+              id: "figure-" + i, kind: "part", structural: true, figurePart: part, accepted: !figureReview,
+              figureZone, figureReview, faceIndices,
               name: n === 1 ? name : name + " " + n, color: null, anchor: null, partIds: [], contour: [],
               evidence: { image: 0, point: [0, 0] },
             };
-          }));
+          });
+          setSemanticItems(preview);
+          const pending = preview.filter(item => item.figureReview).length;
+          const traits = plan?.refine.traits.map(t => traitNames[t][language === "zh" ? 0 : 1]).join(" · ");
           const used = groups.reduce((sum, g) => sum + g.seeds.length, 0);
-          const warning = conflicts ? l(
-            `另有 ${conflicts} 个定位点有多个类别，已跳过。`,
-            `Conflicting landmarks skipped: ${conflicts}. `,
-          ) : "";
-          setNote(l(
-            `采用 ${matched.length}/${references.length} 张图、${used}/${labels.length} 个定位点。${warning}请旋转检查遮挡和衣物交界，可改类或取消勾选。`,
-            `Used ${matched.length}/${references.length} photos and ${used}/${labels.length} landmarks. ${warning}Rotate to check seams. Change or uncheck incorrect categories.`,
-          ));
+          setNote([
+            extent && figureExtents[extent].name[language === "zh" ? 0 : 1],
+            traits,
+            cuts && l(`已跳过 ${cuts} 个截面或装配面定位点。`, `Cut or mating surface markers skipped: ${cuts}.`),
+            l(`采用 ${matched.length}/${references.length} 张图、${used}/${labels.length} 个定位点。`,
+              `Used ${matched.length}/${references.length} photos and ${used}/${labels.length} landmarks.`),
+            conflicts && l(`已跳过 ${conflicts} 个冲突点。`, `Conflicting landmarks skipped: ${conflicts}.`),
+            paintOnly && l(`${paintOnly} 个点只见涂装，未分区。`, `Paint-only points skipped: ${paintOnly}.`),
+            pending && l(`${pending} 个细节或跨类候选默认未勾选，请逐项预览。`,
+              `${pending} fine or disputed regions start unchecked. Select to preview.`),
+            l("请旋转检查遮挡和衣物交界，可改类或取消勾选。",
+              "Rotate to check seams. Change or uncheck incorrect categories."),
+          ].filter(Boolean).join(" "));
           return;
         }
         if (strategy === "structure" && bound) {
@@ -1396,12 +1438,28 @@ export function ReferenceDialog({
               : l("配置视觉服务", "Set up vision provider")}
           </button>
           {providerConfigured && isSemantic && !assemblyMesh && !hidden.size && !focus.trim() && !wall && (
-            <button type="button" className="cym-btn"
-              disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
-              title={l("先核对参考图，再识别部位，最多调用两次视觉服务。", "Check photo agreement, then identify parts. Up to two vision requests.")}
-              onClick={() => void analyze(true, "figure")}>
-              {l("AI 人物分区（实验）", "AI figure regions (experimental)")}
-            </button>
+            <>
+              <button type="button" className="cym-btn"
+                disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
+                onClick={() => void analyze(true, "figure")}>
+                {l("AI 人物分区（实验）", "AI figure regions (experimental)")}
+              </button>
+              <label className="reference-semantic-choice">
+                {l("人物范围", "Figure extent")}
+                <select value={figureScope} disabled={busy || saving}
+                  onChange={e => { clearResult(true); setFigureScope(e.target.value as FigureScope); }}>
+                  <option value="auto">{l("自动判断", "Automatic")}</option>
+                  <option value="whole">{l("全身", "Full figure")}</option>
+                  {Object.entries(figureExtents).map(([key, item]) =>
+                    <option key={key} value={key}>{item.name[language === "zh" ? 0 : 1]}</option>)}
+                </select>
+              </label>
+              <label className="reference-semantic-choice">
+                <input type="checkbox" checked={hierarchical} disabled={busy || saving}
+                  onChange={e => setHierarchical(e.target.checked)} />
+                {l("人物层级识别（最多 3 次请求）", "Hierarchical figure recognition (up to 3 requests)")}
+              </label>
+            </>
           )}
           {providerConfigured && isSemantic && !assemblyMesh && !hidden.size && !focus.trim() && !wall && (
             <button type="button" className="cym-btn"

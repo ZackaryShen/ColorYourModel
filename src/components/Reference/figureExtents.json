@@ -1,0 +1,6 @@
+{
+  "head": {"name": ["头像", "Head only"], "zones": ["head", "neck"]},
+  "bust": {"name": ["胸像", "Bust"], "zones": ["head", "neck", "torso", "arm", "hand"]},
+  "upperBody": {"name": ["半身像", "Upper body"], "zones": ["head", "neck", "torso", "waist", "arm", "hand"]},
+  "partial": {"name": ["局部造型", "Partial figure"], "zones": []}
+}

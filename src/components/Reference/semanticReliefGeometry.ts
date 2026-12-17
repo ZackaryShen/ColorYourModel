@@ -61,7 +61,7 @@ function workBudget(active: () => boolean) {
   };
 }
 
-function unitNormal({ vertices, faces }: ReliefMesh, id: number): IndexedFace["normal"] | null {
+export function unitNormal({ vertices, faces }: ReliefMesh, id: number): IndexedFace["normal"] | null {
   const a = 3 * faces[id * 3], b = 3 * faces[id * 3 + 1], c = 3 * faces[id * 3 + 2];
   const ux = vertices[b] - vertices[a], uy = vertices[b + 1] - vertices[a + 1], uz = vertices[b + 2] - vertices[a + 2];
   const vx = vertices[c] - vertices[a], vy = vertices[c + 1] - vertices[a + 1], vz = vertices[c + 2] - vertices[a + 2];

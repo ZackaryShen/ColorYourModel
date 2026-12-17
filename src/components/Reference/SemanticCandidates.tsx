@@ -1,6 +1,6 @@
 import type { ReferenceImage } from "./ReferenceImages";
 import type { SemanticAnalysis, SemanticCandidate } from "./semanticReference";
-import { figureNames, type FigurePart } from "./figure";
+import { zoneNames, figureLayerNames, figureNames, layerOf, type FigurePart } from "./figure";
 import { candidateHighlight } from "./semanticReference";
 
 const kindLabel = {
@@ -52,8 +52,11 @@ export function SemanticCandidates({
               <select aria-label={l("更改分区类别", "Change category") + " · " + region.name}
                 value={region.figurePart} disabled={disabled}
                 onChange={e => onFigureChange(region.id, e.target.value as FigurePart)}>
-                {Object.entries(figureNames).map(([code, name]) =>
-                  <option key={code} value={code}>{name[zh ? 0 : 1]}</option>)}
+                {Object.entries(figureLayerNames).map(([layer, label]) =>
+                  <optgroup key={layer} label={label[zh ? 0 : 1]}>
+                    {(Object.keys(figureNames) as FigurePart[]).filter(part => layerOf[part] === layer).map(part =>
+                      <option key={part} value={part}>{figureNames[part][zh ? 0 : 1]}</option>)}
+                  </optgroup>)}
               </select>
             </label>
           )}
@@ -64,7 +67,9 @@ export function SemanticCandidates({
               ? l("查看证据", "Show evidence") : l("调整零件", "Adjust parts")}
           </button>}
           <small>
-            {kindLabel[region.kind][zh ? 0 : 1]} · {region.faceIndices.length
+            {region.figureReview && !region.accepted && <strong>{l("待核对", "Review")} · </strong>}
+            {region.figureZone && <>{zoneNames[region.figureZone][zh ? 0 : 1]} · </>}
+            {(region.figurePart ? figureLayerNames[layerOf[region.figurePart]] : kindLabel[region.kind])[zh ? 0 : 1]} · {region.faceIndices.length
               ? faceCounts[index] + " " + l("面", "faces")
               : l("没有落到可选的白模表面", "No selectable model faces")}
             {region.color && <span className="reference-source-color">

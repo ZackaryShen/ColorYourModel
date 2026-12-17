@@ -4,7 +4,32 @@ use super::seeded::{dist3, face_centroid, Key};
 use crate::mesh::model::MeshModel;
 use petgraph::graph::NodeIndex;
 use serde::{Deserialize, Serialize};
-use std::{cmp::Reverse, collections::BinaryHeap};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap},
+    sync::OnceLock,
+};
+
+#[derive(Deserialize)]
+pub(crate) struct Part {
+    pub layer: String,
+    pub zones: Vec<String>,
+    pub name: [String; 2],
+    #[serde(default)]
+    pub sealed: bool,
+    size: String,
+}
+
+// The prompt, correction menu and growth limits use the same local vocabulary.
+pub(crate) fn catalog() -> &'static BTreeMap<String, Part> {
+    static PARTS: OnceLock<BTreeMap<String, Part>> = OnceLock::new();
+    PARTS.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../src/components/Reference/figureCatalog.json"
+        ))
+        .expect("invalid built-in figure catalog")
+    })
+}
 
 #[derive(Deserialize)]
 pub(crate) struct FigureInput {
@@ -12,6 +37,8 @@ pub(crate) struct FigureInput {
     pub labels: Vec<Option<String>>,
     pub direction: [f32; 3],
     pub spacing: f32,
+    #[serde(rename = "sectionUp")]
+    pub section_up: Option<[f32; 3]>,
     // One quadrant of the OpenSCAD solid of revolution, (depth, radius).
     pub profile: Vec<[f32; 2]>,
 }
@@ -28,6 +55,9 @@ impl FigureInput {
     fn validate(&self, n: usize) -> Result<(), String> {
         let norm = self.direction.iter().map(|v| v * v).sum::<f32>();
         if !(0.999..=1.001).contains(&norm)
+            || self
+                .section_up
+                .is_some_and(|up| !(0.999..=1.001).contains(&up.iter().map(|v| v * v).sum::<f32>()))
             || !self.spacing.is_finite()
             || self.spacing <= 0.0
             || !(1..=80).contains(&self.faces.len())
@@ -37,7 +67,7 @@ impl FigureInput {
                 .labels
                 .iter()
                 .flatten()
-                .any(|s| s.is_empty() || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_lowercase()))
+                .any(|s| !catalog().contains_key(s))
             || !(2..=32).contains(&self.profile.len())
             || self.profile[0][0] != 0.0
             || self
@@ -75,11 +105,36 @@ pub(crate) fn grow(mesh: &MeshModel, input: FigureInput) -> Result<Vec<FigurePat
     if mesh.face_adjacency.node_count() != n || mesh.normals.len() != n {
         return Err("Figure topology is unavailable".into());
     }
+    // A cut can be invisible from the front. Block the actual end faces before
+    // growth, including unsampled triangles. Leave the sculpted rim editable.
+    let mut section = vec![false; n];
+    if let Some(up) = input.section_up {
+        let height = |p: &[f32; 3]| p[0] * up[0] + p[1] * up[1] + p[2] * up[2];
+        let (low, high) = mesh
+            .vertices
+            .iter()
+            .map(height)
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), h| {
+                (lo.min(h), hi.max(h))
+            });
+        // Match bottomMarkers: one thousandth of a sampling pitch.
+        let limit = low + input.spacing * 0.001;
+        if high > limit {
+            for (i, face) in mesh.faces.iter().enumerate() {
+                section[i] = face
+                    .iter()
+                    .all(|&v| height(&mesh.vertices[v as usize]) <= limit);
+            }
+        }
+    }
     let mut labels = input.labels.clone();
     let mut owner = vec![usize::MAX; n];
     let mut cost = vec![f32::INFINITY; n];
     let mut queue = BinaryHeap::new();
     for (id, &face) in input.faces.iter().enumerate() {
+        if section[face as usize] {
+            continue;
+        }
         let slot = &mut owner[face as usize];
         if *slot != usize::MAX {
             if labels[*slot] != labels[id] {
@@ -100,9 +155,11 @@ pub(crate) fn grow(mesh: &MeshModel, input: FigureInput) -> Result<Vec<FigurePat
         .iter()
         .map(|part| {
             input.spacing
-                * match part.as_deref() {
-                    Some("face" | "neck" | "hand" | "foot" | "accessory") | None => 1.0,
-                    Some("base" | "effect" | "wing" | "mount") => 2.0,
+                * match part.as_ref().map(|key| catalog()[key].size.as_str()) {
+                    // At most half the minimum marker separation for a facial detail.
+                    Some("fine") => 0.5,
+                    Some("small") | None => 1.0,
+                    Some("broad") => 2.0,
                     _ => 1.5,
                 }
         })
@@ -116,7 +173,7 @@ pub(crate) fn grow(mesh: &MeshModel, input: FigureInput) -> Result<Vec<FigurePat
         let origin = centers[input.faces[seed] as usize];
         for nb in mesh.face_adjacency.neighbors(NodeIndex::new(i)) {
             let j = nb.index();
-            if cost[j] <= d.0 {
+            if section[j] || cost[j] <= d.0 {
                 continue;
             }
             let a = mesh.normals[i];
@@ -202,6 +259,7 @@ mod tests {
             labels: vec![Some("hand".into()), Some("hand".into())],
             direction: [0., 0., 1.],
             spacing: 2.,
+            section_up: None,
             profile: vec![[0., 1.], [0.7, 0.]],
         }
     }
@@ -221,6 +279,42 @@ mod tests {
             .flat_map(|r| r.face_indices.iter())
             .all(|&f| f != 1 && f != 4));
     }
+    #[test]
+    fn a_partial_figure_blocks_bottom_seeds_and_growth_across_the_rim() {
+        let mut m = strip();
+        m.vertices[0][2] = 0.25;
+        m.compute_normals();
+        let mut input = job();
+        input.section_up = Some([0., 0., 1.]);
+        // Put the disconnected back sheet above the cut plane as well.
+        for vertex in &mut m.vertices[6..] {
+            vertex[2] = 1.;
+        }
+        let patches = grow(&m, input).unwrap();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].face_indices, vec![0]);
+        let mut invalid = job();
+        invalid.section_up = Some([0.; 3]);
+        assert!(grow(&m, invalid).is_err());
+    }
+
+    #[test]
+    fn facial_details_cannot_expand_like_large_surfaces() {
+        let m = strip();
+        let mut input = job();
+        input.faces = vec![0];
+        input.labels = vec![Some("eyebrow".into())];
+        input.spacing = 0.8;
+        assert_eq!(grow(&m, input).unwrap()[0].face_indices, vec![0]);
+        for (key, part) in catalog() {
+            assert!(key.bytes().all(|c| c.is_ascii_lowercase()));
+            assert!(matches!(
+                part.size.as_str(),
+                "fine" | "small" | "regular" | "broad"
+            ));
+        }
+    }
+
     #[test]
     fn bounds_growth_and_abstains_on_ambiguous_faces() {
         let m = strip();

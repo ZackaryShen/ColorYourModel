@@ -735,7 +735,7 @@ it.each([true, false])("keeps the structural preview separate from semantic nami
   });
 });
 
-it("previews a figure and corrects one label without changing its geometry or sending another request", async () => {
+function setupFigurePreview() {
   editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "" });
   Object.assign(document.createElement("canvas").getContext("2d")!, {
     beginPath() {}, arc() {}, fill() {}, stroke() {}, fillText() {},
@@ -745,16 +745,49 @@ it("previews a figure and corrects one label without changing its geometry or se
     postMessage() { this.onmessage?.({data: {band: [[0,1],[.7,0]]}}); }
     terminate() {}
   });
+}
+
+it("skips the detail call for terminal layers and allows manual changes across layers", async () => {
+  setupFigurePreview();
+  const original = stubs.invoke.getMockImplementation()!;
+  stubs.invoke.mockImplementation(async (cmd, params) => {
+    if (cmd === "check_figure_reference") return { matched: true, excluded: [] };
+    if (cmd === "classify_figure_points") return {
+      layout: "fragments", evidence: ["outline", "crest"], layers: { wing: [1, 2, 3] },
+    };
+    if (cmd === "grow_figure_regions") {
+      expect(params.input.labels).toEqual(["wing", "wing", "wing"]);
+      return [{ part: "wing", seeds: [1, 2, 3], faceIndices: [0, 1, 2] }];
+    }
+    return original(cmd, params);
+  });
+  start("semantic");
+  await screen.findByAltText("panda.png");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Hierarchical figure recognition/ }));
+  fireEvent.click(screen.getByRole("button", { name: "AI figure regions (experimental)" }));
+  const selector = await screen.findByLabelText("Change category · Wing");
+  fireEvent.change(selector, { target: { value: "armor" } });
+  expect(screen.getByText(/Gear · 3 faces/)).toBeTruthy();
+  expect(stubs.invoke.mock.calls.filter(([name]) => name === "classify_figure_points")).toHaveLength(1);
+});
+
+it("previews a figure and corrects one label without changing its geometry or sending another request", async () => {
+  setupFigurePreview();
   const original = stubs.invoke.getMockImplementation()!;
   stubs.invoke.mockImplementation(async (cmd, params) => {
     if (cmd === "check_figure_reference") {
       expect(params.references).toHaveLength(2);
       return { matched: true, excluded: [1] };
     }
-    if (cmd === "classify_figure_points") expect(params.references.map((r: {view: string}) => r.view)).toEqual(["side"]);
-    if (cmd === "classify_figure_points") return {
-      layout: "figure", evidence: ["pose", "boots"], regions: { face: [1, 3], jacket: [2, 3] },
-    };
+    if (cmd === "classify_figure_points") {
+      expect(params.references.map((r: {view: string}) => r.view)).toEqual(["side"]);
+      expect(params.points).toEqual([[50, 30], [100, 80], [160, 90]]);
+      if (params.parents === null) return {
+        layout: "figure", evidence: ["pose", "boots"], layers: { body: [1, 3], clothing: [2, 3] },
+      };
+      expect(params.parents.dots).toMatchObject([{ layer: "body" }, { layer: "clothing" }, null]);
+      return { regions: { face: [1], jacket: [2] } };
+    }
     if (cmd === "grow_figure_regions") {
       expect(params).toMatchObject({ revision:11,tabId:5,input:{faces:[0,2,1],labels:["face","jacket",null],spacing:10} });
       return [{part:"face",seeds:[1],faceIndices:[0,1]},{part:"jacket",seeds:[2],faceIndices:[2]}];
@@ -768,13 +801,14 @@ it("previews a figure and corrects one label without changing its geometry or se
   });
   await screen.findByAltText("side.png");
   fireEvent.change(screen.getByLabelText("View for side.png"), { target: { value: "side" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: /Hierarchical figure recognition/ }));
   fireEvent.click(screen.getByRole("button", {name:"AI figure regions (experimental)"}));
   await screen.findByText(/Conflicting landmarks skipped: 1/);
   const selector = await screen.findByLabelText("Change category · Outer garment");
   fireEvent.change(selector,{target:{value:"hand"}});
   fireEvent.click(screen.getByRole("checkbox",{name:"Face"}));
   expect(screen.getByText("Visible faces 2")).toBeTruthy();
-  expect(stubs.invoke.mock.calls.filter(([name])=>name==="classify_figure_points")).toHaveLength(1);
+  expect(stubs.invoke.mock.calls.filter(([name])=>name==="classify_figure_points")).toHaveLength(2);
   fireEvent.click(screen.getByRole("button",{name:"Confirm selected regions"}));
   await waitFor(()=>expect(close).toHaveBeenCalledOnce());
   expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
@@ -795,4 +829,113 @@ it("rejects a mismatched figure before submitting marked views or growing region
   await screen.findByText(/Insufficient agreement/);
   expect(stubs.invoke.mock.calls.map(([cmd]) => cmd)).not.toContain("classify_figure_points");
   expect(stubs.invoke.mock.calls.map(([cmd]) => cmd)).not.toContain("grow_figure_regions");
+});
+
+it("defaults to direct figure recognition with one classification after verification", async () => {
+  setupFigurePreview();
+  const original = stubs.invoke.getMockImplementation()!;
+  stubs.invoke.mockImplementation(async (cmd, params) => {
+    if (cmd === "check_figure_reference") {
+      expect(params.hierarchical).toBe(false);
+      return { matched: true, excluded: [] };
+    }
+    if (cmd === "classify_figure_points") {
+      expect(params).toMatchObject({ points: null, parents: null });
+      return { layout: "figure", evidence: ["pose", "boots"], regions: { hand: [1, 2], arm: [2] } };
+    }
+    if (cmd === "grow_figure_regions") {
+      expect(params.input.labels).toEqual(["hand", null, null]);
+      return [{ part: "hand", seeds: [1], faceIndices: [0] }];
+    }
+    return original(cmd, params);
+  });
+  start("semantic");
+  await screen.findByAltText("panda.png");
+  fireEvent.click(screen.getByRole("button", { name: "AI figure regions (experimental)" }));
+  await screen.findByLabelText("Change category · Hand");
+  expect(stubs.invoke.mock.calls.filter(([name]) => name === "classify_figure_points")).toHaveLength(1);
+});
+
+it("keeps uncertain sleeves and fine details out of confirmation until selected", async () => {
+  setupFigurePreview();
+  const original = stubs.invoke.getMockImplementation()!;
+  stubs.invoke.mockImplementation(async (cmd, params) => {
+    if (cmd === "check_figure_reference") return { matched: true, excluded: [] };
+    if (cmd === "classify_figure_points") {
+      if (!params.parents) return {
+        layout: "figure", traits: ["chibi", "partialArmor"], evidence: ["fringe", "outfit"],
+        layers: { body: [1, 2], gear: [3] }, zones: { head: [1], arm: [2, 3] },
+      };
+      expect(params.parents.traits).toEqual(["chibi", "partialArmor"]);
+      return { regions: { eyebrow: [1], sleeve: [2], bracer: [3] } };
+    }
+    if (cmd === "grow_figure_regions") return [
+      { part: "eyebrow", seeds: [1], faceIndices: [0] },
+      { part: "sleeve", seeds: [2], faceIndices: [2] },
+      { part: "bracer", seeds: [3], faceIndices: [1] },
+    ];
+    return original(cmd, params);
+  });
+  const close = start("semantic");
+  await screen.findByAltText("panda.png");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Hierarchical figure recognition/ }));
+  fireEvent.click(screen.getByRole("button", { name: "AI figure regions (experimental)" }));
+  const brow = await screen.findByRole("checkbox", { name: "Eyebrow" });
+  expect((brow as HTMLInputElement).checked).toBe(false);
+  expect((screen.getByRole("checkbox", { name: "Sleeve" }) as HTMLInputElement).checked).toBe(false);
+  fireEvent.click(brow);
+  fireEvent.click(screen.getByRole("button", { name: "Confirm selected regions" }));
+  await waitFor(() => expect(close).toHaveBeenCalledOnce());
+  expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
+    tabId: 5, revision: 11, regions: [{ name: "Eyebrow", faceIndices: [0] }, { name: "Arm armor", faceIndices: [1] }],
+  });
+});
+
+it("refines a bust independently of its pedestal and leaves section caps unlabeled", async () => {
+  setupFigurePreview();
+  const original = stubs.invoke.getMockImplementation()!;
+  stubs.invoke.mockImplementation(async (cmd, params) => {
+    if (cmd === "check_figure_reference") return { matched: true, excluded: [] };
+    if (cmd === "classify_figure_points") {
+      if (!params.parents) return {
+        layout: "figure", extent: "bust", evidence: ["visor", "crest"], traits: ["fullArmor"],
+        layers: { gear: [1, 3], base: [2] }, zones: { head: [1], torso: [3] }, sealed: [1], cutSurfaces: [3],
+      };
+      expect(params.parents).toMatchObject({ extent: "bust", dots: [{ sealed: true }, null, null] });
+      return { regions: { visor: [1], breastplate: [3] } };
+    }
+    if (cmd === "grow_figure_regions") {
+      expect(params.input.labels).toEqual(["visor", "base", null]);
+      return [{part:"visor",seeds:[1],faceIndices:[0]}, {part:"base",seeds:[2],faceIndices:[2]}];
+    }
+    return original(cmd, params);
+  });
+  start("semantic");
+  await screen.findByAltText("panda.png");
+  fireEvent.click(screen.getByRole("checkbox", { name: /Hierarchical figure recognition/ }));
+  fireEvent.click(screen.getByRole("button", { name: "AI figure regions (experimental)" }));
+  await screen.findByText(/Bust.*Full armor.*Cut or mating surface markers skipped: 1/);
+});
+
+it("uses a manual waist-up extent even if a full-length photo misleads the model", async () => {
+  setupFigurePreview();
+  const original = stubs.invoke.getMockImplementation()!;
+  stubs.invoke.mockImplementation(async (cmd, params) => {
+    if (cmd === "check_figure_reference") return { matched: true, excluded: [] };
+    if (cmd === "classify_figure_points") {
+      expect(params.scope).toBe("upperBody");
+      return { layout: "figure", extent: "whole", evidence: ["crest", "sleeve"], regions: { hand: [1], leg: [2] } };
+    }
+    if (cmd === "grow_figure_regions") {
+      expect(params.input.labels).toEqual(["hand", null, null]);
+      expect(params.input.sectionUp).toEqual([0,0,1]);
+      return [{part:"hand",seeds:[1],faceIndices:[0]}];
+    }
+    return original(cmd, params);
+  });
+  start("semantic");
+  await screen.findByAltText("panda.png");
+  fireEvent.change(screen.getByRole("combobox", { name: /Figure extent/ }), { target: { value: "upperBody" } });
+  fireEvent.click(screen.getByRole("button", { name: "AI figure regions (experimental)" }));
+  await screen.findByText(/Upper body.*Conflicting landmarks skipped: 1/);
 });

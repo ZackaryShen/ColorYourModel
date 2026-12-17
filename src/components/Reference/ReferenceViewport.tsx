@@ -1,4 +1,4 @@
-import { FIGURE_SIDE, figurePoints, type FigureGuide } from "./figure";
+import { FIGURE_SIDE, flatMarkers, figurePoints, type FigureGuide } from "./figure";
 import { lateralMeasure } from "./motorcyclePlane";
 import {
   forwardRef,
@@ -384,7 +384,8 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
             semantic,
             figureGuide: () => {
               const raster = readReferenceFaceRaster(renderer, geometry, ids, locked, FIGURE_SIDE, FIGURE_SIDE);
-              return { points: figurePoints(raster), span: (locked.right-locked.left)/locked.zoom,
+              const points = figurePoints(raster);
+              return { points, flat: flatMarkers(mesh, points, raster), span: (locked.right-locked.left)/locked.zoom,
                 towardCamera: raster.towardCamera! };
             },
             project: (p) => project(new T.Vector3(...p), locked),
