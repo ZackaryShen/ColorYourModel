@@ -1,5 +1,6 @@
+import { refineJunctions } from "./motorcycleHardware";
 import { Triangle, Vector3 } from "three";
-import { panelFinish, type Patch } from "./fairingFinish";
+import { Finish, panelFinish, type Patch } from "./fairingFinish";
 import { creaseNeighbors } from "./templateBoundary";
 
 type Mesh = { vertices: ArrayLike<number>; faces: ArrayLike<number> };
@@ -9,7 +10,13 @@ type Range = { firstFace: number; endFace: number };
 // Use the same 6° tight patch cut as the tank side panel fit. For tiny
 // bevels interpolate material evidence along shared edges, attenuated at
 // folds. Non-manifold edges, part boundaries and excluded faces block it.
-export function refinePanels(mesh: Mesh, ranges: Range[], frame: Frame, labels: Uint8Array, parts: (string | undefined)[]) {
+export function refinePanels(
+  mesh: Mesh,
+  ranges: Range[],
+  frame: Frame,
+  labels: Uint8Array,
+  parts: (string | undefined)[],
+) {
   const band: number[] = [];
   const count = labels.length,
     owner = new Uint8Array(count);
@@ -32,11 +39,23 @@ export function refinePanels(mesh: Mesh, ranges: Range[], frame: Frame, labels: 
     visited = new Uint8Array(count);
   const to = new Int32Array(3 * count),
     weights = new Float32Array(3 * count);
+  const bevels: number[] = [];
   const cut = Math.cos(Math.PI / 30),
     falloff = 1 - Math.cos((40 * Math.PI) / 180);
   for (const seed of band) {
     if (visited[seed]) continue;
-    const patch: Patch = { x: 0, depth: 0, height: 0, along: 0, outward: 0, up: 0, area: 0, span: 0, width: 0, rise: 0 };
+    const patch: Patch = {
+      x: 0,
+      depth: 0,
+      height: 0,
+      along: 0,
+      outward: 0,
+      up: 0,
+      area: 0,
+      span: 0,
+      width: 0,
+      rise: 0,
+    };
     let start = Infinity,
       end = -Infinity,
       low = Infinity,
@@ -69,6 +88,17 @@ export function refinePanels(mesh: Mesh, ranges: Range[], frame: Frame, labels: 
       patch.along += normal.dot(along) * size;
       patch.outward += normal.dot(across) * Math.sign(side) * size;
       patch.up += normal.dot(up) * size;
+      // The red sweep sits on the outward flank. Do not climb onto
+      // the roof or wrap under the return at the edge of the shell.
+      if (
+        x[f] > 0.6 &&
+        x[f] < 1.06 &&
+        height[f] > 0.9 &&
+        depth[f] > 0.4 &&
+        normal.dot(up) > -0.45 &&
+        normal.dot(up) < 0.56
+      )
+        bevels.push(f);
       const verts = [triangle.a, triangle.b, triangle.c];
       neighbors(f, -1, (next, k, dot) => {
         if (owner[next] !== owner[f]) return;
@@ -94,7 +124,13 @@ export function refinePanels(mesh: Mesh, ranges: Range[], frame: Frame, labels: 
     for (const f of faces) {
       labels[f] =
         1 +
-        panelFinish(patch, { x: x[f], depth: depth[f], height: height[f] }, labels[f] - 1, parts[f] ?? "", base / radius);
+        panelFinish(
+          patch,
+          { x: x[f], depth: depth[f], height: height[f] },
+          labels[f] - 1,
+          parts[f] ?? "",
+          base / radius,
+        );
     }
   }
 
@@ -127,4 +163,41 @@ export function refinePanels(mesh: Mesh, ranges: Range[], frame: Frame, labels: 
       }
     }
   }
+  // Walk up to 1/20 wheel radius along narrow chamfers. A hop costs
+  // half the altitude across the shared edge, normalized by wheel radius.
+  // Reuse the now idle diffusion buffer for edge widths.
+  const widths = weights.fill(0);
+  for (const f of bevels) {
+    if (labels[f] !== Finish.Shell + 1 || parts[f]) continue;
+    neighbors(f, Math.cos(Math.PI / 6), (other, k) => {
+      if (owner[f] !== owner[other]) return;
+      const a = triangle.a.fromArray(mesh.vertices, mesh.faces[3 * f + k] * 3);
+      const b = triangle.b.fromArray(mesh.vertices, mesh.faces[3 * f + ((k + 1) % 3)] * 3);
+      widths[3 * f + k] = (area[f] * radius) / a.distanceTo(b);
+    });
+  }
+  extendAccent(bevels, labels, to, widths);
+  refineJunctions(band, parts, labels, base / radius, x, depth, height, area);
+}
+
+export function extendAccent(band: number[], labels: Uint8Array, to: Int32Array, widths: Float32Array) {
+  const limit = 0.05;
+  const distances = new Float32Array(labels.length).fill(Infinity);
+  // Synchronous passes keep both mirror halves independent of face order.
+  const updates = new Map<number, number>();
+  for (let pass = 0; pass < 12; pass++) {
+    for (const f of band) {
+      if (labels[f] !== Finish.Shell + 1) continue;
+      for (let i = 3 * f; i < 3 * f + 3; i++) {
+        if (!(widths[i] > 0)) continue;
+        const source = to[i];
+        const cost = Math.fround(widths[i] + (labels[source] === Finish.Trim + 1 ? 0 : distances[source]));
+        if (cost < limit && cost < (updates.get(f) ?? distances[f])) updates.set(f, cost);
+      }
+    }
+    if (!updates.size) break;
+    for (const [f, cost] of updates) distances[f] = cost;
+    updates.clear();
+  }
+  for (const f of band) if (distances[f] < limit) labels[f] = Finish.Trim + 1;
 }

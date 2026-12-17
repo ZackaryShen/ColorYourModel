@@ -1,3 +1,4 @@
+import { finishHardware } from "./motorcycleHardware";
 import { refinePanels } from "./fairingPatches";
 import { hasSeparatedTrim } from "./fairingFinish";
 import { Box3, Triangle, Vector3 } from "three";
@@ -152,8 +153,11 @@ export function motorcycleMaterials(
     const meanRadius = (radii[0] + radii[1]) / 2;
     // The profile spans about four wheel radii between axles. Reject
     // choppers, compact scooters and unmatched wheel sizes.
-    if (sides.length === 2 && Math.min(...radii) > 0.8 * radius && base > meanRadius * 3.6 && base < meanRadius * 4.6)
-      refinePanels(mesh, sides, { front, along, across, up, base, radius: meanRadius }, labels, parts);
+    if (sides.length === 2 && Math.min(...radii) > 0.8 * radius && base > meanRadius * 3.6 && base < meanRadius * 4.6) {
+      const frame = { front, along, across, up, base, radius: meanRadius };
+      refinePanels(mesh, sides, frame, labels, parts);
+      finishHardware(mesh, ranges, sides, frame, labels);
+    }
   }
   for (const g of groups) for (const f of g.faceIndices) result[labels[f] - 1].faceIndices.push(f);
   return result.every((g) => g.faceIndices.length) ? result : null;
