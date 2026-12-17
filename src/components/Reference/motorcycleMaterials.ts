@@ -1,3 +1,4 @@
+import { refineWheelFinish } from "./wheelFinish";
 import { rearProfile } from "./motorcycleRear";
 import { finishHardware } from "./motorcycleHardware";
 import { refinePanels } from "./fairingPatches";
@@ -57,7 +58,8 @@ export function motorcycleMaterials(
     return box.getCenter(new Vector3());
   }
   const steering = center(fork);
-  const [front, rear] = wheels.map((g) => center([g])).sort((a, b) => a.distanceTo(steering) - b.distanceTo(steering));
+  const hubs = wheels.map((g) => center([g]));
+  const [front, rear] = [...hubs].sort((a, b) => a.distanceTo(steering) - b.distanceTo(steering));
   const base = front.distanceTo(rear);
   const along = rear.clone().sub(front).normalize();
   const up = center(saddle).sub(front);
@@ -65,8 +67,8 @@ export function motorcycleMaterials(
   const across = up.clone().cross(along);
   if (!base || !up.lengthSq() || steering.clone().sub(front).dot(along) > base * 0.35) return null;
   const origin = front.clone().lerp(rear, 0.5);
-  const radii = wheels.map((g) => {
-    const hub = center([g]);
+  const radii = wheels.map((g, index) => {
+    const hub = hubs[index];
     let radius = 0;
     for (const f of g.faceIndices)
       for (let i = 0; i < 3; i++)
@@ -159,6 +161,7 @@ export function motorcycleMaterials(
       const frame = { front, along, across, up, base, radius: meanRadius };
       refinePanels(mesh, sides, frame, labels, parts, rearProfile(rearPhotos));
       finishHardware(mesh, ranges, sides, frame, labels);
+      wheels.forEach((wheel, i) => refineWheelFinish(mesh, groups, labels, frame, wheel, hubs[i], radii[i]));
     }
   }
   for (const g of groups) for (const f of g.faceIndices) result[labels[f] - 1].faceIndices.push(f);
