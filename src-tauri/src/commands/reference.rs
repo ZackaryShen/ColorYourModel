@@ -1378,6 +1378,17 @@ mod tests {
         read_back_local_variants("CYM_RECESS", &["width", "depth"], "recess", Some(0));
     }
 
+    #[test]
+    #[ignore = "requires the motorcycle project and OpenSCAD wheel and axle previews"]
+    fn read_back_local_gear_variants() {
+        read_back_local_variants(
+            "CYM_GEAR",
+            &["front-tire", "rear-tire", "front-axle", "rear-axle"],
+            "gear",
+            Some(0),
+        );
+    }
+
     fn read_back_local_variants(prefix: &str, names: &[&str], file: &str, source_plate: Option<usize>) {
         use crate::export::threemf::{write_project_3mf, ProjectPlate, ProjectWritePurpose};
         use std::path::PathBuf;

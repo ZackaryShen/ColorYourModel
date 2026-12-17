@@ -35,6 +35,12 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
   const [width, setWidth] = useState(5);
   const [notch, setNotch] = useState(30);
   const [mode, setMode] = useState<ToolMode>("band");
+  const [gearDelta, setGearDelta] = useState(1);
+  const gear = mode === "wheel" || mode === "axle";
+  const required = gear ? 1 : 4;
+  const part = gear && picks.length ? binding?.authoredAssembly?.find(
+    r => r.firstFace <= picks[0].face && picks[0].face < r.endFace,
+  ) : undefined;
   const editGeometry = mode !== "band";
   const [widthDelta, setWidthDelta] = useState(2);
   const [depthDelta, setDepthDelta] = useState(0);
@@ -80,7 +86,7 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
     setError("");
   }
   function preview() {
-    if (!binding || !mesh) return;
+    if (!binding || !mesh || (gear && !part)) return;
     resetPreview();
     try {
       const points = picks.map((p) => p.position);
@@ -117,8 +123,8 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
         () =>
           finish(
             tr(
-              "色带计算超时，请缩小模型后重试。",
-              "Band calculation timed out. Retry with a smaller mesh.",
+              "模板计算超时，请缩小模型后重试。",
+              "Template calculation timed out. Retry with a smaller mesh.",
             ),
           ),
         60000,
@@ -136,11 +142,13 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
         },
         hidden: binding.hidden,
       };
-      const job: BandJob = mode === "recess"
-        ? { ...options, mode, picks, edit: { widthDelta, depthDelta } }
-        : mode === "rim"
-          ? { ...options, mode, points, edit: { depth: width, heightDelta, thicknessDelta } }
-          : { ...options, mode, points, wallFace: picks[3].face, width, notch };
+      const job: BandJob = gear
+        ? { ...options, mode, firstFace: part!.firstFace, endFace: part!.endFace, delta: gearDelta }
+        : mode === "recess"
+          ? { ...options, mode, picks, edit: { widthDelta, depthDelta } }
+          : mode === "rim"
+            ? { ...options, mode, points, edit: { depth: width, heightDelta, thicknessDelta } }
+            : { ...options, mode, points, wallFace: picks[3].face, width, notch };
       run.postMessage(job);
     } catch (e) {
       resetPreview();
@@ -153,7 +161,9 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
     setSaving(true);
     try {
       const region = {
-        name: mode === "recess" ? tr("开口槽内壁", "Slot walls")
+        name: mode === "wheel" ? tr("轮胎外圈", "Tire band")
+          : mode === "axle" ? tr("轮轴", "Axle pin")
+          : mode === "recess" ? tr("开口槽内壁", "Slot walls")
           : mode === "rim" ? tr("杯口沿", "Cup rim") : tr("杯口色带", "Rim band"),
         faceIndices: faces,
       };
@@ -208,8 +218,13 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
       editGeometry ? "Preview the geometry change after checking the picks and dimensions" : "Preview the band after checking the picks and dimensions",
     ),
   ];
-  const step = (mode === "recess" ? slotSteps : rimSteps)[picks.length];
-  const invalidEdit = mode === "recess"
+  const step = gear
+    ? !picks.length ? tr("点选一个独立零件", "Pick a separate part")
+      : part ? tr(`已选零件 ${part.objectId}`, `Selected part ${part.objectId}`)
+        : tr("请撤回并点选独立零件", "Undo and pick a separate part")
+    : (mode === "recess" ? slotSteps : rimSteps)[picks.length];
+  const invalidEdit = gear ? !part || !Number.isFinite(gearDelta) || Math.abs(gearDelta) < .01 || Math.abs(gearDelta) > 2
+    : mode === "recess"
     ? widthDelta === 0 && depthDelta === 0
     : width <= 0 || (mode === "rim" ? heightDelta === 0 && thicknessDelta === 0 : notch < 0 || notch > 120);
   return (
@@ -244,7 +259,7 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
                 }
                 onError={setError}
                 onPick={(face, position) => {
-                  if (!saving && picks.length < 4) {
+                  if (!saving && picks.length < required) {
                     resetPreview();
                     setPicks([...picks, { face, position }]);
                   }
@@ -264,11 +279,17 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
               <option value="band">{tr("杯口色带", "Rim band")}</option>
               <option value="rim">{tr("杯口改形", "Cup rim geometry")}</option>
               <option value="recess">{tr("开口槽改形", "Slot geometry")}</option>
+              {!!binding?.authoredAssembly?.length && <>
+                <option value="wheel">{tr("轮胎外径", "Tire diameter")}</option>
+                <option value="axle">{tr("轮轴长度", "Axle length")}</option>
+              </>}
             </select>
           </label>
           <strong>{step}</strong>
           <small>
-            {mode === "recess"
+            {gear ? tr("适用于平放的车轮或轴向对齐的圆销。最多改动 5%，上限 2 mm。预览后核对装配间隙。",
+              "Use a flat wheel or axis-aligned pin. Limit 5%, up to 2 mm. Check assembly clearance after preview.")
+              : mode === "recess"
               ? tr("拖动旋转，单击取点。适用于有对侧内壁和后壁的槽。", "Drag to orbit and click to pick. Use a slot with opposing side walls and a back wall.")
               : tr("拖动旋转，单击取点。适用于平整的圆形杯口。", "Drag to orbit and click to pick. Use a planar circular rim.")}
           </small>
@@ -280,9 +301,15 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
               setPicks(picks.slice(0, -1));
             }}
           >
-            {tr("撤回上一点", "Undo last pick")} ({picks.length}/4)
+            {tr("撤回上一点", "Undo last pick")} ({picks.length}/{required})
           </button>
-          {mode === "recess" ? <>
+          {gear ? <label>
+            {mode === "wheel" ? tr("外径变化（mm）", "Diameter change (mm)") : tr("长度变化（mm）", "Length change (mm)")}{" "}
+            <input type="number" step="0.1" min="-2" max="2" value={gearDelta} onChange={e => {
+              resetPreview();
+              setGearDelta(Number(e.target.value));
+            }} />
+          </label> : mode === "recess" ? <>
             <label>
               {tr("槽宽变化（mm）", "Width change (mm)")}{" "}
               <input type="number" step="0.25" value={widthDelta} onChange={(e) => {
@@ -345,7 +372,7 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
           <button
             className="cym-btn"
             disabled={
-              picks.length !== 4 ||
+              picks.length !== required ||
               busy ||
               invalidEdit ||
               revision == null

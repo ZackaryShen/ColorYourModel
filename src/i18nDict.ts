@@ -353,7 +353,7 @@ const dict: Record<string, Record<Lang, string>> = {
   "exp.referenceRegions": { zh: "参考图辅助分区", en: "Reference-guided regions" },
   "exp.referenceRegionsHint": { zh: "根据参考图建议模型分区，可调整边界并用几何初筛细分选区。", en: "Suggest regions from reference images, adjust boundaries, and refine a selected region using geometry." },
   "exp.scadBand": { zh: "OpenSCAD 局部分区与改形", en: "OpenSCAD regions and geometry" },
-  "exp.scadBandHint": { zh: "创建杯口色带，或以毫米尺寸修改杯口和开口槽。", en: "Create a rim band or edit a cup rim or slot using dimensions in millimetres." },
+  "exp.scadBandHint": { zh: "创建杯口色带，按尺寸修改杯口、开口槽或独立的车轮和轮轴。", en: "Create a rim band or resize a rim, slot, separate wheel or axle in millimetres." },
   "exp.seedEyeDetectHint": {
     zh: "Layer 5 眼睛语义识别（自动识别 / 点选分区 / 眼睛识别及其图层显隐）；隐藏时融合生成的眼睛保护仍然生效。",
     en: "Layer 5 eye-region semantics (auto detect / pick a partition / eye detect and its layer toggles); the fuse eye protection still applies when hidden.",

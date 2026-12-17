@@ -1,4 +1,5 @@
 /// <reference lib="webworker" />
+import { editRunningGear, type GearEdit } from "./motorcycleEdit";
 import { type WheelPrior, type PhotoBand, inspectWheelPhotos, type tireBandFromPhotos,
   fitWheelPrior, pairedWheels, tireBandsFromGeometry, tireRimFacesFromGeometry } from "./referenceTires";
 import { motorcycleSurfaces, type BodyFit } from "./motorcycleSurfaces";
@@ -19,6 +20,7 @@ export type BandJob = {
   mesh: BandMesh;
   hidden: number[];
 } & (
+  | GearEdit
   | { mode: "band"; points: Point[]; wallFace: number; width: number; notch: number }
   | { mode: "rim"; points: Point[]; edit: RimEdit }
   | { mode: "recess"; picks: RecessPick[]; edit: RecessEdit }
@@ -95,7 +97,9 @@ self.onmessage = async ({ data: job }: MessageEvent<BandJob | ReferenceBandJob |
     if (job.mode !== "band") {
       const result = job.mode === "recess"
         ? await editRecess(mesh, job.picks, job.edit, hidden, scad.renderToStl)
-        : await editCircularRim(mesh, fitBand(job.points), job.edit, hidden, scad.renderToStl);
+        : job.mode === "rim"
+          ? await editCircularRim(mesh, fitBand(job.points), job.edit, hidden, scad.renderToStl)
+          : await editRunningGear(mesh, job, hidden, scad.renderToStl);
       (self as unknown as DedicatedWorkerGlobalScope).postMessage(
         { indices: result.faceIndices, vertices: result.vertices, moves: result.moves },
         [result.vertices.buffer],
