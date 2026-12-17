@@ -35,7 +35,8 @@ export function refinePanels(
   const x = new Float32Array(count),
     depth = new Float32Array(count),
     height = new Float32Array(count);
-  const area = new Float32Array(count),
+  const facing = new Float32Array(3 * count),
+    area = new Float32Array(count),
     visited = new Uint8Array(count);
   const to = new Int32Array(3 * count),
     weights = new Float32Array(3 * count);
@@ -85,9 +86,13 @@ export function refinePanels(
       patch.x += x[f] * size;
       patch.depth += depth[f] * size;
       patch.height += height[f] * size;
-      patch.along += normal.dot(along) * size;
-      patch.outward += normal.dot(across) * Math.sign(side) * size;
-      patch.up += normal.dot(up) * size;
+      // Retain per-face directions for folded surfaces whose patch average cancels.
+      facing[3 * f] = normal.dot(along);
+      facing[3 * f + 1] = normal.dot(across) * Math.sign(side);
+      facing[3 * f + 2] = normal.dot(up);
+      patch.along += facing[3 * f] * size;
+      patch.outward += facing[3 * f + 1] * size;
+      patch.up += facing[3 * f + 2] * size;
       // The red sweep sits on the outward flank. Do not climb onto
       // the roof or wrap under the return at the edge of the shell.
       if (
@@ -95,8 +100,8 @@ export function refinePanels(
         x[f] < 1.06 &&
         height[f] > 0.9 &&
         depth[f] > 0.4 &&
-        normal.dot(up) > -0.45 &&
-        normal.dot(up) < 0.56
+        facing[3 * f + 2] > -0.45 &&
+        facing[3 * f + 2] < 0.56
       )
         bevels.push(f);
       const verts = [triangle.a, triangle.b, triangle.c];
@@ -177,7 +182,7 @@ export function refinePanels(
     });
   }
   extendAccent(bevels, labels, to, widths);
-  refineJunctions(band, parts, labels, base / radius, x, depth, height, area);
+  refineJunctions(band, parts, labels, base / radius, x, depth, height, area, facing);
 }
 
 export function extendAccent(band: number[], labels: Uint8Array, to: Int32Array, widths: Float32Array) {

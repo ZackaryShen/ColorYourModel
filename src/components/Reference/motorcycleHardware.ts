@@ -93,8 +93,9 @@ export function finishHardware(mesh: Mesh, ranges: Range[], sides: Range[], fram
   }
 }
 
-// Fit the boot axis in profile using triangle area, so dense corrugations
-// don't skew its rake. Extend at most one diameter into the steering head.
+// Offsets and facing cutoffs calibrated on the SB-555V split body.
+// Normals are in axle coordinates, mirrored outward on each half.
+// Area-weight the boot axis so dense corrugations don't skew its rake.
 export function refineJunctions(
   band: number[],
   parts: (string | undefined)[],
@@ -104,6 +105,7 @@ export function refineJunctions(
   d: Float32Array,
   h: Float32Array,
   area: Float32Array,
+  facing: Float32Array,
 ) {
   let sum = 0,
     sx = 0,
@@ -118,8 +120,29 @@ export function refineJunctions(
     near = Infinity,
     far = 0,
     seat = 0;
+  let pipeStart = Infinity,
+    pipeEnd = -Infinity,
+    tail = -Infinity,
+    roof = -Infinity;
+  let cylinderBack = -Infinity,
+    bottom = Infinity,
+    top = -Infinity,
+    wall = 0;
   for (const f of band) {
-    if (parts[f] === "boot") {
+    if (!labels[f] || !(area[f] > 0)) continue;
+    if (x[f] > 1) {
+      tail = Math.max(tail, x[f]);
+      roof = Math.max(roof, h[f]);
+    }
+    if (parts[f] === "silencer") {
+      pipeStart = Math.min(pipeStart, x[f]);
+      pipeEnd = Math.max(pipeEnd, x[f]);
+    } else if (parts[f] === "cylinder") {
+      cylinderBack = Math.max(cylinderBack, x[f]);
+      bottom = Math.min(bottom, h[f]);
+      top = Math.max(top, h[f]);
+      wall = Math.max(wall, d[f]);
+    } else if (parts[f] === "boot") {
       const w = area[f];
       sum += w;
       sx += w * x[f];
@@ -141,34 +164,102 @@ export function refineJunctions(
   const rake = variance > 0 ? (sum * sxh - sx * sh) / variance : 0;
   const fitted = diameter > 0.1 && diameter < 0.4 && high - low > 2 * diameter && rake > 0 && rake * scale < 0.7;
   const arm = pivot > 0.5 && pivot < 0.8 && near > 0.25 && far > near && far < 0.65;
+  // Split high-exhaust template only. X uses wheelbase, transverse and
+  // vertical distances use wheel radii. Reject partial fits before extrapolating.
+  const span = pipeEnd - pipeStart;
+  const pipe = span * scale > 0.4 && span * scale < 1.6 && pipeEnd > 0.9;
+  const cowl = pipe && tail > pipeEnd && (tail - pipeEnd) * scale < 1 && roof > 2 && roof < 2.7;
+  const cylinder = top - bottom > 0.2 && wall > 0.15 && wall < 0.5 && cylinderBack < 0.65;
+  const { Dark, Shell, Metal, Trim } = Finish;
   for (const f of band) {
-    if (parts[f] || d[f] < 0.003) continue;
-    if (labels[f] === Finish.Metal + 1) {
+    if (!labels[f] || !(area[f] > 0) || d[f] < 0.003) continue;
+    const along = facing[3 * f],
+      out = facing[3 * f + 1],
+      up = facing[3 * f + 2];
+    if (parts[f] === "silencer" && pipe) {
+      // Only the inward arc of the last third exposes the metal insert.
+      const progress = (x[f] - pipeStart) / span;
+      if (labels[f] === Metal + 1 && (progress < 0.6 || out > 0.55)) labels[f] = Dark + 1;
+      else if (labels[f] === Dark + 1 && progress > 0.65 && out < 0.24) labels[f] = Metal + 1;
+    }
+    if (parts[f]) continue;
+    const offset = fitted ? ((x[f] - sx / sum - (h[f] - sh / sum) * rake) * scale) / diameter : Infinity;
+    if (labels[f] === Metal + 1) {
       if (fitted && h[f] > high - 0.1 * diameter && h[f] < high + diameter) {
         const axis = sx / sum + (h[f] - sh / sum) * rake;
-        if (Math.hypot((x[f] - axis) * scale, d[f] - (inner + outer) / 2) < diameter * 0.53)
-          labels[f] = Finish.Dark + 1;
+        if (Math.hypot((x[f] - axis) * scale, d[f] - (inner + outer) / 2) < diameter * 0.53) labels[f] = Dark + 1;
       }
       // Rubber tread projects past the end of the footrest bracket.
-      if (arm && d[f] > far + 0.13 && Math.hypot((x[f] - pivot) * scale + 0.17, h[f]) < 0.09)
-        labels[f] = Finish.Dark + 1;
-    } else if (labels[f] === Finish.Dark + 1 && arm && d[f] < near - 0.03) {
+      if (arm && d[f] > far + 0.13 && Math.hypot((x[f] - pivot) * scale + 0.17, h[f]) < 0.09) labels[f] = Dark + 1;
+    } else if (labels[f] === Dark + 1 && arm && d[f] < near - 0.03) {
       // Only the inboard pivot boss, leaving the chain and outer wall alone.
-      if (Math.hypot((x[f] - pivot) * scale - 0.015, h[f] - 0.21) < 0.14 && h[f] > 0.1) labels[f] = Finish.Metal + 1;
-    } else if (labels[f] === Finish.Shell + 1) {
+      if (Math.hypot((x[f] - pivot) * scale - 0.015, h[f] - 0.21) < 0.14 && h[f] > 0.1) labels[f] = Metal + 1;
+    } else if (labels[f] === Shell + 1) {
       if (seat > 0 && seat < 0.5 && d[f] < seat && x[f] > 0.55 && x[f] < 0.8 && h[f] > 1.45 && h[f] < 2.1)
-        labels[f] = Finish.Dark + 1;
+        labels[f] = Dark + 1;
       // The shroud stay runs parallel to the fork, about two boot
       // diameters aft of its axis. Keep the outer painted lip intact.
+      if (fitted && d[f] > 0.42 && d[f] < 0.67 && h[f] > 0.95 && h[f] < 1.8 && Math.abs(offset - 1.85) < 0.3)
+        labels[f] = Metal + 1;
+    }
+
+    // Where the stay meets the shroud, the flank rolls back to shell
+    // colour while the exposed outer arc continues the metal support.
+    if (Math.abs(offset - 1.85) < 0.5 && h[f] > 1 && h[f] < 1.8) {
+      if (labels[f] === Metal + 1 && d[f] > 0.65 && Math.abs(along) > 0.76 && out < 0.57) labels[f] = Shell + 1;
+      else if (labels[f] === Shell + 1 && d[f] > 0.72 && out > 0.72) labels[f] = Metal + 1;
+    }
+    if (fitted) {
+      // Rubber grips sit outboard of the fork. Preserve the underside of the visor.
+      if (labels[f] === Metal + 1 && x[f] > 0.32 && x[f] < 0.4 && h[f] > 2.43 && d[f] > outer) labels[f] = Dark + 1;
       if (
-        fitted &&
-        d[f] > 0.42 &&
-        d[f] < 0.67 &&
-        h[f] > 0.95 &&
-        h[f] < 1.8 &&
-        Math.abs((x[f] - sx / sum - (h[f] - sh / sum) * rake) * scale - 1.85 * diameter) < diameter * 0.3
+        labels[f] === Dark + 1 &&
+        x[f] > 0.18 &&
+        x[f] < 0.32 &&
+        h[f] > 1.52 &&
+        h[f] < 1.71 &&
+        d[f] < 0.34 &&
+        up < -0.7
       )
-        labels[f] = Finish.Metal + 1;
+        labels[f] = Shell + 1;
+    }
+    if (cylinder) {
+      // A forward normal alone includes the crankcase. Only darken the
+      // downward recess behind the fins. The painted fold lies outside them.
+      const aft = (x[f] - cylinderBack) * scale;
+      if (
+        labels[f] === Metal + 1 &&
+        aft > -0.16 &&
+        aft < 0.4 &&
+        d[f] < wall &&
+        h[f] > bottom - 0.15 &&
+        h[f] < top &&
+        along < -0.76 &&
+        up < -0.3
+      )
+        labels[f] = Dark + 1;
+      if (
+        labels[f] === Shell + 1 &&
+        aft > -0.85 &&
+        aft < -0.12 &&
+        d[f] > wall &&
+        d[f] < wall + 0.09 &&
+        h[f] > top - 0.07 &&
+        h[f] < top + 0.13 &&
+        out > -0.93 &&
+        out < 0
+      )
+        labels[f] = Trim + 1;
+    }
+    if (cowl && (tail - x[f]) * scale < 0.68 && x[f] > 1) {
+      // Measure from the roof to keep the lamp off the top lip and
+      // separate the dark return below it from the pale outer shell.
+      const below = roof - h[f];
+      if (labels[f] === Trim + 1 && below < 0.036 && d[f] < 0.17) labels[f] = Shell + 1;
+      if (labels[f] !== Shell + 1 || along <= 0.15) continue;
+      if (below > 0.036 && below < 0.26 && d[f] < 0.15) labels[f] = Trim + 1;
+      if ((tail - x[f]) * scale < 0.28 && below > 0.2 && below < 0.42 && d[f] > 0.18 && d[f] < 0.54)
+        labels[f] = Dark + 1;
     }
   }
 }

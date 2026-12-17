@@ -77,6 +77,85 @@ it("limits fork extension to the measured rake, span and unassigned hardware", (
     Float32Array.of(0.3, 0.5, 0.4, 0.4, 0.7, 0, 0.4),
     Float32Array.of(0.4, 1.2, 1.3, 1.3, 1.3, 1.3, 1.6),
     new Float32Array(7).fill(1),
+    new Float32Array(21),
   );
   expect([...labels]).toEqual([1, 1, 1, 3, 3, 3, 3]);
+});
+
+type Sample = [
+  part: string | undefined,
+  label: number,
+  x: number,
+  depth: number,
+  height: number,
+  along: number,
+  out: number,
+  up: number,
+];
+function refine(samples: Sample[]) {
+  const labels = Uint8Array.from(samples, (s) => s[1]);
+  refineJunctions(
+    samples.map((_, i) => i),
+    samples.map((s) => s[0]),
+    labels,
+    4,
+    Float32Array.from(samples, (s) => s[2]),
+    Float32Array.from(samples, (s) => s[3]),
+    Float32Array.from(samples, (s) => s[4]),
+    new Float32Array(samples.length).fill(1),
+    Float32Array.from(samples.flatMap((s) => [s[5], s[6], s[7]])),
+  );
+  return [...labels];
+}
+
+it("measures the insert from the silencer span and leaves adjacent parts and partial fits alone", () => {
+  const samples: Sample[] = [
+    ["silencer", 3, 0.84, 0.4, 1.3, 0, -1, 0],
+    ["silencer", 1, 1.04, 0.4, 1.3, 0, -1, 0],
+    ["silencer", 3, 1.04, 0.4, 1.3, 0, 1, 0],
+    ["arm", 3, 1.04, 0.4, 1.3, 0, 1, 0],
+    ["silencer", 0, 1.6, 0.4, 1.3, 0, -1, 0],
+  ];
+  expect(refine(samples)).toEqual([1, 3, 1, 3, 0]);
+  expect(refine(samples.slice(1))).toEqual([1, 3, 3, 0]);
+});
+
+it("separates the lamp, roof and lower return only behind a fitted exhaust", () => {
+  const tail: Sample[] = [
+    [undefined, 4, 1.2, 0.1, 2.35, 0, 0, 1],
+    [undefined, 2, 1.2, 0.1, 2.23, 1, 0, 0],
+    [undefined, 2, 1.2, 0.3, 2.03, 1, 0, 0],
+    [undefined, 2, 1.2, 0, 2.23, 1, 0, 0],
+    [undefined, 2, 1.2, 0.1, 2.23, -1, 0, 0],
+  ];
+  expect(refine(tail)).toEqual([4, 2, 2, 2, 2]);
+  expect(refine([...tail, ["silencer", 1, 0.85, 0.3, 1.4, 0, 1, 0], ["silencer", 1, 1.08, 0.3, 1.4, 0, 1, 0]])).toEqual(
+    [2, 4, 1, 2, 2, 1, 1],
+  );
+});
+
+it("keeps a forward crankcase wall metallic next to a sloping recess and an inset fold", () => {
+  const faces: Sample[] = [
+    [undefined, 3, 0.5, 0.25, 0.8, -0.8, 0, -0.6],
+    [undefined, 3, 0.5, 0.25, 0.8, -1, 0, 0],
+    ["case", 3, 0.5, 0.25, 0.8, -0.8, 0, -0.6],
+    [undefined, 2, 0.4, 0.35, 1.1, 0, -0.6, 0.8],
+    [undefined, 2, 0.4, 0.35, 1.1, 0, 0.6, 0.8],
+  ];
+  expect(refine(faces)).toEqual([3, 3, 3, 2, 2]);
+  expect(
+    refine([...faces, ["cylinder", 1, 0.35, 0.25, 0.6, 0, 1, 0], ["cylinder", 1, 0.5, 0.3, 1.1, 0, 1, 0]]),
+  ).toEqual([1, 3, 3, 4, 2, 1, 1]);
+});
+
+it("distinguishes exposed support and painted flank at the same offset from the fork", () => {
+  expect(
+    refine([
+      ["boot", 1, 0.04, 0.3, 0.4, 0, 1, 0],
+      ["boot", 1, 0.12, 0.5, 1.2, 0, 1, 0],
+      [undefined, 3, 0.2125, 0.75, 1.2, 1, 0, 0],
+      [undefined, 2, 0.2125, 0.75, 1.2, 0, 1, 0],
+      [undefined, 3, 0.4, 0.75, 1.2, 1, 0, 0],
+    ]),
+  ).toEqual([1, 1, 2, 3, 3]);
 });
