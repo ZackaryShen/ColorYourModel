@@ -209,6 +209,43 @@ fn geometry_label_mesh(ws: &Workspace, tab_id: u64, revision: u64) -> Result<Mes
 }
 
 #[tauri::command]
+pub(crate) async fn grow_figure_regions(
+    tab_id: u64,
+    revision: u64,
+    input: crate::segment::figure::FigureInput,
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::segment::figure::FigurePatch>, String> {
+    let mut plate = {
+        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        if binding(&ws, tab_id)? != revision {
+            return Err("The target view changed".into());
+        }
+        let mesh = ws.tabs[ws.validate_active(tab_id)?].mesh.as_ref().ok_or("No mesh loaded")?;
+        if !mesh.hidden_labels.is_empty() {
+            return Err("Show all faces before identifying a figure".into());
+        }
+        let mut plate = plate_geometry(mesh);
+        plate.normals.clone_from(&mesh.normals);
+        plate.face_adjacency.clone_from(&mesh.face_adjacency);
+        plate
+    };
+    let patches = tauri::async_runtime::spawn_blocking(move || {
+        if plate.face_adjacency.node_count() != plate.faces.len() {
+            plate.build_adjacency();
+        }
+        if plate.normals.len() != plate.faces.len() {
+            plate.compute_normals();
+        }
+        crate::segment::figure::grow(&plate, input)
+    }).await.map_err(|e|e.to_string())??;
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    if binding(&ws, tab_id)? != revision {
+        return Err("The target view changed".into());
+    }
+    Ok(patches)
+}
+
+#[tauri::command]
 pub(crate) async fn reference_geometry_labels(
     tab_id: u64,
     revision: u64,

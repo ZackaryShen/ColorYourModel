@@ -33,7 +33,7 @@ use crate::segment::manual::{shared_edge, snap_point_to_vertex_on_face};
 
 /// f32 wrapper implementing `Ord` so it can key a `BinaryHeap` for Dijkstra.
 #[derive(Clone, Copy)]
-struct Key(f32);
+pub(super) struct Key(pub(super) f32);
 impl PartialEq for Key {
     fn eq(&self, o: &Self) -> bool {
         self.0 == o.0
@@ -88,7 +88,7 @@ pub struct SeedGrowResult {
     pub region_count: usize,
 }
 
-fn face_centroid(mesh: &MeshModel, f: u32) -> [f32; 3] {
+pub(super) fn face_centroid(mesh: &MeshModel, f: u32) -> [f32; 3] {
     let tri = mesh.faces[f as usize];
     let a = mesh.vertices[tri[0] as usize];
     let b = mesh.vertices[tri[1] as usize];
@@ -100,7 +100,7 @@ fn face_centroid(mesh: &MeshModel, f: u32) -> [f32; 3] {
     ]
 }
 
-fn dist3(a: &[f32; 3], b: &[f32; 3]) -> f32 {
+pub(super) fn dist3(a: &[f32; 3], b: &[f32; 3]) -> f32 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];

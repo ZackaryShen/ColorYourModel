@@ -846,6 +846,36 @@ async fn analyze_detached(
     Ok(verified)
 }
 
+// A clean/marked pair can corroborate itself even for a wrong photo.
+// Keep correspondence independent of the landmark classification.
+#[tauri::command]
+pub async fn check_figure_reference(
+    config: VisionConfig,
+    references: Vec<VisionReference>,
+    clean_view: String,
+) -> Result<Value, String> {
+    let mut prompt = include_str!("figure_match.txt").to_owned();
+    let images = reference_request(&references, &clean_view, None, &mut prompt)?;
+    let result = parse_model_json(&complete_semantic(&config, &prompt, &images).await?)?;
+    let mut checked = verify_structure(&result, references.len())?;
+    if !matches!(result["layout"].as_str(), Some("figure" | "fragments")) {
+        checked["matched"] = json!(false);
+    }
+    Ok(checked)
+}
+
+#[tauri::command]
+pub async fn classify_figure_points(
+    config: VisionConfig,
+    references: Vec<VisionReference>,
+    clean_view: String,
+    marked_view: String,
+) -> Result<Value, String> {
+    let mut prompt = include_str!("figure_prompt.txt").to_owned();
+    let images = reference_request(&references, &marked_view, Some(&clean_view), &mut prompt)?;
+    parse_model_json(&complete_semantic(&config, &prompt, &images).await?)
+}
+
 #[tauri::command]
 pub async fn check_reference_structure(
     config: VisionConfig,

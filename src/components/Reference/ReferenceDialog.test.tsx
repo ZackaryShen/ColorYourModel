@@ -46,6 +46,8 @@ vi.mock("./ReferenceViewport", async () => {
       R.useImperativeHandle(ref, () => ({
         capture: () => ({
           image: "data:image/png;base64,xx",
+          figureGuide: () => ({ points: [{x:50,y:30,face:0},{x:100,y:80,face:2},{x:160,y:90,face:1}],
+            span: 160, towardCamera: [0,0,1] }),
           pickFace: () => 1,
           project: (p: number[]) => p.slice(0, 2),
           select: (poly: number[][]) => (poly[0][0] > 0.5 ? [2] : [0]),
@@ -731,4 +733,66 @@ it.each([true, false])("keeps the structural preview separate from semantic nami
   expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
     tabId: 5, revision: 11, regions: [{ name: "Piece 1", faceIndices: [0, 1] }],
   });
+});
+
+it("previews a figure and corrects one label without changing its geometry or sending another request", async () => {
+  editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "" });
+  Object.assign(document.createElement("canvas").getContext("2d")!, {
+    beginPath() {}, arc() {}, fill() {}, stroke() {}, fillText() {},
+  });
+  vi.stubGlobal("Worker", class {
+    onmessage?: (event: unknown) => void;
+    postMessage() { this.onmessage?.({data: {band: [[0,1],[.7,0]]}}); }
+    terminate() {}
+  });
+  const original = stubs.invoke.getMockImplementation()!;
+  stubs.invoke.mockImplementation(async (cmd, params) => {
+    if (cmd === "check_figure_reference") {
+      expect(params.references).toHaveLength(2);
+      return { matched: true, excluded: [1] };
+    }
+    if (cmd === "classify_figure_points") expect(params.references.map((r: {view: string}) => r.view)).toEqual(["side"]);
+    if (cmd === "classify_figure_points") return {
+      layout: "figure", evidence: ["pose", "boots"], regions: { face: [1, 3], jacket: [2, 3] },
+    };
+    if (cmd === "grow_figure_regions") {
+      expect(params).toMatchObject({ revision:11,tabId:5,input:{faces:[0,2,1],labels:["face","jacket",null],spacing:10} });
+      return [{part:"face",seeds:[1],faceIndices:[0,1]},{part:"jacket",seeds:[2],faceIndices:[2]}];
+    }
+    return original(cmd,params);
+  });
+  const close = start("semantic");
+  await screen.findByAltText("panda.png");
+  fireEvent.change(screen.getByLabelText("Add reference images"), {
+    target: { files: [new File(["b"], "side.png", { type: "image/png" })] },
+  });
+  await screen.findByAltText("side.png");
+  fireEvent.change(screen.getByLabelText("View for side.png"), { target: { value: "side" } });
+  fireEvent.click(screen.getByRole("button", {name:"AI figure regions (experimental)"}));
+  await screen.findByText(/Conflicting landmarks skipped: 1/);
+  const selector = await screen.findByLabelText("Change category · Outer garment");
+  fireEvent.change(selector,{target:{value:"hand"}});
+  fireEvent.click(screen.getByRole("checkbox",{name:"Face"}));
+  expect(screen.getByText("Visible faces 2")).toBeTruthy();
+  expect(stubs.invoke.mock.calls.filter(([name])=>name==="classify_figure_points")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button",{name:"Confirm selected regions"}));
+  await waitFor(()=>expect(close).toHaveBeenCalledOnce());
+  expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
+    tabId:5,revision:11,regions:[{name:"Hand",faceIndices:[2]}],
+  });
+});
+
+it("rejects a mismatched figure before submitting marked views or growing regions", async () => {
+  editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "" });
+  const original = stubs.invoke.getMockImplementation()!;
+  stubs.invoke.mockImplementation(async (cmd, params) => {
+    if (cmd === "check_figure_reference") return { matched: false, excluded: [1] };
+    return original(cmd, params);
+  });
+  start("semantic");
+  await screen.findByAltText("panda.png");
+  fireEvent.click(screen.getByRole("button", { name: "AI figure regions (experimental)" }));
+  await screen.findByText(/Insufficient agreement/);
+  expect(stubs.invoke.mock.calls.map(([cmd]) => cmd)).not.toContain("classify_figure_points");
+  expect(stubs.invoke.mock.calls.map(([cmd]) => cmd)).not.toContain("grow_figure_regions");
 });

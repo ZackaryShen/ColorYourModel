@@ -1,6 +1,7 @@
 import type { ReferenceImage } from "./ReferenceImages";
 import type { SemanticAnalysis, SemanticCandidate } from "./semanticReference";
-import { semanticHighlight } from "./semanticReference";
+import { figureNames, type FigurePart } from "./figure";
+import { candidateHighlight } from "./semanticReference";
 
 const kindLabel = {
   part: ["部件", "Part"],
@@ -9,7 +10,7 @@ const kindLabel = {
 };
 
 export function SemanticCandidates({
-  items, faceCounts, analysis, active, editing, references, zh, disabled, onToggle, onEdit, onOpposite,
+  items, faceCounts, analysis, active, editing, references, zh, disabled, onToggle, onEdit, onOpposite, onFigureChange,
 }: {
   items: SemanticCandidate[];
   faceCounts: number[];
@@ -19,6 +20,7 @@ export function SemanticCandidates({
   references: ReferenceImage[];
   zh: boolean;
   disabled: boolean;
+  onFigureChange?: (id: string, part: FigurePart) => void;
   onToggle: (id: string, accepted: boolean) => void;
   onEdit: (item: SemanticCandidate) => void;
   onOpposite: (id: string, include: boolean) => void;
@@ -42,9 +44,19 @@ export function SemanticCandidates({
               disabled={disabled || region.faceIndices.length === 0}
               onChange={(e) => onToggle(region.id, e.target.checked)}
             />
-            <span className="reference-semantic-swatch" aria-hidden style={{ background: semanticHighlight(index) }} />
+            <span className="reference-semantic-swatch" aria-hidden style={{ background: candidateHighlight(region, index) }} />
             {region.name}
           </label>
+          {region.figurePart && onFigureChange && (
+            <label className="reference-semantic-input">
+              <select aria-label={l("更改分区类别", "Change category") + " · " + region.name}
+                value={region.figurePart} disabled={disabled}
+                onChange={e => onFigureChange(region.id, e.target.value as FigurePart)}>
+                {Object.entries(figureNames).map(([code, name]) =>
+                  <option key={code} value={code}>{name[zh ? 0 : 1]}</option>)}
+              </select>
+            </label>
+          )}
           {!region.structural && <button type="button" className="cym-btn" disabled={disabled} aria-pressed={chosen && editing}
             onClick={() => onEdit(region)}
           >

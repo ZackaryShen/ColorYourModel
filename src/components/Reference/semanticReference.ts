@@ -1,3 +1,4 @@
+import { figureColors } from "./figureColors";
 import type { BracketReliefProof } from "./semanticReliefBracket";
 import { invoke } from "@tauri-apps/api/core";
 import { inside, isSimple, type Point } from "./referenceGeometry";
@@ -27,6 +28,7 @@ export interface SemanticCandidate extends SemanticRegion {
   accepted: boolean;
   faceIndices: number[];
   structural?: boolean;
+  figurePart?: import("./figure").FigurePart;
   geometryRelief?: boolean;
   subdividesWholeParts?: boolean;
   lightPanel?: boolean;
@@ -37,6 +39,12 @@ interface SemanticTarget {
   parts: ReadonlyMap<number, number[]>;
   wholePartIds?: ReadonlySet<number>;
   selectContour: (contour: Point[], anchor: Point, partIds: number[], active?: () => boolean) => Promise<number[]>;
+}
+
+export function candidateHighlight(region: SemanticCandidate, index: number) {
+  if (!region.figurePart) return semanticHighlight(index);
+  // Keep the same class color across views, including separately selectable hands.
+  return figureColors[region.figurePart];
 }
 
 const MAX_SEMANTIC_REGIONS = 24;

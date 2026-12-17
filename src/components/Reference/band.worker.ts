@@ -1,4 +1,5 @@
 /// <reference lib="webworker" />
+import { figureEnvelope } from "./figureEnvelope";
 import { type StructureJob, structureGroups } from "./structure";
 import { editStructure, type StructureEdit } from "./structureEdit";
 import { editRunningGear, type GearEdit } from "./motorcycleEdit";
@@ -79,7 +80,11 @@ export type RimMaskJob = Pick<TireJob, "mesh" | "ranges"> & {
 
 export type RimMaskResult = { band: number[] | null };
 
-self.onmessage = async ({ data: job }: MessageEvent<StructureJob | BandJob | FinishJob | ReferenceBandJob | RimMaskJob | TireJob>) => {
+self.onmessage = async ({ data: job }: MessageEvent<{mode:"figure-envelope"} | StructureJob | BandJob | FinishJob | ReferenceBandJob | RimMaskJob | TireJob>) => {
+  if (job.mode === "figure-envelope") {
+    self.postMessage({ band: await figureEnvelope(render).catch(() => null) });
+    return;
+  }
   if (job.mode === "structure") {
     self.postMessage({ band: await structureGroups(job.mesh, job.base).catch(() => null) });
     return;

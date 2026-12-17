@@ -1,3 +1,4 @@
+import { FIGURE_SIDE, figurePoints, type FigureGuide } from "./figure";
 import { lateralMeasure } from "./motorcyclePlane";
 import {
   forwardRef,
@@ -47,6 +48,7 @@ export type Axes = {
 };
 export type Highlight = { faceIndices: number[]; color: string };
 export interface LockedView {
+  figureGuide?: () => FigureGuide;
   image: string;
   project: (point: [number, number, number]) => Point;
   pickFace: (point: Point) => number | null;
@@ -380,6 +382,11 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
           return {
             image,
             semantic,
+            figureGuide: () => {
+              const raster = readReferenceFaceRaster(renderer, geometry, ids, locked, FIGURE_SIDE, FIGURE_SIDE);
+              return { points: figurePoints(raster), span: (locked.right-locked.left)/locked.zoom,
+                towardCamera: raster.towardCamera! };
+            },
             project: (p) => project(new T.Vector3(...p), locked),
             pickFace,
             lateralSpan: (faces) => centerPlane()(faces),

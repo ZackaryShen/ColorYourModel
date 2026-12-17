@@ -9,6 +9,7 @@ pub mod manual;
 pub mod metrics;
 pub mod postprocess;
 pub mod sdf;
+pub(crate) mod figure;
 pub mod seeded;
 pub mod split;
 pub mod resegment;

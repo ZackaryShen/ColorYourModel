@@ -1,3 +1,4 @@
+import { FIGURE_SIDE, figureLabels, figureNames, markFigure, spacing, type FigureRegion } from "./figure";
 import type { StructureGroup, StructureJob } from "./structure";
 import { geometryPreview } from "./geometryPreview";
 import type { motorcycleMaterials } from "./motorcycleMaterials";
@@ -36,7 +37,7 @@ import {
 import { refineVisionOutlines } from "./localPatches";
 import {
   analyzeSemanticReference, bindSemanticRegions, mergeRegisteredAssembly, partitionSemanticCandidates, recoverRegisteredWholeName,
-  needsWholePanelShapeCheck, readRegisteredAssembly, semanticHighlight, wholePartFaces,
+  needsWholePanelShapeCheck, readRegisteredAssembly, candidateHighlight, semanticHighlight, wholePartFaces,
   type SemanticAnalysis, type SemanticCandidate,
 } from "./semanticReference";
 import { SemanticCandidates } from "./SemanticCandidates";
@@ -77,7 +78,7 @@ function isMotorcycle({ subject, category }: Pick<SemanticAnalysis, "subject" | 
   return /摩托|机车|电单车|motorcycle|motorbike|dirt bike/i.test(subject + " " + category);
 }
 
-async function requestReferenceBand<T>(createWorker: () => Worker, job: StructureJob | ReferenceBandJob | TireJob | RimMaskJob | FinishJob, active: () => boolean): Promise<T | null> {
+async function requestReferenceBand<T>(createWorker: () => Worker, job: {mode:"figure-envelope"} | StructureJob | ReferenceBandJob | TireJob | RimMaskJob | FinishJob, active: () => boolean): Promise<T | null> {
   try {
     const worker = createWorker();
     return await new Promise<T | null>(resolve => {
@@ -221,7 +222,7 @@ export function ReferenceDialog({
       })), [accepted, isSemantic, language, partitioned, wall, manualWallName, visibleGroups]);
   const highlights = useMemo(() => visibleGroups ?? (isSemantic
     ? [
-        ...partitioned.flatMap((c, i) => c.accepted && c.faceIndices.length ? [{ faceIndices: c.faceIndices, color: semanticHighlight(i) }] : []),
+        ...partitioned.flatMap((c, i) => c.accepted && c.faceIndices.length ? [{ faceIndices: c.faceIndices, color: candidateHighlight(c, i) }] : []),
         ...(wall?.accepted ? [{ faceIndices: wall.faceIndices, color: semanticHighlight(partitioned.length) }] : []),
         ...(wallLock ? [{ faceIndices: wallLock.preview.proposal.faceIndices, color: "#65e9ff" }] : []),
       ]
@@ -414,7 +415,7 @@ export function ReferenceDialog({
     setManualWall({ revision: wallLock.revision, mesh: wallLock.mesh, faceIndices, accepted: true });
     cancelWallLock();
   }
-  async function analyze(ai: boolean, strategy: "replace" | "append" | "relief" | "structure" = "replace") {
+  async function analyze(ai: boolean, strategy: "replace" | "append" | "relief" | "structure" | "figure" = "replace") {
     if (
       !source ||
       (ai && !providerConfigured) ||
@@ -447,7 +448,7 @@ export function ReferenceDialog({
       await afterPaint();
       if (request !== serial.current) return;
       const stillCurrent = () => request === serial.current;
-      const frame = await viewport.current.capture(strategy === "structure" ? "geometry" : isSemantic ? "semantic" : undefined, stillCurrent);
+      const frame = await viewport.current.capture(strategy === "structure" || strategy === "figure" ? "geometry" : isSemantic ? "semantic" : undefined, stillCurrent);
       if (request !== serial.current) return;
       setAnalysisStatus(ai
         ? l("正在等待视觉模型…", "Waiting for the vision model…")
@@ -456,6 +457,66 @@ export function ReferenceDialog({
       if (request !== serial.current) return;
       const references = orderedReferences.map(({ url, view }) => ({ dataUrl: url, view }));
       if (isSemantic) {
+        if (strategy === "figure" && bound) {
+          const guide = frame.figureGuide?.();
+          if (!guide?.points.length) throw Error(l("请放大人物，让目标清晰可见。", "Zoom in on the figure."));
+          setAnalysisStatus(l("正在核对参考图与白模（1/2）…", "Checking photos against the model (1/2)…"));
+          const check = await invoke<{ matched: boolean; excluded: number[] }>(
+            "check_figure_reference", { config, references, cleanView: frame.image },
+          );
+          if (!stillCurrent()) return;
+          const matched = references.filter((_, i) => !check.excluded.includes(i + 1));
+          if (!check.matched || !matched.length) {
+            throw Error(l("参考图与白模不符或可见特征不足。请核对主图，散件可尝试独立件初筛。",
+              "Insufficient agreement between photos and model. Check the primary photo or try separate pieces."));
+          }
+          setAnalysisStatus(l("正在识别人物部位（2/2）…", "Identifying figure parts (2/2)…"));
+          const markedView = await markFigure(frame.image, guide.points);
+          if (!stillCurrent()) return;
+          const result = await invoke<unknown>("classify_figure_points", {
+            config, references: matched, cleanView: frame.image, markedView,
+          });
+          if (!stillCurrent()) return;
+          const { labels, conflicts } = figureLabels(result, guide.points.length);
+          if (!labels.some(Boolean)) throw Error(l("参考图与当前盘缺少可核对的人物特征。请换视角或尝试独立件初筛。",
+            "No supported figure features. Try another angle or check separate pieces."));
+          setAnalysisStatus(l("正在按曲面与折角划分人物部件…", "Growing figure regions along the surface…"));
+          const profile = await requestReferenceBand<number[][]>(
+            () => new Worker(new URL("./band.worker.ts", import.meta.url), { type: "module" }),
+            {mode:"figure-envelope"}, stillCurrent);
+          if (!stillCurrent()) return;
+          if (!profile) throw Error(l("人物范围模板生成失败。", "Could not build the figure envelope."));
+          const groups = await invoke<FigureRegion[]>("grow_figure_regions", {
+            tabId: tab, revision, input: { labels, faces: guide.points.map(p => p.face), profile,
+              spacing: guide.span * spacing / FIGURE_SIDE, direction: guide.towardCamera },
+          });
+          if (!stillCurrent()) return;
+          if (!groups.length) throw Error(l("定位点相互冲突，请调整视角。", "Conflicting landmarks. Adjust the view."));
+          const counts = new Map<string, number>();
+          setView(frame);
+          setVisionResult({ count: groups.length, seconds: Math.round((performance.now() - startedAt) / 1000) });
+          setSemanticSubject({ subject: l("人物与场景", "Figure and scene"), category: l("候选分区", "Proposals") });
+          setSemanticItems(groups.map(({ part, faceIndices }, i) => {
+            const n = (counts.get(part) ?? 0) + 1;
+            counts.set(part, n);
+            const name = figureNames[part][language === "zh" ? 0 : 1];
+            return {
+              id: "figure-" + i, kind: "part", structural: true, figurePart: part, accepted: true, faceIndices,
+              name: n === 1 ? name : name + " " + n, color: null, anchor: null, partIds: [], contour: [],
+              evidence: { image: 0, point: [0, 0] },
+            };
+          }));
+          const used = groups.reduce((sum, g) => sum + g.seeds.length, 0);
+          const warning = conflicts ? l(
+            `另有 ${conflicts} 个定位点有多个类别，已跳过。`,
+            `Conflicting landmarks skipped: ${conflicts}. `,
+          ) : "";
+          setNote(l(
+            `采用 ${matched.length}/${references.length} 张图、${used}/${labels.length} 个定位点。${warning}请旋转检查遮挡和衣物交界，可改类或取消勾选。`,
+            `Used ${matched.length}/${references.length} photos and ${used}/${labels.length} landmarks. ${warning}Rotate to check seams. Change or uncheck incorrect categories.`,
+          ));
+          return;
+        }
         if (strategy === "structure" && bound) {
           const check = await invoke<{ matched: boolean; subject: string; base: boolean; excluded: number[] }>(
             "check_reference_structure", { config, references, targetDataUrl: frame.image, language },
@@ -1337,6 +1398,14 @@ export function ReferenceDialog({
           {providerConfigured && isSemantic && !assemblyMesh && !hidden.size && !focus.trim() && !wall && (
             <button type="button" className="cym-btn"
               disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
+              title={l("先核对参考图，再识别部位，最多调用两次视觉服务。", "Check photo agreement, then identify parts. Up to two vision requests.")}
+              onClick={() => void analyze(true, "figure")}>
+              {l("AI 人物分区（实验）", "AI figure regions (experimental)")}
+            </button>
+          )}
+          {providerConfigured && isSemantic && !assemblyMesh && !hidden.size && !focus.trim() && !wall && (
+            <button type="button" className="cym-btn"
+              disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
               onClick={() => void analyze(true, "structure")}>
               {l("AI 初筛独立件与底座", "Check parts and base with AI")}
             </button>
@@ -1461,6 +1530,15 @@ export function ReferenceDialog({
                 }
                 setSemanticActive(id);
                 setSemanticItems(list => list.map(c => c.id === id ? { ...c, accepted: checked } : c));
+              }}
+              onFigureChange={(id, part) => {
+                const label = figureNames[part][language === "zh" ? 0 : 1];
+                setSemanticItems(list => {
+                  const names = new Set(list.filter(item => item.id !== id).map(item => item.name));
+                  let name = label as string;
+                  for (let i = 2; names.has(name); i++) name = label + " " + i;
+                  return list.map(c => c.id === id ? {...c, name, figurePart: part} : c);
+                });
               }}
               onOpposite={(id, includeOpposite) => {
                 setSemanticItems(list => list.map(item => item.id === id ? { ...item, includeOpposite } : item));
