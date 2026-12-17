@@ -162,7 +162,10 @@ export function motorcycleSurfaces(mesh: Mesh, ranges: Range[], wheels: Wheel[])
   }
   const direction = highStart ? 1 : -1;
   Object.assign(fit, motorcycleGear(mesh, profiles.map(p => ranges[owner[p.faces[0]]]),
-    {x,y,z,area,radius,direction,base}));
+    {x,y,z,area,radius,direction,base, profile(vertex) {
+      va.fromArray(mesh.vertices, 3*vertex).sub(origin);
+      return [direction*va.dot(along)/radius, (-min>max ? -1 : 1)*va.dot(up)/radius];
+    }}));
   const lip = direction * (highStart ? p.start : p.end);
   const height = Math.max(p.roof[0], p.roof[9]);
   const seat = new Set(fit.saddle.flat());

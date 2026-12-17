@@ -8,7 +8,8 @@ export const gearNames = {
   fins: ["发动机散热片", "Engine cooling fins"],
   header: ["发动机下方排气管", "Lower exhaust pipe"],
   silencer: ["排气消声器", "Exhaust silencer"],
-  arm: ["后摇臂侧壁", "Swingarm walls"],
+  arm: ["后摇臂", "Swingarm"],
+  cylinder: ["发动机缸体", "Engine cylinder"],
 } as const;
 type Key = keyof typeof gearNames;
 export type GearFit = Partial<Record<Key, number[][]>>;
@@ -21,6 +22,7 @@ type Frame = {
   radius: number;
   direction: number;
   base: number;
+  profile(vertex: number): [number, number];
 };
 type Mesh = { vertices: ArrayLike<number>; faces: ArrayLike<number> };
 type Range = { firstFace: number; endFace: number };
@@ -176,6 +178,21 @@ export function motorcycleGear(mesh: Mesh, sides: Range[], frame: Frame): GearFi
     if (boots.every((b) => b.bins.size >= 8) && Math.abs(boots[0].slope - boots[1].slope) <= 0.1)
       result.boot = boots.map((b) => b.faces);
   }
+  // Sharp corners are expected on a boxed beam or circular lip. Only
+  // traverse shared edges within the measured section on one chassis half.
+  function extend(seeds: number[], inside: (f: number) => boolean) {
+    const faces = [...seeds];
+    const seen = new Set(faces);
+    for (let i = 0; i < faces.length; i++)
+      neighbors(faces[i], -1, (f) => {
+        if (owners[f] === owners[seeds[0]] && !seen.has(f) && inside(f)) {
+          seen.add(f);
+          faces.push(f);
+        }
+      });
+    return sorted(faces);
+  }
+
   // A boxed swingarm has two parallel, longitudinal walls per side.
   // Sprockets and chain runs lack the matching inner wall.
   const walls = halves.map((list) =>
@@ -207,7 +224,54 @@ export function motorcycleGear(mesh: Mesh, sides: Range[], frame: Frame): GearFi
     ) &&
     walls[0].every((p, i) => Math.abs(p.inner - walls[1][i].inner) < 0.04)
   )
-    result.arm = walls.map((w) => sorted(w.flatMap((p) => p.faces)));
+    result.arm = walls.map(([inner, outer]) => {
+      const thickness = outer.outer - inner.inner;
+      const seeds = [...inner.faces, ...outer.faces];
+      // Find the narrowest tilted strip containing both wall outlines.
+      // Use vertices so that coarse triangular ends are not clipped.
+      const points = seeds.flatMap((f) => [0, 1, 2].map((i) => frame.profile(mesh.faces[3 * f + i])));
+      let start = Infinity,
+        end = -Infinity,
+        low = 0,
+        high = Infinity,
+        slope = 0;
+      for (const [x] of points) {
+        start = Math.min(start, x);
+        end = Math.max(end, x);
+      }
+      // Search grades up to 1:2 at 1% intervals in wheel-radius units.
+      for (let i = -50; i <= 50; i++) {
+        let min = Infinity,
+          max = -Infinity;
+        for (const [x, z] of points) {
+          const h = z - (x * i) / 100;
+          min = Math.min(min, h);
+          max = Math.max(max, h);
+        }
+        if (max - min < high - low) {
+          low = min;
+          high = max;
+          slope = i / 100;
+        }
+      }
+      // Leave just the wall bevel beyond the strip. A larger allowance
+      // picks up the pivot and chain guides on a split chassis.
+      const bevel = thickness / 32;
+      // Beyond the shorter wall the rear hub can enter the same strip.
+      end = Math.min(end, ((Math.min(inner.end, outer.end) - 0.5) * base) / radius + thickness / 3);
+      return extend(seeds, (f) => {
+        const pos = (direction * x[f] * base) / radius,
+          h = z[f] - pos * slope;
+        return (
+          depth(f) >= inner.inner - bevel &&
+          depth(f) <= outer.outer + bevel &&
+          pos >= start - thickness / 6 &&
+          pos <= end + bevel &&
+          h >= low - thickness / 8 &&
+          h <= high + thickness / 8
+        );
+      });
+    });
 
   // Repeated, nearly parallel thin plates under the tank. Estimate the
   // inclination from each patch so tilted cylinders are supported too.
@@ -274,6 +338,52 @@ export function motorcycleGear(mesh: Mesh, sides: Range[], frame: Frame): GearFi
   if (fins.every((f) => f.length)) result.fins = fins;
 
   if (result.fins) {
+    // The cylinder walls occupy the gaps between successive fins. Keep
+    // them separate for painting and reject isolated brackets or end caps.
+    const cylinder = fins.map((faces, i) => {
+      const stack = new Set(faces);
+      let start = Infinity,
+        end = -Infinity,
+        low = Infinity,
+        high = -Infinity;
+      for (const f of faces) {
+        start = Math.min(start, along(f));
+        end = Math.max(end, along(f));
+        low = Math.min(low, z[f]);
+        high = Math.max(high, z[f]);
+      }
+      const strips = halves[i].filter((p) => {
+        if (
+          p.start < start ||
+          p.end > end ||
+          p.span < (end - start) / 2 ||
+          p.low < low ||
+          p.high > high ||
+          p.rise > (high - low) / 3 ||
+          p.faces.some((f) => stack.has(f))
+        )
+          return false;
+        let contact = 0;
+        for (const f of p.faces)
+          neighbors(f, -1, (next) => {
+            if (stack.has(next)) contact++;
+          });
+        return contact >= 2;
+      });
+      // Require a run of similar webs. Larger caps often touch two fins too.
+      return sorted(
+        strips
+          .filter(
+            (p) =>
+              strips.filter(
+                (b) => Math.abs(p.size - b.size) < p.size / 4 && Math.abs(p.span - b.span) < p.span / 5,
+              ).length >= 4,
+          )
+          .flatMap((p) => p.faces),
+      );
+    });
+    if (cylinder.every((side) => side.length)) result.cylinder = cylinder;
+
     const covers = pair(
       (p) =>
         p.start > 0.32 &&
@@ -287,7 +397,22 @@ export function motorcycleGear(mesh: Mesh, sides: Range[], frame: Frame): GearFi
         p.size > 0.07 &&
         Math.abs((p.span * base) / radius - p.rise) < 0.08,
     );
-    if (covers) result.caseCover = covers.map((p) => sorted(p.faces));
+    if (covers)
+      result.caseCover = covers.map((p, i) => {
+        const cx = (p.start + p.end) / 2,
+          cz = (p.low + p.high) / 2;
+        // Coarse triangle fans place centroids inside the true rim.
+        const r = Math.max(p.rise / 2, (p.span * base) / radius / 2, Math.sqrt(p.size / Math.PI));
+        const reserved = new Set([...fins[i], ...(result.cylinder?.[i] ?? [])]);
+        return extend(
+          p.faces,
+          (f) =>
+            !reserved.has(f) &&
+            depth(f) >= p.inner - r / 4 &&
+            depth(f) <= p.outer + r / 4 &&
+            Math.hypot(((along(f) - cx) * base) / radius, z[f] - cz) <= r * 1.12,
+        );
+      });
   }
 
   // Require a cylindrical shell that crosses the rear axle above the tire.

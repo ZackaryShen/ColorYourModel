@@ -91,7 +91,7 @@ it("requires twin covers at the higher, inboard saddle lip before suggesting sid
   expect(motorcycleSurfaces(mesh, ranges, wheels)?.panel).toBeUndefined();
 });
 
-function runningGear(missing = false, scale = 1) {
+function runningGear(missing = false, scale = 1, connected = false) {
   const { mesh } = fixture();
   for (let i = 0; i < mesh.vertices.length; i += 3) mesh.vertices[i + 2] += (0.5 - mesh.vertices[i]) * 0.1;
   const other = mesh.faces.splice(240);
@@ -107,6 +107,7 @@ function runningGear(missing = false, scale = 1) {
     if (side > 0) mesh.faces.push(...other);
     const steps = Array.from({ length: 13 }, (_, i) => i / 12);
     // Thin wall planes, with a third unrelated plate far outside the arm.
+    const armStart = mesh.vertices.length / 3;
     for (const y of [0.38, 0.48, 0.85]) {
       if (missing && side > 0 && y === 0.48) continue;
       strip(
@@ -120,9 +121,23 @@ function runningGear(missing = false, scale = 1) {
         ]),
       );
     }
+    if (connected) {
+      // Bridge the real walls but leave the outer plate disconnected.
+      for (let i = 0; i < 12; i++) {
+        const j = armStart + i * 2 + 1;
+        mesh.faces.push(j, j + 26, j + 2, j + 2, j + 26, j + 28);
+      }
+    }
+    const finStart = mesh.vertices.length / 3;
     for (let i = 0; i < (missing ? 2 : 8); i++) {
       const z = 0.6 + i * 0.05;
       strip(steps.map((t) => [-0.68 + t * 0.66, side * 0.06, z, -0.68 + t * 0.66, side * 0.36, z]));
+    }
+    if (connected) {
+      for (let i = 0; i < 7; i += 2) {
+        const j = finStart + i * 26 + 1;
+        for (let k = j; k < j + 24; k += 2) mesh.faces.push(k, k + 26, k + 2, k + 2, k + 26, k + 28);
+      }
     }
     const circle = Array.from({ length: 49 }, (_, i) => (i * Math.PI) / 24);
     if (!missing || side < 0) {
@@ -132,6 +147,13 @@ function runningGear(missing = false, scale = 1) {
         mesh.vertices.push(-0.12 + 0.2 * Math.cos(t), side * 0.4, 0.3 + 0.2 * Math.sin(t));
         if (i) mesh.faces.push(v, v + i, v + i + 1);
       });
+      if (connected) {
+        circle.forEach((t, i) => {
+          mesh.vertices.push(-0.12 + 0.2 * Math.cos(t), side * 0.37, 0.3 + 0.2 * Math.sin(t));
+          const k = v + i;
+          if (i) mesh.faces.push(k, k + 49, k + 1, k + 1, k + 49, k + 50);
+        });
+      }
       strip(
         circle.map((t) => [
           -0.7,
@@ -218,4 +240,14 @@ it("checks a repeated cover name against both fitted sides without vetoing nearb
 
 it("preserves mechanical face ownership after scaling and reversing the axle order", () => {
   expect(runningGear(false, 12)).toEqual(runningGear());
+});
+
+it("follows boxed arm edges, case lips and repeated cylinder walls without stealing detached faces", () => {
+  const fit = runningGear(false, 1, true)!;
+  expect(fit.arm?.map((s) => s.length)).toEqual([72, 72]);
+  expect(fit.caseCover?.map((s) => s.length)).toEqual([144, 144]);
+  expect(fit.cylinder?.map((s) => s.length)).toEqual([96, 96]);
+  const ids = Object.values(fit).flat(2);
+  expect(new Set(ids).size).toBe(ids.length);
+  expect(runningGear()!.cylinder).toBeUndefined();
 });

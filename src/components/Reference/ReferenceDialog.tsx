@@ -1,3 +1,4 @@
+import { correctTail } from "./motorcycleTail";
 import { matchesGearLocation } from "./motorcycleGear";
 import type { BodyFit } from "./motorcycleSurfaces";
 import {
@@ -791,7 +792,9 @@ export function ReferenceDialog({
         return matches.get(i)?.(c) ?? (end === undefined ? true : "unverified" as const);
       };
       const candidates = bindClasses(reply, byId, geometry.eligible, slots)
-        .map(group => registration?.correct(group, language === "zh") ?? group);
+        .map(group => registration?.correct(group, language === "zh") ?? group)
+        .map(group => assemblyMesh && rimFit?.prior
+          ? correctTail(assemblyMesh, rimFit.prior, geometry.eligible, group, language === "zh") : group);
       const { names, conflicts } = reviewViews(candidates, orderedReferences, accepts, viewHistory, slots);
       const classes = pairClasses(names, reply.merges, pairs, (a,b) => {
         // Historical observations may flag a name conflict, never erase a seam.
