@@ -1,4 +1,6 @@
 /// <reference lib="webworker" />
+import { type StructureJob, structureGroups } from "./structure";
+import { editStructure, type StructureEdit } from "./structureEdit";
 import { editRunningGear, type GearEdit } from "./motorcycleEdit";
 import { motorcycleMaterials } from "./motorcycleMaterials";
 import { type WheelPrior, type PhotoBand, inspectWheelPhotos, type tireBandFromPhotos,
@@ -22,6 +24,7 @@ export type BandJob = {
   hidden: number[];
 } & (
   | GearEdit
+  | StructureEdit
   | { mode: "band"; points: Point[]; wallFace: number; width: number; notch: number }
   | { mode: "rim"; points: Point[]; edit: RimEdit }
   | { mode: "recess"; picks: RecessPick[]; edit: RecessEdit }
@@ -76,7 +79,11 @@ export type RimMaskJob = Pick<TireJob, "mesh" | "ranges"> & {
 
 export type RimMaskResult = { band: number[] | null };
 
-self.onmessage = async ({ data: job }: MessageEvent<BandJob | FinishJob | ReferenceBandJob | RimMaskJob | TireJob>) => {
+self.onmessage = async ({ data: job }: MessageEvent<StructureJob | BandJob | FinishJob | ReferenceBandJob | RimMaskJob | TireJob>) => {
+  if (job.mode === "structure") {
+    self.postMessage({ band: await structureGroups(job.mesh, job.base).catch(() => null) });
+    return;
+  }
   if (job.mode === "materials") {
     self.postMessage({band: motorcycleMaterials(...job.args)});
     return;
@@ -102,7 +109,8 @@ self.onmessage = async ({ data: job }: MessageEvent<BandJob | FinishJob | Refere
     }
     const hidden = new Set(job.hidden);
     if (job.mode !== "band") {
-      const result = job.mode === "recess"
+      const result = job.mode === "piece" ? await editStructure(mesh, job, hidden, scad.renderToStl)
+        : job.mode === "recess"
         ? await editRecess(mesh, job.picks, job.edit, hidden, scad.renderToStl)
         : job.mode === "rim"
           ? await editCircularRim(mesh, fitBand(job.points), job.edit, hidden, scad.renderToStl)

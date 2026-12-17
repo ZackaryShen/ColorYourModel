@@ -45,12 +45,12 @@ export function SemanticCandidates({
             <span className="reference-semantic-swatch" aria-hidden style={{ background: semanticHighlight(index) }} />
             {region.name}
           </label>
-          <button type="button" className="cym-btn" disabled={disabled} aria-pressed={chosen && editing}
+          {!region.structural && <button type="button" className="cym-btn" disabled={disabled} aria-pressed={chosen && editing}
             onClick={() => onEdit(region)}
           >
             {region.contour.length ? l("修边", "Edit outline") : region.geometryRelief
               ? l("查看证据", "Show evidence") : l("调整零件", "Adjust parts")}
-          </button>
+          </button>}
           <small>
             {kindLabel[region.kind][zh ? 0 : 1]} · {region.faceIndices.length
               ? faceCounts[index] + " " + l("面", "faces")

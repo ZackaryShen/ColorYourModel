@@ -280,7 +280,8 @@ impl ProjectLayout {
 }
 
 pub fn read_project(path: &Path, progress: &dyn Fn(f32, &str)) -> Result<ImportedProject, String> {
-    let mut reader = ProjectReader::open(path, progress)?;
+    // This API retains every mesh. Keep the aggregate limits of the eager reader.
+    let mut reader = ProjectReader::from_package(Package::open(path)?, false, progress)?;
     let plates = (0..reader.groups.len())
         .map(|index| reader.load(index, progress))
         .collect::<Result<Vec<_>, _>>()?;
@@ -294,6 +295,7 @@ pub fn read_project(path: &Path, progress: &dyn Fn(f32, &str)) -> Result<Importe
 struct ProjectReader {
     package: Package,
     scene: Scene,
+    streamed_counts: Option<Vec<u32>>,
     settings: ModelSettings,
     groups: Vec<PlateGroup>,
     palette: Option<ProjectMaterials>,
@@ -307,20 +309,61 @@ impl ProjectReader {
     fn open(path: &Path, progress: &dyn Fn(f32, &str)) -> Result<Self, String> {
         progress(0.02, "3mf:open");
         let mut package = Package::open(path)?;
+        let stream = package.large_model_set();
+        Self::from_package(package, stream, progress)
+    }
+
+    fn from_package(
+        mut package: Package,
+        stream: bool,
+        progress: &dyn Fn(f32, &str),
+    ) -> Result<Self, String> {
         progress(0.10, "3mf:model");
-        let scene = model::read_scene(&mut package)?;
-        progress(0.25, "3mf:plates");
         let mut settings = read_settings(&mut package);
+        let stream = stream && settings.plates.len() > 1;
+        let scene = if stream {
+            model::read_build(&mut package)?
+        } else {
+            model::read_scene(&mut package)?
+        };
+        progress(0.25, "3mf:plates");
         retain_unambiguous_authored_instances(&scene, &mut settings);
         let config = read_optional(&mut package, PROJECT_SETTINGS_PART);
         let (bed_width, bed_depth) = config.as_deref().map(bed_size).unwrap_or_default();
         let palette = config.as_deref().and_then(read_palette);
-        let groups = group_scene(&scene, &settings, bed_width, bed_depth)?;
+        let (groups, streamed_counts) = if stream {
+            // At most four full read windows, including repeated parts. Each plate
+            // still fits the usual XML, geometry and paint budgets independently.
+            package.set_index_budget(Some(4 * opc::MAX_ENTRY_BYTES));
+            let hints = plates::group(&scene.build, &settings);
+            let mut counts = vec![0; scene.build.len()];
+            let mut bounds = vec![None; scene.build.len()];
+            for group in &hints {
+                if group.item_indices.is_empty() {
+                    continue;
+                }
+                let part = model::read_selected_scene(&mut package, &group.item_indices)?;
+                let mut faces = assemble::AssemblyBudget::new(MAX_EDITOR_FACES);
+                let mut vertices = assemble::AssemblyBudget::new(MAX_EDITOR_FACES);
+                for (local, &global) in group.item_indices.iter().enumerate() {
+                    counts[global] = assemble::item_face_count(&part, local, &mut faces)?;
+                    bounds[global] = assemble::item_bounds(&part, local, &mut vertices)?;
+                }
+            }
+            package.set_index_budget(None);
+            let groups = place_items(hints, scene.build.len(), bed_width, bed_depth, |i| {
+                Ok(bounds[i])
+            })?;
+            (groups, Some(counts))
+        } else {
+            (group_scene(&scene, &settings, bed_width, bed_depth)?, None)
+        };
         let header_present = part_exists(&package, ENGINEERING_HEADER_PART);
         let header = read_engineering_header(&mut package);
         Ok(Self {
             package,
             scene,
+            streamed_counts,
             settings,
             groups,
             palette,
@@ -348,7 +391,10 @@ impl ProjectReader {
                     .unwrap_or_else(|| plate_name(&self.settings, &self.scene, group, plater_id));
                 let face_count = group.item_indices.iter().try_fold(0u32, |total, &item| {
                     total
-                        .checked_add(assemble::item_face_count(&self.scene, item, &mut assembly)?)
+                        .checked_add(match &self.streamed_counts {
+                            Some(counts) => counts[item],
+                            None => assemble::item_face_count(&self.scene, item, &mut assembly)?,
+                        })
                         .filter(|&count| count as usize <= MAX_EDITOR_FACES)
                         .ok_or_else(|| "Plate exceeds supported face count".to_string())
                 })?;
@@ -381,8 +427,18 @@ impl ProjectReader {
             .get(index)
             .ok_or("Requested plate is outside the project")?;
         progress(0.30, &format!("3mf:plate {}/{}", index + 1, total));
+        let selected;
+        let mut local;
+        let (scene, group) = if self.streamed_counts.is_some() {
+            selected = model::read_selected_scene(&mut self.package, &group.item_indices)?;
+            local = group.clone();
+            local.item_indices = (0..selected.build.len()).collect();
+            (&selected, &local)
+        } else {
+            (&self.scene, group)
+        };
         let context = PlateContext {
-            scene: &self.scene,
+            scene,
             settings: &self.settings,
             palette: self.palette.as_ref(),
             bed_width: self.bed_width,
@@ -425,7 +481,23 @@ fn group_scene(
     width: f32,
     depth: f32,
 ) -> Result<Vec<PlateGroup>, String> {
-    let mut groups = plates::group(&scene.build, settings);
+    let mut assembly = assemble::AssemblyBudget::new(MAX_EDITOR_FACES * 2);
+    place_items(
+        plates::group(&scene.build, settings),
+        scene.build.len(),
+        width,
+        depth,
+        |item| assemble::item_bounds(scene, item, &mut assembly),
+    )
+}
+
+fn place_items(
+    mut groups: Vec<PlateGroup>,
+    item_count: usize,
+    width: f32,
+    depth: f32,
+    mut bounds: impl FnMut(usize) -> Result<Option<([f32; 3], [f32; 3])>, String>,
+) -> Result<Vec<PlateGroup>, String> {
     if groups.len() < 2 || width <= 0.0 || depth <= 0.0 {
         return Ok(groups);
     }
@@ -433,13 +505,12 @@ fn group_scene(
     for group in &mut groups {
         group.item_indices.clear();
     }
-    let mut assembly = assemble::AssemblyBudget::new(MAX_EDITOR_FACES * 2);
-    for item in 0..scene.build.len() {
+    for item in 0..item_count {
         let hint = hints
             .iter()
             .position(|g| g.item_indices.contains(&item))
             .unwrap_or(0);
-        let target = if let Some((lo, hi)) = assemble::item_bounds(scene, item, &mut assembly)? {
+        let target = if let Some((lo, hi)) = bounds(item)? {
             let center = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5];
             groups
                 .iter()
@@ -2202,6 +2273,25 @@ mod tests {
             ),
         ];
 
+        let fixture = Fixture::new(&entries);
+        let mut bounded =
+            ProjectReader::from_package(Package::open(fixture.path()).unwrap(), true, &|_, _| {})
+                .unwrap();
+        assert!(bounded.scene.parts.is_empty());
+        assert_eq!(
+            bounded
+                .index()
+                .unwrap()
+                .plates
+                .iter()
+                .map(|p| p.face_count)
+                .collect::<Vec<_>>(),
+            [1, 1, 1]
+        );
+        for index in [2, 0, 1] {
+            let plate = bounded.load(index, &|_, _| {}).unwrap();
+            assert_eq!(plate.mesh.vertices[0], [0.0, 0.0, 0.0]);
+        }
         let project = read(entries);
         assert_eq!(project.plates.len(), 3);
         for (index, name) in ["Front", "Middle", "Back"].iter().enumerate() {

@@ -1023,15 +1023,46 @@ mod reset_tests {
         fs::create_dir_all(&results).unwrap();
         let progress = |_, _: &str| {};
 
+        let mut layout: Option<crate::threemf::ProjectLayout> = None;
+        let truth_dir = std::env::var_os("CYM_FUSION_TRUTH").map(PathBuf::from);
+        if let Some(dir) = &truth_dir {
+            fs::create_dir_all(dir).unwrap();
+        }
         for (index, case) in cases.into_iter().enumerate() {
             let mut mesh = match case.plate {
                 Some(plate) => {
-                    crate::threemf::load_plate(&case.input, plate, &progress)
-                        .unwrap()
-                        .mesh
+                    if let Some(project) = layout.as_ref().filter(|p| p.applies_to(&case.input)) {
+                        project.load(&case.input, plate, &progress).unwrap().mesh
+                    } else {
+                        let (info, first, cache) =
+                            crate::threemf::open_active_plate(&case.input, &progress).unwrap();
+                        layout = cache;
+                        if info.active_index == plate {
+                            first.mesh
+                        } else {
+                            layout
+                                .as_ref()
+                                .unwrap()
+                                .load(&case.input, plate, &progress)
+                                .unwrap()
+                                .mesh
+                        }
+                    }
                 }
                 None => crate::mesh::loader::load_stl(&case.input, &progress).unwrap(),
             };
+            // Keep evaluation-only data out of the geometry passed to the predictor.
+            if let Some(dir) = &truth_dir {
+                let mut file =
+                    BufWriter::new(fs::File::create(dir.join(format!("{index}.json"))).unwrap());
+                serde_json::to_writer(&mut file, &serde_json::json!({
+                    "slots": mesh.source_material_slots,
+                    "parts": mesh.authored_assembly.as_ref().and_then(|hints| hints.for_mesh(&mesh)),
+                })).unwrap();
+                file.flush().unwrap();
+            }
+            mesh.source_material_slots.clear();
+            mesh.source_material_colors.clear();
             // Keep the source face IDs and strip appearance and previous segmentation.
             mesh.init_default_colors();
             mesh.segment_labels.fill(0);

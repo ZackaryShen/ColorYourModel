@@ -1,3 +1,4 @@
+import type { StructureGroup, StructureJob } from "./structure";
 import { geometryPreview } from "./geometryPreview";
 import type { motorcycleMaterials } from "./motorcycleMaterials";
 import { correctTail } from "./motorcycleTail";
@@ -76,7 +77,7 @@ function isMotorcycle({ subject, category }: Pick<SemanticAnalysis, "subject" | 
   return /摩托|机车|电单车|motorcycle|motorbike|dirt bike/i.test(subject + " " + category);
 }
 
-async function requestReferenceBand<T>(createWorker: () => Worker, job: ReferenceBandJob | TireJob | RimMaskJob | FinishJob, active: () => boolean): Promise<T | null> {
+async function requestReferenceBand<T>(createWorker: () => Worker, job: StructureJob | ReferenceBandJob | TireJob | RimMaskJob | FinishJob, active: () => boolean): Promise<T | null> {
   try {
     const worker = createWorker();
     return await new Promise<T | null>(resolve => {
@@ -239,7 +240,7 @@ export function ReferenceDialog({
     (isSemantic || accepted.every(c => isSimple(c.contour)));
   const hasCandidates = isSemantic ? semanticItems.length > 0 : items.length > 0;
   const selectedSemanticItems = semanticItems.filter(item => item.accepted && item.faceIndices.length);
-  const canAppendView = !!assemblyMesh && !overlap && selectedSemanticItems.length > 0 &&
+  const canAppendView = !semanticItems.some(item => item.structural) && !!assemblyMesh && !overlap && selectedSemanticItems.length > 0 &&
     selectedSemanticItems.every(item => !item.contour.length && !item.projection && !item.geometryRelief);
   const aspect = source ? source.pixels.width / source.pixels.height : 1;
   useLayoutEffect(() => {
@@ -413,7 +414,7 @@ export function ReferenceDialog({
     setManualWall({ revision: wallLock.revision, mesh: wallLock.mesh, faceIndices, accepted: true });
     cancelWallLock();
   }
-  async function analyze(ai: boolean, strategy: "replace" | "append" | "relief" = "replace") {
+  async function analyze(ai: boolean, strategy: "replace" | "append" | "relief" | "structure" = "replace") {
     if (
       !source ||
       (ai && !providerConfigured) ||
@@ -446,7 +447,7 @@ export function ReferenceDialog({
       await afterPaint();
       if (request !== serial.current) return;
       const stillCurrent = () => request === serial.current;
-      const frame = await viewport.current.capture(isSemantic ? "semantic" : undefined, stillCurrent);
+      const frame = await viewport.current.capture(strategy === "structure" ? "geometry" : isSemantic ? "semantic" : undefined, stillCurrent);
       if (request !== serial.current) return;
       setAnalysisStatus(ai
         ? l("正在等待视觉模型…", "Waiting for the vision model…")
@@ -455,6 +456,32 @@ export function ReferenceDialog({
       if (request !== serial.current) return;
       const references = orderedReferences.map(({ url, view }) => ({ dataUrl: url, view }));
       if (isSemantic) {
+        if (strategy === "structure" && bound) {
+          const check = await invoke<{ matched: boolean; subject: string; base: boolean; excluded: number[] }>(
+            "check_reference_structure", { config, references, targetDataUrl: frame.image, language },
+          );
+          if (!stillCurrent()) return;
+          setAnalysisStatus(l("正在核对独立件和底座…", "Checking separate pieces and base…"));
+          const { vertices, faces } = bound.mesh;
+          const groups = await requestReferenceBand<StructureGroup[]>(
+            () => new Worker(new URL("./band.worker.ts", import.meta.url), { type: "module" }),
+            { mode: "structure", mesh: { vertices, faces }, base: check.base }, stillCurrent);
+          if (!stillCurrent()) return;
+          if (!groups?.length) throw Error(l("未找到可分离的零件或圆底座。可改用「建议语义分区」。",
+            "No separate parts or circular base found. Try Suggest semantic regions."));
+          setView(frame);
+          setSemanticSubject({ subject: check.matched ? check.subject : l("仅几何", "Geometry only"), category: l("结构初筛", "Structure") });
+          setSemanticItems(groups.map(({kind,faceIndices}, i) => ({
+            id: "structure-" + i, kind: "part", faceIndices, accepted: true, partIds: [], contour: [],
+            name: kind === "cap" ? l("顶部组件", "Top assembly") : kind === "body" ? l("主体", "Body") : kind === "plinth" ? l("圆底座", "Round base")
+              : l("独立件 ", "Piece ") + (i+1),
+            color: null, anchor: null, structural: true, evidence: {image: 0, point:[0,0]},
+          })));
+          setNote(!check.matched ? l("AI 未核对到相符的主体，仅显示本地网格分区。", "Subject not verified. Showing local mesh regions only.") : l("按网格分离零件，AI 只核对主体与底座。请检查内壳及接缝。",
+            "Mesh boundaries separate pieces. AI checks the subject and stand. Review internal shells and seams.") +
+            (check.excluded.length ? l(" 略过图 ", " Skipped images ") + check.excluded.join(", ") : ""));
+          return;
+        }
         if (!frame.semantic) throw Error(l("无法准备白模零件视图。", "Could not prepare the numbered model view."));
         const sideSlots = references.flatMap(({ view }, slot) => view === "side" || view === "unknown" ? [slot] : []);
         const sourceObjectMaterials = assembly?.originalObjects && !!assemblyMesh &&
@@ -1307,6 +1334,13 @@ export function ReferenceDialog({
                 : l("用视觉 AI 建议眼圈", "Suggest with vision AI")
               : l("配置视觉服务", "Set up vision provider")}
           </button>
+          {providerConfigured && isSemantic && !assemblyMesh && !hidden.size && !focus.trim() && !wall && (
+            <button type="button" className="cym-btn"
+              disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
+              onClick={() => void analyze(true, "structure")}>
+              {l("AI 初筛独立件与底座", "Check parts and base with AI")}
+            </button>
+          )}
           {providerConfigured && isSemantic && focus.trim() && (
             <button type="button" className="cym-btn"
               disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}

@@ -1465,6 +1465,92 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "replay OpenSCAD piece previews from a local batch manifest"]
+    fn verify_piece_variants() {
+        use crate::export::threemf::{write_project_3mf, ProjectPlate, ProjectWritePurpose};
+        use std::{fs, path::PathBuf};
+        #[derive(Deserialize)]
+        struct Batch {
+            input: PathBuf,
+            plate: usize,
+            previews: Vec<PathBuf>,
+        }
+        #[derive(Deserialize)]
+        struct Preview {
+            moves: Vec<VertexEdit>,
+            region: ReferenceRegion,
+        }
+        let path = std::env::var_os("CYM_PIECE_VARIANTS").unwrap();
+        let batches: Vec<Batch> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let progress = |_, _: &str| {};
+        let mut failures = 0;
+        for batch in batches {
+            let original = crate::threemf::load_plate(&batch.input, batch.plate, &progress)
+                .unwrap()
+                .mesh;
+            for path in batch.previews {
+                let preview: Preview = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                let mut selected = vec![false; original.faces.len()];
+                for &f in &preview.region.face_indices {
+                    selected[f as usize] = true;
+                }
+                let variant = match build_local_variant(
+                    original.projection_snapshot(),
+                    &preview.moves,
+                    &preview.region,
+                ) {
+                    Ok(mesh) => mesh,
+                    Err(e) => {
+                        eprintln!("Rejected {}: {e}", path.display());
+                        failures += 1;
+                        continue;
+                    }
+                };
+                assert_eq!(variant.face_colors, original.face_colors);
+                for (i, tri) in original.faces.iter().enumerate() {
+                    if !selected[i] {
+                        assert_eq!(variant.segment_labels[i], original.segment_labels[i]);
+                        for &v in tri {
+                            assert_eq!(variant.vertices[v as usize], original.vertices[v as usize]);
+                        }
+                    }
+                }
+                let output = path.with_extension("3mf");
+                write_project_3mf(
+                    &[ProjectPlate {
+                        name: preview.region.name.clone(),
+                        mesh: &variant,
+                    }],
+                    0,
+                    &output,
+                    None,
+                    None,
+                    ProjectWritePurpose::EngineeringSave,
+                    &progress,
+                )
+                .unwrap();
+                let loaded = crate::threemf::load_plate(&output, 0, &progress)
+                    .unwrap()
+                    .mesh;
+                assert_eq!(loaded.faces.len(), variant.faces.len());
+                assert!(
+                    loaded.faces == variant.faces
+                        && loaded.segment_labels == variant.segment_labels
+                );
+                assert_eq!(loaded.vertices.len(), variant.vertices.len());
+                assert!(loaded
+                    .vertices
+                    .iter()
+                    .flatten()
+                    .zip(variant.vertices.iter().flatten())
+                    .all(|(x, y)| (x - y).abs() < 0.0001));
+                println!("Verified {}", path.display());
+            }
+        }
+        assert_eq!(failures, 0);
+    }
+
+    #[test]
     fn two_candidates_share_one_undo_and_preserve_existing_paint_and_names() {
         let (mut ws, tab) = fixture();
         let revision = binding(&ws, tab).unwrap();

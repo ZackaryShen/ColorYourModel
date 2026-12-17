@@ -229,6 +229,18 @@ fn read_scene_with_budget(pkg: &mut Package, geometry: GeometryBudget) -> Result
     Ok(Scene { unit, parts, build })
 }
 
+/// For external multi-plate projects retain build order without loading the meshes.
+pub(super) fn read_build(pkg: &mut Package) -> Result<Scene, String> {
+    let main = pkg.model_part();
+    let mut budget = ModelReadBudget::new(GeometryBudget::new(MAX_EDITOR_FACES * 2));
+    let parsed = budget.read_part(pkg, &main)?;
+    Ok(Scene {
+        unit: parsed.unit,
+        build: parsed.build,
+        parts: HashMap::new(),
+    })
+}
+
 /// Parse only the parts reachable from the requested build items.
 pub fn read_selected_scene(pkg: &mut Package, indices: &[usize]) -> Result<Scene, String> {
     let main = pkg.model_part();

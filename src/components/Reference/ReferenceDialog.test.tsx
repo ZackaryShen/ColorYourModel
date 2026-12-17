@@ -699,3 +699,36 @@ it("can recognize a split model from its source positions without using print-la
   await waitFor(() => expect(stubs.invoke).toHaveBeenCalledWith("analyze_semantic_reference", expect.anything()));
   expect(stubs.parity).not.toHaveBeenCalled();
 });
+
+it.each([true, false])("keeps the structural preview separate from semantic naming (matched=%s)", async (matched) => {
+  editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "" });
+  const original = stubs.invoke.getMockImplementation()!;
+  stubs.invoke.mockImplementation((cmd, params) => {
+    if (cmd !== "check_reference_structure") return original(cmd, params);
+    return Promise.resolve({ matched, subject: "Fixture", base: matched, excluded: [] });
+  });
+  const received = vi.fn();
+  vi.stubGlobal("Worker", class {
+    onmessage?: (event: unknown) => void;
+    postMessage(job: unknown) {
+      received(job);
+      this.onmessage?.({ data: { band: [
+        { kind: "piece", faceIndices: [0, 1] }, { kind: "piece", faceIndices: [2] },
+      ] } });
+    }
+    terminate() {}
+  });
+  const close = start("semantic");
+  await screen.findByAltText("panda.png");
+  fireEvent.click(screen.getByRole("button", { name: "Check parts and base with AI" }));
+  await screen.findByText(matched ? "Fixture" : "Geometry only");
+  expect(received).toHaveBeenCalledWith(expect.objectContaining({ mode: "structure", base: matched }));
+  expect(screen.queryByRole("button", { name: "Adjust parts" })).toBeNull();
+  expect(screen.getByText("Visible faces 0,1,2")).toBeTruthy();
+  fireEvent.click(screen.getByRole("checkbox", { name: "Piece 2" }));
+  fireEvent.click(screen.getByRole("button", { name: "Confirm selected regions" }));
+  await waitFor(() => expect(close).toHaveBeenCalledOnce());
+  expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
+    tabId: 5, revision: 11, regions: [{ name: "Piece 1", faceIndices: [0, 1] }],
+  });
+});

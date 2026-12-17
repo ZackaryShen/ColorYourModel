@@ -34,6 +34,7 @@ const PACKAGE_RELATIONSHIPS: &str = "_rels/.rels";
 pub struct Package {
     archive: ZipArchive<File>,
     read_limit: u64,
+    index_remaining: Option<u64>,
     /// Resolved main model part, cached after the first lookup.
     model_part: Option<String>,
 }
@@ -55,6 +56,7 @@ impl Package {
         Ok(Package {
             archive,
             read_limit: limit,
+            index_remaining: None,
             model_part: None,
         })
     }
@@ -76,6 +78,26 @@ impl Package {
         };
         self.model_part = Some(part.clone());
         part
+    }
+
+    pub(super) fn large_model_set(&mut self) -> bool {
+        let mut remaining = MAX_ENTRY_BYTES;
+        for i in 0..self.archive.len() {
+            if let Ok(entry) = self.archive.by_index_raw(i) {
+                if entry.name().ends_with(".model") {
+                    if entry.size() > remaining {
+                        return true;
+                    }
+                    remaining -= entry.size();
+                }
+            }
+        }
+        false
+    }
+
+    // Bound total work as well as peak memory when parts recur on many plates.
+    pub(super) fn set_index_budget(&mut self, limit: Option<u64>) {
+        self.index_remaining = limit;
     }
 
     /// Read one entry, refusing entries whose declared size exceeds the limit.
@@ -101,6 +123,11 @@ impl Package {
             ));
         }
 
+        if let Some(remaining) = &mut self.index_remaining {
+            *remaining = remaining
+                .checked_sub(declared)
+                .ok_or("3MF exceeds plate indexing budget")?;
+        }
         let mut bytes = Vec::new();
         let mut bounded = (&mut entry).take(declared.saturating_add(1));
         bounded

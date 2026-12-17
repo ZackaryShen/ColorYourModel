@@ -26,6 +26,7 @@ export interface SemanticCandidate extends SemanticRegion {
   id: string;
   accepted: boolean;
   faceIndices: number[];
+  structural?: boolean;
   geometryRelief?: boolean;
   subdividesWholeParts?: boolean;
   lightPanel?: boolean;
