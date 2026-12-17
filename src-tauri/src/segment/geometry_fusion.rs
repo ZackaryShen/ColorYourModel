@@ -153,3 +153,7 @@ fn run_with_policy(
         [planar_ms, multiview_ms, dihedral_ms, vote_ms, total_ms],
     ))
 }
+
+#[cfg(test)]
+#[path = "geometry_audit.rs"]
+mod audit;
