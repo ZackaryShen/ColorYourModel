@@ -1,3 +1,4 @@
+import { motorcycleMaterials } from "./motorcycleMaterials";
 import { correctTail } from "./motorcycleTail";
 import { matchesGearLocation } from "./motorcycleGear";
 import type { BodyFit } from "./motorcycleSurfaces";
@@ -194,8 +195,19 @@ export function ReferenceDialog({
   const [rimFit, setRimFit] = useState<{
     original: SemanticCandidate[]; ratio: number;
   } & ({ prior: WheelPrior[]; tire: TireResult | null } | { prior: null; tire: TireResult })>();
-  const selected = useMemo(() => geometry.selected
-    ? geometry.selected.map(({ name, faceIndices }) => ({ name, faceIndices }))
+  const [initialBike, setInitialBike] = useState<SemanticCandidate[]>();
+  const [byMaterial, setByMaterial] = useState(true);
+  const [excluded, setExcluded] = useState<string[]>([]);
+  const materials = useMemo(() => initialBike === semanticItems && geometry.pristine && !wall &&
+    assemblyMesh && geometry.preview && rimFit?.prior && source
+    ? motorcycleMaterials(assemblyMesh, geometry.preview.groups, partitioned, source.pixels, language === "zh")
+    : null, [initialBike, semanticItems, geometry.pristine, wall, assemblyMesh, geometry.preview, rimFit, source, partitioned, language]);
+  const showMaterials = !!materials && byMaterial;
+  const visibleGroups = useMemo(() => materials && byMaterial
+    ? materials.filter(m => !excluded.includes(m.color)) : geometry.selected,
+    [materials, byMaterial, excluded, geometry.selected]);
+  const selected = useMemo(() => visibleGroups
+    ? visibleGroups.map(({ name, faceIndices }) => ({ name, faceIndices }))
     : isSemantic
     ? [
         ...partitioned.filter(c => c.accepted && c.faceIndices.length).map(c => ({ name: c.name, faceIndices: c.faceIndices })),
@@ -204,15 +216,15 @@ export function ReferenceDialog({
     : accepted.map(c => ({
         name: c.source.side === "left" ? (language === "zh" ? "左眼圈" : "Left eye patch") : (language === "zh" ? "右眼圈" : "Right eye patch"),
         faceIndices: c.faceIndices,
-      })), [accepted, isSemantic, language, partitioned, wall, manualWallName, geometry.selected]);
-  const highlights = useMemo(() => geometry.selected ?? (isSemantic
+      })), [accepted, isSemantic, language, partitioned, wall, manualWallName, visibleGroups]);
+  const highlights = useMemo(() => visibleGroups ?? (isSemantic
     ? [
         ...partitioned.flatMap((c, i) => c.accepted && c.faceIndices.length ? [{ faceIndices: c.faceIndices, color: semanticHighlight(i) }] : []),
         ...(wall?.accepted ? [{ faceIndices: wall.faceIndices, color: semanticHighlight(partitioned.length) }] : []),
         ...(wallLock ? [{ faceIndices: wallLock.preview.proposal.faceIndices, color: "#65e9ff" }] : []),
       ]
     : accepted.map(c => ({ faceIndices: c.faceIndices, color: sideColor(c.source.side) }))),
-  [accepted, isSemantic, partitioned, wall, wallLock, geometry.selected]);
+  [accepted, isSemantic, partitioned, wall, wallLock, visibleGroups]);
   const overlap = useMemo(() => {
     const seen = new Set<number>();
     for (const region of selected) for (const face of region.faceIndices) {
@@ -277,6 +289,9 @@ export function ReferenceDialog({
     setItems([]);
     setSemanticItems([]);
     geometry.reset();
+    setInitialBike(undefined);
+    setByMaterial(true);
+    setExcluded([]);
     geometrySources.current = [];
     setRimFit(undefined);
     setSemanticSubject(null);
@@ -655,6 +670,7 @@ export function ReferenceDialog({
           geometry.setLabels(labels ?? undefined, bodyFit);
           geometrySources.current = sourceSlots;
         }
+        if (bike && bodyFit && !retained.length) setInitialBike(combined);
         setSemanticItems(combined);
         setSemanticActive(additions[0]?.id ?? retained[0]?.id ?? "");
         setNote([analysisNote, reflected > 0
@@ -1114,7 +1130,7 @@ export function ReferenceDialog({
                 {l("试看零件原位", "Preview source positions")}
               </button>
             )}
-            {view && hasCandidates && (!isSemantic || semanticItems.some(c => c.contour.length > 0)) && (
+            {!showMaterials && view && hasCandidates && (!isSemantic || semanticItems.some(c => c.contour.length > 0)) && (
               <button
                 className="cym-btn"
                 disabled={saving || !!wallLock}
@@ -1344,10 +1360,28 @@ export function ReferenceDialog({
               )}
             </div>
           )}
-          {geometry.preview && <GeometryReview review={geometry} items={partitioned}
+          {materials && <fieldset className="reference-geometry-review" disabled={busy || saving}>
+            <label><input type="checkbox" checked={byMaterial} onChange={e => {
+              setByMaterial(e.target.checked);
+              geometry.setPicking(false);
+              setEdit(false);
+              setPickParts(false);
+            }} /> {l("按材质分区", "Group by material")}</label>
+            {byMaterial && <>
+              <small>{l("按主图配色估计，含背面和待确认区。同色跨零件合并，取消勾选可按部件检查。仅生成分区。",
+                "Estimated from the primary photo, including hidden sides and pending patches. Groups span parts. Turn off to inspect individual parts. No paint applied.")}</small>
+              {materials.map(m => <label key={m.color} className="reference-semantic-choice">
+                <input type="checkbox" checked={!excluded.includes(m.color)} onChange={e =>
+                  setExcluded(e.target.checked ? excluded.filter(c => c !== m.color) : [...excluded, m.color])} />
+                <span className="reference-semantic-swatch" style={{ background: m.color }} />
+                {m.name} · {m.faceIndices.length} {l("面", "faces")}
+              </label>)}
+            </>}
+          </fieldset>}
+          {!showMaterials && geometry.preview && <GeometryReview review={geometry} items={partitioned}
             references={orderedReferences} onClassify={() => void classifyGeometry()} zh={language === "zh"}
             disabled={busy || saving} onPickStart={() => { setPickParts(false); setEdit(false); }} />}
-          {rimFit && <label className="reference-geometry-review">
+          {!showMaterials && rimFit && <label className="reference-geometry-review">
             {l("轮心留白 · OpenSCAD", "Hub clearance · OpenSCAD")}
             <select value={rimFit.ratio} disabled={busy || saving}
               onChange={e => void changeHubRatio(Number(e.target.value))}>
@@ -1360,7 +1394,7 @@ export function ReferenceDialog({
           {placing && edit && (
             <small>{l("请在左侧白模上点选，选中后会标记眼位并切换到下一侧。", "Click the model on the left. An eye marker appears and the next side becomes active.")}</small>
           )}
-          {isSemantic && (
+          {!showMaterials && isSemantic && (
             <SemanticCandidates
               items={semanticItems}
               faceCounts={partitioned.map(item => item.faceIndices.length)}
@@ -1547,6 +1581,7 @@ export function ReferenceDialog({
         >
           {saving
             ? l("正在写入…", "Applying…")
+            : showMaterials ? l("确认材质分区", "Confirm material groups")
             : l("确认选中分区", "Confirm selected regions")}
         </button>
       </footer>

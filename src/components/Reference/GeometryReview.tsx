@@ -82,7 +82,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     const group = groups.find(g => g.faceIndices.includes(face));
     if (group) toggle(group);
   }
-  return { groups, selected: result?.selected, chosen, toggle, preview, enabled, setEnabled, setLabels, reset,
+  return { pristine: enabled && !overrides.size && !classification && !includePending, groups, selected: result?.selected, chosen, toggle, preview, enabled, setEnabled, setLabels, reset,
     remaining, setPending, picking, setPicking, pick, eligible, classes, conflicts, classification, approved, setApproved,
     choices, setChoices,
     setClassification(next: Classification) {
