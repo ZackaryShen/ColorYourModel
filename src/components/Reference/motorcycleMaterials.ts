@@ -1,3 +1,4 @@
+import { rearProfile } from "./motorcycleRear";
 import { finishHardware } from "./motorcycleHardware";
 import { refinePanels } from "./fairingPatches";
 import { hasSeparatedTrim } from "./fairingFinish";
@@ -39,6 +40,7 @@ export function motorcycleMaterials(
   photo: Pick<ImageData, "data"> & Partial<Pick<ImageData, "width">>,
   zh: boolean,
   ranges?: { firstFace: number; endFace: number }[],
+  rearPhotos: ImageData[] = [],
 ) {
   const wheels = groups.filter((g) => /^wheel:.*:tread$/.test(g.id));
   const fitted = (key: string) => groups.filter((g) => g.fitted && g.id.startsWith("body:" + key + ":"));
@@ -155,7 +157,7 @@ export function motorcycleMaterials(
     // choppers, compact scooters and unmatched wheel sizes.
     if (sides.length === 2 && Math.min(...radii) > 0.8 * radius && base > meanRadius * 3.6 && base < meanRadius * 4.6) {
       const frame = { front, along, across, up, base, radius: meanRadius };
-      refinePanels(mesh, sides, frame, labels, parts);
+      refinePanels(mesh, sides, frame, labels, parts, rearProfile(rearPhotos));
       finishHardware(mesh, ranges, sides, frame, labels);
     }
   }

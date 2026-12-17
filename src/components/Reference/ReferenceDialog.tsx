@@ -664,7 +664,8 @@ export function ReferenceDialog({
             const finishes = await requestReferenceBand<ReturnType<typeof motorcycleMaterials>>(
               () => new Worker(new URL("./band.worker.ts", import.meta.url), {type:"module"}),
               {mode:"materials", args:[{vertices:assemblyMesh.vertices,faces:assemblyMesh.faces},preview.groups,
-                split.map(({color}) => ({color})),source.pixels,language === "zh",bound.authoredAssembly]},
+                split.map(({color}) => ({color})),source.pixels,language === "zh",bound.authoredAssembly,
+                sourceSlots.filter(i => orderedReferences[i].view === "back").map(i => orderedReferences[i].pixels)]},
               stillCurrent,
             );
             if (!stillCurrent()) return;

@@ -1,3 +1,4 @@
+import type { RearProfile } from "./motorcycleRear";
 import { Box3, Vector3 } from "three";
 import { Finish } from "./fairingFinish";
 
@@ -106,6 +107,7 @@ export function refineJunctions(
   h: Float32Array,
   area: Float32Array,
   facing: Float32Array,
+  rear: RearProfile | null = null,
 ) {
   let sum = 0,
     sx = 0,
@@ -170,6 +172,36 @@ export function refineJunctions(
   const pipe = span * scale > 0.4 && span * scale < 1.6 && pipeEnd > 0.9;
   const cowl = pipe && tail > pipeEnd && (tail - pipeEnd) * scale < 1 && roof > 2 && roof < 2.7;
   const cylinder = top - bottom > 0.2 && wall > 0.15 && wall < 0.5 && cylinderBack < 0.65;
+  // Measure just the trailing eighth: the full barrel tilts up and
+  // would place the projected bore below its actual centre.
+  let left = Infinity,
+    right = -Infinity,
+    floor = Infinity,
+    ceiling = -Infinity;
+  if (pipe)
+    for (const f of band) {
+      if (parts[f] !== "silencer" || !labels[f] || !(area[f] > 0) || x[f] < pipeEnd - span / 8) continue;
+      left = Math.min(left, d[f]);
+      right = Math.max(right, d[f]);
+      floor = Math.min(floor, h[f]);
+      ceiling = Math.max(ceiling, h[f]);
+    }
+  const width = right - left,
+    rise = ceiling - floor;
+  const outlet = width > 0.15 && width < 0.55 && Math.abs(width - rise) < width * 0.2;
+  const boreDepth = (left + right) / 2,
+    boreHeight = (floor + ceiling) / 2,
+    barrel = (rise + width) / 2;
+  const roofGap = roof - boreHeight;
+  // The measured pair spacing must agree within 20% after projection.
+  const aligned =
+    cowl && outlet && rear && roofGap > 0 && Math.abs((rear.spacing * roofGap) / (2 * boreDepth) - 1) < 0.2
+      ? rear
+      : null;
+  // The folded lamp sits in the top third of this cowl. Include half
+  // the observed lamp height below its luminous face for the bevel.
+  const lampTop = aligned ? aligned.start * roofGap : 0.09;
+  const lampBottom = aligned ? Math.min(0.32, (aligned.end + (aligned.end - aligned.start) / 2) * roofGap) : 0.27;
   const { Dark, Shell, Metal, Trim } = Finish;
   for (const f of band) {
     if (!labels[f] || !(area[f] > 0) || d[f] < 0.003) continue;
@@ -183,6 +215,17 @@ export function refineJunctions(
       else if (labels[f] === Dark + 1 && progress > 0.65 && out < 0.24) labels[f] = Metal + 1;
     }
     if (parts[f]) continue;
+    if (outlet && labels[f] === Metal + 1 && x[f] > pipeEnd) {
+      const extension = ((x[f] - pipeEnd) * scale) / barrel;
+      const radial = Math.hypot(d[f] - boreDepth, h[f] - boreHeight) / barrel;
+      // Rear-facing recessed plate inside the rim, and the narrow rubber
+      // collar before it. Leave the protruding metal annulus intact.
+      if (
+        (extension < 0.25 && radial < 0.32 && along > 0.95) ||
+        (extension < 0.125 && radial > 0.38 && radial < 0.54 && along > 0 && along < 0.4)
+      )
+        labels[f] = Dark + 1;
+    }
     const offset = fitted ? ((x[f] - sx / sum - (h[f] - sh / sum) * rake) * scale) / diameter : Infinity;
     if (labels[f] === Metal + 1) {
       if (fitted && h[f] > high - 0.1 * diameter && h[f] < high + diameter) {
@@ -210,6 +253,19 @@ export function refineJunctions(
       else if (labels[f] === Shell + 1 && d[f] > 0.72 && out > 0.72) labels[f] = Metal + 1;
     }
     if (fitted) {
+      // The central plastic web crosses the steering stem. Its normal
+      // follows the fork rake; adjacent machined flats do not.
+      if (
+        labels[f] === Metal + 1 &&
+        d[f] < diameter / 2 &&
+        h[f] > 1 &&
+        h[f] < 1.55 &&
+        offset > 1 &&
+        offset < 2.8 &&
+        Math.abs(along) > 0.3 &&
+        Math.abs(up - along * rake * scale) < 0.08
+      )
+        labels[f] = Shell + 1;
       // Rubber grips sit outboard of the fork. Preserve the underside of the visor.
       if (labels[f] === Metal + 1 && x[f] > 0.32 && x[f] < 0.4 && h[f] > 2.43 && d[f] > outer) labels[f] = Dark + 1;
       if (
@@ -256,8 +312,41 @@ export function refineJunctions(
       // separate the dark return below it from the pale outer shell.
       const below = roof - h[f];
       if (labels[f] === Trim + 1 && below < 0.036 && d[f] < 0.17) labels[f] = Shell + 1;
+      const inset = (tail - x[f]) * scale;
+      if (outlet && d[f] < 0.2) {
+        // Exclude the pale lip above and the white crosspiece below the stop lamp.
+        if (d[f] < 0.08 && below < 0.1 && labels[f] === Trim + 1) labels[f] = Shell + 1;
+        if (d[f] < 0.15 && along > 0.45 && below < lampBottom && (aligned || labels[f] === Metal + 1)) {
+          labels[f] = (below < lampTop ? Shell : Trim) + 1;
+          continue;
+        }
+        if (below < lampBottom && labels[f] === Metal + 1) {
+          labels[f] = Shell + 1;
+          continue;
+        }
+        if (along > 0.45 && below >= lampBottom && below < 0.45 && inset < 0.45) {
+          labels[f] = Dark + 1;
+          continue;
+        }
+        if (along > 0.45 && below > 0.45 && below < 0.58 && inset > 0.45 && labels[f] === Dark + 1)
+          labels[f] = Shell + 1;
+      }
+      // Four-material mode maps paired amber indicators to the trim
+      // palette. Follow the outer ridge, not the entire rear shell.
+      if (
+        aligned?.indicators &&
+        inset > 0.3 &&
+        d[f] > 0.51 &&
+        d[f] < 0.62 &&
+        below > aligned.end * roofGap &&
+        below < 0.55 * roofGap &&
+        (up > 0.82 || (out > 0.6 && d[f] > 0.55 && labels[f] === Dark + 1))
+      ) {
+        labels[f] = Trim + 1;
+        continue;
+      }
       if (labels[f] !== Shell + 1 || along <= 0.15) continue;
-      if (below > 0.036 && below < 0.26 && d[f] < 0.15) labels[f] = Trim + 1;
+      if (below > (outlet && d[f] < 0.08 ? 0.1 : 0.036) && below < 0.26 && d[f] < 0.15) labels[f] = Trim + 1;
       if ((tail - x[f]) * scale < 0.28 && below > 0.2 && below < 0.42 && d[f] > 0.18 && d[f] < 0.54)
         labels[f] = Dark + 1;
     }

@@ -1,3 +1,4 @@
+import type { RearProfile } from "./motorcycleRear";
 import { refineJunctions } from "./motorcycleHardware";
 import { Triangle, Vector3 } from "three";
 import { Finish, panelFinish, type Patch } from "./fairingFinish";
@@ -16,6 +17,7 @@ export function refinePanels(
   frame: Frame,
   labels: Uint8Array,
   parts: (string | undefined)[],
+  rear: RearProfile | null = null,
 ) {
   const band: number[] = [];
   const count = labels.length,
@@ -182,7 +184,7 @@ export function refinePanels(
     });
   }
   extendAccent(bevels, labels, to, widths);
-  refineJunctions(band, parts, labels, base / radius, x, depth, height, area, facing);
+  refineJunctions(band, parts, labels, base / radius, x, depth, height, area, facing, rear);
 }
 
 export function extendAccent(band: number[], labels: Uint8Array, to: Int32Array, widths: Float32Array) {
