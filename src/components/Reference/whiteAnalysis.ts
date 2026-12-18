@@ -1,4 +1,4 @@
-import { applyFigureConsensus } from "./whiteFigureConsensus";
+import { applyFigureConsensus, isFigure } from "./whiteFigureConsensus";
 import { orientJoints, skeletonPlan, skeletonHints, limbHints, skeletonAnchor, skeletonUncertain,
   type Branch, type SkeletonPlan } from "./whiteSkeleton";
 import { qualifiedLimb, term } from "./whiteVocabulary";
@@ -121,7 +121,10 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   let detail: Names | null = null;
   if (second) {
     passes.push(second);
-    const focus = detailTargets(groups,cuts,first,second,numbers);
+    // A joint sheet depends on the measured axis and its paired views.
+    // Preserve that context and row order for the whole request.
+    const figure = !cuts.some(c=>c.joint) && isFigure(passes);
+    const focus = detailTargets(groups,cuts,first,second,numbers,figure);
     if (focus.length) {
       io.status("detail");
       // Yield between sheets and restore the original viewport even if a
@@ -132,7 +135,7 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
         await new Promise(resolve=>setTimeout(resolve,0));
         check();
         try {
-          const sheet=detailAtlas([...front,...rear],focus.slice(i,i+4),numbers,faceCount,oriented);
+          const sheet=detailAtlas([...front,...rear],focus.slice(i,i+4),numbers,faceCount,oriented,figure);
           atlas.images.push(...sheet.images);
           atlas.visible.push(...sheet.visible);
         } finally {

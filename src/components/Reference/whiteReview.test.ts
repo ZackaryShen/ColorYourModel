@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { expect, it } from "vitest";
 import { createOpenSCAD } from "openscad-wasm";
-import { applyWhitePoseVote, applyWhiteReverseEvidence, mergeWhiteRegions, namedGroups, readNames, reconcile,
+import { detailTargets, applyWhitePoseVote, applyWhiteReverseEvidence, mergeWhiteRegions, namedGroups, readNames, reconcile,
   reviewWhiteCuts, splitTargets } from "./whiteReview";
 import type { WhitePoseVote } from "./whitePoseVote";
 import type { ReverseLimbEvidence } from "./whiteReverseEvidence";
@@ -192,4 +192,19 @@ it("checks a real OpenSCAD split for lossless face ownership and rejects a unifo
   expect(cut.children).toHaveLength(2);
   expect(cut.children.every(g=>g.faceIndices.length)).toBe(true);
   expect(cut.children.flatMap(g=>g.faceIndices).sort((a,b)=>a-b)).toEqual(Array.from({length:120},(_,i)=>i));
+});
+
+it("reviews dense figure regions and overlooked limbs before repeated scenery disagreements",()=>{
+  const groups=Array.from({length:15},(_,i)=>({
+    id:String(i),name:"",source:null,faceIndices:Array(i===14 ? 500 : 10).fill(i),
+  }));
+  const ids=new Map(groups.map((g,i)=>[g.id,i+1]));
+  const first=readNames({parts:groups.map((_,i)=>[i+1,i===14 ? "头发" : i===13 ? "裤腿" : "特效"]),split:[]},[[...ids.values()]],ids);
+  const second={...first,names:new Map(first.names)};
+  for(let i=0;i<13;i++) second.names.set(String(i),"岩石");
+  second.names.delete("13");
+  expect(detailTargets(groups,[],first,second,ids)).toEqual(groups.slice(0,12));
+  const focus=detailTargets(groups,[],first,second,ids,true);
+  expect(focus).toHaveLength(12);
+  expect(focus.slice(0,2)).toEqual([groups[14],groups[13]]);
 });

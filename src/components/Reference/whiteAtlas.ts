@@ -9,6 +9,8 @@ import type { GeometryPreviewGroup } from "./geometryPreview";
 // Each view pairs the actual neutral render with its exact z-buffered region map.
 export interface WhiteView { image: HTMLCanvasElement; ids: Int32Array | Uint32Array;
   direction: T.Vector3;
+  review?: boolean;
+  rolledProbe?: boolean;
   restore: () => void;
   isolate: (faces:number[],ctx:CanvasRenderingContext2D,y:number,side:number,pair?: Pair)=>void;
 }
@@ -41,7 +43,7 @@ export function whiteViews(renderer: T.WebGLRenderer, geometry: T.BufferGeometry
     image.width = image.height = SIDE;
     image.getContext("2d")!.drawImage(renderer.domElement, 0, 0, SIDE, SIDE);
     const ids = readReferenceFaceRaster(renderer, geometry, faceIds, cam, SIDE, SIDE).firstHit;
-    return { image, ids, direction:dir, restore, isolate(faces:number[], ctx:CanvasRenderingContext2D,y:number,side:number,pair?:Pair) {
+    return { image, ids, direction:dir, review, rolledProbe:review && !roll && clockwise===180, restore, isolate(faces:number[], ctx:CanvasRenderingContext2D,y:number,side:number,pair?:Pair) {
       // Local mode excludes hidden faces, so original and render order agree.
       const surface = pair ? faces.concat(pair.other) : faces;
       if (surface.some(f=>faceIds[f]!==f)) throw Error("Mesh order changed");
@@ -256,7 +258,8 @@ export function jointViews(views:WhiteView[], mask:Uint8Array, joint:Joint) {
   return next ? [first.view,next.view] : [first.view];
 }
 
-function drawContext(view:WhiteView,mask:Uint8Array,ctx:CanvasRenderingContext2D,left:number,y:number,tile:number) {
+function drawContext(view:WhiteView,mask:Uint8Array,ctx:CanvasRenderingContext2D,left:number,y:number,tile:number,
+  figure = false) {
   const layer=view.image.getContext("2d")!.getImageData(0,0,SIDE,SIDE);
   let x0=SIDE,y0=SIDE,x1=0,y1=0;
   for (let i=0; i<view.ids.length; i++) {
@@ -269,15 +272,44 @@ function drawContext(view:WhiteView,mask:Uint8Array,ctx:CanvasRenderingContext2D
   const tinted=document.createElement("canvas");
   tinted.width=tinted.height=SIDE;
   tinted.getContext("2d")!.putImageData(layer,0,0);
-  ctx.drawImage(tinted,left,y,tile,tile);
-  const side = Math.min(SIDE, Math.ceil(1.45*Math.max(x1-x0+1,y1-y0+1)));
+  const span = Math.max(x1-x0+1,y1-y0+1);
+  // Leave enough room around a fragment to see its attachment or contact.
+  const side = Math.min(SIDE, Math.ceil(Math.max(1.45*span, figure ? .4*SIDE : 0)));
   const origin = (a:number,b:number) => Math.max(0,Math.min(SIDE-side,Math.floor((a+b-side)/2)));
-  ctx.drawImage(tinted,origin(x0,x1),origin(y0,y1),side,side,left+tile,y,tile,tile);
+  const cropX=origin(x0,x1), cropY=origin(y0,y1);
+  const unroll=figure && view.rolledProbe;
+  if (unroll) {
+    // Undo only the synthetic half-turn used to challenge the first inference.
+    ctx.save();
+    ctx.translate(2*left+2*tile,2*y+tile);
+    ctx.rotate(Math.PI);
+  }
+  const overviewX=unroll ? left+tile : left;
+  const closeupX=unroll ? left : left+tile;
+  ctx.drawImage(tinted,overviewX,y,tile,tile);
+  ctx.drawImage(tinted,cropX,cropY,side,side,closeupX,y,tile,tile);
+  if (figure && side<SIDE) {
+    const scale=tile/SIDE;
+    ctx.save();
+    ctx.strokeStyle="rgba(255,255,255,.75)";
+    ctx.lineWidth=1.5;
+    ctx.setLineDash([6,4]);
+    ctx.strokeRect(overviewX+cropX*scale,y+cropY*scale,side*scale,side*scale);
+    ctx.restore();
+  }
+  if (unroll) ctx.restore();
+}
+
+// Prefer the user's pose if the target retains half its best pixel count.
+// Below an 8 × 8 patch even a high relative score is not informative.
+function figureDetailView(hits: {view: WhiteView; target: number}[], best: WhiteView, pixels:number) {
+  const readable=hits.filter(hit=>hit.target>=Math.max(64,pixels/2));
+  return readable.find(hit=>!hit.view.review)?.view ?? best;
 }
 
 // Show disputed surfaces with their cut partner when available.
 export function detailAtlas(views: WhiteView[], targets: GeometryPreviewGroup[],
-  numbers: Map<string,number>, count: number, cuts:WhiteCut[] = []) {
+  numbers: Map<string,number>, count: number, cuts:WhiteCut[] = [], figure = false) {
   const images: string[] = [], visible: number[][] = [];
   const mask = new Uint8Array(count);
   const tile=400;
@@ -292,16 +324,22 @@ export function detailAtlas(views: WhiteView[], targets: GeometryPreviewGroup[],
     const other=cut?.children.find(g=>g.id!==group.id);
     const pair=other && numbers.has(other.id) && cut?.joint ? {other:other.faceIndices,joint:cut.joint} : undefined;
     if (pair) for (const f of pair.other) mask[f]=2;
+    const hits: {view:WhiteView; target:number}[] = [];
     let best: WhiteView | undefined, pixels = 0;
-    for (const v of views) {
-      let n = 0;
-      for (const f of v.ids) if (mask[f]===1) n++;
-      if (n > pixels) { best = v; pixels = n; }
+    for (const view of views) {
+      let target=0;
+      for (const face of view.ids) {
+        if (mask[face]===1) target++;
+      }
+      if (target>pixels) { best=view; pixels=target; }
+      if (figure) hits.push({view,target});
     }
     if (!best) continue;
-    if (pair) {
+    const alternate=cut?.children[1]?.id===group.id;
+    if (figure && !pair) best=figureDetailView(hits,best,pixels);
+    else if (pair) {
       const poses=jointViews(views,mask,pair.joint);
-      best=poses[cut?.children[1].id===group.id ? 1 : 0] ?? poses[0] ?? best;
+      best=poses[alternate ? 1 : 0] ?? poses[0] ?? best;
     }
     if (!row) {
       canvas = document.createElement("canvas");
@@ -310,14 +348,14 @@ export function detailAtlas(views: WhiteView[], targets: GeometryPreviewGroup[],
     }
     const ctx=canvas!.getContext("2d")!;
     const y=row*tile;
-    drawContext(best,mask,ctx,0,y,tile);
+    drawContext(best,mask,ctx,0,y,tile,figure);
     best.isolate(group.faceIndices,ctx,y,tile,pair);
     ctx.fillStyle="#101828";
     ctx.fillRect(0,y,80,46);
     ctx.fillStyle="white";
     ctx.font="bold 32px sans-serif";
     ctx.fillText("#"+id,5,y+34);
-    if (pair?.joint.proximal && other) {
+    if (pair && other && pair.joint.proximal) {
       const near=pair.joint.proximal===group.id;
       const ids=near ? [id,numbers.get(other.id)] : [numbers.get(other.id),id];
       for (const [j,n] of ids.entries()) {

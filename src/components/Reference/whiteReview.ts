@@ -107,7 +107,7 @@ export function reviewWhiteCuts(cuts: WhiteCut[], review: {
 }
 
 export function detailTargets(groups: Group[], cuts: WhiteCut[], first: Names, second: Names,
-  numbers: Map<string,number>) {
+  numbers: Map<string,number>, figure = false) {
   const children = cuts.flatMap(c=>c.children);
   const inspected = cuts.flatMap(c=>c.limb ? c.children.slice(0,1) : c.children);
   const ordinary = replaceParents(groups,cuts).filter(g=>!children.includes(g) && numbers.has(g.id));
@@ -116,8 +116,24 @@ export function detailTargets(groups: Group[], cuts: WhiteCut[], first: Names, s
     if (a && b) return term(a)===term(b) ? 3 : 0;
     return a || b ? 1 : 2;
   };
-  ordinary.sort((a,b)=>priority(a.id)-priority(b.id) || numbers.get(a.id)!-numbers.get(b.id)!);
-  return [...inspected.filter(g=>numbers.has(g.id)), ...ordinary.filter(g=>priority(g.id)<3)].slice(0,12);
+  // Keep cut partners together. Spend the remaining three sheets on anatomy
+  // before repeated scenery disagreements. A dense head patch can contain a
+  // face even if both overview images show only hair.
+  const slots=12; // Three sheets with four detail rows each.
+  const size=groups.reduce((sum,g)=>sum+g.faceIndices.length,0);
+  const rank=(g:Group)=>{
+    const p=priority(g.id);
+    if (!figure) return p;
+    const words=[first,second].map(pass=>term(pass.names.get(g.id) ?? ""));
+    const anatomy=words.some(s=>qualifiedLimb(s) ||
+      /头发|^头$|面部|躯干|腰|手[腕臂掌]|上衣|马甲|外套|裤腿|小腿|大腿|衣袖|\b(head|face|hair|torso|waist|vest|coat|shirt|trousers)\b/.test(s));
+    if (p===3) return groups.length>slots && anatomy && g.faceIndices.length>size/slots ? 0 : Infinity;
+    return anatomy ? p : 2+p;
+  };
+  const ranked=ordinary.map(g=>({g,score:rank(g)})).filter(({score})=>figure ? Number.isFinite(score) : score<3);
+  ranked.sort((a,b)=>a.score-b.score || (figure ? b.g.faceIndices.length-a.g.faceIndices.length : 0)
+    || numbers.get(a.g.id)!-numbers.get(b.g.id)!);
+  return [...inspected.filter(g=>numbers.has(g.id)), ...ranked.map(({g})=>g)].slice(0,slots);
 }
 
 export interface WhiteName {
