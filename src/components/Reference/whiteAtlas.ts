@@ -99,7 +99,7 @@ export function whiteViews(renderer: T.WebGLRenderer, geometry: T.BufferGeometry
 }
 
 export function whiteAtlas(views: WhiteView[], groups: GeometryPreviewGroup[], count: number,
-  numbers = new Map<string, number>(), cuts: WhiteCut[] = [], front: WhiteView[] = []) {
+  numbers = new Map<string, number>(), cuts: WhiteCut[] = [], front: WhiteView[] = [], fixedNumbers = false) {
   const children=cuts.flatMap(c=>c.children);
   // A crowded front view must leave IDs for children. On the reverse side
   // reserve those slots until the child actually has a visible marker.
@@ -123,7 +123,7 @@ export function whiteAtlas(views: WhiteView[], groups: GeometryPreviewGroup[], c
     for (const m of markers) {
       const key = groups[m.region-1].id;
       reserved.delete(key);
-      if (!numbers.has(key) && numbers.size < limit - reserved.size) numbers.set(key, numbers.size+1);
+      if (!fixedNumbers && !numbers.has(key) && numbers.size < limit - reserved.size) numbers.set(key, numbers.size+1);
       const id = numbers.get(key);
       if (id === undefined) continue;
       hues.set(m.region, tint(id));
@@ -180,6 +180,59 @@ export function whiteAtlas(views: WhiteView[], groups: GeometryPreviewGroup[], c
       ctx.fillStyle="#f4af36"; ctx.fillText("#"+pair[1],x+105,SIDE+34);
     }
     sheets[i]=canvas;
+  }
+  const extension=cuts.find(c=>c.limb);
+  const child=extension?.children[0];
+  const id=child && numbers.get(child.id);
+  if (extension?.limb && child && id) {
+    const mask=new Uint8Array(count);
+    for (const f of child.faceIndices) mask[f]=2;
+    const neighbor=groups.find(g=>g.id===extension.limb!.proximal);
+    const neighborNumber=neighbor && numbers.get(neighbor.id);
+    if (neighborNumber) for (const f of neighbor.faceIndices) mask[f]=1;
+    const ranks=[...front,...views].map(view=>{
+      const hits=[0,0,0];
+      for (const face of view.ids) if (mask[face]) hits[mask[face]]++;
+      return {view,hits};
+    });
+    const peak=[1,2].map(i=>Math.max(1,...ranks.map(rank=>rank.hits[i])));
+    const pairs=ranks.filter(({hits})=>Math.min(hits[1],hits[2])>=64).map(({view,hits})=>({
+      view,
+      score:Math.min(hits[1]/peak[0],hits[2]/peak[1])*(front.includes(view) ? 1.2 : 1),
+    })).sort((a,b)=>b.score-a.score);
+    const first=pairs.find(row=>row.view===front[0] && row.score>=.5*pairs[0].score) ?? pairs[0];
+    const alternative=first && pairs.filter(row=>row.score>=.35*first.score &&
+      Math.abs(row.view.direction.dot(first.view.direction))<Math.cos(Math.PI/6));
+    const second=alternative?.find(row=>front.includes(row.view)) ?? alternative?.[0];
+    const paired=!!first;
+    const source=first?.view ?? ranks.sort((a,b)=>b.hits[2]-a.hits[2]).find(row=>row.hits[2]>=64)?.view;
+    if (source && (paired || !visible.some(row=>row.includes(id)))) {
+      if (!paired) for (const f of neighbor?.faceIndices ?? []) mask[f]=0;
+      const slot=sheets.reduce((best,sheet,i)=>sheet.height<sheets[best].height ? i : best,0);
+      const base=sheets[slot], tile=SIDE/2;
+      const canvas=document.createElement("canvas");
+      canvas.width=base.width;
+      canvas.height=base.height+tile;
+      const ctx=canvas.getContext("2d")!;
+      ctx.drawImage(base,0,0);
+      ctx.fillStyle="#343c46";
+      ctx.fillRect(0,base.height,canvas.width,tile);
+      for (const [i,view] of (second ? [source,second.view] : [source]).entries()) {
+        const x=second ? i*SIDE : SIDE/2;
+        drawContext(view,mask,ctx,x,base.height,tile);
+        ctx.fillStyle="#101828";
+        ctx.fillRect(x,base.height,paired ? 200 : 80,46);
+        ctx.font="bold 32px sans-serif";
+        if (paired) {
+          ctx.fillStyle="#46ffe1";
+          ctx.fillText("#"+neighborNumber,x+5,base.height+34);
+        }
+        ctx.fillStyle="#ffbf51";
+        ctx.fillText("#"+id,x+(paired ? 105 : 5),base.height+34);
+      }
+      visible[slot]=[...new Set([...visible[slot],id,...(paired && neighborNumber ? [neighborNumber] : [])])];
+      sheets[slot]=canvas;
+    }
   }
   return {images:sheets.map(c=>c.toDataURL("image/jpeg",.92)),visible,numbers,joints};
 }

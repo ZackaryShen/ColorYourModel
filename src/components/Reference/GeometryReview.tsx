@@ -8,9 +8,15 @@ import { semanticHighlight, type SemanticCandidate } from "./semanticReference";
 
 // Bound the initial list and write set when a mesh has thousands of tiny shells.
 const PAGE = 100;
+const SEGMENT_NAME_LIMIT = 64;
 type Range = { firstFace: number; endFace: number };
 type Review = ReturnType<typeof useGeometryReview>;
 type Classification = { classes: GeometryClass[]; conflicts: GeometryClass[]; guide: string };
+
+function manualRegionName(value: string) {
+  const name=value.trim();
+  return name && [...name].length<=SEGMENT_NAME_LIMIT && !/[\p{Cc}\u2028\u2029]/u.test(value) ? name : undefined;
+}
 
 export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | undefined, zh: boolean) {
   const [local, setLocal] = useState<GeometryPreview>();
@@ -18,6 +24,30 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
   const [joins,setJoins] = useState(new Set<string>());
   const [cuts, setCuts] = useState(new Set<string>());
   const [names, setNames] = useState(new Map<string,string>());
+  const [manualNames, setManualNames] = useState(new Map<string,string>());
+  const manuallyNameable = useMemo(() => {
+    const ids=new Set<string>();
+    if (!white) return ids;
+    for (const [id,info] of white.names) if (info.poseConflict) ids.add(id);
+    for (const c of white.cuts) {
+      if (!c.limb) continue;
+      const [isolated,remainder]=c.children;
+      if (cuts.has(c.parent)) ids.add(isolated.id);
+      else ids.delete(isolated.id);
+      ids.delete(remainder.id);
+    }
+    return ids;
+  }, [cuts,white]);
+  function setManualName(id: string, value?: string) {
+    const name=value===undefined ? undefined : manualRegionName(value);
+    if (!manuallyNameable.has(id) || (value!==undefined && !name)) return;
+    setManualNames(previous => {
+      const next=new Map(previous);
+      if (name) next.set(id,name);
+      else next.delete(id);
+      return next;
+    });
+  }
   const [limit, setLimit] = useState(PAGE);
   function showLocal(result: GeometryPreview) {
     reset();
@@ -39,8 +69,9 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
   const computed = useMemo(() => labels && ranges ? geometryPreview(items, labels, ranges, zh, bodyFit) : null,
     [items, labels, ranges, zh, bodyFit]);
   const preview = useMemo(() => local && white ?
-    {...local, groups:namedGroups(local.groups,white,cuts,names)} : local ?? computed,
-    [local,computed,white,cuts,names]);
+    {...local, groups:namedGroups(local.groups,white,cuts,
+      manualNames.size ? new Map([...names,...manualNames]) : names)} : local ?? computed,
+    [local,computed,white,cuts,names,manualNames]);
   const eligible = useMemo(() => preview?.groups.filter(g =>
     g.source === null || g.id !== items[g.source].id) ?? [], [preview, items]);
   const matches = useMemo(() => classification ? validClasses(classification.classes, eligible) : [],
@@ -74,11 +105,11 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     [enabled, preview, groups, useNames, classes, includePending, overrides, approved]);
   const chosen = result?.chosen ?? new Set<string>();
   const canJoin = (members:string[]) => members.every(id=>
-    chosen.has(id) && names.has(id) && names.get(id)===white?.names.get(id)?.suggested);
+    !manualNames.has(id) && chosen.has(id) && names.has(id) && names.get(id)===white?.names.get(id)?.suggested);
   const selected = useMemo(() => {
     if (!result || !white || !joins.size) return result?.selected;
     return mergedSelection(result.selected,white.merges.filter(m=>joins.has(m.members[0]) && canJoin(m.members)));
-  },[white,result,joins,names]);
+  },[white,result,joins,names,manualNames]);
   function toggle(group: GeometryPreviewGroup) {
     setOverrides(old => {
       const next = new Map(old);
@@ -119,6 +150,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     });
     setWhite(undefined);
     setNames(new Map());
+    setManualNames(new Map());
     setCuts(new Set());
   }
   function showWhite(result: WhiteReview) {
@@ -126,6 +158,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     setCuts(new Set());
     setWhite(result);
     setNames(new Map([...result.names].flatMap(([key, row]) => row.suggested ? [[key,row.suggested]] : [])));
+    setManualNames(new Map());
   }
   function toggleCut(parent: string, checked: boolean) {
     const cut = white?.cuts.find(c => c.parent === parent);
@@ -145,6 +178,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     });
   }
   return { local, showLocal, white, showWhite, clearWhite, names, setNames, cuts, toggleCut, limit, more: () => setLimit(n => n+PAGE), pristine: enabled && !overrides.size && !classification && !includePending, groups, selected, joins, setJoins, canJoin, chosen, toggle, preview, enabled, setEnabled, setLabels, reset,
+    manualNames, manuallyNameable, setManualName,
     remaining, setPending, picking, setPicking, pick, eligible, classes, conflicts, classification, approved, setApproved,
     choices, setChoices,
     setClassification(next: Classification) {
@@ -299,6 +333,47 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
   </fieldset>;
 }
 
+function CustomRegionName({number, saved, commit, zh}: {
+  number: number; saved?: string; commit: (name?: string)=>void; zh: boolean;
+}) {
+  const [draft,setDraft]=useState<string>();
+  const value=draft ?? saved ?? "";
+  const name=manualRegionName(value);
+  const invalid=!!value && !name;
+  const changed=!!name && name!==saved;
+  function apply() {
+    if (!changed) return;
+    commit(name);
+    setDraft(undefined);
+  }
+  return <div className="reference-custom-name">
+    <input type="text" value={value} maxLength={2*SEGMENT_NAME_LIMIT}
+      aria-label={(zh ? "自填分区名称 " : "Custom region name ")+number}
+      aria-invalid={invalid || undefined}
+      placeholder={zh ? "自填名称" : "Custom name"}
+      onChange={e=>setDraft(e.target.value)}
+      onKeyDown={e=>{
+        if (e.nativeEvent.isComposing || e.keyCode===229) return;
+        if (e.key==="Enter") {
+          e.preventDefault();
+          apply();
+        } else if (e.key==="Escape" && draft!==undefined) {
+          e.stopPropagation();
+          setDraft(undefined);
+        }
+      }} />
+    <button className="cym-btn" type="button" disabled={!changed} onClick={apply}>
+      {zh ? "应用自填名称" : "Apply custom name"}
+    </button>
+    {saved && <button className="cym-btn" type="button" onClick={()=>{
+      commit();
+      setDraft(undefined);
+    }}>{zh ? "清除自填名称" : "Clear custom name"}</button>}
+    {invalid && <small role="alert">{zh ? "请输入 1–64 个可见字符，可在词语之间留空格。"
+      : "Enter 1–64 visible characters. Spaces between words are allowed."}</small>}
+  </div>;
+}
+
 function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
   const review = r.white!;
   const manualCuts = new Set(review.cuts.filter(c => c.reviewOnly && r.cuts.has(c.parent))
@@ -365,12 +440,15 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
     {review.cuts.map(c => <Fragment key={c.parent}>
       <label>
         <input type="checkbox" checked={r.cuts.has(c.parent)} onChange={e=>r.toggleCut(c.parent,e.target.checked)} />
-        {zh ? "预览并采用 OpenSCAD 拆分" : "Preview and use OpenSCAD split"} · {c.children.map(g=>{
+        {c.limb ? (zh ? "预览并采用肢段拆分" : "Preview and use limb split") :
+          (zh ? "预览并采用 OpenSCAD 拆分" : "Preview and use OpenSCAD split")} · {c.children.map(g=>{
           const n=review.names.get(g.id)!;
           return "#"+n.number+" "+(n.suggested ?? (zh ? "待核对" : "Check"));
         }).join(" / ")}
       </label>
-      {c.reviewOnly && <small>{zh ? "背面与局部识别的拆分判断有分歧。可预览两块并手选名称。" :
+      {c.limb && <small>{zh ? "沿已测截面提取的肢段候选。请核对边界，剩余区域保留编号。" :
+        "Candidate from measured limb sections. Check its boundary. The remainder keeps its ID."}</small>}
+      {c.reviewOnly && !c.limb && <small>{zh ? "背面与局部识别的拆分判断有分歧。可预览两块并手选名称。" :
         "The reverse and detail views disagree on the split. Preview both regions to choose names manually."}</small>}
       {c.children.some(g=>review.names.get(g.id)?.poseConflict) && <small>
         {zh ? "手臂与腿部的判断有冲突，请核对拆分后的名称。" :
@@ -381,25 +459,34 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
           "Mesh connections conflict with some names. Preview the split to choose names manually."}
       </small>}
     </Fragment>)}
-    <div className="reference-geometry-list">{rows.map(({g,info}) => <label key={g.id}>
-      <input type="checkbox" checked={r.chosen.has(g.id)} onChange={()=>r.toggle(g)} />
-      <span className="reference-semantic-swatch" style={{background:g.color}} />
-      #{info.number}
-      <select aria-label={(zh ? "分区名称 " : "Region name ")+info.number}
-        value={r.names.get(g.id) ?? ""} onChange={e=>{
-          const next = new Map(r.names);
-          if (e.target.value) next.set(g.id,e.target.value);
-          else next.delete(g.id);
-          r.setNames(next);
-        }}>
-        <option value="">{zh ? "保留编号" : "Keep ID"}</option>
-        {info.choices.map(name => <option key={name} value={name}>{name}</option>)}
-      </select>
-      {info.skeletalConflict ? <small>{info.skeletalConflict.root === "upper"
-        ? (zh ? "多轮命名与通向头胸的连接冲突" : "Repeated name conflicts with upper-body connection")
-        : (zh ? "多轮命名与通向腰胯的连接冲突" : "Repeated name conflicts with pelvis connection")}</small>
-        : !info.suggested && <small>{zh ? "待核对" : "Check"}</small>}
-    </label>)}</div>
+    <div className="reference-geometry-list">{rows.map(({g,info}) => {
+      const manual=r.manualNames.get(g.id);
+      return <Fragment key={g.id}>
+        <label>
+          <input type="checkbox" checked={r.chosen.has(g.id)} onChange={()=>r.toggle(g)} />
+          <span className="reference-semantic-swatch" style={{background:g.color}} />
+          #{info.number}
+          <select aria-label={(zh ? "分区名称 " : "Region name ")+info.number}
+            disabled={!!manual}
+            value={r.names.get(g.id) ?? ""} onChange={e=>{
+              const next = new Map(r.names);
+              if (e.target.value) next.set(g.id,e.target.value);
+              else next.delete(g.id);
+              r.setNames(next);
+            }}>
+            <option value="">{zh ? "保留编号" : "Keep ID"}</option>
+            {info.choices.map(name => <option key={name} value={name}>{name}</option>)}
+          </select>
+          {manual ? <small>{zh ? "已自填" : "Custom name"}</small>
+            : info.skeletalConflict ? <small>{info.skeletalConflict.root === "upper"
+              ? (zh ? "多轮命名与通向头胸的连接冲突" : "Repeated name conflicts with upper-body connection")
+              : (zh ? "多轮命名与通向腰胯的连接冲突" : "Repeated name conflicts with pelvis connection")}</small>
+            : !info.suggested && <small>{zh ? "待核对" : "Check"}</small>}
+        </label>
+        {r.manuallyNameable.has(g.id) && <CustomRegionName number={info.number} saved={manual}
+          commit={name=>r.setManualName(g.id,name)} zh={zh} />}
+      </Fragment>;
+    })}</div>
     <details><summary>{zh ? "查看 AI 收到的白模视图" : "Inspect the views sent to AI"}</summary>
       {review.guides.map((url,i) => {
         const id = review.detailIds[i-review.guides.length+review.detailIds.length];

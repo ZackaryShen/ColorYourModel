@@ -76,6 +76,11 @@ export function reviewWhiteCuts(cuts: WhiteCut[], review: {
   return cuts.flatMap(cut => {
     const ids = cut.children.map(g => g.id);
     if (ids.length !== 2) return [];
+    if (cut.limb) {
+      const isolated=numbers.get(ids[0]);
+      const seen=(rows:number[][])=>isolated !== undefined && rows.some(row=>row.includes(isolated));
+      return detail && seen(reverseShown) && seen(detailShown) ? [{...cut,reviewOnly:true as const}] : [];
+    }
     const distinct = (pass: Names) => {
       const labels = ids.map(id => pass.names.get(id));
       return labels.every(Boolean) && term(labels[0]!) !== term(labels[1]!);
@@ -97,6 +102,7 @@ export function reviewWhiteCuts(cuts: WhiteCut[], review: {
 export function detailTargets(groups: Group[], cuts: WhiteCut[], first: Names, second: Names,
   numbers: Map<string,number>) {
   const children = cuts.flatMap(c=>c.children);
+  const inspected = cuts.flatMap(c=>c.limb ? c.children.slice(0,1) : c.children);
   const ordinary = replaceParents(groups,cuts).filter(g=>!children.includes(g) && numbers.has(g.id));
   const priority = (id:string) => {
     const a=first.names.get(id), b=second.names.get(id);
@@ -104,7 +110,7 @@ export function detailTargets(groups: Group[], cuts: WhiteCut[], first: Names, s
     return a || b ? 1 : 2;
   };
   ordinary.sort((a,b)=>priority(a.id)-priority(b.id) || numbers.get(a.id)!-numbers.get(b.id)!);
-  return [...children.filter(g=>numbers.has(g.id)), ...ordinary.filter(g=>priority(g.id)<3)].slice(0,12);
+  return [...inspected.filter(g=>numbers.has(g.id)), ...ordinary.filter(g=>priority(g.id)<3)].slice(0,12);
 }
 
 export interface WhiteName {
@@ -167,6 +173,21 @@ export function reconcile(numbers: Map<string, number>, observations: Names[], c
     result.set(id,row);
   }
   for (const cut of cuts) {
+    if (cut.limb) {
+      const [isolated,remainder] = cut.children;
+      const isolatedNumber=numbers.get(isolated.id), remainderNumber=numbers.get(remainder.id);
+      if (isolatedNumber) result.set(isolated.id,{
+        number:isolatedNumber, choices:result.get(isolated.id)?.choices ?? [],
+      });
+      if (remainderNumber) result.set(remainder.id,{number:remainderNumber,choices:[]});
+      const parent=result.get(cut.parent);
+      if (parent) delete parent.suggested;
+      else {
+        const number=numbers.get(cut.parent);
+        if (number) result.set(cut.parent,{number,choices:[]});
+      }
+      continue;
+    }
     const families=new Set(cut.children.flatMap(c=>result.get(c.id)?.choices.map(limb).filter(Boolean) ?? []));
     if (cut.reviewOnly || families.size>1) for (const child of cut.children) {
       const row = result.get(child.id);

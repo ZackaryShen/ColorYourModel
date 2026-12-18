@@ -379,3 +379,12 @@
 }
 .reference-geometry-list select { min-width: 0; max-width: 60%; }
 .reference-geometry-list label { padding-block: 3px; overflow-wrap: anywhere; }
+.reference-custom-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0 5px 24px;
+}
+.reference-custom-name input { min-width: 0; flex: 1 1 8em; }
+.reference-custom-name small { flex-basis: 100%; }

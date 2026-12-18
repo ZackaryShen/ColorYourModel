@@ -1,9 +1,9 @@
-import { orientJoints, skeletonPlan, skeletonHints, limbHints, type SkeletonPlan } from "./whiteSkeleton";
+import { orientJoints, skeletonPlan, skeletonHints, limbHints, type Branch, type SkeletonPlan } from "./whiteSkeleton";
 import { confirmedSkeletonPlan, sameSkeletonPlan, skeletalConstraints } from "./whiteConstraints";
 import { graphHints, type Topology } from "./whiteTopology";
 import { whiteAtlas, detailAtlas, type WhiteView } from "./whiteAtlas";
 import { mergeWhiteRegions, detailTargets, readNames, reconcile, replaceParents, reviewWhiteCuts, splitTargets,
-  type Names, type WhiteReview } from "./whiteReview";
+  WHITE_CUT_LIMIT, WHITE_REGION_LIMIT, type Names, type WhiteReview } from "./whiteReview";
 import type { WhiteCut } from "./whiteSplit";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 
@@ -18,7 +18,7 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   inspect: (atlas: Atlas & ReturnType<typeof graphHints> & {
     contacts: number[][]; paths: number[][]; limbs: number[][];
   }, detail: boolean) => Promise<unknown>;
-  cut: (targets: Group[], requested: string[]) => Promise<WhiteCut[] | null>;
+  cut: (targets: Group[], requested: string[], branches?: Branch[], exclude?: string[]) => Promise<WhiteCut[] | null>;
 }): Promise<WhiteReview | null> {
   const check = () => {
     if (!io.current()) throw new DOMException("Cancelled", "AbortError");
@@ -35,7 +35,7 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   check();
   io.status("initial");
   let graph = await buildGraph(groups);
-  const inspect = async (atlas: Atlas, detail = false) => {
+  const inspect = async (atlas: Atlas, detail = false, evidence = graph) => {
     check();
     if (!atlas.visible.some(ids => ids.length)) return null;
     guides.push(...atlas.images);
@@ -43,7 +43,7 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
     const contacts = contactHints(cuts,atlas.numbers,atlas.visible);
     const paths=skeletonHints(graph.branches ?? [],atlas.numbers,atlas.visible);
     const limbs = limbHints(graph.branches ?? [],atlas.numbers,atlas.visible);
-    const answer = await io.inspect({...atlas,contacts,paths,limbs,...graphHints(graph,atlas.numbers,atlas.visible)},detail);
+    const answer = await io.inspect({...atlas,contacts,paths,limbs,...graphHints(evidence,atlas.numbers,atlas.visible)},detail);
     check();
     return readNames(answer, atlas.visible, atlas.numbers);
   };
@@ -67,8 +67,39 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   const regions = replaceParents(groups,cuts);
   if (cuts.length || skeleton) graph = await buildGraph(regions,skeleton);
   const rear = io.capture(true,first.roll);
-  const reverseAtlas = whiteAtlas(rear,regions,faceCount,numbers,cuts,front);
-  const second = await inspect(reverseAtlas);
+  let reverseAtlas = whiteAtlas(rear,regions,faceCount,numbers,cuts,front);
+  let reviewGraph = graph;
+  if (cuts.length<WHITE_CUT_LIMIT && numbers.size+2<=WHITE_REGION_LIMIT && graph.branches?.some(b=>b.joint)) {
+    // Keep the original cuts and their IDs even if tracing or OpenSCAD fails.
+    const intact = new Set(regions.map(g=>g.id));
+    const requested = groups.filter(g=>intact.has(g.id) && numbers.has(g.id)).map(g=>g.id);
+    if (requested.length) {
+      io.status("split");
+      const next = await io.cut(regions,requested,graph.branches,skeleton?.exclude);
+      check();
+      const candidate = next?.find(c=>c.limb && requested.includes(c.parent));
+      if (candidate) {
+        const numbered = new Map(numbers);
+        for (const child of candidate.children) numbered.set(child.id,numbered.size+1);
+        const proposed = [...cuts,candidate];
+        const proposedRegions = replaceParents(groups,proposed);
+        const atlas = whiteAtlas(rear,proposedRegions,faceCount,numbered,proposed,front,true);
+        const child = numbered.get(candidate.children[0].id)!;
+        if (atlas.visible.some(row=>row.includes(child))) {
+          const proposedGraph = await io.topology(proposedRegions);
+          check();
+          if (proposedGraph) {
+            reviewGraph = proposedGraph;
+            for (const part of candidate.children) numbers.set(part.id,numbered.get(part.id)!);
+            cuts = proposed;
+            reverseAtlas = atlas;
+          }
+        }
+      }
+      io.status("rotate");
+    }
+  }
+  const second = await inspect(reverseAtlas,false,reviewGraph);
   let detail: Names | null = null;
   if (second) {
     passes.push(second);
@@ -94,7 +125,7 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
         const pair=cut.children.map(g=>numbers.get(g.id) ?? 0);
         if (cut.joint && atlas.visible.some(row=>pair.every(id=>row.includes(id)))) atlas.joints.push(pair);
       }
-      detail = await inspect(atlas,true);
+      detail = await inspect(atlas,true,reviewGraph);
       if (detail) {
         detailIds.push(...atlas.visible);
         passes.push(detail);
@@ -111,8 +142,9 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   if (confirmed && !sameSkeletonPlan(skeleton,confirmed)) graph = await buildGraph(regions,confirmed);
   const constraints = skeletalConstraints(graph.branches ?? [],confirmed);
   const manual = new Map(reviewedCuts.filter(cut => cut.reviewOnly).map(cut => [cut.parent,cut]));
-  const names = reconcile(numbers,passes,cuts.map(cut => manual.get(cut.parent) ?? cut),constraints);
-  const merges = mergeWhiteRegions(graph,passes,names,cuts,constraints);
+  const names = reconcile(numbers,passes,cuts.flatMap(cut =>
+    cut.limb ? manual.get(cut.parent) ?? [] : manual.get(cut.parent) ?? cut),constraints);
+  const merges = mergeWhiteRegions(graph,passes,names,cuts.filter(cut=>!cut.limb || manual.has(cut.parent)),constraints);
   const available=new Set(replaceParents(groups,reviewedCuts).map(g=>g.id));
   const branches = confirmed && graph.branches?.filter(b => available.has(b.target) && names.has(b.target))
     .map(branch => {

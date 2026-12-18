@@ -1,12 +1,20 @@
 import { connectedJoint, type Joint } from "./whiteJoint";
 import { Vector3 } from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
+import { traceLimbExtensions } from "./whiteLimbTrace";
+import { volumeLimbPartition } from "./whiteLimbVolume";
+import type { Branch } from "./whiteSkeleton";
 import type { MeshData } from "../../types/mesh";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 
 type Mesh = Pick<MeshData, "vertices" | "faces">;
-export type SplitJob = { mode: "white-split"; mesh: Mesh; groups: Group[]; requested: string[] };
-export type WhiteCut = { parent: string; children: Group[]; joint?: Joint; reviewOnly?: true };
+export type SplitJob = {
+  mode: "white-split"; mesh: Mesh; groups: Group[]; requested: string[]; branches?: Branch[]; exclude?: string[];
+};
+export type WhiteCut = {
+  parent: string; children: Group[]; joint?: Joint; reviewOnly?: true;
+  limb?: { proximal: string; distal: string };
+};
 type Point = [number, number];
 
 function hullArea(points: Point[]) {
@@ -94,6 +102,22 @@ function waist(mesh: Mesh, group: Group, requested: boolean) {
 }
 
 export async function splitWhiteMesh(job: SplitJob, render: (source:string) => Promise<string>) {
+  if (job.branches) {
+    const allowed=new Map(job.groups.filter(g=>job.requested.includes(g.id)).map(g=>[g.id,g]));
+    const candidates=traceLimbExtensions(job.mesh,job.groups,job.branches,job.exclude).flatMap(({proximal,distal,segments}) =>
+      segments.flatMap(segment=>{
+        const group=allowed.get(segment.parent);
+        return group ? [{group,segment,limb:{proximal,distal}}] : [];
+      }));
+    // Test at most two sweeps and return a single optional review cut.
+    for (const {group,segment,limb} of candidates.slice(0,2)) {
+      const regions=await volumeLimbPartition(job.mesh,group,segment,render).catch(()=>undefined);
+      if (regions) return [{parent:group.id,limb,reviewOnly:true,children:regions.map((faceIndices,i)=>({
+        id:group.id+"/limb"+i,name:group.name+" · "+(i+1),faceIndices,source:null,
+      }))}] satisfies WhiteCut[];
+    }
+    return [];
+  }
   const cuts: WhiteCut[] = [];
   for (const group of job.groups) {
     const fit = waist(job.mesh,group,job.requested.includes(group.id));

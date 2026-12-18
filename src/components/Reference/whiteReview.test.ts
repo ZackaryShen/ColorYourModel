@@ -1,8 +1,8 @@
 // @vitest-environment node
 import { expect, it } from "vitest";
 import { createOpenSCAD } from "openscad-wasm";
-import { readNames, reconcile, splitTargets } from "./whiteReview";
-import { splitWhiteMesh } from "./whiteSplit";
+import { namedGroups, readNames, reconcile, reviewWhiteCuts, splitTargets } from "./whiteReview";
+import { splitWhiteMesh, type WhiteCut } from "./whiteSplit";
 
 const numbers = new Map([["a",1], ["b",2], ["c",3]]);
 const read = (parts: unknown[], split: number[] = []) => readNames({parts,split}, [[1,2],[1]], numbers);
@@ -33,6 +33,29 @@ it("reserves space for both children and caps worker jobs", () => {
   const full = new Map(Array.from({length:48},(_,i) => [String(i),i+1] as const));
   expect(splitTargets(groups, first, full)).toHaveLength(0);
   expect(splitTargets(groups, first, numbers).map(g=>g.id)).toEqual(["b","a"]);
+});
+
+it("keeps a visible limb continuation manual when AI omits it and leaves the remainder unnamed", () => {
+  const part=(id:string,faceIndices:number[])=>({id,faceIndices,name:id,source:null});
+  const proximal=part("proximal",[0]), distal=part("distal",[1]), parent=part("parent",[2,3]);
+  const groups=[proximal,distal,parent];
+  const cut: WhiteCut={parent:parent.id,limb:{proximal:proximal.id,distal:distal.id},
+    children:[part("isolated",[2]),part("remainder",[3])]};
+  const numbers=new Map([...groups,...cut.children].map((g,i)=>[g.id,i+1]));
+  const reverseShown=[[1,2,4,5]], detailShown=[[1,2,4]];
+  const second=readNames({parts:[[5,"cloud"]],split:[4]},reverseShown,numbers);
+  const detail=readNames({parts:[],split:[]},detailShown,numbers);
+  const params={second,detail,reverseShown,detailShown,numbers,branches:[]};
+  expect(reviewWhiteCuts([cut],{...params,detailShown:[[1,2]]})).toEqual([]);
+  const cuts=reviewWhiteCuts([cut],params);
+  expect(cuts).toEqual([{...cut,reviewOnly:true}]);
+  const names=reconcile(numbers,[second,detail],cuts);
+  expect(names.get("parent")).toEqual({number:3,choices:[]});
+  expect(names.get("isolated")).toEqual({number:4,choices:[]});
+  expect(names.get("remainder")).toEqual({number:5,choices:[]});
+  const review={names,cuts,guides:[],detailIds:detailShown,merges:[],calls:3};
+  expect(namedGroups(groups,review,new Set(),new Map())).toEqual(groups);
+  expect(namedGroups(groups,review,new Set(["parent"]),new Map())).toEqual([proximal,distal,...cut.children]);
 });
 
 it("checks a real OpenSCAD split for lossless face ownership and rejects a uniform tube", async () => {

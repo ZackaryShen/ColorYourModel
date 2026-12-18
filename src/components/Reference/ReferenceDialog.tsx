@@ -453,9 +453,9 @@ export function ReferenceDialog({
           config,images,visible,boxes,links,detail,language,...(joints?.length ? {joints} : {}),
           ...(contacts.length ? {contacts} : {}),...(paths.length ? {paths} : {}),...(limbs.length ? {limbs} : {}),
         }),
-        cut: (groups,requested) => requestReferenceBand<WhiteCut[]>(
+        cut: (groups,requested,branches,exclude) => requestReferenceBand<WhiteCut[]>(
           () => new Worker(new URL("./band.worker.ts",import.meta.url),{type:"module"}),
-          {mode:"white-split",mesh:{vertices:bound.mesh.vertices,faces:bound.mesh.faces},groups,requested},current),
+          {mode:"white-split",mesh:{vertices:bound.mesh.vertices,faces:bound.mesh.faces},groups,requested,branches,exclude},current),
       });
       if (!current()) return;
       if (!result) setNote(l("没有可核对的名称，已保留原分区。","No usable labels. Original regions kept."));
