@@ -280,3 +280,44 @@ it("keeps reverse suggestions manual and identifies the two traced leg supports 
   expect(output.textContent).toContain("Forearm");
   expect((screen.getByRole("checkbox",{name:/Merge Calf/}) as HTMLInputElement).disabled).toBe(true);
 });
+
+it("shows measured contacts conservatively and keeps an overgrown limb-end name manual", () => {
+  const regions = ["shoe","thigh","prop"].map((id,i)=>({id,name:id,faceIndices:[i],source:null}));
+  function Harness() {
+    const review = useGeometryReview([],undefined,true);
+    useEffect(() => {
+      review.showLocal({groups:regions,pending:regions.length,split:0});
+      review.showWhite({
+        names:new Map<string,WhiteName>([
+          ["shoe",{number:20,choices:["鞋"],suggested:"鞋",mixedEnd:true}],
+          ["thigh",{number:21,choices:["大腿"],suggested:"大腿"}],
+          ["prop",{number:22,choices:["配件"],articulationSuggestion:{part:"held-object"}}],
+        ]),
+        articulationPostures:[
+          {kind:"single-support",members:["shoe"]},
+          {kind:"kneeling",members:["thigh"]},
+          {kind:"held-object",members:["prop"]},
+          {kind:"unknown",members:[]},
+        ],
+        cuts:[],merges:[],guides:[],detailIds:[],calls:3,
+      });
+    },[]);
+    return createElement(GeometryReview,{
+      review,zh:true,disabled:false,onPickStart:()=>{},items:[],onClassify:()=>{},references:[],
+    });
+  }
+  render(createElement(Harness));
+  fireEvent.click(screen.getByText("姿态与接触实测"));
+  expect(screen.getByText(/单足接触.*#20/)).toBeTruthy();
+  expect(screen.getByText(/膝部接触.*#21/)).toBeTruthy();
+  expect(screen.getByText(/手持长物.*#22/)).toBeTruthy();
+  expect(screen.getByText("姿态待核对")).toBeTruthy();
+  expect(screen.queryByText("双足离地")).toBeNull();
+  expect((screen.getByLabelText("分区名称 20") as HTMLSelectElement).value).toBe("");
+  expect(screen.getByText("肢端分区延伸至相邻肢段，请检查边界")).toBeTruthy();
+  const name = screen.getByLabelText("分区名称 22") as HTMLSelectElement;
+  expect(name.value).toBe("");
+  expect(name.querySelector('optgroup[label="姿态实测建议"]')?.textContent).toBe("手持物");
+  fireEvent.change(name,{target:{value:"手持物"}});
+  expect(name.value).toBe("手持物");
+});

@@ -2,6 +2,7 @@ import type { TopologyJob, Topology } from "./whiteTopology";
 import { analyzeWhiteMesh } from "./whiteAnalysis";
 import type { SplitJob, WhiteCut } from "./whiteSplit";
 import type { ReverseLimbEvidence } from "./whiteReverseEvidence";
+import type { WhiteArticulationEvidence } from "./whiteArticulation";
 import figureExtents from "./figureExtents.json";
 import { bottomMarkers, unpackFigureReply, type FigureScope, FIGURE_SIDE, directFigureLabels, figureLabels, figureLayers, figureNames, markFigure, spacing, traitNames, type FigureRegion } from "./figure";
 import type { StructureGroup, StructureJob } from "./structure";
@@ -57,7 +58,8 @@ import { matchEvidence, regionBounds, visibleEnd } from "./geometryEvidence";
 import { geometryAtlas } from "./geometryAtlas";
 import { adjacentRegions, bindClasses, pairClasses, reviewViews, type GeometryClass, type ViewHistory } from "./geometryClasses";
 import { GeometryReview, useGeometryReview } from "./GeometryReview";
-import type { FinishJob, TireJob, TireResult, WheelResult, ReferenceBandJob, RimMaskJob, WhiteReverseJob } from "./band.worker";
+import type { FinishJob, TireJob, TireResult, WheelResult, ReferenceBandJob, RimMaskJob, WhiteReverseJob,
+  WhiteArticulationJob } from "./band.worker";
 import type { findReferenceRimBand } from "./referenceRim";
 import { ReferenceImages, loadReferenceImages, type ReferenceImage } from "./ReferenceImages";
 import { editProvider, loadProvider, loadProviderId, restoreSavedProvider, saveProvider } from "./visionProviders";
@@ -84,7 +86,8 @@ function isMotorcycle({ subject, category }: Pick<SemanticAnalysis, "subject" | 
 }
 
 async function requestReferenceBand<T>(createWorker: () => Worker, job: {mode:"figure-envelope"} | TopologyJob | SplitJob |
-  WhiteReverseJob | StructureJob | ReferenceBandJob | TireJob | RimMaskJob | FinishJob, active: () => boolean): Promise<T | null> {
+  WhiteReverseJob | WhiteArticulationJob | StructureJob | ReferenceBandJob | TireJob | RimMaskJob | FinishJob,
+  active: () => boolean): Promise<T | null> {
   try {
     const worker = createWorker();
     return await new Promise<T | null>(resolve => {
@@ -441,7 +444,7 @@ export function ReferenceDialog({
       split: l("OpenSCAD 正在检查部件连接处…", "Checking joins with OpenSCAD…"),
       rotate: l("正在换角度核对分区…", "Checking regions from new angles…"),
       detail: l("正在放大复核有分歧的部位…", "Reviewing close-ups of disputed regions…"),
-      verify: l("正在核对髋部连接与触地支撑…", "Checking hip connections and ground contacts…"),
+      verify: l("正在核对肢体连接与支撑…", "Checking limb connections and supports…"),
     };
     setAnalysisStatus(steps.initial);
     try {
@@ -464,6 +467,10 @@ export function ReferenceDialog({
         measureReverse: (groups,branches,plan,contacts) => requestReferenceBand<ReverseLimbEvidence[]>(
           () => new Worker(new URL("./band.worker.ts",import.meta.url),{type:"module"}),
           {mode:"white-reverse",mesh:{vertices:bound.mesh.vertices,faces:bound.mesh.faces},groups,branches,plan,contacts},current),
+        measureArticulation: (groups,branches,plan,contacts,anchors,joins) => requestReferenceBand<WhiteArticulationEvidence[]>(
+          () => new Worker(new URL("./band.worker.ts",import.meta.url),{type:"module"}),
+          {mode:"white-articulation",mesh:{vertices:bound.mesh.vertices,faces:bound.mesh.faces},
+            groups,branches,plan,contacts,anchors,joins},current),
       });
       if (!current()) return;
       if (!result) setNote(l("没有可核对的名称，已保留原分区。","No usable labels. Original regions kept."));

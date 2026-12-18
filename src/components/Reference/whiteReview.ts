@@ -6,6 +6,8 @@ import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 import type { WhiteCut } from "./whiteSplit";
 import type { PoseDecision, WhitePoseVote } from "./whitePoseVote";
 import type { ReverseLimbEvidence } from "./whiteReverseEvidence";
+import type { WhiteArticulationEvidence } from "./whiteArticulation";
+import type { ArticulationPosture } from "./whiteArticulationPolicy";
 
 export { limb } from "./whiteVocabulary";
 
@@ -128,6 +130,12 @@ export interface WhiteName {
   poseSuggestion?: string;
   reverseEvidence?: ReverseLimbEvidence;
   reverseSuggestion?: { part: "forearm" | "hand"; name?: string };
+  articulationEvidence?: WhiteArticulationEvidence;
+  mixedEnd?: true;
+  articulationSuggestion?: {
+    part: "forearm" | "hand" | "thigh" | "knee" | "shin" | "foot" | "held-object";
+    name?: string;
+  };
 }
 export interface WhiteReview {
   names: Map<string, WhiteName>;
@@ -139,6 +147,8 @@ export interface WhiteReview {
   branches?: Branch[];
   poseVote?: WhitePoseVote;
   reverseEvidence?: ReverseLimbEvidence[];
+  articulation?: WhiteArticulationEvidence[];
+  articulationPostures?: ArticulationPosture[];
 }
 
 export function reconcile(numbers: Map<string, number>, observations: Names[], cuts:WhiteCut[] = [],
@@ -278,18 +288,24 @@ export type WhiteMerge = { name: string; members: string[] };
 // Greedily grow connected components. A veto between ANY two members also
 // blocks indirect paths through a third patch (e.g. around a sharp crease).
 export function mergeWhiteRegions(graph: Topology, observations: Names[],
-  names: Map<string,WhiteName>, cuts: WhiteCut[], constraints?: SkeletalConstraints) {
+  names: Map<string,WhiteName>, cuts: WhiteCut[], constraints?: SkeletalConstraints,
+  mergeBlocks: readonly (readonly [string,string])[] = []) {
   const edges: {a:string; b:string; votes:number; score:number}[] = [];
   const barriers = new Map<string,Set<string>>();
   function block(a:string,b:string) {
     if (!barriers.has(a)) barriers.set(a,new Set());
     barriers.get(a)!.add(b);
   }
+  for (const [a,b] of mergeBlocks) {
+    block(a,b);
+    block(b,a);
+  }
   const split = new Set(cuts.flatMap(c=>[c.parent,...c.children.map(g=>g.id)]));
   for (const {a,b,length,angle,sharp,edges:count} of graph.joins) {
     if (split.has(a) || split.has(b)) continue;
     const leftRow=names.get(a), rightRow=names.get(b);
-    if (leftRow?.poseSuggestion || rightRow?.poseSuggestion || leftRow?.reverseEvidence || rightRow?.reverseEvidence) continue;
+    if (leftRow?.poseSuggestion || rightRow?.poseSuggestion || leftRow?.reverseEvidence || rightRow?.reverseEvidence ||
+        leftRow?.articulationSuggestion || rightRow?.articulationSuggestion || leftRow?.mixedEnd || rightRow?.mixedEnd) continue;
     const left=leftRow?.suggested, right=rightRow?.suggested;
     if (!left || !right || term(left)!==term(right)) continue;
     // Distinct authored ranges are independent pieces even if welded by an importer.

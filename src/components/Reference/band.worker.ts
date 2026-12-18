@@ -2,6 +2,7 @@
 import { whiteTopology, type TopologyJob } from "./whiteTopology";
 import { splitWhiteMesh, type SplitJob } from "./whiteSplit";
 import { measureWhiteReverseEvidence } from "./whiteReverseEvidence";
+import { measureWhiteArticulationReview, type ArticulationJob } from "./whiteArticulationWorker";
 import { figureEnvelope } from "./figureEnvelope";
 import { type StructureJob, structureGroups } from "./structure";
 import { editStructure, type StructureEdit } from "./structureEdit";
@@ -84,9 +85,10 @@ export type RimMaskJob = Pick<TireJob, "mesh" | "ranges"> & {
 export type RimMaskResult = { band: number[] | null };
 
 export type WhiteReverseJob = {mode:"white-reverse"} & Parameters<typeof measureWhiteReverseEvidence>[0];
+export type WhiteArticulationJob = {mode:"white-articulation"} & ArticulationJob;
 
 self.onmessage = async ({ data: job }: MessageEvent<{mode:"figure-envelope"} | TopologyJob | SplitJob |
-  WhiteReverseJob | StructureJob | BandJob | FinishJob | ReferenceBandJob | RimMaskJob | TireJob>) => {
+  WhiteReverseJob | WhiteArticulationJob | StructureJob | BandJob | FinishJob | ReferenceBandJob | RimMaskJob | TireJob>) => {
   if (job.mode === "white-topology") {
     self.postMessage({band:whiteTopology(job)});
     return;
@@ -98,6 +100,14 @@ self.onmessage = async ({ data: job }: MessageEvent<{mode:"figure-envelope"} | T
   if (job.mode === "white-reverse") {
     try {
       self.postMessage({band:measureWhiteReverseEvidence(job)});
+    } catch {
+      self.postMessage({band:null});
+    }
+    return;
+  }
+  if (job.mode === "white-articulation") {
+    try {
+      self.postMessage({band:measureWhiteArticulationReview(job)});
     } catch {
       self.postMessage({band:null});
     }

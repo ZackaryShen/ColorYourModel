@@ -131,6 +131,20 @@ it("reserves space for both children and caps worker jobs", () => {
   expect(splitTargets(groups, first, numbers).map(g=>g.id)).toEqual(["b","a"]);
 });
 
+it("blocks a held-object boundary even if a third region could join both sides indirectly", () => {
+  const ids = ["geometry:0:8:hand","geometry:0:8:sleeve","geometry:0:8:object"];
+  const [hand,sleeve,object] = ids;
+  const numbers = new Map(ids.map((id,i)=>[id,i+1]));
+  const same = readNames({parts:[[1,"shell"],[2,"shell"],[3,"shell"]],split:[]},[[1,2,3]],numbers);
+  const passes = [same,same];
+  const names = reconcile(numbers,passes);
+  const edge = (a: string,b: string,length: number) => ({a,b,edges:4,length,angle:0,sharp:0});
+  const graph = {bounds:{},joins:[edge(hand,sleeve,20),edge(sleeve,object,10)]};
+  expect(mergeWhiteRegions(graph,passes,names,[])).toEqual([{name:"shell",members:ids}]);
+  expect(mergeWhiteRegions(graph,passes,names,[],undefined,[[hand,object]]))
+    .toEqual([{name:"shell",members:[hand,sleeve]}]);
+});
+
 it("keeps a visible limb continuation manual when AI omits it and leaves the remainder unnamed", () => {
   const part=(id:string,faceIndices:number[])=>({id,faceIndices,name:id,source:null});
   const proximal=part("proximal",[0]), distal=part("distal",[1]), parent=part("parent",[2,3]);

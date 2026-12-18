@@ -1,16 +1,18 @@
-import { orientJoints, skeletonPlan, skeletonHints, limbHints, skeletonUncertain,
+import { orientJoints, skeletonPlan, skeletonHints, limbHints, skeletonAnchor, skeletonUncertain,
   type Branch, type SkeletonPlan } from "./whiteSkeleton";
 import { qualifiedLimb, term } from "./whiteVocabulary";
 import { confirmedSkeletonPlan, poseSkeletonPlan, sameSkeletonPlan, skeletalConstraints, skeletonSupport } from "./whiteConstraints";
-import { graphHints, type Topology } from "./whiteTopology";
+import { graphHints, type Join, type Topology } from "./whiteTopology";
 import { whiteAtlas, detailAtlas, type WhiteView } from "./whiteAtlas";
 import { applyWhitePoseVote, applyWhiteReverseEvidence, mergeWhiteRegions, detailTargets, readNames, reconcile, replaceParents,
   reviewWhiteCuts, reverseLegName, splitTargets,
   WHITE_CUT_LIMIT, WHITE_REGION_LIMIT, type Names, type WhiteReview } from "./whiteReview";
 import { voteWhitePose, type PoseObservation } from "./whitePoseVote";
 import type { WhiteCut } from "./whiteSplit";
-import type { BodyAnchorPlan } from "./whiteBodyAnchor";
+import type { BodyAnchor, BodyAnchorPlan } from "./whiteBodyAnchor";
 import type { ReverseEvidencePlan, ReverseLimbEvidence } from "./whiteReverseEvidence";
+import type { WhiteArticulationEvidence } from "./whiteArticulation";
+import { reviewWhiteArticulation } from "./whiteArticulationPolicy";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 
 type Atlas = ReturnType<typeof whiteAtlas>;
@@ -30,6 +32,9 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
     anchorPlan?: BodyAnchorPlan, anchorContacts?: readonly WhiteCut[]) => Promise<WhiteCut[] | null>;
   measureReverse?: (regions: Group[], branches: Branch[], plan: ReverseEvidencePlan,
     contacts: readonly WhiteCut[]) => Promise<ReverseLimbEvidence[] | null>;
+  measureArticulation?: (regions: Group[], branches: Branch[], plan: BodyAnchorPlan,
+    contacts: readonly WhiteCut[], anchors: readonly BodyAnchor[], joins: readonly Join[]) =>
+    Promise<WhiteArticulationEvidence[] | null>;
 }): Promise<WhiteReview | null> {
   const check = () => {
     if (!io.current()) throw new DOMException("Cancelled", "AbortError");
@@ -199,7 +204,7 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   let review: WhiteReview = {names,cuts:reviewedCuts,guides,detailIds,calls,merges,branches,poseVote};
   const refinable = new Map(reviewedCuts.filter(cut=>cut.limb).map(cut=>[cut.parent,cut]));
   const hasRoom = reviewedCuts.length < WHITE_CUT_LIMIT;
-  if (!hasRoom && !refinable.size && !io.measureReverse) return review;
+  if (!hasRoom && !refinable.size && !io.measureReverse && !io.measureArticulation) return review;
 
   const split = new Set(cuts.map(cut=>cut.parent));
   const votes = new Map<string, {arm: number; leg: number}>();
@@ -253,12 +258,21 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
     (cut.joint?.support?.witnesses?.filter(depths=>depths.length===2 && depths.every(edges=>edges.length>0)).length ?? 0)>=3);
   const measureReverse = hasWitnesses && legHints.length >= 2 && (lower || trunkCandidates.size)
     ? io.measureReverse : undefined;
-  if (!canSplit && !measureReverse) return review;
+  const measuredBranches = poseGraph.branches ?? [];
+  const articulationRoots = (side: "upper" | "lower") => [...new Set(passes.flatMap(({names})=>
+    [...names].flatMap(([id,name])=>recover(id) && skeletonAnchor(name)===side ? [id] : [])))];
+  const upperCandidates = articulationRoots("upper"), lowerCandidates = articulationRoots("lower");
+  const articulationUpper = upper ?? (upperCandidates.length===1 ? upperCandidates[0] : undefined);
+  const articulationLower = lower ?? (lowerCandidates.length===1 ? lowerCandidates[0] : undefined);
+  const articulationTrunks = [...new Set([...trunkCandidates,...[...trunkCounts.keys()].filter(id=>!excluded.has(id))])];
+  const canMeasureArticulation = new Set([...armTips,...legTips]).size>=2 &&
+    (articulationUpper || articulationLower || articulationTrunks.length || support.size);
+  const measureArticulation = canMeasureArticulation ? io.measureArticulation : undefined;
+  if (!canSplit && !measureReverse && !measureArticulation) return review;
 
   // The completed visual review is available even if this local refinement is stopped.
   io.reviewReady?.(review);
   io.status(canSplit ? "split" : "verify");
-  const measuredBranches = poseGraph.branches ?? [];
   const [result,reverseEvidence] = await Promise.all([
     canSplit ? io.cut(regions,requested,measuredBranches,anchorPlan.exclude,anchorPlan,cuts).catch(()=>null) : null,
     measureReverse ?
@@ -291,9 +305,26 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
       review = {...review,names:updatedNames,cuts:reviewedCuts.filter(cut=>cut.parent!==prior?.parent).concat(anchored)};
     }
   }
-  if (!reverseEvidence?.length) return review;
-  const corrected = applyWhiteReverseEvidence(review.names,reverseEvidence,poseVote,passes,visible);
-  return {...review,names:corrected,reverseEvidence,merges:mergeWhiteRegions(graph,passes,corrected,mergeCuts,constraints)};
+  if (reverseEvidence?.length) {
+    const corrected = applyWhiteReverseEvidence(review.names,reverseEvidence,poseVote,passes,visible);
+    review = {...review,names:corrected,reverseEvidence,
+      merges:mergeWhiteRegions(graph,passes,corrected,mergeCuts,constraints)};
+  }
+  if (!measureArticulation) return review;
+  const anchors = [...reverseEvidence?.flatMap(chain=>chain.hips) ?? [],...review.cuts.flatMap(cut=>cut.anchor ?? [])];
+  const articulationPlan = {...anchorPlan,upper:articulationUpper,lower:articulationLower,
+    trunkCandidates:articulationTrunks,weakRoots:[...new Set([...weakRoots,...[
+      articulationUpper!==upper ? articulationUpper : undefined,
+      articulationLower!==lower ? articulationLower : undefined,
+    ].filter((id): id is string=>!!id)])]};
+  io.status("verify");
+  const articulation = await measureArticulation(regions,measuredBranches,articulationPlan,cuts,anchors,poseGraph.joins)
+    .catch(()=>null);
+  check();
+  if (!articulation) return review;
+  const policy = reviewWhiteArticulation({names:review.names,evidence:articulation,poseVote,passes,visible,graph:poseGraph});
+  return {...review,articulation,articulationPostures:policy.postures,names:policy.names,
+    merges:mergeWhiteRegions(graph,passes,policy.names,mergeCuts,constraints,policy.mergeBlocks)};
 }
 
 // A deck measurement is local to one cut. Never mix frames or leak hidden IDs.

@@ -4,6 +4,7 @@ import type { WhiteView } from "./whiteAtlas";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 import type { WhiteCut } from "./whiteSplit";
 import type { ReverseLimbEvidence } from "./whiteReverseEvidence";
+import type { WhiteArticulationEvidence } from "./whiteArticulation";
 
 vi.mock("./whiteAtlas", () => ({
   whiteAtlas(_views: WhiteView[], groups: Group[], _faces: number, numbers = new Map()) {
@@ -148,4 +149,50 @@ it("can retry one unchanged OpenSCAD split with the measured hips and never edit
   })).rejects.toMatchObject({name:"AbortError"});
   expect(cancelled.cut).toHaveBeenCalledTimes(2);
   expect(cancelled.reviewReady.mock.calls[0][0].names.get("tip").suggested).toBe("calf");
+});
+
+it("runs the pose worker after the original inspections even without an existing joint", async () => {
+  const io = fixture();
+  io.cut.mockResolvedValueOnce([ankleCut]);
+  const evidence: WhiteArticulationEvidence[] = [{
+    proximal:"hip",distal:"left",members:["hip","left"],family:"leg",
+    root:{id:"hip",kind:"hip",source:"indexed-path"},
+    joint:{center:[0,0,1],axis:[0,0,1],radius:1,bendDegrees:35},sections:{proximal:3,distal:3},
+    terminal:"foot-like",contact:{site:"terminal",state:"unknown"},jointContact:{site:"joint",state:"unknown"},
+  }];
+  const measureArticulation = vi.fn<NonNullable<Parameters<typeof analyzeWhiteMesh>[2]["measureArticulation"]>>()
+    .mockImplementation(async () => {
+      expect(io.inspect).toHaveBeenCalledTimes(3);
+      return evidence;
+    });
+  const result = await analyzeWhiteMesh(groups,7,{...io,measureArticulation});
+  expect(measureArticulation.mock.calls[0]).toEqual([
+    expect.arrayContaining([groups[3],groups[4]]),[],expect.objectContaining({legTips:["left","right"]}),
+    [oldCut],[ankleCut.anchor],[],
+  ]);
+  expect(result?.articulation).toBe(evidence);
+  expect(result?.cuts).toEqual([oldCut,ankleCut]);
+  expect(result?.articulationPostures?.some(pose=>pose.kind==="airborne")).toBeFalsy();
+  expect(io.reviewReady.mock.calls[0][0].articulation).toBeUndefined();
+
+  const machinery = fixture(answers.map(answer=>({...answer,parts:answer.parts.map(([id,name])=>
+    [id,id===2 ? "fairing" : id===3 ? "platform" : id===4 || id===5 ? "control arm" : name])})));
+  await analyzeWhiteMesh(groups,7,{...machinery,measureArticulation});
+  expect(measureArticulation).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a single torso and later pelvis as local hypotheses without adding a visual inspection", async () => {
+  const observations = answers.map((answer,i)=>({...answer,parts:answer.parts.map(([id,name])=>
+    [id,id===2 ? (i===0 ? "躯干" : "外套") : id===3 ? (i===1 ? "骨盆" : "衣片") : name])}));
+  const io = fixture(observations);
+  const measureArticulation = vi.fn<NonNullable<Parameters<typeof analyzeWhiteMesh>[2]["measureArticulation"]>>()
+    .mockResolvedValue([]);
+  const result = await analyzeWhiteMesh(groups,7,{...io,measureArticulation});
+  expect(result?.calls).toBe(3);
+  expect(io.cut).toHaveBeenCalledTimes(1);
+  expect(measureArticulation.mock.calls[0][2]).toMatchObject({
+    lower:"hip",weakRoots:["hip"],trunkCandidates:["chest","hip"],
+  });
+  expect(result?.articulation).toEqual([]);
+  expect(result?.names.get("left")?.suggested).toBe("leg");
 });
