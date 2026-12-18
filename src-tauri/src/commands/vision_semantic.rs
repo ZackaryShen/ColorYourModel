@@ -169,6 +169,37 @@ Shape 3 is a recessed midline saddle candidate (座垫). Shape 4 is the raised i
     ))
 }
 
+fn skeleton_prompt(paths: &[[u32; 5]], shown: &BTreeSet<u32>) -> Result<String, String> {
+    if paths.is_empty() {
+        return Ok(String::new());
+    }
+    let mut seen = BTreeSet::new();
+    let mut hypotheses = String::new();
+    for &[id, upper, lower, via_upper, via_lower] in paths {
+        if !shown.contains(&id) || !seen.insert(id) || upper.max(lower) > 1000
+            || upper.min(lower) == 0
+            || [via_upper, via_lower].iter().any(|&via| {
+                via != 0 && (via == id || !shown.contains(&via))
+            })
+        {
+            return Err("Invalid skeletal paths".into());
+        }
+    }
+    for &[id, upper, lower, via, other] in paths {
+        if via == 0 || via != other { continue; }
+        let Some(&[_, u, l, _, _]) = paths.iter().find(|p| p[0] == via) else { continue; };
+        if upper <= u || lower <= l { continue; }
+        // Require both landmarks to favor the same root by at least a quarter.
+        let family = if upper * 4 <= lower * 3 && u * 4 <= l * 3 {
+            "ARM (check sleeve, forearm, wrist, hand or fist)"
+        } else if lower * 4 <= upper * 3 && l * 4 <= u * 3 {
+            "LEG (check trouser leg, shin, ankle, foot or shoe)"
+        } else { continue; };
+        hypotheses.push_str(&format!("Test {family}: proximal #{via} to distal #{id}. "));
+    }
+    Ok(format!("{}Surface paths: {}. {hypotheses}", include_str!("white_skeleton.txt"), json!(paths)))
+}
+
 #[tauri::command]
 pub async fn inspect_white_mesh(
     config: VisionConfig,
@@ -176,6 +207,9 @@ pub async fn inspect_white_mesh(
     visible: Vec<Vec<u32>>,
     boxes: Vec<[u32; 7]>,
     links: Vec<[u32; 4]>,
+    joints: Option<Vec<[u32; 2]>>,
+    contacts: Option<Vec<[u32; 5]>>,
+    paths: Option<Vec<[u32; 5]>>,
     detail: bool,
     language: String,
 ) -> Result<Value, String> {
@@ -199,12 +233,40 @@ pub async fn inspect_white_mesh(
     {
         return Err("Invalid mesh geometry hints".into());
     }
-    let guide = if detail {
+    let joints = joints.unwrap_or_default();
+    if joints.len() > 3
+        || joints.iter().any(|[a,b]| a == b || !visible.iter().any(|v| v.contains(a) && v.contains(b)))
+    {
+        return Err("Invalid joint views".into());
+    }
+    let contacts = contacts.unwrap_or_default();
+    let support = if contacts.is_empty() {
+        String::new()
+    } else {
+        if !(2..=8).contains(&contacts.len())
+            || contacts.iter().filter(|row| row[0] != 0).count() != 1
+            || contacts.iter().any(|row| {
+                (row[0] != 0 && !shown.contains(&row[0])) || row[1..].iter().any(|x| *x > 100)
+            })
+        {
+            return Err("Invalid support sections".into());
+        }
+        format!("{}Support sections: {}. ", include_str!("white_support.txt"), json!(contacts))
+    };
+    let guide = if detail && !joints.is_empty() {
+        include_str!("white_joint_detail.txt")
+    } else if detail {
         include_str!("white_detail.txt")
     } else {
         include_str!("white_mesh.txt")
     };
-    let prompt = format!("{guide}Visible IDs per image: {}. Boxes: {}. Links: {}. Write names in {lang}.",
+    let poses = if detail || joints.is_empty() {
+        String::new()
+    } else {
+        format!("{}Joint pairs: {}. ", include_str!("white_joint.txt"), json!(joints))
+    };
+    let skeleton = skeleton_prompt(&paths.unwrap_or_default(), &shown)?;
+    let prompt = format!("{guide}{poses}{support}{skeleton}Visible IDs per image: {}. Boxes: {}. Links: {}. Write names in {lang}.",
         json!(visible), json!(boxes), json!(links));
     let urls: Vec<_> = images.iter().map(String::as_str).collect();
     let result = complete_semantic(&config, &prompt, &urls).await?;
@@ -1298,6 +1360,23 @@ pub async fn analyze_semantic_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skeletal_paths_require_two_consistent_routes_and_visible_ids() {
+        let ids = BTreeSet::from([1, 2, 3]);
+        let prompt = |rows: &[[u32; 5]]| skeleton_prompt(rows, &ids);
+        assert_eq!(prompt(&[]).unwrap(), "");
+        for invalid in [[1, 1, 2, 4, 0], [2, 1, 2, 0, 2], [4, 1, 2, 0, 0], [1, 0, 2, 0, 0], [1, 1, 1001, 0, 0]] {
+            assert!(prompt(&[invalid]).is_err());
+        }
+        let base = [1, 9, 18, 0, 0];
+        assert!(prompt(&[base, base]).is_err());
+        assert!(prompt(&[base, [2, 15, 24, 1, 1]]).unwrap().contains("Test ARM"));
+        assert!(prompt(&[[1, 18, 9, 0, 0], [2, 24, 15, 1, 1]]).unwrap().contains("Test LEG"));
+        for uncertain in [[2, 15, 24, 1, 3], [2, 21, 22, 1, 1], [2, 4, 12, 1, 1], [2, 30, 20, 1, 1]] {
+            assert!(!prompt(&[base, uncertain]).unwrap().contains("Test "));
+        }
+    }
 
     #[test]
     fn bust_limits_even_unlocated_clothing_without_removing_sleeves() {

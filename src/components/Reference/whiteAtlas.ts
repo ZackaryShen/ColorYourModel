@@ -1,3 +1,5 @@
+import type { WhiteCut } from "./whiteSplit";
+import type { Joint } from "./whiteJoint";
 import * as T from "three";
 import { WHITE_CUT_LIMIT, WHITE_REGION_LIMIT } from "./whiteReview";
 import { geometryAtlasMarkers, tint } from "./geometryAtlas";
@@ -6,9 +8,11 @@ import type { GeometryPreviewGroup } from "./geometryPreview";
 
 // Each view pairs the actual neutral render with its exact z-buffered region map.
 export interface WhiteView { image: HTMLCanvasElement; ids: Int32Array | Uint32Array;
+  direction: T.Vector3;
   restore: () => void;
-  isolate: (faces:number[],ctx:CanvasRenderingContext2D,y:number,side:number)=>void;
+  isolate: (faces:number[],ctx:CanvasRenderingContext2D,y:number,side:number,pair?: Pair)=>void;
 }
+type Pair = { other: number[]; joint: Joint };
 export const SIDE = 800;
 
 export function whiteViews(renderer: T.WebGLRenderer, geometry: T.BufferGeometry,
@@ -37,18 +41,30 @@ export function whiteViews(renderer: T.WebGLRenderer, geometry: T.BufferGeometry
     image.width = image.height = SIDE;
     image.getContext("2d")!.drawImage(renderer.domElement, 0, 0, SIDE, SIDE);
     const ids = readReferenceFaceRaster(renderer, geometry, faceIds, cam, SIDE, SIDE).firstHit;
-    return { image, ids, restore, isolate(faces:number[], ctx:CanvasRenderingContext2D,y:number,side:number) {
+    return { image, ids, direction:dir, restore, isolate(faces:number[], ctx:CanvasRenderingContext2D,y:number,side:number,pair?:Pair) {
       // Local mode excludes hidden faces, so original and render order agree.
-      if (faces.some(f=>faceIds[f]!==f)) throw Error("Mesh order changed");
+      const surface = pair ? faces.concat(pair.other) : faces;
+      if (surface.some(f=>faceIds[f]!==f)) throw Error("Mesh order changed");
       const patch = new T.BufferGeometry();
       const material = new T.MeshStandardMaterial({color:0xdce4eb,roughness:1,side:T.DoubleSide});
       try {
         const pos = geometry.getAttribute("position");
-        const xyz = new Float32Array(faces.length*9);
-        faces.forEach((face,i)=>{
+        const xyz = new Float32Array(surface.length*9);
+        surface.forEach((face,i)=>{
           for (let j=0;j<9;j++) xyz[i*9+j]=pos.array[face*9+j];
         });
         patch.setAttribute("position",new T.BufferAttribute(xyz,3));
+        if (pair) {
+          material.color.set(0xffffff);
+          material.vertexColors=true;
+          const colors = new T.BufferAttribute(new Float32Array(xyz.length),3);
+          const teal=new T.Color("#14e0bf"), gold=new T.Color("#f4af36");
+          for (let i=0;i<colors.count;i++) {
+            const color=i<3*faces.length ? teal : gold;
+            colors.setXYZ(i,color.r,color.g,color.b);
+          }
+          patch.setAttribute("color",colors);
+        }
         patch.computeVertexNormals();
         patch.computeBoundingSphere();
         const scene = new T.Scene();
@@ -58,14 +74,19 @@ export function whiteViews(renderer: T.WebGLRenderer, geometry: T.BufferGeometry
         const {center,radius}=patch.boundingSphere!;
         const r=Math.max(radius*1.06,.001);
         light.target.position.copy(center);
+        // Look across the local joint, even if the print or one piece is inverted.
+        const vertical=pair ? new T.Vector3().fromArray(pair.joint.axis) : up;
+        const normal=pair ? dir.clone().projectOnPlane(vertical) : dir.clone();
+        if (normal.lengthSq()<1e-6) normal.copy(up).projectOnPlane(vertical);
+        if (pair) normal.normalize();
         for (let i=0;i<2;i++) {
-          const forward=dir.clone().applyAxisAngle(up,i*Math.PI/2);
+          const forward=normal.clone().applyAxisAngle(vertical,i*Math.PI/2);
           const local=new T.OrthographicCamera(-r,r,r,-r,r*.01,r*10);
-          local.up.copy(up);
+          local.up.copy(vertical);
           local.position.copy(center).addScaledVector(forward,4*r);
           local.lookAt(center);
-          local.rotateZ(clockwise*Math.PI/180);
-          light.position.copy(local.position).addScaledVector(up,r*3);
+          if (!pair) local.rotateZ(clockwise*Math.PI/180);
+          light.position.copy(local.position).addScaledVector(vertical,r*3);
           renderer.render(scene,local);
           ctx.drawImage(renderer.domElement,(2+i)*side,y,side,side);
         }
@@ -78,7 +99,8 @@ export function whiteViews(renderer: T.WebGLRenderer, geometry: T.BufferGeometry
 }
 
 export function whiteAtlas(views: WhiteView[], groups: GeometryPreviewGroup[], count: number,
-  numbers = new Map<string, number>(), children: GeometryPreviewGroup[] = []) {
+  numbers = new Map<string, number>(), cuts: WhiteCut[] = [], front: WhiteView[] = []) {
+  const children=cuts.flatMap(c=>c.children);
   // A crowded front view must leave IDs for children. On the reverse side
   // reserve those slots until the child actually has a visible marker.
   const reserved = new Set(children.map(g => g.id));
@@ -86,7 +108,7 @@ export function whiteAtlas(views: WhiteView[], groups: GeometryPreviewGroup[], c
   const faceMap = new Uint32Array(count);
   groups.forEach((g, i) => { for (const face of g.faceIndices) faceMap[face] = i+1; });
   const visible: number[][] = [];
-  const images = views.map(({image, ids}) => {
+  const sheets = views.map(({image, ids}) => {
     const grid = new Uint32Array(ids.length);
     for (let i=0; i<ids.length; i++) if (ids[i]>=0) grid[i] = faceMap[ids[i]];
     const markers = geometryAtlasMarkers(grid, SIDE, SIDE, 1);
@@ -128,14 +150,81 @@ export function whiteAtlas(views: WhiteView[], groups: GeometryPreviewGroup[], c
       ctx.fillText(String(id),cx,cy+.5);
     }
     visible.push(tags.map(m => m.id));
-    return canvas.toDataURL("image/jpeg", .92);
+    return canvas;
   });
-  return {images, visible, numbers};
+  const joints:number[][]=[];
+  for (const [i,cut] of cuts.entries()) {
+    const [a,b]=cut.children;
+    if (!cut.joint || !sheets[i] || !numbers.has(a.id) || !numbers.has(b.id)) continue;
+    const mask=new Uint8Array(count);
+    for (const f of a.faceIndices) mask[f]=1;
+    for (const f of b.faceIndices) mask[f]=2;
+    const poses=jointViews([...front,...views],mask,cut.joint);
+    if (!poses.length) continue;
+    const pair=[numbers.get(a.id)!,numbers.get(b.id)!];
+    joints.push(pair);
+    visible[i]=[...new Set([...visible[i],...pair])];
+    const canvas=document.createElement("canvas");
+    canvas.width=SIDE*2; canvas.height=SIDE*1.5;
+    const ctx=canvas.getContext("2d")!;
+    ctx.drawImage(sheets[i],0,0);
+    const tile=SIDE/2;
+    ctx.fillStyle="#343c46"; ctx.fillRect(0,SIDE,canvas.width,tile);
+    for (const [j,v] of poses.entries()) {
+      const x=2*j*tile+(poses.length===1 ? tile : 0);
+      drawContext(v,mask,ctx,x,SIDE,SIDE/2);
+      ctx.fillStyle="#101828";
+      ctx.fillRect(x,SIDE,200,44);
+      ctx.font="bold 32px sans-serif";
+      ctx.fillStyle="#14e0bf"; ctx.fillText("#"+pair[0],x+8,SIDE+34);
+      ctx.fillStyle="#f4af36"; ctx.fillText("#"+pair[1],x+105,SIDE+34);
+    }
+    sheets[i]=canvas;
+  }
+  return {images:sheets.map(c=>c.toDataURL("image/jpeg",.92)),visible,numbers,joints};
 }
 
-// Show each disputed surface alone, at the angle exposing its largest area.
+// Optimize visibility of the weaker half and projected joint span together.
+// A second view must differ by at least 30° around the local axis, not just roll.
+export function jointViews(views:WhiteView[], mask:Uint8Array, joint:Joint) {
+  const axis=new T.Vector3().fromArray(joint.axis);
+  // Require at least an 8 x 8 pixel equivalent to support a local cue.
+  const ranked=views.map(view=>{
+    const n=[0,0,0];
+    for (const f of view.ids) if (mask[f]) n[mask[f]]++;
+    const lateral=view.direction.clone().projectOnPlane(axis);
+    const score=Math.min(n[1],n[2])*lateral.lengthSq();
+    return {view,score,lateral:lateral.normalize()};
+  }).filter(x=>x.score>=64).sort((a,b)=>b.score-a.score);
+  if (!ranked.length) return [];
+  // Preserve the user's anchor view when both halves are well exposed.
+  const first=ranked.find(r=>r.view===views[0] && r.score>=ranked[0].score/2) ?? ranked[0];
+  const next=ranked.find(r=>Math.abs(r.lateral.dot(first.lateral))<Math.cos(Math.PI/6));
+  return next ? [first.view,next.view] : [first.view];
+}
+
+function drawContext(view:WhiteView,mask:Uint8Array,ctx:CanvasRenderingContext2D,left:number,y:number,tile:number) {
+  const layer=view.image.getContext("2d")!.getImageData(0,0,SIDE,SIDE);
+  let x0=SIDE,y0=SIDE,x1=0,y1=0;
+  for (let i=0; i<view.ids.length; i++) {
+    if (!mask[view.ids[i]]) continue;
+    const x=i%SIDE, y=Math.floor(i/SIDE);
+    x0=Math.min(x0,x); y0=Math.min(y0,y); x1=Math.max(x1,x); y1=Math.max(y1,y);
+    const shade = layer.data[i*4];
+    layer.data.set(mask[view.ids[i]]===2 ? [shade,shade*.72,shade*.18,255] : [shade*.06,shade,shade*.87,255],i*4);
+  }
+  const tinted=document.createElement("canvas");
+  tinted.width=tinted.height=SIDE;
+  tinted.getContext("2d")!.putImageData(layer,0,0);
+  ctx.drawImage(tinted,left,y,tile,tile);
+  const side = Math.min(SIDE, Math.ceil(1.45*Math.max(x1-x0+1,y1-y0+1)));
+  const origin = (a:number,b:number) => Math.max(0,Math.min(SIDE-side,Math.floor((a+b-side)/2)));
+  ctx.drawImage(tinted,origin(x0,x1),origin(y0,y1),side,side,left+tile,y,tile,tile);
+}
+
+// Show disputed surfaces with their cut partner when available.
 export function detailAtlas(views: WhiteView[], targets: GeometryPreviewGroup[],
-  numbers: Map<string,number>, count: number) {
+  numbers: Map<string,number>, count: number, cuts:WhiteCut[] = []) {
   const images: string[] = [], visible: number[][] = [];
   const mask = new Uint8Array(count);
   const tile=400;
@@ -146,13 +235,21 @@ export function detailAtlas(views: WhiteView[], targets: GeometryPreviewGroup[],
     if (!id) continue;
     mask.fill(0);
     for (const f of group.faceIndices) mask[f] = 1;
+    const cut=cuts.find(c=>c.children.some(g=>g.id===group.id));
+    const other=cut?.children.find(g=>g.id!==group.id);
+    const pair=other && numbers.has(other.id) && cut?.joint ? {other:other.faceIndices,joint:cut.joint} : undefined;
+    if (pair) for (const f of pair.other) mask[f]=2;
     let best: WhiteView | undefined, pixels = 0;
     for (const v of views) {
       let n = 0;
-      for (const f of v.ids) if (mask[f]) n++;
+      for (const f of v.ids) if (mask[f]===1) n++;
       if (n > pixels) { best = v; pixels = n; }
     }
     if (!best) continue;
+    if (pair) {
+      const poses=jointViews(views,mask,pair.joint);
+      best=poses[cut?.children[1].id===group.id ? 1 : 0] ?? poses[0] ?? best;
+    }
     if (!row) {
       canvas = document.createElement("canvas");
       canvas.width=canvas.height=tile*4;
@@ -160,28 +257,24 @@ export function detailAtlas(views: WhiteView[], targets: GeometryPreviewGroup[],
     }
     const ctx=canvas!.getContext("2d")!;
     const y=row*tile;
-    const layer=best.image.getContext("2d")!.getImageData(0,0,SIDE,SIDE);
-    let x0=SIDE,y0=SIDE,x1=0,y1=0;
-    for (let i=0; i<best.ids.length; i++) {
-      if (!mask[best.ids[i]]) continue;
-      const x=i%SIDE, y=Math.floor(i/SIDE);
-      x0=Math.min(x0,x); y0=Math.min(y0,y); x1=Math.max(x1,x); y1=Math.max(y1,y);
-      const shade = layer.data[i*4];
-      layer.data.set([shade*.06,shade,shade*.87,255],i*4);
-    }
-    const tinted=document.createElement("canvas");
-    tinted.width=tinted.height=SIDE;
-    tinted.getContext("2d")!.putImageData(layer,0,0);
-    ctx.drawImage(tinted,0,y,tile,tile);
-    const side = Math.min(SIDE, Math.ceil(1.45*Math.max(x1-x0+1,y1-y0+1)));
-    const origin = (a:number,b:number) => Math.max(0,Math.min(SIDE-side,Math.floor((a+b-side)/2)));
-    ctx.drawImage(tinted,origin(x0,x1),origin(y0,y1),side,side,tile,y,tile,tile);
-    best.isolate(group.faceIndices,ctx,y,tile);
+    drawContext(best,mask,ctx,0,y,tile);
+    best.isolate(group.faceIndices,ctx,y,tile,pair);
     ctx.fillStyle="#101828";
     ctx.fillRect(0,y,80,46);
     ctx.fillStyle="white";
     ctx.font="bold 32px sans-serif";
     ctx.fillText("#"+id,5,y+34);
+    if (pair?.joint.proximal && other) {
+      const near=pair.joint.proximal===group.id;
+      const ids=near ? [id,numbers.get(other.id)] : [numbers.get(other.id),id];
+      for (const [j,n] of ids.entries()) {
+        const top=y+(j===0 ? 0 : tile-46);
+        ctx.fillStyle="#101828";
+        ctx.fillRect(2*tile,top,80,46);
+        ctx.fillStyle=n===id ? "#46ffe1" : "#ffbf51";
+        ctx.fillText("#"+n,2*tile+5,top+34);
+      }
+    }
     visible[visible.length-1].push(id);
     if (++row===4) {
       images.push(canvas!.toDataURL("image/jpeg",.92));

@@ -1,6 +1,6 @@
 import { mergedSelection, namedGroups, type WhiteReview } from "./whiteReview";
 import type { BodyFit } from "./motorcycleSurfaces";
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { geometryPreview, type GeometryPreview, type GeometryPreviewGroup } from "./geometryPreview";
 import { classifiedSelection, memberName, validClasses, type GeometryClass } from "./geometryClasses";
 import type { ReferenceImage } from "./ReferenceImages";
@@ -304,7 +304,8 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
   const rows = r.groups.flatMap(g => {
     const info = review.names.get(g.id);
     return info ? [{g,info}] : [];
-  }).sort((a,b) => Number(!!b.info.suggested)-Number(!!a.info.suggested) || a.info.number-b.info.number);
+  }).sort((a,b) => Number(!!b.info.poseConflict)-Number(!!a.info.poseConflict) ||
+    Number(!!b.info.suggested)-Number(!!a.info.suggested) || a.info.number-b.info.number);
   const confirmed = rows.filter(row => row.info.suggested).length;
   return <>
     <strong>{zh ? "白模多视角识别" : "Multi-view mesh review"}</strong>
@@ -312,6 +313,23 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
       `${review.calls} requests. Splits are off by default. Check boundaries even when names agree.`}</small>
     <small>{zh ? `多轮同名 ${confirmed} 区，其余 ${rows.length-confirmed} 区待核对。未选名称的区域保留编号。`
       : `${confirmed} names agree, ${rows.length-confirmed} need review. Unnamed regions keep their IDs.`}</small>
+    {!!review.branches?.length && <details>
+      <summary>{zh ? "人物连接路径（假设）" : "Possible limb connections"}</summary>
+      <small>{zh ? "箭头标出沿网格途经的肢体分区。以首轮头胸和腰胯为终点，模型最长边计为 100。路径仅供核对。" :
+        "Arrows show limb regions along the surface to tentative upper and lower roots. The longest model span is 100. Check each path."}</small>
+      {review.branches.map(({target,upper,lower})=>{
+        const path=(route:typeof upper, label:string)=> {
+          if (!route) return null;
+          const ids=[target,...route.via,route.root].map(key=>review.names.get(key)?.number);
+          if (ids.some(id=>!id)) return null;
+          return <div><small>{ids.map(id=>"#"+id).join(" → ")} · {label} {route.distance}</small></div>;
+        };
+        return <div key={target}>
+          {path(upper,zh ? "到头胸" : "to upper body")}
+          {path(lower,zh ? "到腰胯" : "to pelvis")}
+        </div>;
+      })}
+    </details>}
     {review.merges.length>0 && <>
       <small>{zh ? "共边合并建议 · 所有成员均选中且保留建议名称时可用" :
         "Shared-edge merges require all members and their suggested names."}</small>
@@ -330,13 +348,19 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
       })}
       <small>{zh ? `确认后写入 ${r.selected?.length} 区` : `Will save ${r.selected?.length} regions`}</small>
     </>}
-    {review.cuts.map(c => <label key={c.parent}>
-      <input type="checkbox" checked={r.cuts.has(c.parent)} onChange={e=>r.toggleCut(c.parent,e.target.checked)} />
-      {zh ? "预览并采用 OpenSCAD 拆分" : "Preview and use OpenSCAD split"} · {c.children.map(g=>{
-        const n=review.names.get(g.id)!;
-        return "#"+n.number+" "+(n.suggested ?? (zh ? "待核对" : "Check"));
-      }).join(" / ")}
-    </label>)}
+    {review.cuts.map(c => <Fragment key={c.parent}>
+      <label>
+        <input type="checkbox" checked={r.cuts.has(c.parent)} onChange={e=>r.toggleCut(c.parent,e.target.checked)} />
+        {zh ? "预览并采用 OpenSCAD 拆分" : "Preview and use OpenSCAD split"} · {c.children.map(g=>{
+          const n=review.names.get(g.id)!;
+          return "#"+n.number+" "+(n.suggested ?? (zh ? "待核对" : "Check"));
+        }).join(" / ")}
+      </label>
+      {c.children.some(g=>review.names.get(g.id)?.poseConflict) && <small>
+        {zh ? "手臂与腿部的判断有冲突，请核对拆分后的名称。" :
+          "Arm and leg predictions conflict. Enable the split to check both names."}
+      </small>}
+    </Fragment>)}
     <div className="reference-geometry-list">{rows.map(({g,info}) => <label key={g.id}>
       <input type="checkbox" checked={r.chosen.has(g.id)} onChange={()=>r.toggle(g)} />
       <span className="reference-semantic-swatch" style={{background:g.color}} />

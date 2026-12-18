@@ -1,3 +1,4 @@
+import { traceSkeleton, type Branch, type SkeletonPlan } from "./whiteSkeleton";
 import type { MeshData } from "../../types/mesh";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 
@@ -5,6 +6,7 @@ export type TopologyJob = {
   mode: "white-topology";
   mesh: Pick<MeshData, "vertices" | "faces">;
   groups: Group[];
+  skeleton?: SkeletonPlan;
 };
 export type Join = {
   a: string; b: string; edges: number; length: number; angle: number; sharp: number;
@@ -12,25 +14,47 @@ export type Join = {
 export type Topology = {
   bounds: Record<string,number[]>;
   joins: Join[];
+  branches?: Branch[];
 };
 
 // Bucket indexed edges by their smaller vertex. Keep all incidences so that
 // open and non-manifold edges cannot be mistaken for a join between two parts.
-export function whiteTopology({mesh: {vertices:v,faces:f},groups}: TopologyJob): Topology {
+export function sharedEdges(vertexCount:number, count:number, start:(e:number)=>number,
+  visit:(i:number,j:number,a:number,b:number)=>void) {
+  const heads = new Int32Array(vertexCount).fill(-1);
+  const next = new Int32Array(3*count);
+  const end = (e:number) => start(e%3===2 ? e-2 : e+1);
+  for (let e=0;e<next.length;e++) {
+    const i=Math.min(start(e),end(e));
+    next[e]=heads[i];
+    heads[i]=e;
+  }
+  const single = new Map<number,number>(), twin = new Map<number,number>();
+  for (let i=0;i<heads.length;i++) {
+    if (heads[i]<0) continue;
+    single.clear(); twin.clear();
+    for (let e=heads[i];e>=0;e=next[e]) {
+      const j=Math.max(start(e),end(e));
+      if (!single.has(j)) single.set(j,e);
+      else twin.set(j,twin.has(j) ? -1 : e);
+    }
+    for (const [j,e] of twin) {
+      const prev=single.get(j)!;
+      if (e<0 || start(e)===start(prev)) continue;
+      const a=Math.floor(e/3), b=Math.floor(prev/3);
+      visit(i,j,a,b);
+    }
+  }
+}
+
+export function whiteTopology({mesh: {vertices:v,faces:f},groups,skeleton}: TopologyJob): Topology {
   const owners = new Int32Array(f.length/3).fill(-1);
-  const heads = new Int32Array(v.length/3).fill(-1);
-  const next = new Int32Array(f.length);
-  const end = (e:number) => f[e%3 === 2 ? e-2 : e+1];
-  const other = (e:number) => Math.max(f[e],end(e));
   const lo = [Infinity, Infinity, Infinity], hi = [-Infinity,-Infinity,-Infinity];
   const boxes = groups.map((g,i) => {
     const box = [Infinity,Infinity,Infinity,-Infinity,-Infinity,-Infinity];
     for (const face of g.faceIndices) {
       owners[face] = i;
       for (let e=3*face;e<3*face+3;e++) {
-        const start = Math.min(f[e],end(e));
-        next[e] = heads[start];
-        heads[start] = e;
         for (let k=0;k<3;k++) {
           const x = v[3*f[e]+k];
           if (x<box[k]) box[k]=x;
@@ -56,41 +80,28 @@ export function whiteTopology({mesh: {vertices:v,faces:f},groups}: TopologyJob):
     return [y*t-z*w,z*u-x*t,x*w-y*u];
   }
   const pairs = new Map<number,Join>();
-  const bucket = new Map<number,number>();
-  const twin = new Map<number,number>();
-  for (let i=0;i<heads.length;i++) {
-    bucket.clear();
-    twin.clear();
-    for (let e=heads[i];e>=0;e=next[e]) {
-      const j=other(e);
-      if (!bucket.has(j)) bucket.set(j,e);
-      else twin.set(j,twin.has(j) ? -1 : e);
-    }
-    for (const [j,e] of twin) {
-      const prev=bucket.get(j)!;
-      if (e<0 || f[e]===f[prev]) continue;
-      const left=Math.floor(e/3), right=Math.floor(prev/3);
-      const a=Math.min(owners[left],owners[right]), b=Math.max(owners[left],owners[right]);
-      if (a===b || a<0) continue;
-      const key=a*groups.length+b;
-      const u=normal(left), w=normal(right);
-      const dot=(u[0]*w[0]+u[1]*w[1]+u[2]*w[2])/(Math.hypot(...u)*Math.hypot(...w));
-      if (!Number.isFinite(dot)) continue;
-      const angle=Math.acos(Math.max(-1,Math.min(1,dot)))*180/Math.PI;
-      const length=Math.hypot(v[3*i]-v[3*j],v[3*i+1]-v[3*j+1],v[3*i+2]-v[3*j+2]);
-      const pair=pairs.get(key) ?? {a:groups[a].id,b:groups[b].id,edges:0,length:0,angle:0,sharp:0};
-      pair.edges++;
-      pair.angle+=angle*length;
-      if (angle>45) pair.sharp+=length;
-      pair.length+=length;
-      pairs.set(key,pair);
-    }
-  }
+  sharedEdges(v.length/3,f.length/3,e=>f[e],(i,j,left,right)=>{
+    const a=Math.min(owners[left],owners[right]), b=Math.max(owners[left],owners[right]);
+    if (a===b || a<0) return;
+    const key=a*groups.length+b;
+    const u=normal(left), w=normal(right);
+    const dot=(u[0]*w[0]+u[1]*w[1]+u[2]*w[2])/(Math.hypot(...u)*Math.hypot(...w));
+    if (!Number.isFinite(dot)) return;
+    const angle=Math.acos(Math.max(-1,Math.min(1,dot)))*180/Math.PI;
+    const length=Math.hypot(v[3*i]-v[3*j],v[3*i+1]-v[3*j+1],v[3*i+2]-v[3*j+2]);
+    const pair=pairs.get(key) ?? {a:groups[a].id,b:groups[b].id,edges:0,length:0,angle:0,sharp:0};
+    pair.edges++;
+    pair.angle+=angle*length;
+    if (angle>45) pair.sharp+=length;
+    pair.length+=length;
+    pairs.set(key,pair);
+  });
   for (const p of pairs.values()) {
     p.angle/=p.length;
     p.sharp/=p.length;
   }
-  return {bounds, joins:[...pairs.values()].sort((a,b)=>b.length-a.length)};
+  const branches=skeleton && traceSkeleton({vertices:v,faces:f},groups,skeleton,scale);
+  return {bounds, branches, joins:[...pairs.values()].sort((a,b)=>b.length-a.length)};
 }
 
 export function graphHints(topology:Topology,numbers:Map<string,number>,visible:number[][]) {

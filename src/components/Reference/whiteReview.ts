@@ -1,3 +1,4 @@
+import type { Branch } from "./whiteSkeleton";
 import type { Topology } from "./whiteTopology";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 import type { WhiteCut } from "./whiteSplit";
@@ -74,7 +75,7 @@ export function detailTargets(groups: Group[], cuts: WhiteCut[], first: Names, s
   return [...children.filter(g=>numbers.has(g.id)), ...ordinary.filter(g=>priority(g.id)<3)].slice(0,12);
 }
 
-export interface WhiteName { number: number; choices: string[]; suggested?: string }
+export interface WhiteName { number: number; choices: string[]; suggested?: string; poseConflict?: boolean }
 export interface WhiteReview {
   names: Map<string, WhiteName>;
   cuts: WhiteCut[];
@@ -82,6 +83,7 @@ export interface WhiteReview {
   detailIds: number[][];
   merges: WhiteMerge[];
   calls: number;
+  branches?: Branch[];
 }
 
 function term(name:string) {
@@ -93,7 +95,15 @@ function term(name:string) {
   return key;
 }
 
-export function reconcile(numbers: Map<string, number>, observations: Names[]) {
+// A single narrow junction cannot establish an anatomical chain if one
+// review calls it an arm and another calls it a leg. Keep both manual choices.
+export function limb(name:string) {
+  const s=term(name);
+  if (/^(左|右)?(手|拳头|握拳的手|手腕|手掌|前臂|上臂|手臂|小臂|袖口|衣袖|手肘|肘部|手套|上肢)$|\b(arm|forearm|fist|hand|wrist|sleeve|elbow|glove)\b/.test(s)) return "arm";
+  if (/^(左|右)?(脚|鞋|靴子?|脚掌|踝部|脚踝|腿|小腿|大腿|裤腿|膝部|膝盖|下肢)$|\b(leg|calf|ankle|shoe|boot|foot|thigh|knee)\b/.test(s)) return "leg";
+}
+
+export function reconcile(numbers: Map<string, number>, observations: Names[], cuts:WhiteCut[] = []) {
   const result = new Map<string, WhiteName>();
   for (const [id, number] of numbers) {
     const votes = new Map<string, {name:string; count:number}>();
@@ -108,6 +118,15 @@ export function reconcile(numbers: Map<string, number>, observations: Names[]) {
     const ordered = [...votes.values()].sort((a,b) => b.count-a.count);
     const allow = ordered[0].count >= 2 && !observations.some(o => o.split.has(id));
     result.set(id,{number,choices:ordered.map(v=>v.name),suggested:allow ? ordered[0].name : undefined});
+  }
+  for (const cut of cuts) {
+    const rows=cut.children.map(c=>result.get(c.id));
+    const families=new Set(rows.flatMap(r=>r?.choices.map(limb).filter(Boolean) ?? []));
+    if (families.size>1) for (const row of rows) {
+      if (!row) continue;
+      row.poseConflict=true;
+      delete row.suggested;
+    }
   }
   return result;
 }

@@ -1,3 +1,4 @@
+import { connectedJoint, type Joint } from "./whiteJoint";
 import { Vector3 } from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import type { MeshData } from "../../types/mesh";
@@ -5,7 +6,7 @@ import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 
 type Mesh = Pick<MeshData, "vertices" | "faces">;
 export type SplitJob = { mode: "white-split"; mesh: Mesh; groups: Group[]; requested: string[] };
-export type WhiteCut = { parent: string; children: Group[] };
+export type WhiteCut = { parent: string; children: Group[]; joint?: Joint };
 type Point = [number, number];
 
 function hullArea(points: Point[]) {
@@ -113,7 +114,9 @@ export async function splitWhiteMesh(job: SplitJob, render: (source:string) => P
       sides[box.containsPoint(center) ? 0 : 1].push(f);
     }
     if (sides.some(s => !s.length)) continue;
-    cuts.push({parent:group.id, children:sides.map((faceIndices,i) => ({
+    const fitJoint = connectedJoint(job.mesh,sides);
+    if (!fitJoint) continue;
+    cuts.push({parent:group.id, joint:fitJoint.joint, children:fitJoint.regions.map((faceIndices,i) => ({
       id:group.id+"/cut"+i, name:group.name+" · "+(i+1), faceIndices, source:null,
     }))});
   }
