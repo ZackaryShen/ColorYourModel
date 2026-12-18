@@ -188,7 +188,12 @@ fn plate_geometry(active: &MeshModel) -> MeshModel {
     plate
 }
 
-fn geometry_label_mesh(ws: &Workspace, tab_id: u64, revision: u64) -> Result<MeshModel, String> {
+fn geometry_label_mesh(
+    ws: &Workspace,
+    tab_id: u64,
+    revision: u64,
+    local_only: bool,
+) -> Result<MeshModel, String> {
     if binding(ws, tab_id)? != revision {
         return Err("The target view changed".into());
     }
@@ -204,7 +209,10 @@ fn geometry_label_mesh(ws: &Workspace, tab_id: u64, revision: u64) -> Result<Mes
     {
         return Err("Show all faces before generating geometry labels".into());
     }
-    assembly_placements(active, true)?;
+    // A local preview uses plate face indices directly, including on plain STL.
+    if !local_only {
+        assembly_placements(active, true)?;
+    }
     Ok(plate_geometry(active))
 }
 
@@ -248,12 +256,13 @@ pub(crate) async fn grow_figure_regions(
 #[tauri::command]
 pub(crate) async fn reference_geometry_labels(
     tab_id: u64,
+    local_only: Option<bool>,
     revision: u64,
     state: State<'_, AppState>,
 ) -> Result<Vec<u32>, String> {
     let plate = {
         let ws = state.workspace.lock().map_err(|e| e.to_string())?;
-        geometry_label_mesh(&ws, tab_id, revision)?
+        geometry_label_mesh(&ws, tab_id, revision, local_only.unwrap_or(false))?
     };
     let labels =
         tauri::async_runtime::spawn_blocking(move || super::reference_materials::geometry_labels(plate))
@@ -1268,13 +1277,28 @@ mod tests {
     }
 
     #[test]
+    fn local_geometry_preview_needs_no_assembly_or_photo() {
+        let (mut ws, tab) = fixture();
+        let revision = binding(&ws, tab).unwrap();
+        let plate = geometry_label_mesh(&ws, tab, revision, true).unwrap();
+        let labels = super::super::reference_materials::geometry_labels(plate).unwrap();
+        assert_eq!(labels.len(), 4);
+        assert_eq!(binding(&ws, tab).unwrap(), revision);
+        assert!(!ws.tabs[0].dirty);
+        ws.bump_revision();
+        assert!(geometry_label_mesh(&ws, tab, revision, true).is_err());
+        ws.tabs[0].mesh.as_mut().unwrap().hidden_labels.insert(8);
+        assert!(geometry_label_mesh(&ws, tab, ws.edit_revision, true).is_err());
+    }
+
+    #[test]
     fn reference_geometry_labels_use_print_plate_geometry_without_editing_the_workspace() {
         use crate::threemf::assembly_hints::{AssemblyHints, AuthoredPlacement};
 
         let (mut ws, tab) = fixture();
         let revision = binding(&ws, tab).unwrap();
         assert_eq!(
-            geometry_label_mesh(&ws, tab, revision).err().unwrap(),
+            geometry_label_mesh(&ws, tab, revision, false).err().unwrap(),
             "The plate has no usable assembly placements"
         );
 
@@ -1317,7 +1341,7 @@ mod tests {
         let original_faces = mesh.faces.clone();
         let original_vertices = mesh.vertices.clone();
 
-        let plate = geometry_label_mesh(&ws, tab, revision).unwrap();
+        let plate = geometry_label_mesh(&ws, tab, revision, false).unwrap();
         let (photo_plate, assembly) = material_meshes(&ws, tab, revision).unwrap();
         assert_eq!(plate.faces, original_faces);
         assert_eq!(plate.vertices, original_vertices);
@@ -1341,17 +1365,17 @@ mod tests {
         ws.tabs[0].mesh.as_mut().unwrap().hidden_labels.insert(8);
         ws.bump_revision();
         assert_eq!(
-            geometry_label_mesh(&ws, tab, revision).err().unwrap(),
+            geometry_label_mesh(&ws, tab, revision, false).err().unwrap(),
             "The target view changed"
         );
         assert_eq!(
-            geometry_label_mesh(&ws, tab, ws.edit_revision).err().unwrap(),
+            geometry_label_mesh(&ws, tab, ws.edit_revision, false).err().unwrap(),
             "Show all faces before generating geometry labels"
         );
         let (mut other, _) = fixture();
         ws.append(other.tabs[0].mesh.take().unwrap(), "Other tab".into())
             .unwrap();
-        assert!(geometry_label_mesh(&ws, tab, ws.edit_revision).is_err());
+        assert!(geometry_label_mesh(&ws, tab, ws.edit_revision, false).is_err());
     }
 
     #[test]
@@ -1728,7 +1752,7 @@ mod source_registration_tests {
         }
         let id = ws.active_id().unwrap();
         let revision = binding(&ws, id).unwrap();
-        let plate = geometry_label_mesh(&ws, id, revision).unwrap();
+        let plate = geometry_label_mesh(&ws, id, revision, false).unwrap();
         let face_count = plate.faces.len();
         let labels = super::super::reference_materials::geometry_labels(plate).unwrap();
         assert_eq!(labels.len(), face_count);

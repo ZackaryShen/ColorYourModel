@@ -51,6 +51,7 @@ pub fn run() {
             commands::reference::grow_figure_regions,
             commands::vision_semantic::check_reference_structure,
             commands::vision_semantic::analyze_semantic_reference,
+            commands::vision_semantic::inspect_white_mesh,
             commands::vision_semantic::classify_geometry_regions,
             commands::vision_semantic::name_registered_assembly_part,
             commands::vision_relief::observe_semantic_reliefs,

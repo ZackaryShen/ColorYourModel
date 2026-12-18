@@ -142,7 +142,7 @@ export function geometryAtlasMarkers(
   return markers;
 }
 
-function tint(id: number): [number, number, number, number] {
+export function tint(id: number): [number, number, number, number] {
   // Successive IDs get widely separated hues, with alternating lightness.
   const hue = (id * 137.508 + 12) % 360 / 60;
   const chroma = id % 2 ? 0.7 : 0.62;

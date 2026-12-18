@@ -1,3 +1,5 @@
+import { analyzeWhiteMesh } from "./whiteAnalysis";
+import type { SplitJob, WhiteCut } from "./whiteSplit";
 import figureExtents from "./figureExtents.json";
 import { bottomMarkers, unpackFigureReply, type FigureScope, FIGURE_SIDE, directFigureLabels, figureLabels, figureLayers, figureNames, markFigure, spacing, traitNames, type FigureRegion } from "./figure";
 import type { StructureGroup, StructureJob } from "./structure";
@@ -79,7 +81,7 @@ function isMotorcycle({ subject, category }: Pick<SemanticAnalysis, "subject" | 
   return /摩托|机车|电单车|motorcycle|motorbike|dirt bike/i.test(subject + " " + category);
 }
 
-async function requestReferenceBand<T>(createWorker: () => Worker, job: {mode:"figure-envelope"} | StructureJob | ReferenceBandJob | TireJob | RimMaskJob | FinishJob, active: () => boolean): Promise<T | null> {
+async function requestReferenceBand<T>(createWorker: () => Worker, job: {mode:"figure-envelope"} | SplitJob | StructureJob | ReferenceBandJob | TireJob | RimMaskJob | FinishJob, active: () => boolean): Promise<T | null> {
   try {
     const worker = createWorker();
     return await new Promise<T | null>(resolve => {
@@ -198,6 +200,7 @@ export function ReferenceDialog({
   const viewHistory = useMemo<ViewHistory>(() => new Map(),
     [tab, mesh, bound, language, config.model, config.endpoint]);
   const geometry = useGeometryReview(partitioned, bound?.authoredAssembly, language === "zh");
+  const showPhotoTools = !geometry.local || !!source;
   const [rimFit, setRimFit] = useState<{
     original: SemanticCandidate[]; ratio: number;
   } & ({ prior: WheelPrior[]; tire: TireResult | null } | { prior: null; tire: TireResult })>();
@@ -239,7 +242,7 @@ export function ReferenceDialog({
     }
     return false;
   }, [selected]);
-  const ready = (!!view || !!wall) && !wallLock && revision !== null && selected.length > 0 &&
+  const ready = (!!view || !!wall || (!!geometry.local && geometry.groups.length > 1)) && !wallLock && revision !== null && selected.length > 0 &&
     selected.every(c => c.faceIndices.length > 0) && !overlap && activeTab === tab &&
     (isSemantic || accepted.every(c => isSimple(c.contour)));
   const hasCandidates = isSemantic ? semanticItems.length > 0 : items.length > 0;
@@ -360,7 +363,7 @@ export function ReferenceDialog({
       setError(l("最多保留 5 张参考图。", "Up to five reference images can be kept."));
   }
   function updateProvider(id: string, next: VisionConfig) {
-    clearResult(true);
+    if (!geometry.local) clearResult(true);
     providerRevision.current++;
     setProviderError("");
     editProvider(id, next);
@@ -417,6 +420,88 @@ export function ReferenceDialog({
     const faceIndices = [...new Set([...(wall?.faceIndices ?? []), ...wallLock.preview.proposal.faceIndices])].sort((a, b) => a - b);
     setManualWall({ revision: wallLock.revision, mesh: wallLock.mesh, faceIndices, accepted: true });
     cancelWallLock();
+  }
+  async function inspectMesh() {
+    const local = geometry.local;
+    const scene = viewport.current;
+    if (!bound || !local || !scene || !providerConfigured || busy || saving || loading || applying.current) return;
+    const request = ++serial.current;
+    const current = () => request === serial.current && live.current;
+    preserveOnStop.current = true;
+    setBusy(true);
+    setError("");
+    setNote("");
+    setVisionStartedAt(performance.now());
+    geometry.setPicking(false);
+    const steps = {
+      initial: l("正在识别白模的三个视角…", "Inspecting three mesh views…"),
+      split: l("OpenSCAD 正在检查部件连接处…", "Checking joins with OpenSCAD…"),
+      rotate: l("正在换角度核对分区…", "Checking regions from new angles…"),
+      detail: l("正在放大复核有分歧的部位…", "Reviewing close-ups of disputed regions…"),
+    };
+    setAnalysisStatus(steps.initial);
+    try {
+      await afterPaint();
+      const result = await analyzeWhiteMesh(local.groups,bound.mesh.faceCount,{
+        current, status: step => setAnalysisStatus(steps[step]),
+        capture: review => scene.meshViews(review),
+        inspect: ({images,visible},detail) => invoke("inspect_white_mesh",{config,images,visible,detail,language}),
+        cut: (groups,requested) => requestReferenceBand<WhiteCut[]>(
+          () => new Worker(new URL("./band.worker.ts",import.meta.url),{type:"module"}),
+          {mode:"white-split",mesh:{vertices:bound.mesh.vertices,faces:bound.mesh.faces},groups,requested},current),
+      });
+      if (!current()) return;
+      if (!result) setNote(l("没有可核对的名称，已保留原分区。","No usable labels. Original regions kept."));
+      else {
+        geometry.showWhite(result);
+        if (local.groups.length === 1 && !result.cuts.length)
+          setNote(l("未找到可拆分的连接处，请尝试种子工具。", "No separable join found. Try manual seeds."));
+      }
+    } catch (e) {
+      if (current()) setError(l("已保留原分区。","Original regions kept. ")+String(e));
+    } finally {
+      if (current()) {
+        preserveOnStop.current = false;
+        setVisionStartedAt(undefined);
+        setBusy(false);
+      }
+    }
+  }
+  async function previewLocalGeometry() {
+    if (!bound || busy || saving || loading || applying.current || hidden.size || wallLock || wall) return;
+    clearResult();
+    const request = serial.current;
+    setBusy(true);
+    setVisionStartedAt(performance.now());
+    setAnalysisStatus(l("正在本地分析折角、平面和多视角边界…", "Analyzing creases, planes and multiple views locally…"));
+    try {
+      await afterPaint();
+      if (request !== serial.current) return;
+      const labels = await invoke<number[]>("reference_geometry_labels", {
+        tabId: tab, revision: bound.revision, localOnly: true,
+      });
+      if (request !== serial.current) return;
+      const ranges = bound.authoredAssembly?.length ? bound.authoredAssembly :
+        [{ firstFace: 0, endFace: bound.mesh.faceCount }];
+      const preview = labels.length === bound.mesh.faceCount && geometryPreview([], labels, ranges, language === "zh");
+      if (!preview) throw Error(l("分区与白模不匹配，请重新打开预览。", "Mesh mismatch. Reopen the preview."));
+      const count = geometry.showLocal(preview);
+      if (preview.groups.length < 2) {
+        setNote(l("仅识别到一个整体。可用 AI 检查连接处，或用种子工具手动分区。",
+          "Only one region found. Check joins with AI or use manual seeds."));
+        return;
+      }
+      setNote(l("按形状分区，编号不代表部件名称。", "Regions follow shape. Numbers are not part names.") +
+        (count < preview.groups.length ? l(` 默认勾选面片数最多的 ${count} 区，其余可点选添加。`,
+          ` Selected the ${count} largest by face count. Pick more on the model.`) : ""));
+    } catch (e) {
+      if (request === serial.current) setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (request === serial.current) {
+        setVisionStartedAt(undefined);
+        setBusy(false);
+      }
+    }
   }
   async function analyze(ai: boolean, strategy: "replace" | "append" | "relief" | "structure" | "figure" = "replace") {
     if (
@@ -1363,7 +1448,7 @@ export function ReferenceDialog({
               ? semanticChosen.name + " · " + l("点选白模零件可增减选区。", "Click a model part to include or remove it.")
               : edit
               ? isSemantic ? l("拖动色块移动轮廓，也可拖动轮廓点。", "Drag an outline to move it, or drag its handles.") : name(active) + " · " + hints
-              : view || wall
+              : view || wall || geometry.local
                 ? l(
                     "高亮面片即将写入分区。拖动旋转检查边缘与背面。",
                     "Highlighted faces are the exact selection. Orbit to inspect edges and the back.",
@@ -1384,6 +1469,30 @@ export function ReferenceDialog({
               <option value="panda">{l("熊猫眼圈", "Panda eye patches")}</option>
             </select>
           </label>
+          {isSemantic && !wall && !wallLock && <>
+            <button className="cym-btn" type="button"
+              disabled={!bound || busy || loading || providerOpen || !!hidden.size || !!viewError}
+              onClick={() => void previewLocalGeometry()}>
+              {l("仅用白模分区", "Segment mesh locally")}
+            </button>
+            <small>{hidden.size
+              ? l("请先显示所有隐藏分区。", "Show all hidden regions first.")
+              : l("无需参考图或 AI。可旋转预览，点选增减分区后确认。",
+                "No photos or AI required. Rotate and pick regions before confirming.")}</small>
+          </>}
+          {geometry.local && !geometry.white && <>
+            <button type="button" className="cym-btn"
+              disabled={busy || loading || providerOpen || !!viewError}
+              onClick={() => providerConfigured ? void inspectMesh() : setProviderOpen(true)}>
+              {providerConfigured ? l("用 AI 多视角识别白模", "Identify mesh parts with AI") :
+                l("配置白模识别服务", "Configure mesh recognition")}
+            </button>
+            {providerConfigured && <small style={{overflowWrap:"anywhere"}}>
+              {l("仅发送白模渲染图和编号，不上传参考图或网格文件。最多请求 3 次。服务地址 ",
+                "Only mesh renders and IDs are sent, without photos or mesh files. Up to 3 requests to ")}
+              {config.endpoint}
+            </small>}
+          </>}
           <ReferenceImages
             images={sources}
             primary={source?.id}
@@ -1407,7 +1516,7 @@ export function ReferenceDialog({
               if (id === primary) setPrimary(undefined);
             }}
           />
-          {isSemantic && (
+          {isSemantic && showPhotoTools && (
             <label className="reference-semantic-input">
               {l("想识别的部位（可选）", "Parts to look for")}
               <input disabled={busy} value={focus} maxLength={240}
@@ -1418,14 +1527,14 @@ export function ReferenceDialog({
                 }} />
             </label>
           )}
-          {providerEndpointReady && (
+          {providerEndpointReady && (showPhotoTools || needsHttpPermission) && (
             <small>
               {needsHttpPermission
                 ? l("当前端点是 HTTP，请在视觉服务中勾选「允许此端点使用 HTTP」。", "Enable HTTP for this endpoint in Vision providers.")
                 : l("AI 分析会将参考图和白模视图发送至", "AI analysis sends the images and model view to") + " " + config.endpoint}
             </small>
           )}
-          <button
+          {showPhotoTools && <button
             className="cym-btn"
             disabled={loading || providerOpen || busy || !!wallLock ||
               (providerConfigured && (!source || revision === null || !!viewError))}
@@ -1436,8 +1545,8 @@ export function ReferenceDialog({
                 ? l("建议语义分区", "Suggest semantic regions")
                 : l("用视觉 AI 建议眼圈", "Suggest with vision AI")
               : l("配置视觉服务", "Set up vision provider")}
-          </button>
-          {providerConfigured && isSemantic && !assemblyMesh && !hidden.size && !focus.trim() && !wall && (
+          </button>}
+          {providerConfigured && showPhotoTools && isSemantic && !assemblyMesh && !hidden.size && !focus.trim() && !wall && (
             <>
               <button type="button" className="cym-btn"
                 disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
@@ -1461,14 +1570,14 @@ export function ReferenceDialog({
               </label>
             </>
           )}
-          {providerConfigured && isSemantic && !assemblyMesh && !hidden.size && !focus.trim() && !wall && (
+          {providerConfigured && showPhotoTools && isSemantic && !assemblyMesh && !hidden.size && !focus.trim() && !wall && (
             <button type="button" className="cym-btn"
               disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
               onClick={() => void analyze(true, "structure")}>
               {l("AI 初筛独立件与底座", "Check parts and base with AI")}
             </button>
           )}
-          {providerConfigured && isSemantic && focus.trim() && (
+          {providerConfigured && showPhotoTools && isSemantic && focus.trim() && (
             <button type="button" className="cym-btn"
               disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
               onClick={() => void analyze(true, "relief")}>
@@ -1745,7 +1854,7 @@ export function ReferenceDialog({
                 : l("左右眼圈重叠，请调整边界或仅采纳一侧。", "The patches overlap. Edit the outline or accept only one side.")}
             </small>
           )}
-          {(view || wall) && (
+          {(view || wall || geometry.local) && (
             <small>
               {l(
                 "本次按原网格面片确认。较粗网格的边缘可能呈折线，请在实际分区中检查。",

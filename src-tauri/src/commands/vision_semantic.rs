@@ -170,6 +170,38 @@ Shape 3 is a recessed midline saddle candidate (座垫). Shape 4 is the raised i
 }
 
 #[tauri::command]
+pub async fn inspect_white_mesh(
+    config: VisionConfig,
+    images: Vec<String>,
+    visible: Vec<Vec<u32>>,
+    detail: bool,
+    language: String,
+) -> Result<Value, String> {
+    if !(1..=3).contains(&images.len()) || visible.len() != images.len()
+        || visible.iter().any(|ids| {
+            ids.len() > MAX_GEOMETRY_REGIONS as usize
+                || ids.iter().any(|id| !(1..=MAX_GEOMETRY_REGIONS).contains(id))
+        })
+        || visible.iter().all(Vec::is_empty)
+    {
+        return Err("Invalid mesh atlas".into());
+    }
+    let lang = if language == "zh" { "Simplified Chinese" } else { "English" };
+    let guide = if detail {
+        if visible.iter().any(|ids| ids.len() != 1) {
+            return Err("Expected one region per detail".into());
+        }
+        include_str!("white_detail.txt")
+    } else {
+        include_str!("white_mesh.txt")
+    };
+    let prompt = format!("{guide}Visible IDs per image: {}. Write names in {lang}.", json!(visible));
+    let urls: Vec<_> = images.iter().map(String::as_str).collect();
+    let result = complete_semantic(&config, &prompt, &urls).await?;
+    parse_model_json(&result)
+}
+
+#[tauri::command]
 pub async fn classify_geometry_regions(
     config: VisionConfig,
     references: Vec<VisionReference>,

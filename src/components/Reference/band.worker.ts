@@ -1,4 +1,5 @@
 /// <reference lib="webworker" />
+import { splitWhiteMesh, type SplitJob } from "./whiteSplit";
 import { figureEnvelope } from "./figureEnvelope";
 import { type StructureJob, structureGroups } from "./structure";
 import { editStructure, type StructureEdit } from "./structureEdit";
@@ -80,7 +81,11 @@ export type RimMaskJob = Pick<TireJob, "mesh" | "ranges"> & {
 
 export type RimMaskResult = { band: number[] | null };
 
-self.onmessage = async ({ data: job }: MessageEvent<{mode:"figure-envelope"} | StructureJob | BandJob | FinishJob | ReferenceBandJob | RimMaskJob | TireJob>) => {
+self.onmessage = async ({ data: job }: MessageEvent<{mode:"figure-envelope"} | SplitJob | StructureJob | BandJob | FinishJob | ReferenceBandJob | RimMaskJob | TireJob>) => {
+  if (job.mode === "white-split") {
+    self.postMessage({band: await splitWhiteMesh(job,render).catch(() => null)});
+    return;
+  }
   if (job.mode === "figure-envelope") {
     self.postMessage({ band: await figureEnvelope(render).catch(() => null) });
     return;

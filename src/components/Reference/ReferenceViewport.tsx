@@ -1,4 +1,5 @@
 import { FIGURE_SIDE, flatMarkers, figurePoints, type FigureGuide } from "./figure";
+import { whiteViews, type WhiteView } from "./whiteAtlas";
 import { lateralMeasure } from "./motorcyclePlane";
 import {
   forwardRef,
@@ -76,6 +77,7 @@ export interface LockedView {
   };
 }
 export interface ReferenceViewportHandle {
+  meshViews: (review: boolean) => WhiteView[];
   capture: (mode?: "semantic" | "geometry", active?: () => boolean) => Promise<LockedView>;
   shapeGuide?: () => string | undefined;
 }
@@ -101,6 +103,7 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
     latest.current = props;
     const api = useRef<{
       capture: ReferenceViewportHandle["capture"];
+      meshViews: ReferenceViewportHandle["meshViews"];
       shapeGuide: () => string | undefined;
       paint: (regions: Highlight[]) => void;
       orbit: (enabled: boolean) => void;
@@ -110,6 +113,10 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
     useImperativeHandle(
       ref,
       () => ({
+        meshViews(review) {
+          if (!api.current) throw Error("3D view is unavailable");
+          return api.current.meshViews(review);
+        },
         capture(mode, active) {
           if (!api.current) throw Error("3D view is unavailable");
           return api.current.capture(mode, active);
@@ -274,6 +281,15 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
         }
       }
       api.current = {
+        meshViews(review) {
+          object.material = neutralMaterial;
+          try {
+            return whiteViews(renderer, geometry, ids, camera, renderFrom, review);
+          } finally {
+            object.material = material;
+            draw();
+          }
+        },
         shapeGuide: () => editableIds.length === mesh.faceCount ? captureShapeGuide() : undefined,
         orbit: (enabled) => {
           controls.enabled = enabled;

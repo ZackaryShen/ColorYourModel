@@ -377,4 +377,5 @@
   overscroll-behavior: contain;
   font-size: 12px;
 }
+.reference-geometry-list select { min-width: 0; max-width: 60%; }
 .reference-geometry-list label { padding-block: 3px; overflow-wrap: anywhere; }

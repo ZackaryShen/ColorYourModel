@@ -1,15 +1,30 @@
+import { namedGroups, type WhiteReview } from "./whiteReview";
 import type { BodyFit } from "./motorcycleSurfaces";
 import { useMemo, useState } from "react";
-import { geometryPreview, type GeometryPreviewGroup } from "./geometryPreview";
+import { geometryPreview, type GeometryPreview, type GeometryPreviewGroup } from "./geometryPreview";
 import { classifiedSelection, memberName, validClasses, type GeometryClass } from "./geometryClasses";
 import type { ReferenceImage } from "./ReferenceImages";
 import { semanticHighlight, type SemanticCandidate } from "./semanticReference";
 
+// Bound the initial list and write set when a mesh has thousands of tiny shells.
+const PAGE = 100;
 type Range = { firstFace: number; endFace: number };
 type Review = ReturnType<typeof useGeometryReview>;
 type Classification = { classes: GeometryClass[]; conflicts: GeometryClass[]; guide: string };
 
 export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | undefined, zh: boolean) {
+  const [local, setLocal] = useState<GeometryPreview>();
+  const [white, setWhite] = useState<WhiteReview>();
+  const [cuts, setCuts] = useState(new Set<string>());
+  const [names, setNames] = useState(new Map<string,string>());
+  const [limit, setLimit] = useState(PAGE);
+  function showLocal(result: GeometryPreview) {
+    reset();
+    const groups = [...result.groups].sort((a, b) => b.faceIndices.length - a.faceIndices.length);
+    setLocal({ ...result, groups });
+    setOverrides(new Map(groups.slice(0, PAGE).map(g => [g.id, true])));
+    return Math.min(PAGE, groups.length);
+  }
   const [{ labels, bodyFit }, setFit] = useState<{labels?: number[]; bodyFit?: BodyFit}>({});
   function setLabels(labels?: number[], bodyFit?: BodyFit) { setFit({labels, bodyFit}); }
   const [enabled, setEnabled] = useState(true);
@@ -20,8 +35,11 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
   const [choices, setChoices] = useState(new Map<GeometryClass, string>());
   const [approved, setApproved] = useState(new Set<GeometryClass>());
   const [useNames, setUseNames] = useState(true);
-  const preview = useMemo(() => labels && ranges ? geometryPreview(items, labels, ranges, zh, bodyFit) : null,
+  const computed = useMemo(() => labels && ranges ? geometryPreview(items, labels, ranges, zh, bodyFit) : null,
     [items, labels, ranges, zh, bodyFit]);
+  const preview = useMemo(() => local && white ?
+    {...local, groups:namedGroups(local.groups,white,cuts,names)} : local ?? computed,
+    [local,computed,white,cuts,names]);
   const eligible = useMemo(() => preview?.groups.filter(g =>
     g.source === null || g.id !== items[g.source].id) ?? [], [preview, items]);
   const matches = useMemo(() => classification ? validClasses(classification.classes, eligible) : [],
@@ -68,6 +86,9 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     setOverrides(next);
   }
   function reset() {
+    clearWhite();
+    setLocal(undefined);
+    setLimit(PAGE);
     setLabels(undefined);
     setEnabled(true);
     setOverrides(new Map());
@@ -82,7 +103,39 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     const group = groups.find(g => g.faceIndices.includes(face));
     if (group) toggle(group);
   }
-  return { pristine: enabled && !overrides.size && !classification && !includePending, groups, selected: result?.selected, chosen, toggle, preview, enabled, setEnabled, setLabels, reset,
+  function clearWhite() {
+    if (white) setOverrides(previous => {
+      const next = new Map(previous);
+      for (const cut of white.cuts) for (const child of cut.children) next.delete(child.id);
+      return next;
+    });
+    setWhite(undefined);
+    setNames(new Map());
+    setCuts(new Set());
+  }
+  function showWhite(result: WhiteReview) {
+    setCuts(new Set());
+    setWhite(result);
+    setNames(new Map([...result.names].flatMap(([key, row]) => row.suggested ? [[key,row.suggested]] : [])));
+  }
+  function toggleCut(parent: string, checked: boolean) {
+    const cut = white?.cuts.find(c => c.parent === parent);
+    if (!cut) return;
+    const next = new Set(cuts);
+    if (checked) next.add(parent);
+    else next.delete(parent);
+    setCuts(next);
+    // Splitting an unchecked region must never select it for the user.
+    setOverrides(previous => {
+      const copy = new Map(previous);
+      for (const child of cut.children) {
+        if (checked) copy.set(child.id,chosen.has(parent));
+        else copy.delete(child.id);
+      }
+      return copy;
+    });
+  }
+  return { local, showLocal, white, showWhite, clearWhite, names, setNames, cuts, toggleCut, limit, more: () => setLimit(n => n+PAGE), pristine: enabled && !overrides.size && !classification && !includePending, groups, selected: result?.selected, chosen, toggle, preview, enabled, setEnabled, setLabels, reset,
     remaining, setPending, picking, setPicking, pick, eligible, classes, conflicts, classification, approved, setApproved,
     choices, setChoices,
     setClassification(next: Classification) {
@@ -115,9 +168,9 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
   const count = r.remaining.filter(g => r.chosen.has(g.id)).length;
   return <fieldset className="reference-geometry-review" disabled={disabled}>
     <legend>{zh ? "CYM 几何分区" : "CYM geometry"}</legend>
-    <label><input type="checkbox" checked={r.enabled} onChange={e => {
+    {!r.local && <label><input type="checkbox" checked={r.enabled} onChange={e => {
       r.setEnabled(e.target.checked); r.setPicking(false);
-    }} />{zh ? "保留棱线分区" : "Keep crease boundaries"}</label>
+    }} />{zh ? "保留棱线分区" : "Keep crease boundaries"}</label>}
     {r.enabled && <>
       {preview.split > 0 && <small>{zh
         ? `${preview.split} 个整件已按几何细分。未核实的合并默认保留边界。`
@@ -127,11 +180,14 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
         <span className="reference-semantic-swatch" style={{background:g.color}} />
         {g.name} · {zh ? "几何估计" : "Geometry estimate"}
       </label>)}
+      {r.white && <WhitePanel r={r} zh={zh} />}
+      {!r.local && <>
       <button className="cym-btn" type="button" onClick={onClassify}>
         {zh ? "AI 命名与合并建议" : "Suggest names and merges"}
       </button>
       <small>{zh ? "将参考图和当前视角的分区编号图发送给视觉服务。"
         : "Sends references and a numbered map of the current view to the vision provider."}</small>
+      </>}
       {r.classification && !!(named || r.conflicts.length) && <>
         {!!r.conflicts.length && <details>
           <summary>{zh ? `图间命名冲突（已选 ${manual} / ${r.conflicts.length}）`
@@ -212,20 +268,73 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
       {pending > 0 && <label><input type="checkbox" checked={count === pending}
         ref={el => { if (el) el.indeterminate = count > 0 && count < pending; }}
         onChange={e => r.setPending(e.target.checked)} />
-        {zh ? `补选未命名区（${pending}）` : `Include unnamed regions (${pending})`}</label>}
+        {r.local ? (zh ? `选择全部几何区（${pending}）` : `Select all geometry regions (${pending})`) : zh ? `补选未命名区（${pending}）` : `Include unnamed regions (${pending})`}</label>}
       <button className="cym-btn" type="button" aria-pressed={r.picking} onClick={() => {
         if (!r.picking) onPickStart();
         r.setPicking(!r.picking);
       }}>{r.picking ? (zh ? "结束点选" : "Finish picking") : (zh ? "在模型上点选分区" : "Pick regions on model")}</button>
       {r.picking && <small>{zh ? "单击切换选区，拖动旋转。" : "Click to toggle a region. Drag to orbit."}</small>}
       <details><summary>{zh ? `已选 ${r.chosen.size} / ${r.groups.length} 区` : `${r.chosen.size} / ${r.groups.length} selected`}</summary>
-        <div className="reference-geometry-list">{r.groups.map(g =>
+        <div className="reference-geometry-list">{r.groups.slice(0, r.limit).map(g =>
           <label key={g.id} title={g.source === null ? undefined : items[g.source].name}>
             <input type="checkbox" checked={r.chosen.has(g.id)} onChange={() => r.toggle(g)} />
             <span className="reference-semantic-swatch" style={{background:g.color}} />
             {g.name} · {g.faceIndices.length}
-          </label>)}</div>
+          </label>)}
+          {r.limit < r.groups.length && <button type="button" className="cym-btn" onClick={r.more}>
+            {zh ? "显示更多分区" : "Show more regions"}
+          </button>}
+        </div>
       </details>
     </>}
   </fieldset>;
+}
+
+function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
+  const review = r.white!;
+  const rows = r.groups.flatMap(g => {
+    const info = review.names.get(g.id);
+    return info ? [{g,info}] : [];
+  }).sort((a,b) => Number(!!b.info.suggested)-Number(!!a.info.suggested) || a.info.number-b.info.number);
+  const confirmed = rows.filter(row => row.info.suggested).length;
+  return <>
+    <strong>{zh ? "白模多视角识别" : "Multi-view mesh review"}</strong>
+    <small>{zh ? `已请求 ${review.calls} 次，拆分默认关闭。名称一致仍需核对边界。` :
+      `${review.calls} requests. Splits are off by default. Check boundaries even when names agree.`}</small>
+    <small>{zh ? `多轮同名 ${confirmed} 区，其余 ${rows.length-confirmed} 区待核对。未选名称的区域保留编号。`
+      : `${confirmed} names agree, ${rows.length-confirmed} need review. Unnamed regions keep their IDs.`}</small>
+    {review.cuts.map(c => <label key={c.parent}>
+      <input type="checkbox" checked={r.cuts.has(c.parent)} onChange={e=>r.toggleCut(c.parent,e.target.checked)} />
+      {zh ? "预览并采用 OpenSCAD 拆分" : "Preview and use OpenSCAD split"} · {c.children.map(g=>{
+        const n=review.names.get(g.id)!;
+        return "#"+n.number+" "+(n.suggested ?? (zh ? "待核对" : "Check"));
+      }).join(" / ")}
+    </label>)}
+    <div className="reference-geometry-list">{rows.map(({g,info}) => <label key={g.id}>
+      <input type="checkbox" checked={r.chosen.has(g.id)} onChange={()=>r.toggle(g)} />
+      <span className="reference-semantic-swatch" style={{background:g.color}} />
+      #{info.number}
+      <select aria-label={(zh ? "分区名称 " : "Region name ")+info.number}
+        value={r.names.get(g.id) ?? ""} onChange={e=>{
+          const next = new Map(r.names);
+          if (e.target.value) next.set(g.id,e.target.value);
+          else next.delete(g.id);
+          r.setNames(next);
+        }}>
+        <option value="">{zh ? "保留编号" : "Keep ID"}</option>
+        {info.choices.map(name => <option key={name} value={name}>{name}</option>)}
+      </select>
+      {!info.suggested && <small>{zh ? "待核对" : "Check"}</small>}
+    </label>)}</div>
+    <details><summary>{zh ? "查看 AI 收到的白模视图" : "Inspect the views sent to AI"}</summary>
+      {review.guides.map((url,i) => {
+        const id = review.detailIds[i-review.guides.length+review.detailIds.length];
+        return <div key={i}>{id && "#"+id}<img loading="lazy" style={{width:"100%"}} src={url}
+          alt={(zh?"白模视图 ":"Mesh view ")+(i+1)} /></div>;
+      })}
+    </details>
+    <button className="cym-btn" type="button" onClick={r.clearWhite}>
+      {zh ? "放弃 AI 建议，返回几何分区" : "Discard AI suggestions"}
+    </button>
+  </>;
 }

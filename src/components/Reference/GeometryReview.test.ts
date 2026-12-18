@@ -41,3 +41,39 @@ it("keeps the saddle halves selectable apart from unnamed CYM groups and ignores
   act(() => result.current.setLabels([1,2,2,3,3,3]));
   expect(result.current.groups.some(g => g.name.includes("座垫"))).toBe(false);
 });
+
+it("limits only the initial local selection and keeps small shells individually pickable", () => {
+  const { result } = renderHook(() => useGeometryReview([], undefined, true));
+  const groups = Array.from({length: 101}, (_, i) => ({
+    id: String(i), name: String(i), source: null, faceIndices: i === 100 ? [100,101] : [i],
+  }));
+  act(() => { result.current.showLocal({groups, pending: 101, split: 0}); });
+  expect(result.current.selected?.length).toBe(100);
+  expect(result.current.selected?.[0].faceIndices).toEqual([100,101]);
+  act(() => result.current.pick(99));
+  expect(result.current.selected?.length).toBe(101);
+  act(() => result.current.setPending(false));
+  expect(result.current.selected).toEqual([]);
+  act(() => result.current.reset());
+  expect(result.current.preview).toBeNull();
+});
+
+it("keeps white splits opt-in, inherits selection and restores the original regions", () => {
+  const { result } = renderHook(() => useGeometryReview([], undefined, true));
+  const group = { id:"a", name:"region", faceIndices:[0,1], source:null };
+  const children = [0,1].map(i => ({...group,id:"a/cut"+i,faceIndices:[i]}));
+  act(() => { result.current.showLocal({groups:[group],pending:1,split:0}); });
+  act(() => result.current.showWhite({
+    names:new Map([["a/cut0",{number:2,choices:["head"],suggested:"head"}]]),
+    cuts:[{parent:"a",children}], guides:[], detailIds:[], calls:3,
+  }));
+  expect(result.current.selected).toMatchObject([{name:"region",faceIndices:[0,1]}]);
+  act(() => result.current.pick(0));
+  act(() => result.current.toggleCut("a",true));
+  expect(result.current.selected).toEqual([]);
+  act(() => result.current.pick(0));
+  expect(result.current.selected).toMatchObject([{name:"head",faceIndices:[0]}]);
+  act(() => result.current.clearWhite());
+  expect(result.current.selected).toEqual([]);
+  expect(result.current.groups).toMatchObject([group]);
+});

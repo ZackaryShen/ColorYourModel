@@ -39,11 +39,18 @@ vi.mock("./VisionSettings", () => ({
     <button onClick={() => onChange({endpoint: "https://example.test/v1", model: "vision", apiKey: ""})}>test provider</button>
   ),
 }));
+vi.mock("./whiteAtlas", () => ({
+  whiteAtlas: (images: string[], groups: { id: string }[], _count: number, numbers = new Map()) => {
+    groups.forEach((g,i) => numbers.set(g.id,i+1));
+    return {images, visible:[[1]], numbers};
+  },
+}));
 vi.mock("./ReferenceViewport", async () => {
   const R = await import("react");
   return {
     ReferenceViewport: R.forwardRef((p: any, ref: any) => {
       R.useImperativeHandle(ref, () => ({
+        meshViews: (review: boolean) => [review ? "rear" : "front"],
         capture: () => ({
           image: "data:image/png;base64,xx",
           figureGuide: () => ({ points: [{x:50,y:30,face:0},{x:100,y:80,face:2},{x:160,y:90,face:1}],
@@ -938,4 +945,99 @@ it("uses a manual waist-up extent even if a full-length photo misleads the model
   fireEvent.change(screen.getByRole("combobox", { name: /Figure extent/ }), { target: { value: "upperBody" } });
   fireEvent.click(screen.getByRole("button", { name: "AI figure regions (experimental)" }));
   await screen.findByText(/Upper body.*Conflicting landmarks skipped: 1/);
+});
+
+it("previews plate geometry with no images, provider or assembly and only applies checked regions", async () => {
+  const close = vi.fn();
+  stubs.invoke.mockResolvedValueOnce([5, 5, 7]);
+  render(<ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={close} />);
+  const local = screen.getByText("Segment mesh locally") as HTMLButtonElement;
+  await waitFor(() => expect(local.disabled).toBe(false));
+  fireEvent.click(local);
+  await screen.findByText("2 / 2 selected");
+  expect(stubs.invoke.mock.calls).toEqual([["reference_geometry_labels", {tabId: 5, revision: 11, localOnly: true}]]);
+  expect(stubs.analyze).not.toHaveBeenCalled();
+  expect(screen.queryByText("Suggest names and merges")).toBeNull();
+  expect(screen.getByText("Visible faces 0,1,2")).toBeTruthy();
+  fireEvent.click(screen.getByText(/Part 1 · Geometry region 2/));
+  expect(screen.getByText("Visible faces 0,1")).toBeTruthy();
+  fireEvent.click(screen.getByText("Confirm selected regions"));
+  await waitFor(() => expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
+    tabId: 5, revision: 11, regions: [{name: "Part 1 · Geometry region 1", faceIndices: [0,1]}],
+  }));
+  expect(close).toHaveBeenCalled();
+});
+
+it("discards late local results after stopping and rejects a mismatched face count", async () => {
+  let finish!: (x: number[]) => void;
+  stubs.invoke.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce([1,2]);
+  render(<ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={vi.fn()} />);
+  const local = screen.getByText("Segment mesh locally") as HTMLButtonElement;
+  await waitFor(() => expect(local.disabled).toBe(false));
+  fireEvent.click(local);
+  await waitFor(() => expect(stubs.invoke).toHaveBeenCalled());
+  fireEvent.click(screen.getByText("Stop waiting"));
+  await act(async () => finish([1,2,3]));
+  expect(screen.queryByText("3 / 3 selected")).toBeNull();
+  fireEvent.click(local);
+  await screen.findByText("Mesh mismatch. Reopen the preview.");
+  expect((screen.getByText("Confirm selected regions") as HTMLButtonElement).disabled).toBe(true);
+});
+
+async function startWhiteReview(labels = [5,5,7]) {
+  stubs.invoke.mockResolvedValueOnce(labels);
+  render(<ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={vi.fn()} />);
+  const local = screen.getByText("Segment mesh locally") as HTMLButtonElement;
+  await waitFor(() => expect(local.disabled).toBe(false));
+  fireEvent.click(local);
+  fireEvent.click(await screen.findByText("Configure mesh recognition"));
+  fireEvent.click(screen.getByText("test provider"));
+  fireEvent.click(screen.getByRole("button", { name: /vision providers/i }));
+  expect(stubs.invoke.mock.calls).toHaveLength(1);
+  return screen.getByText("Identify mesh parts with AI");
+}
+
+it("sends renders only on request and commits a corroborated name only on confirmation", async () => {
+  const button = await startWhiteReview();
+  vi.stubGlobal("Worker", class {
+    onmessage!: (event: unknown) => void;
+    postMessage() { this.onmessage({data:{band:[]}}); }
+    terminate() {}
+  });
+  const response = {parts:[[1,"saddle"],[2,"invisible"]],split:[]};
+  stubs.invoke.mockResolvedValueOnce(response).mockResolvedValueOnce(response);
+  fireEvent.click(button);
+  await screen.findByText("Multi-view mesh review");
+  expect(stubs.invoke.mock.calls.slice(1)).toEqual(["front","rear"].map(image => [
+    "inspect_white_mesh", {images:[image], visible:[[1]], language:"en",config:expect.any(Object),detail:false},
+  ]));
+  expect((screen.getByLabelText("Region name 1") as HTMLSelectElement).value).toBe("saddle");
+  fireEvent.click(screen.getByText("Confirm selected regions"));
+  await waitFor(() => expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
+    tabId:5,revision:11,regions:[{name:"saddle",faceIndices:[0,1]},
+      {name:"Part 1 · Geometry region 2",faceIndices:[2]}],
+  }));
+});
+
+it("stops before the next request and keeps the local selection after a late answer", async () => {
+  const button = await startWhiteReview();
+  let finish!: (x: unknown) => void;
+  stubs.invoke.mockImplementationOnce(() => new Promise(resolve => {finish=resolve;}));
+  fireEvent.click(button);
+  await waitFor(() => expect(stubs.invoke).toHaveBeenCalledTimes(2));
+  fireEvent.click(screen.getByText("Stop waiting"));
+  await act(async () => finish({parts:[[1,"saddle"]],split:[]}));
+  expect(screen.getByText("2 / 2 selected")).toBeTruthy();
+  expect(stubs.invoke).toHaveBeenCalledTimes(2);
+  expect(screen.queryByText("Multi-view mesh review")).toBeNull();
+});
+
+it("offers a second look at a single glued region without applying a no-op", async () => {
+  const button = await startWhiteReview([1,1,1]);
+  stubs.invoke.mockRejectedValueOnce(Error("offline"));
+  fireEvent.click(button);
+  await screen.findByText(/Original regions kept/);
+  expect((screen.getByText("Confirm selected regions") as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText("1 / 1 selected")).toBeTruthy();
 });
