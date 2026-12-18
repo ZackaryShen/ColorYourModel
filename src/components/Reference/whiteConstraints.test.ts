@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { confirmedSkeletonPlan, sameSkeletonPlan, skeletalConstraints } from "./whiteConstraints";
+import { confirmedSkeletonPlan, poseSkeletonPlan, sameSkeletonPlan, skeletalConstraints } from "./whiteConstraints";
 import { mergeWhiteRegions, reconcile, reviewWhiteCuts, type Names } from "./whiteReview";
 import type { Branch, SkeletonPlan } from "./whiteSkeleton";
 
@@ -25,6 +25,20 @@ it("requires named limbs in the reviewed plan before applying section evidence",
   const hypothesis = joint("upper");
   expect(skeletalConstraints([hypothesis],{...plan,tips:["near"]}).blocksMerge("near","tip")).toBe(false);
   expect(skeletalConstraints([hypothesis],plan).blocksMerge("tip","near")).toBe(true);
+});
+
+it("keeps disputed landmarks as weak junctions and removes props and replaced roots", () => {
+  const first = inspect({chest:"头部",waist:"腰部",near:"小腿",tip:"鞋",shared:"裤腰"});
+  const later = inspect({chest:"下摆",waist:"颈肩部",near:"前臂",tip:"拳头",ornament:"腿部特效",shared:"躯干"});
+  const active = new Set([...first.names.keys(),...later.names.keys(),"newWaist"]);
+  expect(poseSkeletonPlan(active,[first,later],plan)).toMatchObject({
+    upper:"chest",lower:"waist",weakRoots:["chest","waist"],uncertain:["ornament"],
+  });
+  const detail = inspect({chest:"火焰特效",waist:"支撑",newWaist:"腰胯",shared:"小腿"});
+  const overview = inspect({newWaist:"腰部"});
+  expect(poseSkeletonPlan(active,[first,later,detail,overview],plan,{...plan,lower:"newWaist"}))
+    .toMatchObject({upper:undefined,lower:"newWaist",weakRoots:[],uncertain:["chest","waist","ornament"],
+      tips:["near","tip"],trunkCandidates:["shared"]});
 });
 
 it("keeps the correct supported hand, but leaves opposing repeated limb names manual", () => {

@@ -379,6 +379,14 @@
 }
 .reference-geometry-list select { min-width: 0; max-width: 60%; }
 .reference-geometry-list label { padding-block: 3px; overflow-wrap: anywhere; }
+.reference-geometry-list .reference-white-region-row {
+  display: grid;
+  grid-template-columns: auto 10px max-content minmax(0, 1fr);
+  row-gap: 2px;
+}
+.reference-white-region-number { white-space: nowrap; }
+.reference-white-region-row select { width: 100%; max-width: none; }
+.reference-white-region-row small { grid-column: 3 / -1; }
 .reference-custom-name {
   display: flex;
   flex-wrap: wrap;

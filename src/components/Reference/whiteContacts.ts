@@ -1,7 +1,9 @@
 import type { MeshData } from "../../types/mesh";
 
 type Mesh = Pick<MeshData,"vertices"|"faces">;
-type Section = {box:number[]; owner:number};
+type Crossing = [face: number, length: number];
+type Section = {box:number[]; owner:number; crossings:Crossing[]};
+type Support = { end:number; boxes:number[][]; witnesses?: Crossing[][][] };
 
 // Rasterize triangle/plane segments rather than sample vertex density. The
 // 256-cell grid joins small STL cracks, but never changes face ownership.
@@ -9,6 +11,7 @@ function sections({vertices:v,faces:f}:Mesh, mask:Uint8Array, plane:number,
   x:number,y:number,z:number,low:number[],span:number) {
   const size=256, stride=size+2;
   const grid=new Uint8Array(stride*stride);
+  const crossings = new Map<number, Crossing[]>();
   for (let e=0;e<f.length;e+=3) {
     const a=v[3*f[e]+z], b=v[3*f[e+1]+z], c=v[3*f[e+2]+z];
     if (Math.min(a,b,c)>plane || Math.max(a,b,c)<=plane) continue;
@@ -18,13 +21,19 @@ function sections({vertices:v,faces:f}:Mesh, mask:Uint8Array, plane:number,
       if ((v[i+z]>plane)===(v[k+z]>plane)) continue;
       const t=(plane-v[i+z])/(v[k+z]-v[i+z]);
       for (const d of [x,y])
-        points.push(1+Math.round((size-1)*(v[i+d]+t*(v[k+d]-v[i+d])-low[d])/span));
+        points.push((size-1)*(v[i+d]+t*(v[k+d]-v[i+d])-low[d])/span);
     }
-    const [u,w,r,s]=points;
+    const [u,w,r,s]=points.map(p=>1+Math.round(p));
     const n=Math.max(1,Math.abs(u-r),Math.abs(w-s));
+    const length=Math.hypot(points[0]-points[2],points[1]-points[3]);
     for (let i=0;i<=n;i++) {
       const cell=Math.round(w+(s-w)*i/n)*stride+Math.round(u+(r-u)*i/n);
       grid[cell]|=4|mask[e/3];
+      if (i===Math.floor(n/2) && length>0) {
+        const sample=crossings.get(cell) ?? [];
+        sample.push([e/3,length]);
+        crossings.set(cell,sample);
+      }
     }
   }
   const results:Section[]=[];
@@ -32,26 +41,28 @@ function sections({vertices:v,faces:f}:Mesh, mask:Uint8Array, plane:number,
   for (let i=0;i<grid.length;i++) {
     if (!grid[i]) continue;
     const stack=[i];
+    const witness:Crossing[]=[];
     let owner=0,u=size,w=size,r=0,s=0;
     while (stack.length) {
       const p=stack.pop()!;
       if (!grid[p]) continue;
       owner|=grid[p]&3;
       grid[p]=0;
+      for (const crossing of crossings.get(p) ?? []) witness.push(crossing);
       const x=p%stride-1,y=Math.floor(p/stride)-1;
       u=Math.min(u,x); w=Math.min(w,y); r=Math.max(r,x); s=Math.max(s,y);
       for (const step of steps) if (grid[p+step]) stack.push(p+step);
     }
     if (Math.min(r-u,s-w)<3) continue;
     const box=[(u+r)/2,(w+s)/2,r-u,s-w].map(t=>Math.round(t*100/(size-1)));
-    results.push({owner,box});
+    results.push({owner,box,crossings:witness});
   }
   return results.sort((a,b)=>b.box[2]*b.box[3]-a.box[2]*a.box[3]);
 }
 
 // Look for a broad deck near either end of a joint in any principal print
 // orientation. A tilted or ambiguous support provides no anatomical vote.
-export function supportSections(mesh:Mesh, regions:number[][], axis:number[]) {
+export function supportSections(mesh:Mesh, regions:number[][], axis:number[]): Support | undefined {
   const {vertices:v,faces:f}=mesh;
   const z=axis.map(Math.abs).indexOf(Math.max(...axis.map(Math.abs)));
   if (Math.abs(axis[z])<Math.cos(Math.PI/6)) return;
@@ -101,10 +112,12 @@ export function supportSections(mesh:Mesh, regions:number[][], axis:number[]) {
   if (a.length<2 || a.length>8 || a.length!==b.length ||
       a.filter(s=>s.owner).length!==1 || !a.some(s=>s.owner===end+1)) return;
   const rest=b.slice();
-  for (const {owner,box} of a) {
+  const witnesses: Crossing[][][] = [];
+  for (const {owner,box,crossings} of a) {
     const j=rest.findIndex(s=>s.owner===owner && Math.hypot(s.box[0]-box[0],s.box[1]-box[1])<=3);
     if (j<0) return;
+    witnesses.push([crossings,rest[j].crossings]);
     rest.splice(j,1);
   }
-  return {end, boxes:a.map(s=>[s.owner ? 1 : 0,...s.box])};
+  return {end, boxes:a.map(s=>[s.owner ? 1 : 0,...s.box]), witnesses};
 }

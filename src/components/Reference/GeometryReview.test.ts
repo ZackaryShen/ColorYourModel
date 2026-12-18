@@ -1,8 +1,10 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { createElement, useEffect } from "react";
 import { expect, it } from "vitest";
-import { useGeometryReview } from "./GeometryReview";
+import { GeometryReview, useGeometryReview } from "./GeometryReview";
 import type { GeometryClass } from "./geometryClasses";
 import type { WhiteName } from "./whiteReview";
+import type { PoseDecision } from "./whitePoseVote";
 
 it("leaves disputed names pending until chosen, without joining or retaining stale faces", () => {
   const ranges = [{ firstFace: 0, endFace: 4 }];
@@ -144,4 +146,60 @@ it("validates manual limb names, preserves chosen names and excludes overrides f
   expect(result.current.selected?.find(g=>g.id==="isolated")?.name).toBe("hem");
   act(()=>result.current.clearWhite());
   expect(result.current.groups).toMatchObject(groups);
+});
+
+it("shows a pose candidate only after opening the split and keeps adoption and cancellation manual", () => {
+  const group = {id:"whole",name:"Original region",faceIndices:[0,1],source:null};
+  const forearm = {...group,id:"forearm",name:"Original section",faceIndices:[0]};
+  const hand = {...group,id:"hand",name:"Other section",faceIndices:[1]};
+  const poseEvidence: PoseDecision = {
+    role:"arm",margin:3,scores:{arm:8,leg:5,unknown:2},members:[forearm.id,hand.id],
+    reasons:[
+      {code:"overview-view",role:"leg",members:[forearm.id,hand.id]},
+      {code:"local-view",role:"arm",members:[forearm.id,hand.id]},
+    ],
+    suggestions:{forearm:"Forearm"},
+  };
+  function Harness() {
+    const review = useGeometryReview([],undefined,false);
+    useEffect(() => {
+      review.showLocal({groups:[group],pending:1,split:0});
+      review.showWhite({
+        names:new Map<string, WhiteName>([
+          [forearm.id,{number:25,choices:["Calf","Forearm"],poseConflict:true,poseEvidence,poseSuggestion:"Forearm"}],
+          [hand.id,{number:28,choices:["Fist"],suggested:"Fist"}],
+        ]),
+        cuts:[{parent:group.id,children:[forearm,hand]}],
+        merges:[{name:"Forearm",members:[forearm.id,hand.id]}],guides:[],detailIds:[],calls:3,
+      });
+    },[]);
+    return createElement("div",null,
+      createElement(GeometryReview,{review,zh:false,disabled:false,onPickStart:()=>{},items:[],onClassify:()=>{},references:[]}),
+      createElement("output",null,review.selected?.map(part=>part.name).join("|")));
+  }
+  render(createElement(Harness));
+  const output = screen.getByRole("status");
+  expect(output.textContent).toBe("Original region");
+  expect(screen.queryByLabelText("Region name 25")).toBeNull();
+  const split = screen.getByRole("checkbox",{name:/Preview and use OpenSCAD split/});
+  fireEvent.click(split);
+  const name = screen.getByLabelText("Region name 25") as HTMLSelectElement;
+  expect(name.value).toBe("");
+  expect(screen.getByText(/Pose suggestion Forearm/)).toBeTruthy();
+  expect(screen.getByText(/1 names agree, 1 need review/)).toBeTruthy();
+  fireEvent.click(screen.getByText("Competing whole-body pose evidence"));
+  expect(screen.getByText(/Overview favors leg/)).toBeTruthy();
+  expect(screen.getByText(/Close-up favors arm/)).toBeTruthy();
+  expect(output.textContent).toBe("Original section|Fist");
+  fireEvent.change(name,{target:{value:"Forearm"}});
+  expect(output.textContent).toBe("Forearm|Fist");
+  expect(screen.getByText("Manually selected")).toBeTruthy();
+  expect((screen.getByRole("checkbox",{name:/Merge Forearm/}) as HTMLInputElement).disabled).toBe(true);
+  fireEvent.change(name,{target:{value:""}});
+  expect(output.textContent).toBe("Original section|Fist");
+  fireEvent.click(split);
+  expect(output.textContent).toBe("Original region");
+  fireEvent.click(screen.getByText("Discard AI suggestions"));
+  expect(screen.queryByText("Multi-view mesh review")).toBeNull();
+  expect(output.textContent).toBe("Original region");
 });

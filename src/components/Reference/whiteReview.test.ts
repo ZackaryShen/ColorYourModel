@@ -1,7 +1,8 @@
 // @vitest-environment node
 import { expect, it } from "vitest";
 import { createOpenSCAD } from "openscad-wasm";
-import { namedGroups, readNames, reconcile, reviewWhiteCuts, splitTargets } from "./whiteReview";
+import { applyWhitePoseVote, mergeWhiteRegions, namedGroups, readNames, reconcile, reviewWhiteCuts, splitTargets } from "./whiteReview";
+import type { WhitePoseVote } from "./whitePoseVote";
 import { splitWhiteMesh, type WhiteCut } from "./whiteSplit";
 
 const numbers = new Map([["a",1], ["b",2], ["c",3]]);
@@ -13,8 +14,58 @@ it("rejects hidden, invented, disputed and split IDs and counts repeats once", (
   expect([...pass.names]).toEqual([]);
   expect([...pass.split]).toEqual(["b"]);
   expect(read([[1,"x".repeat(65)],[2,"\n"]]).names.size).toBe(0);
+  expect(readNames({parts:[[1,"hand"]],split:[[1,2]]}, [[1,2]], numbers).split.size).toBe(0);
   const only = read([[1,"eye"],[1,"eye"]]);
   expect(reconcile(numbers,[only]).get("a")?.suggested).toBeUndefined();
+});
+
+it("keeps competing names manual and only surfaces a compatible name already observed", () => {
+  const overview = read([[1,"左小腿"],[2,"拳头"]]);
+  const detail = read([[1,"前侧的前臂"],[2,"脚"]]);
+  const repeat = read([[1,"左小腿"],[2,"拳头"]]);
+  const vote: WhitePoseVote = {hypotheses:[],decisions:[{
+    members:["a","b"],role:"arm",margin:4,scores:{arm:8,leg:4,unknown:2},reasons:[],
+    suggestions:{a:"前侧的前臂",b:"左手"},
+  }]};
+  const passes = [overview,detail,repeat];
+  const rows = reconcile(numbers,passes);
+  expect(rows.get("a")?.suggested).toBe("左小腿");
+  applyWhitePoseVote(rows,vote,passes,[],new Set(["a","b"]));
+  expect(rows.get("a")).toMatchObject({poseSuggestion:"前侧的前臂",poseConflict:true});
+  expect(rows.get("a")?.suggested).toBeUndefined();
+  expect(rows.get("b")?.poseSuggestion).toBeUndefined();
+  expect(rows.get("b")?.suggested).toBeUndefined();
+
+  const abstention = reconcile(numbers,passes);
+  const unresolved: WhitePoseVote = {hypotheses:[],decisions:[{...vote.decisions[0],role:"unknown",suggestions:{}}]};
+  applyWhitePoseVote(abstention,unresolved,passes,[],new Set(["a","b"]));
+  expect(abstention.get("a")).toMatchObject({poseConflict:true});
+  expect(abstention.get("a")?.suggested).toBeUndefined();
+  const noSkeleton = reconcile(numbers,passes);
+  applyWhitePoseVote(noSkeleton,{hypotheses:[],decisions:[]},passes,[],new Set(["a","b"]));
+  expect(noSkeleton).toEqual(reconcile(numbers,passes));
+  const split = reconcile(numbers,passes);
+  applyWhitePoseVote(split,vote,[...passes,read([],[1])],[],new Set(["a","b"]));
+  expect(split.get("a")?.poseSuggestion).toBeUndefined();
+
+  const attached = reconcile(numbers,passes);
+  const conflicting = attached.get("a")!;
+  delete conflicting.suggested;
+  conflicting.skeletalConflict = {partner:"c",root:"lower"};
+  applyWhitePoseVote(attached,vote,passes,[],new Set(["a","b"]));
+  expect(attached.get("a")).toEqual({
+    number:1,choices:["左小腿","前侧的前臂"],skeletalConflict:{partner:"c",root:"lower"},
+  });
+
+  const a = "geometry:0:2:a", b = "geometry:0:2:b";
+  const mergeNumbers = new Map([[a,1],[b,2]]);
+  const repeated = readNames({parts:[[1,"前臂"],[2,"前臂"]],split:[]},[[1,2]],mergeNumbers);
+  const mergeRows = reconcile(mergeNumbers,[repeated,repeated]);
+  mergeRows.get(a)!.poseSuggestion = "前臂";
+  const graph = {bounds:{},joins:[{a,b,edges:3,length:10,angle:0,sharp:0}]};
+  expect(mergeWhiteRegions(graph,[repeated,repeated],mergeRows,[])).toEqual([]);
+  delete mergeRows.get(a)!.poseSuggestion;
+  expect(mergeWhiteRegions(graph,[repeated,repeated],mergeRows,[])).toEqual([{name:"前臂",members:[a,b]}]);
 });
 
 it("allows two agreeing observations but preserves qualifiers and vetoes a split", () => {

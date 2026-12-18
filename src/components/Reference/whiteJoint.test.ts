@@ -61,6 +61,15 @@ it("measures separate support sections without assigning anatomy, including a ro
   expect(support.end).toBe(1);
   expect(support.boxes.map(b=>b[0])).toEqual([0,0,1]);
   expect(support.boxes[2].slice(3)).toEqual([7,7]);
+  expect(support.witnesses).toHaveLength(3);
+  for (const [index, samples] of support.witnesses!.entries()) {
+    const allowed = Array.from({length:8},(_,i)=>2+index*8+i);
+    expect(samples).toHaveLength(2);
+    for (const sample of samples) {
+      expect(sample.every(([face, length])=>allowed.includes(face) && length>0)).toBe(true);
+      expect(sample.reduce((sum,[,length])=>sum+length,0)).toBeCloseTo((index===2 ? 7 : 18)*4*2.55);
+    }
+  }
   const rotated=mesh.vertices.map((_,i)=>{
     const k=i-i%3;
     return [100-mesh.vertices[k+2],mesh.vertices[k],mesh.vertices[k+1]][i%3];
@@ -70,7 +79,9 @@ it("measures separate support sections without assigning anatomy, including a ro
   const cut={parent:"ab",children,joint:{axis:[0,0,1],center:[0,0,0],support}};
   const ids=new Map([["a",11],["b",23]]);
   expect(contactHints([cut],ids,[[23]])).toEqual([]);
-  expect(contactHints([cut],ids,[[11,23]])[2][0]).toBe(23);
+  const transmitted = contactHints([cut],ids,[[11,23]]);
+  expect(transmitted[2][0]).toBe(23);
+  expect(transmitted.map(row=>row.length)).toEqual([5,5,5]);
 });
 
 it("withholds evidence without a deck or if the target is suspended or the axis is oblique",()=>{

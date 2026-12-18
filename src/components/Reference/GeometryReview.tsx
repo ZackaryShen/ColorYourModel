@@ -5,6 +5,7 @@ import { geometryPreview, type GeometryPreview, type GeometryPreviewGroup } from
 import { classifiedSelection, memberName, validClasses, type GeometryClass } from "./geometryClasses";
 import type { ReferenceImage } from "./ReferenceImages";
 import { semanticHighlight, type SemanticCandidate } from "./semanticReference";
+import type { PoseDecision, PoseReason } from "./whitePoseVote";
 
 // Bound the initial list and write set when a mesh has thousands of tiny shells.
 const PAGE = 100;
@@ -28,7 +29,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
   const manuallyNameable = useMemo(() => {
     const ids=new Set<string>();
     if (!white) return ids;
-    for (const [id,info] of white.names) if (info.poseConflict) ids.add(id);
+    for (const [id,info] of white.names) if (info.poseConflict || info.poseEvidence) ids.add(id);
     for (const c of white.cuts) {
       if (!c.limb) continue;
       const [isolated,remainder]=c.children;
@@ -104,8 +105,11 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     classifiedSelection(groups, useNames ? classes : [], includePending, overrides, approved) : null,
     [enabled, preview, groups, useNames, classes, includePending, overrides, approved]);
   const chosen = result?.chosen ?? new Set<string>();
-  const canJoin = (members:string[]) => members.every(id=>
-    !manualNames.has(id) && chosen.has(id) && names.has(id) && names.get(id)===white?.names.get(id)?.suggested);
+  const canJoin = (members:string[]) => members.every(id=>{
+    const row = white?.names.get(id);
+    return !row?.poseSuggestion && !manualNames.has(id) && chosen.has(id) &&
+      names.has(id) && names.get(id)===row?.suggested;
+  });
   const selected = useMemo(() => {
     if (!result || !white || !joins.size) return result?.selected;
     return mergedSelection(result.selected,white.merges.filter(m=>joins.has(m.members[0]) && canJoin(m.members)));
@@ -157,7 +161,8 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     setJoins(new Set());
     setCuts(new Set());
     setWhite(result);
-    setNames(new Map([...result.names].flatMap(([key, row]) => row.suggested ? [[key,row.suggested]] : [])));
+    setNames(new Map([...result.names].flatMap(([key,row]) =>
+      row.suggested && !row.poseSuggestion ? [[key,row.suggested]] : [])));
     setManualNames(new Map());
   }
   function toggleCut(parent: string, checked: boolean) {
@@ -374,6 +379,39 @@ function CustomRegionName({number, saved, commit, zh}: {
   </div>;
 }
 
+function poseReason({code,role,members}: PoseReason, decision: PoseDecision, names: WhiteReview["names"], zh: boolean) {
+  const descriptions: Record<PoseReason["code"], [string, string]> = {
+    "joint-chain": ["连续关节截面","Continuous joint sections"],
+    "root-route": ["沿网格到头胸或腰胯的路径","Surface routes to upper body or pelvis"],
+    "local-view": ["近景","Close-up"],
+    "overview-view": ["全景","Overview"],
+    "paired-support": ["两处独立腿部支撑","Two independent leg supports"],
+    "paired-root": ["躯干两侧的独立路径","Independent paths on opposite sides of the torso"],
+    "extra-support": ["另有双脚支撑","Two separate foot supports"],
+    "uncertain-root": ["躯干锚点不确定","Uncertain torso landmarks"],
+    insufficient: ["证据不足","Insufficient evidence"],
+    ambiguous: ["竞争解释接近","Competing explanations are close"],
+  };
+  const label = descriptions[code][zh ? 0 : 1];
+  if (code==="paired-support" || code==="extra-support") {
+    const ids = members.filter(id=>code!=="extra-support" || !decision.members.includes(id))
+      .flatMap(id => {
+        const number = names.get(id)?.number;
+        return number ? ["#"+number] : [];
+      });
+    return ids.length ? label+" "+ids.join("/") : label;
+  }
+  const side = role==="arm" ? (zh ? "偏手臂" : "favors arm") :
+    role==="leg" ? (zh ? "偏腿部" : "favors leg") : "";
+  return side ? label+(zh ? "" : " ")+side : label;
+}
+
+function poseOutcome(role: PoseDecision["role"], zh: boolean) {
+  if (role === "arm") return zh ? "更支持手臂" : "Arm better supported";
+  if (role === "leg") return zh ? "更支持腿部" : "Leg better supported";
+  return zh ? "归属待人工核对" : "Limb needs manual review";
+}
+
 function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
   const review = r.white!;
   const manualCuts = new Set(review.cuts.filter(c => c.reviewOnly && r.cuts.has(c.parent))
@@ -382,20 +420,33 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
     const info = review.names.get(g.id);
     return info ? [{g,info}] : [];
   }).sort((a,b) => Number(manualCuts.has(b.g.id))-Number(manualCuts.has(a.g.id)) ||
-    Number(!!(b.info.poseConflict || b.info.skeletalConflict)) -
-    Number(!!(a.info.poseConflict || a.info.skeletalConflict)) ||
+    Number(!!(b.info.poseEvidence || b.info.poseConflict || b.info.skeletalConflict)) -
+    Number(!!(a.info.poseEvidence || a.info.poseConflict || a.info.skeletalConflict)) ||
     Number(!!b.info.suggested)-Number(!!a.info.suggested) || a.info.number-b.info.number);
   const connections = new Map(review.branches?.flatMap(({joint}) => {
     if (!joint || !review.names.has(joint.proximal) || !review.names.has(joint.distal)) return [];
     return [[joint.distal,joint] as const];
   }));
-  const confirmed = rows.filter(row => row.info.suggested).length;
+  const confirmed = rows.filter(({info}) => info.suggested && !info.poseSuggestion).length;
+  const comparisons = new Set(rows.flatMap(({info}) => info.poseEvidence ? [info.poseEvidence] : []));
   return <>
     <strong>{zh ? "白模多视角识别" : "Multi-view mesh review"}</strong>
     <small>{zh ? `已请求 ${review.calls} 次，拆分默认关闭。名称一致仍需核对边界。` :
       `${review.calls} requests. Splits are off by default. Check boundaries even when names agree.`}</small>
     <small>{zh ? `多轮同名 ${confirmed} 区，其余 ${rows.length-confirmed} 区待核对。未选名称的区域保留编号。`
       : `${confirmed} names agree, ${rows.length-confirmed} need review. Unnamed regions keep their IDs.`}</small>
+    {comparisons.size>0 && <details>
+      <summary>{zh ? "全身骨架竞争依据" : "Competing whole-body pose evidence"}</summary>
+      {[...comparisons].map(decision => {
+        const {role,members,reasons}=decision;
+        const ids = members.map(id=>review.names.get(id)?.number).filter(Boolean);
+        const evidence = [...new Set(reasons.map(reason => poseReason(reason,decision,review.names,zh)))];
+        return <div key={members.join(",")}><small>
+          {ids.map(id=>"#"+id).join(" / ")} · {poseOutcome(role,zh)}
+          {evidence.length>0 && " · "+evidence.join(zh ? "、" : ", ")}
+        </small></div>;
+      })}
+    </details>}
     {!!review.branches?.length && <details>
       <summary>{zh ? "人物网格连接证据" : "Limb connection evidence"}</summary>
       <small>{zh ? "路径沿网格连接到多视角支持的头胸或腰胯候选，模型最长边计为 100。" :
@@ -462,11 +513,12 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
     <div className="reference-geometry-list">{rows.map(({g,info}) => {
       const manual=r.manualNames.get(g.id);
       return <Fragment key={g.id}>
-        <label>
+        <label className="reference-white-region-row">
           <input type="checkbox" checked={r.chosen.has(g.id)} onChange={()=>r.toggle(g)} />
           <span className="reference-semantic-swatch" style={{background:g.color}} />
-          #{info.number}
+          <span className="reference-white-region-number">#{info.number}</span>
           <select aria-label={(zh ? "分区名称 " : "Region name ")+info.number}
+            title={r.names.get(g.id)}
             disabled={!!manual}
             value={r.names.get(g.id) ?? ""} onChange={e=>{
               const next = new Map(r.names);
@@ -478,9 +530,15 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
             {info.choices.map(name => <option key={name} value={name}>{name}</option>)}
           </select>
           {manual ? <small>{zh ? "已自填" : "Custom name"}</small>
+            : (info.poseEvidence || info.poseConflict) && r.names.has(g.id) ? <small>{zh ? "已手选" : "Manually selected"}</small>
+            : info.poseSuggestion ? <small>{zh ? `骨架建议 ${info.poseSuggestion} · 待确认`
+              : `Pose suggestion ${info.poseSuggestion} · Confirm manually`}</small>
+            : info.poseEvidence ? <small>{poseOutcome(info.poseEvidence.role,zh)}</small>
             : info.skeletalConflict ? <small>{info.skeletalConflict.root === "upper"
               ? (zh ? "多轮命名与通向头胸的连接冲突" : "Repeated name conflicts with upper-body connection")
               : (zh ? "多轮命名与通向腰胯的连接冲突" : "Repeated name conflicts with pelvis connection")}</small>
+            : info.poseConflict ? <small>{zh ? "手臂和腿部候选有分歧，待核对"
+              : "Arm and leg candidates disagree · Check"}</small>
             : !info.suggested && <small>{zh ? "待核对" : "Check"}</small>}
         </label>
         {r.manuallyNameable.has(g.id) && <CustomRegionName number={info.number} saved={manual}

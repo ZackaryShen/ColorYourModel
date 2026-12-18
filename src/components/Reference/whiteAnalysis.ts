@@ -1,9 +1,12 @@
-import { orientJoints, skeletonPlan, skeletonHints, limbHints, type Branch, type SkeletonPlan } from "./whiteSkeleton";
-import { confirmedSkeletonPlan, sameSkeletonPlan, skeletalConstraints } from "./whiteConstraints";
+import { orientJoints, skeletonPlan, skeletonHints, limbHints, skeletonUncertain,
+  type Branch, type SkeletonPlan } from "./whiteSkeleton";
+import { qualifiedLimb } from "./whiteVocabulary";
+import { confirmedSkeletonPlan, poseSkeletonPlan, sameSkeletonPlan, skeletalConstraints } from "./whiteConstraints";
 import { graphHints, type Topology } from "./whiteTopology";
 import { whiteAtlas, detailAtlas, type WhiteView } from "./whiteAtlas";
-import { mergeWhiteRegions, detailTargets, readNames, reconcile, replaceParents, reviewWhiteCuts, splitTargets,
+import { applyWhitePoseVote, mergeWhiteRegions, detailTargets, readNames, reconcile, replaceParents, reviewWhiteCuts, splitTargets,
   WHITE_CUT_LIMIT, WHITE_REGION_LIMIT, type Names, type WhiteReview } from "./whiteReview";
+import { voteWhitePose, type PoseObservation } from "./whitePoseVote";
 import type { WhiteCut } from "./whiteSplit";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 
@@ -139,11 +142,41 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   // constrain the review. This pass stays local to the mesh worker.
   const active = new Set(regions.filter(g => numbers.has(g.id)).map(g => g.id));
   const confirmed = confirmedSkeletonPlan(active,passes);
+  const firstGraph = graph;
   if (confirmed && !sameSkeletonPlan(skeleton,confirmed)) graph = await buildGraph(regions,confirmed);
   const constraints = skeletalConstraints(graph.branches ?? [],confirmed);
   const manual = new Map(reviewedCuts.filter(cut => cut.reviewOnly).map(cut => [cut.parent,cut]));
   const names = reconcile(numbers,passes,cuts.flatMap(cut =>
     cut.limb ? manual.get(cut.parent) ?? [] : manual.get(cut.parent) ?? cut),constraints);
+  const sources = ["initial","overview","detail"] as const;
+  const observations = passes.flatMap((pass,i) => [...pass.names].flatMap(([id,name]): PoseObservation[] => {
+    const role = qualifiedLimb(name);
+    return role && !skeletonUncertain(name) ? [{id,name,role,source:sources[i]}] : [];
+  }));
+  // Review new landmark disputes and possible props locally after all views.
+  // Retain measured sections from the early pass without their root votes.
+  const plan = poseSkeletonPlan(active,passes,skeleton,confirmed);
+  let poseGraph = graph;
+  if (plan && !sameSkeletonPlan(confirmed ?? skeleton,plan)) {
+    if (sameSkeletonPlan(skeleton,plan)) poseGraph = firstGraph;
+    else {
+      const updated = plan.upper || plan.lower ? await io.topology(regions,plan) : null;
+      check();
+      poseGraph = updated ?? {...graph,branches:[]};
+    }
+    const branches = new Map(poseGraph.branches?.map(branch => [branch.target,branch]));
+    for (const {target,joint} of firstGraph.branches ?? []) {
+      const branch = branches.get(target);
+      if (joint && !branch?.joint) branches.set(target,{...branch,target,joint:{...joint,root:undefined}});
+    }
+    poseGraph = {...poseGraph,branches:[...branches.values()]};
+  }
+  const poseVote = voteWhitePose({
+    topology:{...poseGraph,bounds:{...reviewGraph.bounds,...poseGraph.bounds}},
+    cuts,plan,observations,regions:replaceParents(groups,cuts),
+  });
+  const visible = new Set([...groups,...reviewedCuts.flatMap(cut=>cut.children)].map(g=>g.id));
+  applyWhitePoseVote(names,poseVote,passes,reviewedCuts,visible);
   const merges = mergeWhiteRegions(graph,passes,names,cuts.filter(cut=>!cut.limb || manual.has(cut.parent)),constraints);
   const available=new Set(replaceParents(groups,reviewedCuts).map(g=>g.id));
   const branches = confirmed && graph.branches?.filter(b => available.has(b.target) && names.has(b.target))
@@ -153,7 +186,7 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
         !constraints.blocksMerge(joint.proximal,joint.distal))) return { ...branch, joint: undefined };
       return branch;
     });
-  return names.size ? {names,cuts:reviewedCuts,guides,detailIds,calls,merges,branches} : null;
+  return names.size ? {names,cuts:reviewedCuts,guides,detailIds,calls,merges,branches,poseVote} : null;
 }
 
 // A deck measurement is local to one cut. Never mix frames or leak hidden IDs.

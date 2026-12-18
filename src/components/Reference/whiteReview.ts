@@ -1,8 +1,12 @@
 import type { Branch } from "./whiteSkeleton";
+import { limb, qualifiedLimb, term } from "./whiteVocabulary";
 import type { SkeletalConflict, SkeletalConstraints } from "./whiteConstraints";
 import type { Topology } from "./whiteTopology";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 import type { WhiteCut } from "./whiteSplit";
+import type { PoseDecision, WhitePoseVote } from "./whitePoseVote";
+
+export { limb } from "./whiteVocabulary";
 
 // Match the provider command. Reserve both child IDs for each potential split.
 export const WHITE_REGION_LIMIT = 48;
@@ -119,6 +123,8 @@ export interface WhiteName {
   suggested?: string;
   poseConflict?: boolean;
   skeletalConflict?: SkeletalConflict;
+  poseEvidence?: PoseDecision;
+  poseSuggestion?: string;
 }
 export interface WhiteReview {
   names: Map<string, WhiteName>;
@@ -128,25 +134,7 @@ export interface WhiteReview {
   merges: WhiteMerge[];
   calls: number;
   branches?: Branch[];
-}
-
-function term(name:string) {
-  const key = name.normalize("NFKC").toLowerCase().trim();
-  // Preserve all qualifiers (including left/right and front/rear).
-  if (/^(边撑|侧支架)$/.test(key)) return "侧支架";
-  if (/^(坐垫|座垫|座椅|车座)$/.test(key)) return "座垫";
-  if (/^(左|右)?(握拳的手|拳头)$/.test(key)) return key.replace("握拳的手","拳头");
-  if (/^(手|脚|头|腿|颈|腰|脸|背|胸)部$/.test(key)) return key.slice(0,1);
-  return key;
-}
-
-// A single narrow junction cannot establish an anatomical chain if one
-// review calls it an arm and another calls it a leg. Keep both manual choices.
-export function limb(name:string) {
-  const s=term(name);
-  if (/\b(swingarm|swing arm|control arm|wiper arm|bracket|mount|socket|coupler|connector|interface)\b/.test(s)) return;
-  if (/^(左|右)?(手|拳头|手腕|手掌|手指|张开的手|张开的手掌|前臂|上臂|手臂|小臂|袖口|衣袖|手肘|肘部|手套|上肢)$|\b(arm|forearm|fist|hand|wrist|sleeve|elbow|glove)\b/.test(s)) return "arm";
-  if (/^(左|右)?(脚|鞋|靴子?|脚掌|踝部|脚踝|腿|小腿|大腿|裤腿|膝部|膝盖|下肢)$|\b(leg|calf|ankle|shoe|boot|foot|thigh|knee)\b/.test(s)) return "leg";
+  poseVote?: WhitePoseVote;
 }
 
 export function reconcile(numbers: Map<string, number>, observations: Names[], cuts:WhiteCut[] = [],
@@ -199,6 +187,40 @@ export function reconcile(numbers: Map<string, number>, observations: Names[], c
   return result;
 }
 
+export function applyWhitePoseVote(names: Map<string, WhiteName>, vote: WhitePoseVote,
+  observations: Names[], reviewedCuts: WhiteCut[], visible: ReadonlySet<string>) {
+  const decisions = new Map<string, PoseDecision>();
+  for (const decision of vote.decisions) {
+    for (const id of decision.members) decisions.set(id,decision);
+  }
+  const split = new Set(observations.flatMap(pass => [...pass.split]));
+  for (const cut of reviewedCuts) {
+    split.add(cut.parent);
+    if (cut.limb) split.add(cut.children[1].id);
+  }
+  for (const [id, row] of names) {
+    if (!visible.has(id)) continue;
+    const decision = decisions.get(id);
+    if (!decision) continue;
+    const {role} = decision;
+    const measured = row.skeletalConflict?.root;
+    if (measured && role !== "unknown" && role !== (measured === "upper" ? "arm" : "leg")) continue;
+    const families = new Set(row.choices.map(qualifiedLimb).filter(Boolean));
+    const incompatible = role !== "unknown" && families.size > 0 && !families.has(role);
+    if (row.poseConflict || row.skeletalConflict || families.size > 1 || incompatible) {
+      row.poseConflict = true;
+      delete row.suggested;
+      row.poseEvidence = decision;
+    }
+    const choice = decision.suggestions[id];
+    if (!row.suggested && !split.has(id) && role !== "unknown" &&
+        choice && row.choices.includes(choice) && qualifiedLimb(choice) === role) {
+      row.poseEvidence = decision;
+      row.poseSuggestion = choice;
+    }
+  }
+}
+
 export function namedGroups(groups:Group[], review: WhiteReview, enabled: Set<string>, names: Map<string,string>) {
   const changed = replaceParents(groups,review.cuts.filter(c => enabled.has(c.parent)));
   return changed.map(g => {
@@ -222,7 +244,9 @@ export function mergeWhiteRegions(graph: Topology, observations: Names[],
   const split = new Set(cuts.flatMap(c=>[c.parent,...c.children.map(g=>g.id)]));
   for (const {a,b,length,angle,sharp,edges:count} of graph.joins) {
     if (split.has(a) || split.has(b)) continue;
-    const left=names.get(a)?.suggested, right=names.get(b)?.suggested;
+    const leftRow=names.get(a), rightRow=names.get(b);
+    if (leftRow?.poseSuggestion || rightRow?.poseSuggestion) continue;
+    const left=leftRow?.suggested, right=rightRow?.suggested;
     if (!left || !right || term(left)!==term(right)) continue;
     // Distinct authored ranges are independent pieces even if welded by an importer.
     if (a.split(":").slice(0,3).join(":")!==b.split(":").slice(0,3).join(":")) continue;

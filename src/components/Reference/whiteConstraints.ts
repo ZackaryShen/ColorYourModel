@@ -1,7 +1,9 @@
 import { skeletonAnchor, skeletonLimb, skeletonPlan, skeletonUncertain, type Branch, type SkeletonPlan } from "./whiteSkeleton";
-import { limb, type Names } from "./whiteReview";
+import { limb, term } from "./whiteVocabulary";
+import type { Names } from "./whiteReview";
 
 const support = /^(底座|地台|平台)(边缘|边框|底面|顶面)?$|^(base|pedestal|platform)( edge| rim| bottom| top)?$/;
+const trunk = /^(裤腰|腰布|腰带|腰|腰胯|腰胯部|骨盆|髋部?|上身|下身|躯干|upper torso|lower torso|torso|pelvis|hips?|waist|waistband|belt)$/;
 type Landmark = ReturnType<typeof skeletonAnchor> | "limb" | "support";
 
 function landmark(name: string): Landmark {
@@ -34,7 +36,40 @@ export function sameSkeletonPlan(a: SkeletonPlan | undefined, b: SkeletonPlan) {
   const same = (x: string[], y: string[]) => x.length === y.length && x.every(id => y.includes(id));
   return !!a && a.upper === b.upper && a.lower === b.lower &&
     same(a.tips, b.tips) && same(a.exclude, b.exclude) &&
-    same(a.uncertain ?? [], b.uncertain ?? []);
+    same(a.uncertain ?? [], b.uncertain ?? []) &&
+    same(a.trunkCandidates ?? [], b.trunkCandidates ?? []);
+}
+
+export function poseSkeletonPlan(active: ReadonlySet<string>, passes: Names[],
+  initial?: SkeletonPlan, confirmed?: SkeletonPlan): SkeletonPlan | undefined {
+  if (!initial && !confirmed) return;
+  const labels = (id: string) => passes.flatMap(pass => pass.names.get(id) ?? []);
+  const excluded = new Set([...(initial?.exclude ?? []),...(confirmed?.exclude ?? [])]);
+  const uncertain = new Set([...(initial?.uncertain ?? []),...(confirmed?.uncertain ?? [])]);
+  const weakRoots = new Set<string>();
+  for (const id of active) {
+    const names = labels(id);
+    if (names.some(name => landmark(name) === "support")) excluded.add(id);
+    if (names.some(skeletonUncertain)) uncertain.add(id);
+  }
+  const root = (side: "upper" | "lower") => {
+    const id = confirmed?.[side] ?? initial?.[side];
+    if (!id || excluded.has(id) || uncertain.has(id) || passes.some(pass=>pass.split.has(id))) return;
+    const names = labels(id);
+    if (names.filter(name=>skeletonAnchor(name) === side).length <= Math.max(1,names.length / 2)) weakRoots.add(id);
+    return id;
+  };
+  // Overview views can agree on a shared torso junction even if the close-up
+  // labels the small part of that junction it sees as a limb.
+  const trunkCandidates = new Set([...active].filter(id => {
+    if (passes.length < 2 || excluded.has(id) || uncertain.has(id)) return false;
+    return passes.slice(0,2).every(pass => trunk.test(term(pass.names.get(id) ?? "")));
+  }));
+  const tips = [...new Set([...(initial?.tips ?? []),...(confirmed?.tips ?? []),
+    ...[...active].filter(id => labels(id).some(skeletonLimb))])].filter(id=>!trunkCandidates.has(id));
+  const upper = root("upper"), lower = root("lower");
+  return {upper,lower,tips,exclude:[...excluded],uncertain:[...uncertain],weakRoots:[...weakRoots],
+    trunkCandidates:[...trunkCandidates]};
 }
 
 type Root = NonNullable<NonNullable<Branch["joint"]>["root"]>;

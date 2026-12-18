@@ -1,11 +1,14 @@
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 import type { MeshData } from "../../types/mesh";
 import type { WhiteCut } from "./whiteSplit";
-import { limb } from "./whiteReview";
+import { qualifiedLimb } from "./whiteVocabulary";
 import type { LimbJoint } from "./whiteLimbJoint";
 
 type Mesh = Pick<MeshData,"vertices"|"faces">;
-export type SkeletonPlan = { upper?:string; lower?:string; tips:string[]; exclude:string[]; uncertain?:string[] };
+export type SkeletonPlan = {
+  upper?: string; lower?: string; tips: string[]; exclude: string[]; uncertain?: string[];
+  weakRoots?: string[]; trunkCandidates?: string[];
+};
 export type Branch = {
   target:string;
   upper?:Route;
@@ -25,13 +28,7 @@ export function skeletonAnchor(name:string) {
 }
 
 export function skeletonLimb(name:string) {
-  const direction=/^(?:身体|侧面|左前|右前|左后|右后|左侧|右侧|前侧|后侧|内侧|外侧|左|右|前|后)[的\s]*/;
-  let label=normalize(name).replace(/(?:[的\s]*(?:左侧|右侧|前侧|后侧|内侧|外侧))$/, "");
-  while (direction.test(label)) {
-    if (limb(label)) return true;
-    label=label.replace(direction, "");
-  }
-  return Boolean(limb(label) || /^(upper limb|lower limb)$/.test(label));
+  return Boolean(qualifiedLimb(name));
 }
 
 export function skeletonUncertain(name:string) {
@@ -91,6 +88,7 @@ function landmark({vertices:v,faces:f}:Mesh, group:Group) {
 export function traceSkeleton(mesh:Mesh, groups:Group[], plan:SkeletonPlan, scale:number) {
   const {vertices:v,faces:f}=mesh, n=v.length/3;
   const tips=new Set(plan.tips), uncertain=new Set(plan.uncertain);
+  const pathRegions=new Set([...tips,...(plan.trunkCandidates ?? [])]);
   const assembly=(id:string)=>id.split(":").slice(0,3).join(":");
   const ranges=new Map<string,number>();
   const part=new Int32Array(n);
@@ -192,7 +190,7 @@ export function traceSkeleton(mesh:Mesh, groups:Group[], plan:SkeletonPlan, scal
         const g=groups[region[i]]?.id;
         const length=(dist[i]-dist[previous[i]])*scale;
         if (uncertain.has(g)) propLength+=length;
-        if (g && g!==id && g!==target && tips.has(g)) lengths.set(g,(lengths.get(g) ?? 0)+length);
+        if (g && g!==id && g!==target && pathRegions.has(g)) lengths.set(g,(lengths.get(g) ?? 0)+length);
       }
       if (!bypass(path,tip,root)) continue;
       // Ignore incidental grazes shorter than two normalized box units.
