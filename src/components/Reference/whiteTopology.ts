@@ -1,3 +1,4 @@
+import { measureWhiteSupportPairs } from "./whiteSupportSurface";
 import { limbJointCollector } from "./whiteLimbJoint";
 import { traceSkeleton, type Branch, type SkeletonPlan } from "./whiteSkeleton";
 import type { MeshData } from "../../types/mesh";
@@ -16,6 +17,7 @@ export type Topology = {
   bounds: Record<string,number[]>;
   joins: Join[];
   branches?: Branch[];
+  supportPairs?: [string,string][];
 };
 
 // Bucket indexed edges by their smaller vertex. Keep all incidences so that
@@ -106,7 +108,9 @@ export function whiteTopology({mesh: {vertices:v,faces:f},groups,skeleton}: Topo
     p.sharp/=p.length;
   }
   limbs?.finish();
-  return {bounds, branches, joins:[...pairs.values()].sort((a,b)=>b.length-a.length)};
+  const joins=[...pairs.values()].sort((a,b)=>b.length-a.length);
+  const supportPairs=measureWhiteSupportPairs(mesh,groups,joins);
+  return {bounds,branches,joins,...(supportPairs.length ? {supportPairs} : {})};
 }
 
 export function graphHints(topology:Topology,numbers:Map<string,number>,visible:number[][]) {

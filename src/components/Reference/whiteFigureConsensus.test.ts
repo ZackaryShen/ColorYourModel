@@ -48,3 +48,61 @@ describe("figure category evidence",()=>{
     expect(mergeWhiteRegions(graph,agreeing,rows,[])).toEqual([]);
   });
 });
+
+describe("contact safeguards on figure suggestions",()=>{
+  it("flags a whole head and overlapping layers instead of applying a majority name",()=>{
+    for (const [a,b,c] of [["头发","头发","头部"],["vest","coat","vest"]]) {
+      const result=decide([pass(a),pass(b),pass(c)]);
+      expect(result?.scopeConflict).toBe(true);
+      expect(result?.suggested).toBeUndefined();
+      expect(result?.choices).toEqual(expect.arrayContaining([a,b]));
+    }
+    expect(decide([pass("头发"),pass("头发"),pass("头发")])?.suggested).toBe("头发");
+  });
+
+  const edge=(a:string,b:string,length=10)=>({...crease,a,b,length,angle:10,sharp:0});
+  function contact(sets:Record<string,string>[],joins:typeof crease[]) {
+    const keyOf=(key:string)=>key.includes(":") ? key : "geometry:0:1:seed-"+key;
+    const observations=sets.map(set=>{
+      const p=pass("other");
+      p.names.delete("d");
+      for (const [key,value] of Object.entries(set)) p.names.set(key,value);
+      p.names=new Map([...p.names].map(([k,v])=>[keyOf(k),v]));
+      return p;
+    });
+    const ids=new Map([...new Set(observations.flatMap(p=>[...p.names.keys()]))].map((key,i)=>[key,i+1]));
+    const rows=reconcile(ids,observations);
+    const edges=joins.map(j=>({...j,a:keyOf(j.a),b:keyOf(j.b)}));
+    applyFigureConsensus(rows,observations,{bounds:{},joins:edges},[]);
+    return {get:(id:string)=>rows.get(keyOf(id))};
+  }
+  it("needs both a broad leg seam and a minor base contact to support footwear",()=>{
+    const views=[{sole:"shoe",leg:"trouser leg",platform:"base"},{platform:"base"}];
+    const mesh=[edge("sole","leg"),edge("sole","platform",1)];
+    expect(contact(views,mesh).get("sole")).toMatchObject({suggested:"Shoe",contactEvidence:true});
+    for (const links of [mesh.slice(0,1),mesh.slice(1),mesh.slice().reverse().map(j=>({...j,length:1}))]) {
+      expect(contact(views,links).get("sole")?.suggested).toBeUndefined();
+    }
+  });
+  it("requires an independent head contact as well as an adjacent hair anchor",()=>{
+    const views=[{tip:"hair",lock:"hair"},{lock:"hair"}];
+    const links=[edge("tip","lock"),edge("tip","c")];
+    expect(contact(views,links).get("tip")?.suggested).toBe("Hair");
+    expect(contact(views,links.slice(0,1)).get("tip")?.suggested).toBeUndefined();
+    expect(contact(views,links.map(j=>({...j,sharp:1}))).get("tip")?.suggested).toBeUndefined();
+  });
+  it("does not cascade along a chain or cross authored objects",()=>{
+    const first="geometry:0:1:a",second="geometry:0:1:b",third="geometry:0:1:c",other="geometry:0:2:d";
+    const views=[{[first]:"裤腿",[second]:"裤腿",[third]:"裤腿",[other]:"裤腿"},{[first]:"裤腿"}];
+    const rows=contact(views,[edge(first,second),edge(second,third),edge(first,other)]);
+    expect(rows.get(second)?.contactEvidence).toBe(true);
+    expect(rows.get(third)?.suggested).toBeUndefined();
+    expect(rows.get(other)?.suggested).toBeUndefined();
+  });
+  it("requires an independently supported second socket on the same host",()=>{
+    const views=[{left:"connector",right:"socket",host:"chest"},{right:"connector",host:"torso"}];
+    const links=[{...crease,a:"left",b:"host"},{...crease,a:"right",b:"host"}];
+    expect(contact(views,links).get("left")?.suggested).toBe("Assembly interface");
+    expect(contact(views,links.slice(0,1)).get("left")?.suggested).toBeUndefined();
+  });
+});

@@ -141,6 +141,8 @@ export interface WhiteName {
   choices: string[];
   suggested?: string;
   categoryOnly?: true;
+  contactEvidence?: true;
+  scopeConflict?: true;
   poseConflict?: boolean;
   skeletalConflict?: SkeletalConflict;
   poseEvidence?: PoseDecision;
