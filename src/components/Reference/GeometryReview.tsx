@@ -31,10 +31,10 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     const ids=new Set<string>();
     if (!white) return ids;
     for (const [id,info] of white.names) {
-      if (info.categoryOnly || info.scopeConflict || info.poseConflict || info.poseEvidence || info.reverseEvidence || info.articulationEvidence || info.mixedEnd) ids.add(id);
+      if (info.mixedWrist || info.categoryOnly || info.scopeConflict || info.poseConflict || info.poseEvidence || info.reverseEvidence || info.articulationEvidence || info.mixedEnd) ids.add(id);
     }
     for (const c of white.cuts) {
-      if ((c.anchor || c.shoe) && cuts.has(c.parent)) for (const child of c.children) ids.add(child.id);
+      if ((c.anchor || c.shoe || c.wrist) && cuts.has(c.parent)) for (const child of c.children) ids.add(child.id);
       if (!c.limb) continue;
       const [isolated,remainder]=c.children;
       if (cuts.has(c.parent)) ids.add(isolated.id);
@@ -555,24 +555,28 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
     {review.cuts.map(c => <Fragment key={c.parent}>
       <label>
         <input type="checkbox" checked={r.cuts.has(c.parent)} onChange={e=>r.toggleCut(c.parent,e.target.checked)} />
-        {c.shoe ? (zh ? "预览并采用鞋侧拆分" : "Preview and use shoe-side split") :
+        {c.wrist ? (zh ? "预览并采用手腕拆分" : "Preview and use wrist split") :
+          c.shoe ? (zh ? "预览并采用鞋侧拆分" : "Preview and use shoe-side split") :
           c.anchor?.kind === "hip" ? (zh ? "预览并采用髋部引导拆分" : "Preview and use hip-guided split") :
           c.anchor?.kind === "shoulder" ? (zh ? "预览并采用肩部引导拆分" : "Preview and use shoulder-guided split") :
           c.limb ? (zh ? "预览并采用肢段拆分" : "Preview and use limb split") :
           (zh ? "预览并采用 OpenSCAD 拆分" : "Preview and use OpenSCAD split")} · {c.children.map(g=>{
           const n=review.names.get(g.id)!;
-          const pending = c.shoe ? (g===c.children[0] ? (zh ? "鞋侧候选" : "Shoe-side candidate") :
+          const pending = c.wrist ? (g===c.children[0] ? (zh ? "手部候选" : "Hand candidate") :
+            (zh ? "袖口侧待核对" : "Check sleeve side")) : c.shoe ? (g===c.children[0] ? (zh ? "鞋侧候选" : "Shoe-side candidate") :
             (zh ? "相邻肢段待核对" : "Adjacent segment needs review")) : (zh ? "待核对" : "Check");
           return "#"+n.number+" "+(n.suggested ?? pending);
         }).join(" / ")}
       </label>
+      {c.wrist && <small>{zh ? "沿腕部闭合折线拆分。袖口侧可能带有衣袖碎片，请核对后分别命名。" :
+        "Split along a closed wrist crease. Check for sleeve fragments on the cuff side before naming."}</small>}
       {c.shoe && <small>{zh ? "相邻分区参与定位切口。请核对边界，可分别命名。" :
         "Neighboring regions help locate the cut. Check the boundary and name each region independently."}</small>}
       {c.limb && <small>{zh ? "沿已测截面提取的肢段候选。请核对边界，剩余区域保留编号。" :
         "Candidate from measured limb sections. Check its boundary. The remainder keeps its ID."}</small>}
       {c.anchor && <small>{zh ? "沿实测连接定位截面。请核对边界，可为两个区域分别命名。" :
         "The measured connection locates the cut. Check its boundary and name the two regions individually."}</small>}
-      {c.reviewOnly && !c.limb && !c.anchor && !c.shoe && <small>{zh ? "背面与局部识别的拆分判断有分歧。可预览两块并手选名称。" :
+      {c.reviewOnly && !c.limb && !c.anchor && !c.shoe && !c.wrist && <small>{zh ? "背面与局部识别的拆分判断有分歧。可预览两块并手选名称。" :
         "The reverse and detail views disagree on the split. Preview both regions to choose names manually."}</small>}
       {c.children.some(g=>review.names.get(g.id)?.poseConflict) && <small>
         {zh ? "手臂与腿部的判断有冲突，请核对拆分后的名称。" :
@@ -626,6 +630,7 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
               : `Measured pose suggests ${articulatedName} · Confirm manually`}</small>
             : info.articulationEvidence ? <small>{zh ? "姿态证据与候选名称有分歧 · 待核对"
               : "Pose evidence conflicts with candidate names · Check"}</small>
+            : info.mixedWrist ? <small>{zh ? "手与衣袖相连，请预览手腕拆分" : "Hand and sleeve touch. Preview the wrist split."}</small>
             : info.mixedEnd ? <small>{postureText("mixed-end",zh)}</small>
             : info.poseSuggestion ? <small>{zh ? `骨架建议 ${info.poseSuggestion} · 待确认`
               : `Pose suggestion ${info.poseSuggestion} · Confirm manually`}</small>

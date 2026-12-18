@@ -5,7 +5,7 @@ import { sharedEdges } from "./whiteTopology";
 import { section as measureSection } from "./whiteLimbJoint";
 import { volumeLimbPlanePartition } from "./whiteLimbVolume";
 
-export type ShoePlan = { parent:string; panels:string[] };
+export type CuffPlan = { parent:string; panels:string[]; kind?:"wrist" };
 type Mesh = SplitJob["mesh"];
 type Link = { a:number; b:number; i:number; j:number; length:number; angle:number };
 type Touch = { face:number; panel:number; length:number };
@@ -134,32 +134,57 @@ function cuff(s:Surface, degrees:number) {
   const seam=new Float64Array(s.panelCount), leak=new Float64Array(s.panelCount);
   for (const t of s.touches) (leg(t.face) ? seam : leak)[t.panel]+=t.length;
   if (seam.filter((x,i)=>x>=fit.radius && leak[i]<=.1*x).length<2) return;
-  return {fit,leg};
+  return {fit,proximal:leg};
 }
 
-export async function splitWhiteShoe(mesh:Mesh,groups:Group[],plan:ShoePlan,
+// A sleeve can be a single patch. Flood from every real sleeve contact
+// up to the largest smooth hand surface and require a closed wrist crease.
+function wrist(s:Surface,degrees:number) {
+  if (!s.touches.length) return;
+  const smooth=components(s,e=>e.angle<degrees);
+  const largest=smooth.sizes.indexOf(smooth.sizes.reduce((a,b)=>Math.max(a,b),0));
+  if (smooth.sizes[largest]<=s.total/2) return;
+  const core=(i:number)=>smooth.roots[i]===largest;
+  if (s.touches.some(t=>core(t.face))) return;
+  const rest=components(s,e=>!core(e.a) && !core(e.b));
+  const root=rest.roots[s.touches[0].face];
+  const sleeve=(i:number)=>rest.roots[i]===root;
+  if (!s.touches.every(t=>sleeve(t.face)) || rest.sizes[root]<s.total/10) return;
+  const edges=s.links.filter(e=>sleeve(e.a)!==sleeve(e.b));
+  const length=edges.reduce((n,e)=>n+e.length,0);
+  // A single sleeve witness requires a complete loop, with stronger
+  // evidence than the two-panel shoe case. No inferred closing chord.
+  if (edges.length<6 || edges.reduce((n,e)=>n+e.length*e.angle,0)<60*length) return;
+  const fit=measureSection(edges.map(e=>[e.i,e.j]),s.point);
+  if (!fit || Math.max(fit.high,-fit.low)>.25*fit.radius || length>3*Math.PI*fit.radius ||
+      s.touches.reduce((n,t)=>n+t.length,0)<2*fit.radius) return;
+  return {fit,proximal:sleeve};
+}
+
+export async function splitWhiteCuff(mesh:Mesh,groups:Group[],plan:CuffPlan,
   render:(source:string)=>Promise<string>):Promise<WhiteCut[]> {
   const group=groups.find(g=>g.id===plan.parent);
   const panels=groups.filter(g=>plan.panels.includes(g.id));
-  if (!group || new Set(panels.map(g=>g.id)).size<2 || panels.includes(group)) return [];
+  const hand=plan.kind==="wrist";
+  if (!group || new Set(panels.map(g=>g.id)).size<(hand ? 1 : 2) || panels.includes(group)) return [];
   const s=surface(mesh,group.faceIndices,panels);
   if (!s) return [];
   // Check stability across a moderate crease and a softer one. Material
   // changes above 1% of the parent surface leave the original warning intact.
-  const cut=cuff(s,30);
+  const cut=hand ? wrist(s,30) : cuff(s,30);
   if (!cut) return [];
-  const softer=cuff(s,20);
+  const softer=hand ? wrist(s,20) : cuff(s,20);
   if (!softer) return [];
   const {center,normal,radius}=cut.fit;
   const inside=new Set<number>();
-  let changed=0, seedFace=-1, far=0, depth=0, shoeArea=0;
+  let changed=0, seedFace=-1, far=0, depth=0, endArea=0;
   for (const [i,f] of s.ids.entries()) {
-    if (cut.leg(i)!==softer.leg(i)) changed+=s.area[i];
+    if (cut.proximal(i)!==softer.proximal(i)) changed+=s.area[i];
     const centroid=s.point(mesh.faces[3*f]).add(s.point(mesh.faces[3*f+1])).add(s.point(mesh.faces[3*f+2])).divideScalar(3);
     const distance=centroid.sub(center).dot(normal);
-    if (!cut.leg(i)) {
+    if (!cut.proximal(i)) {
       depth+=s.area[i]*distance;
-      shoeArea+=s.area[i];
+      endArea+=s.area[i];
       continue;
     }
     inside.add(f);
@@ -168,13 +193,14 @@ export async function splitWhiteShoe(mesh:Mesh,groups:Group[],plan:ShoePlan,
   if (changed>.01*s.total || Math.abs(far)<2*radius) return [];
   // Reject a flat sole or a cap. Expect a full diameter of leg and at
   // least a radius of mean depth on the opposite side of the opening.
-  if (-Math.sign(far)*depth<radius*shoeArea) return [];
+  if (-Math.sign(far)*depth<radius*endArea) return [];
   if (far<0) normal.negate();
   const partitionPlane={center:center.toArray(),axis:normal.toArray()};
   const regions=await volumeLimbPlanePartition(mesh,group,{...partitionPlane,seedFace,
     rim:{inside,tolerance:.25*radius}},render);
   if (!regions || regions[0].length!==inside.size) return [];
-  return [{parent:group.id,shoe:{panels:plan.panels,partitionPlane},reviewOnly:true,
+  const evidence={panels:plan.panels,partitionPlane};
+  return [{parent:group.id,...(hand ? {wrist:evidence} : {shoe:evidence}),reviewOnly:true,
     children:[regions[1],regions[0]].map((faceIndices,i)=>({
       id:group.id+"/cuff"+i,name:group.name+" · "+(i+1),source:null,faceIndices,
     }))}];

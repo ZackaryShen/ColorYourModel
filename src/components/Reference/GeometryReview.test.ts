@@ -322,7 +322,8 @@ it("shows measured contacts conservatively and keeps an overgrown limb-end name 
   expect(name.value).toBe("手持物");
 });
 
-it("keeps both shoe-split names manual and restores the original mixed region when unchecked", () => {
+it.each(["shoe","wrist"] as const)("keeps %s names manual and restores the original region when unchecked", kind => {
+  const wrist=kind==="wrist";
   const original={id:"original",name:"原混区",faceIndices:[0,1,2],source:null};
   const children=[
     {...original,id:"shoe-side",name:"原混区 · 1",faceIndices:[0]},
@@ -334,10 +335,10 @@ it("keeps both shoe-split names manual and restores the original mixed region wh
       review.showLocal({groups:[original],pending:1,split:0});
       review.showWhite({
         names:new Map<string,WhiteName>([
-          ["original",{number:20,choices:["鞋","靴子"],mixedEnd:true}],
-          ["shoe-side",{number:49,choices:[]}],["adjacent",{number:50,choices:[]}],
+          ["original",wrist ? {number:20,choices:["拳头"],mixedWrist:true} : {number:20,choices:["鞋","靴子"],mixedEnd:true}],
+          ["shoe-side",{number:49,choices:wrist ? ["拳头"] : []}],["adjacent",{number:50,choices:[]}],
         ]),
-        cuts:[{parent:"original",children,reviewOnly:true,shoe:{panels:["a","b"],
+        cuts:[{parent:"original",children,reviewOnly:true,[kind]:{panels:["a","b"],
           partitionPlane:{center:[0,0,0],axis:[0,0,1]}}}],
         merges:[],calls:3,guides:[],detailIds:[],
       });
@@ -347,16 +348,16 @@ it("keeps both shoe-split names manual and restores the original mixed region wh
       createElement("output",null,review.selected?.map(group=>group.name).join("|")));
   }
   render(createElement(Harness));
-  const checkbox = screen.getByRole("checkbox",{name:/预览并采用鞋侧拆分/}) as HTMLInputElement;
+  const checkbox = screen.getByRole("checkbox",{name:wrist ? /预览并采用手腕拆分/ : /预览并采用鞋侧拆分/}) as HTMLInputElement;
   expect(checkbox.checked).toBe(false);
-  expect(checkbox.parentElement?.textContent).toContain("#49 鞋侧候选 / #50 相邻肢段待核对");
+  expect(checkbox.parentElement?.textContent).toContain(wrist ? "#49 手部候选 / #50 袖口侧待核对" : "#49 鞋侧候选 / #50 相邻肢段待核对");
   expect(screen.getByRole("status").textContent).toBe("原混区");
   fireEvent.click(checkbox);
   expect(screen.getByRole("status").textContent).toBe("原混区 · 1|原混区 · 2");
   for (const n of [49,50]) {
     const select = screen.getByLabelText("分区名称 "+n) as HTMLSelectElement;
     expect(select.value).toBe("");
-    expect(select.options).toHaveLength(1);
+    expect(select.options).toHaveLength(wrist && n===49 ? 2 : 1);
     expect(screen.getByLabelText("自填分区名称 "+n)).toBeTruthy();
   }
   fireEvent.click(checkbox);

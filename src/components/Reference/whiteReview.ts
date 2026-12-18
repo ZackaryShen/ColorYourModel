@@ -151,6 +151,7 @@ export interface WhiteName {
   reverseSuggestion?: { part: "forearm" | "hand"; name?: string };
   articulationEvidence?: WhiteArticulationEvidence;
   mixedEnd?: true;
+  mixedWrist?: true;
   articulationSuggestion?: {
     part: "forearm" | "hand" | "thigh" | "knee" | "shin" | "foot" | "held-object";
     name?: string;

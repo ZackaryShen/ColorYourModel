@@ -252,3 +252,27 @@ it("retains the mixed warning when a local shoe split fails, overlaps, or arrive
   expect(io.reviewReady.mock.calls.at(-1)?.[0].names.get("whole shoe")?.mixedEnd).toBe(true);
   expect(io.reviewReady.mock.calls.at(-1)?.[0].cuts).toEqual([]);
 });
+
+it("withdraws the whole fist label only for a verified wrist partition, without another AI request",async ()=>{
+  const parent="geometry:0:7:hand", sleeve="geometry:0:7:sleeve";
+  const input=[group(parent,0,1,2),group(sleeve,3),group("head",4)];
+  const raw={parts:[[1,"拳头"],[2,"衣袖"],[3,"头部"]],split:[]};
+  const proposal:WhiteCut={parent,children:[group("hand",0,1),group("cuff",2)],reviewOnly:true,
+    wrist:{panels:[sleeve],partitionPlane:{center:[0,0,0],axis:[1,0,0]}}};
+  for (const valid of [true,false]) {
+    const io=fixture([raw,raw]);
+    io.cut.mockReset().mockImplementation(async (_g,_r,_b,_e,_a,_c,plan)=>
+      plan?.kind==="wrist" ? [valid ? proposal : {...proposal,children:[group("hand",0,1),group("cuff",1,2)]}] : []);
+    const result=await analyzeWhiteMesh(input,5,{...io,topology:async g=>({
+      ...await io.topology(g),joins:[{a:parent,b:sleeve,length:20,angle:20,sharp:0,edges:8}],
+    })});
+    expect(io.inspect).toHaveBeenCalledTimes(2);
+    expect(result?.cuts).toEqual(valid ? [proposal] : []);
+    expect(result?.names.get(parent)?.suggested).toBe(valid ? undefined : "拳头");
+    if (valid) {
+      expect(result?.names.get(parent)?.mixedWrist).toBe(true);
+      expect(result?.names.get("hand")).toEqual({number:4,choices:["拳头"]});
+      expect(result?.names.get("cuff")).toEqual({number:5,choices:[]});
+    }
+  }
+});

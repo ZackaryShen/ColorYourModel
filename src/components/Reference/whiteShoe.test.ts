@@ -24,7 +24,7 @@ function fixture(flare=1.5, depth=3, tilt=0, scale=1) {
     if (!panel) (i<=2 ? shoe : leg).push(...indices);
   }
   const job:SplitJob={mode:"white-split",mesh:{vertices,faces},groups,requested:["mixed"],
-    shoePlan:{parent:"mixed",panels:["inner","outer"]}};
+    cuffPlan:{parent:"mixed",panels:["inner","outer"]}};
   return {job,shoe,leg};
 }
 
@@ -45,7 +45,7 @@ it("abstains for a smooth continuation, shallow sole, or unsupported panel hypot
   const never=vi.fn(render);
   const {job}=fixture();
   for (const trial of [fixture(0).job, fixture(1.5,.2).job, {...job,requested:[]},
-    {...job,shoePlan:{parent:"mixed",panels:["inner","inner"]}}]) {
+    {...job,cuffPlan:{parent:"mixed",panels:["inner","inner"]}}]) {
     expect(await splitWhiteMesh(trial,never)).toEqual([]);
   }
   // Coincident vertices on the second panel cannot replace shared indices.
@@ -86,4 +86,52 @@ it("does not attach a detached triangle on the shoe side even if its area is neg
   const never=vi.fn(render);
   expect(await splitWhiteMesh(job,never)).toEqual([]);
   expect(never).not.toHaveBeenCalled();
+});
+
+// A flared hand and a short sleeve share one closed wrist crease.
+// The final ring represents a separate CYM sleeve, not a second witness.
+function wristFixture(angle=0,scale=1) {
+  const vertices:number[]=[],faces:number[]=[],hand:number[]=[],cuff:number[]=[],sleeve:number[]=[];
+  const q=new Quaternion().setFromAxisAngle(new Vector3(-1,3,2).normalize(),angle);
+  const rings=[[5,-6],[1,0],[2.5,2],[2.5,3],[2.5,4]];
+  const n=32;
+  for (const [i,[r,z]] of rings.entries()) for(let j=0;j<n;j++) {
+    const a=j*2*Math.PI/n;
+    const p=new Vector3(r*Math.cos(a),r*Math.sin(a),z).applyQuaternion(q).multiplyScalar(scale);
+    vertices.push(...p.toArray());
+    if (!i) continue;
+    const u=(i-1)*n+j,v=(i-1)*n+(j+1)%n;
+    (i===1 ? hand : i===4 ? sleeve : cuff).push(faces.length/3,faces.length/3+1);
+    faces.push(u,v,u+n,v,v+n,u+n);
+  }
+  const job:SplitJob={mode:"white-split",mesh:{vertices,faces},requested:["mixed"],
+    groups:[{id:"mixed",name:"",source:null,faceIndices:[...hand,...cuff]},
+      {id:"sleeve",name:"",source:null,faceIndices:sleeve}],
+    cuffPlan:{kind:"wrist",parent:"mixed",panels:["sleeve"]}};
+  return {job,hand,cuff};
+}
+
+it("keeps wrist cuts opt-in and checks both original face sets in a rotated frame",async ()=>{
+  for (const [tilt,scale] of [[0,1],[1.7,.1],[-2,10]]) {
+    const {job,hand,cuff}=wristFixture(tilt,scale);
+    if (tilt) job.groups[0].faceIndices.reverse();
+    const [cut]=await splitWhiteMesh(job,render);
+    expect(cut?.reviewOnly).toBe(true);
+    expect(cut?.wrist?.panels).toEqual(["sleeve"]);
+    expect(cut?.shoe).toBeUndefined();
+    expect(cut.children.map(g=>g.faceIndices.slice().sort((a,b)=>a-b))).toEqual([hand,cuff]);
+  }
+});
+
+it("rejects incomplete wrist rings, missing sleeve contact and shifted constraint volumes",async ()=>{
+  const {job}=wristFixture();
+  const open=wristFixture().job;
+  open.groups[0].faceIndices.splice(0,2);
+  const never=vi.fn(render);
+  expect(await splitWhiteMesh(open,never)).toEqual([]);
+  expect(await splitWhiteMesh({...job,groups:job.groups.slice(0,1)},never)).toEqual([]);
+  expect(never).not.toHaveBeenCalled();
+  const shifted=vi.fn((source:string)=>render(`translate([0,0,0.6]) { ${source} }`));
+  expect(await splitWhiteMesh(job,shifted)).toEqual([]);
+  expect(shifted).toHaveBeenCalledOnce();
 });

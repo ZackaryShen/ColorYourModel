@@ -14,7 +14,7 @@ import type { BodyAnchor, BodyAnchorPlan } from "./whiteBodyAnchor";
 import type { ReverseEvidencePlan, ReverseLimbEvidence } from "./whiteReverseEvidence";
 import type { WhiteArticulationEvidence } from "./whiteArticulation";
 import { reviewWhiteArticulation } from "./whiteArticulationPolicy";
-import type { ShoePlan } from "./whiteShoe";
+import type { CuffPlan } from "./whiteCuff";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 
 type Atlas = ReturnType<typeof whiteAtlas>;
@@ -31,7 +31,7 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
     contacts: number[][]; paths: number[][]; limbs: number[][];
   }, detail: boolean) => Promise<unknown>;
   cut: (targets: Group[], requested: string[], branches?: Branch[], exclude?: string[],
-    anchorPlan?: BodyAnchorPlan, anchorContacts?: readonly WhiteCut[], shoePlan?: ShoePlan) => Promise<WhiteCut[] | null>;
+    anchorPlan?: BodyAnchorPlan, anchorContacts?: readonly WhiteCut[], cuffPlan?: CuffPlan) => Promise<WhiteCut[] | null>;
   measureReverse?: (regions: Group[], branches: Branch[], plan: ReverseEvidencePlan,
     contacts: readonly WhiteCut[]) => Promise<ReverseLimbEvidence[] | null>;
   measureArticulation?: (regions: Group[], branches: Branch[], plan: BodyAnchorPlan,
@@ -274,7 +274,7 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   const canMeasureArticulation = new Set([...armTips,...legTips]).size>=2 &&
     (articulationUpper || articulationLower || articulationTrunks.length || support.size);
   const measureArticulation = canMeasureArticulation ? io.measureArticulation : undefined;
-  if (!canSplit && !measureReverse && !measureArticulation) return review;
+  if (!canSplit && !measureReverse && !measureArticulation) return finishWrists(review);
 
   // The completed visual review is available even if this local refinement is stopped.
   io.reviewReady?.(review);
@@ -316,7 +316,7 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
     review = {...review,names:corrected,reverseEvidence,
       merges:mergeWhiteRegions(graph,passes,corrected,mergeCuts,constraints)};
   }
-  if (!measureArticulation) return review;
+  if (!measureArticulation) return finishWrists(review);
   const anchors = [...reverseEvidence?.flatMap(chain=>chain.hips) ?? [],...review.cuts.flatMap(cut=>cut.anchor ?? [])];
   const articulationPlan = {...anchorPlan,upper:articulationUpper,lower:articulationLower,
     trunkCandidates:articulationTrunks,weakRoots:[...new Set([...weakRoots,...[
@@ -327,34 +327,66 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   const articulation = await measureArticulation(regions,measuredBranches,articulationPlan,cuts,anchors,poseGraph.joins)
     .catch(()=>null);
   check();
-  if (!articulation) return review;
+  if (!articulation) return finishWrists(review);
   const policy = reviewWhiteArticulation({names:review.names,evidence:articulation,poseVote,passes,visible,graph:poseGraph});
   review = {...review,articulation,articulationPostures:policy.postures,names:policy.names,
     merges:mergeWhiteRegions(graph,passes,policy.names,mergeCuts,constraints,policy.mergeBlocks)};
-  if (review.cuts.length>=WHITE_CUT_LIMIT) return review;
-  const usedParents = new Set([...cuts,...review.cuts].map(cut=>cut.parent));
-  const mixed = policy.postures.find(({kind,members:[parent]})=>
-    kind==="mixed-end" && policy.names.get(parent)?.mixedEnd && !usedParents.has(parent) &&
-    groups.some(group=>group.id===parent));
-  if (!mixed) return review;
-  const [parent,...panels] = mixed.members;
-  const group = regions.find(region=>region.id===parent);
-  if (!group || panels.length<2 || panels.some(id=>!regions.some(region=>region.id===id))) return review;
+  const usedParents=new Set([...cuts,...review.cuts].map(cut=>cut.parent));
+  const mixed=policy.postures.find(({kind,members:[parent]})=>
+    kind==="mixed-end" && policy.names.get(parent)?.mixedEnd && !usedParents.has(parent));
+  if (mixed) {
+    const [parent,...panels]=mixed.members;
+    if (panels.length>=2) review=await addCuff(review,{parent,panels});
+  }
+  return finishWrists(review);
 
-  // Publish the mixed-region warning before the optional split request.
-  io.reviewReady?.(review);
-  io.status("split");
-  const shoeCuts = await io.cut(regions,[parent],undefined,undefined,undefined,undefined,{parent,panels}).catch(()=>null);
-  check();
-  const shoe = shoeCuts?.find(cut=>cut.parent===parent && cut.shoe && cut.reviewOnly && cut.children.length===2);
-  if (!shoe || shoe.children[0].id===shoe.children[1].id) return review;
-  const remaining = new Set(group.faceIndices);
-  if (shoe.children.some(child=>!child.faceIndices.length || policy.names.has(child.id) ||
-      child.faceIndices.some(face=>!remaining.delete(face))) || remaining.size) return review;
-  const updatedNames = new Map(policy.names);
-  const lastNumber = Math.max(numbers.size,...[...updatedNames.values()].map(row=>row.number));
-  shoe.children.forEach((child,i)=>updatedNames.set(child.id,{number:lastNumber+i+1,choices:[]}));
-  return {...review,names:updatedNames,cuts:[...review.cuts,shoe]};
+  // Never infer a wrist from height. Require a repeated fist and a repeated
+  // sleeve label on the only adjacent surface before measuring a crease.
+  async function finishWrists(current:WhiteReview) {
+    if (!isFigure(passes) || current.cuts.length>=WHITE_CUT_LIMIT) return current;
+    const occupied=new Set([...cuts,...current.cuts].flatMap(c=>[c.parent,...c.children.map(g=>g.id)]));
+    const supported=(id:string,pattern:RegExp)=>{
+      const row=current.names.get(id);
+      return !occupied.has(id) && row?.suggested && !row.categoryOnly && !row.poseConflict &&
+        !row.mixedEnd && !row.articulationEvidence && !row.reverseEvidence &&
+        pattern.test(term(row.suggested)) && row.choices.every(choice=>pattern.test(term(choice)));
+    };
+    for (const [parent] of current.names) {
+      if (!supported(parent,/^(拳头|fist|clenched fist)$/)) continue;
+      const links=graph.joins.filter(j=>j.a===parent || j.b===parent);
+      if (links.length!==1 || links[0].edges<3) continue;
+      const sleeve=links[0].a===parent ? links[0].b : links[0].a;
+      if (sleeve.split(":").slice(0,3).join(":")!==parent.split(":").slice(0,3).join(":") ||
+          !supported(sleeve,/^(衣袖|袖子|sleeve)$/)) continue;
+      current=await addCuff(current,{kind:"wrist",parent,panels:[sleeve]});
+      if (current.cuts.length>=WHITE_CUT_LIMIT) break;
+    }
+    return current;
+  }
+
+  async function addCuff(current:WhiteReview,plan:CuffPlan):Promise<WhiteReview> {
+    const {parent,panels}=plan;
+    const group=regions.find(g=>g.id===parent);
+    if (current.cuts.length>=WHITE_CUT_LIMIT || !group || panels.some(id=>!regions.some(g=>g.id===id))) return current;
+    io.reviewReady?.(current);
+    io.status("split");
+    const proposed=await io.cut(regions,[parent],undefined,undefined,undefined,undefined,plan).catch(()=>null);
+    check();
+    const cut=proposed?.find(c=>c.parent===parent && (plan.kind==="wrist" ? c.wrist : c.shoe) &&
+      c.reviewOnly && c.children.length===2);
+    if (!cut || cut.children[0].id===cut.children[1].id) return current;
+    const remaining=new Set(group.faceIndices);
+    if (cut.children.some(child=>!child.faceIndices.length || current.names.has(child.id) ||
+        child.faceIndices.some(face=>!remaining.delete(face))) || remaining.size) return current;
+    const updated=new Map(current.names);
+    const last=Math.max(numbers.size,...[...updated.values()].map(row=>row.number));
+    const original=updated.get(parent)!;
+    if (cut.wrist) updated.set(parent,{...original,suggested:undefined,mixedWrist:true});
+    cut.children.forEach((child,i)=>updated.set(child.id,{number:last+i+1,
+      choices:cut.wrist && i===0 ? original.choices : []}));
+    return {...current,names:updated,cuts:[...current.cuts,cut],
+      merges:current.merges.filter(m=>!m.members.includes(parent))};
+  }
 }
 
 // A deck measurement is local to one cut. Never mix frames or leak hidden IDs.
