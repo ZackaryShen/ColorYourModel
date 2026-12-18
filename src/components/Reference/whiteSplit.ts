@@ -2,7 +2,8 @@ import { connectedJoint, type Joint } from "./whiteJoint";
 import { Vector3 } from "three";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { traceLimbExtensions } from "./whiteLimbTrace";
-import { volumeLimbPartition } from "./whiteLimbVolume";
+import { volumeLimbPartition, volumeLimbPlanePartition, type LimbCutPlane } from "./whiteLimbVolume";
+import { anchoredLimbCandidates, type BodyAnchor, type BodyAnchorPlan } from "./whiteBodyAnchor";
 import type { Branch } from "./whiteSkeleton";
 import type { MeshData } from "../../types/mesh";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
@@ -10,10 +11,12 @@ import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 type Mesh = Pick<MeshData, "vertices" | "faces">;
 export type SplitJob = {
   mode: "white-split"; mesh: Mesh; groups: Group[]; requested: string[]; branches?: Branch[]; exclude?: string[];
+  anchorPlan?: BodyAnchorPlan; anchorContacts?: readonly WhiteCut[];
 };
 export type WhiteCut = {
   parent: string; children: Group[]; joint?: Joint; reviewOnly?: true;
   limb?: { proximal: string; distal: string };
+  anchor?: BodyAnchor & { partitionPlane: LimbCutPlane };
 };
 type Point = [number, number];
 
@@ -101,7 +104,54 @@ function waist(mesh: Mesh, group: Group, requested: boolean) {
   return {low, radius, limit:low+(index+.5)*step, vertex};
 }
 
+function trimsPastShoulder(mesh: Mesh, previous: WhiteCut, clipped: number[], plane: LimbCutPlane) {
+  const before = new Set(previous.children[0].faceIndices);
+  const kept = new Set(clipped);
+  if (kept.size>=before.size || clipped.some(face=>!before.has(face))) return false;
+  const center = new Vector3().fromArray(plane.center);
+  const axis = new Vector3().fromArray(plane.axis);
+  const point = new Vector3();
+  const centroid = new Vector3();
+  for (const face of before) {
+    if (kept.has(face)) continue;
+    centroid.set(0,0,0);
+    for (let k=0;k<3;k++) centroid.add(point.fromArray(mesh.vertices,3*mesh.faces[3*face+k]));
+    if (centroid.divideScalar(3).sub(center).dot(axis)>=0) return false;
+  }
+  return true;
+}
+
 export async function splitWhiteMesh(job: SplitJob, render: (source:string) => Promise<string>) {
+  if (job.anchorPlan) {
+    const allowed = new Map(job.groups.filter(group=>job.requested.includes(group.id)).map(group=>[group.id,group]));
+    const candidates = anchoredLimbCandidates({
+      mesh:job.mesh,groups:job.groups,branches:job.branches ?? [],plan:job.anchorPlan,
+      contacts:job.anchorContacts ?? [],requested:job.requested,
+    });
+    const previous = new Map((job.anchorContacts ?? []).filter(cut=>cut.limb).map(cut=>[cut.parent,cut]));
+    for (const {parent,anchor,segment,plane,clip} of candidates.slice(0,2)) {
+      const group = allowed.get(parent);
+      const prior = previous.get(parent);
+      if (!group || prior && (anchor.kind!=="shoulder" || !clip)) continue;
+      try {
+        const regions = plane ? await volumeLimbPlanePartition(job.mesh,group,plane,render) :
+          segment && clip ? await volumeLimbPartition(job.mesh,group,{...segment,clip},render) : undefined;
+        if (!regions) continue;
+        const partitionPlane = plane ?? clip;
+        if (!partitionPlane || prior && !trimsPastShoulder(job.mesh,prior,regions[0],partitionPlane)) continue;
+        return [{
+          parent,reviewOnly:true,anchor:{...anchor,
+            partitionPlane:{center:partitionPlane.center,axis:partitionPlane.axis}},
+          children:regions.map((faceIndices,i)=>({
+            id:group.id+"/anchor"+i,name:group.name+" · "+(i+1),faceIndices,source:null,
+          })),
+        }] satisfies WhiteCut[];
+      } catch {
+        // Try the next measured partition if OpenSCAD cannot render this one.
+      }
+    }
+    return [];
+  }
   if (job.branches) {
     const allowed=new Map(job.groups.filter(g=>job.requested.includes(g.id)).map(g=>[g.id,g]));
     const candidates=traceLimbExtensions(job.mesh,job.groups,job.branches,job.exclude).flatMap(({proximal,distal,segments}) =>

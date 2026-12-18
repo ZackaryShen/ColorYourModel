@@ -6,9 +6,13 @@ const support = /^(底座|地台|平台)(边缘|边框|底面|顶面)?$|^(base|p
 const trunk = /^(裤腰|腰布|腰带|腰|腰胯|腰胯部|骨盆|髋部?|上身|下身|躯干|upper torso|lower torso|torso|pelvis|hips?|waist|waistband|belt)$/;
 type Landmark = ReturnType<typeof skeletonAnchor> | "limb" | "support";
 
+export function skeletonSupport(name: string) {
+  return support.test(name.normalize("NFKC").trim().toLowerCase());
+}
+
 function landmark(name: string): Landmark {
   return skeletonAnchor(name) ?? (skeletonLimb(name) && !skeletonUncertain(name) ? "limb" : undefined) ??
-    (support.test(name.normalize("NFKC").trim().toLowerCase()) ? "support" : undefined);
+    (skeletonSupport(name) ? "support" : undefined);
 }
 
 export function confirmedSkeletonPlan(active: ReadonlySet<string>, passes: Names[]) {

@@ -1037,6 +1037,25 @@ it("stops before the next request and keeps the local selection after a late ans
   expect(screen.queryByText("Multi-view mesh review")).toBeNull();
 });
 
+it("keeps a restarted mesh review when the cancelled request answers after repeated clicks", async () => {
+  const button = await startWhiteReview();
+  let finish!: (x: unknown) => void;
+  stubs.invoke.mockImplementationOnce(() => new Promise(resolve => {finish=resolve;}));
+  act(() => {
+    fireEvent.click(button);
+    fireEvent.click(button);
+  });
+  await waitFor(() => expect(stubs.invoke).toHaveBeenCalledTimes(2));
+  fireEvent.click(screen.getByText("Stop waiting"));
+  const newAnswer = {parts:[[1,"saddle"]],split:[]};
+  stubs.invoke.mockResolvedValueOnce(newAnswer).mockResolvedValueOnce(newAnswer);
+  fireEvent.click(screen.getByText("Identify mesh parts with AI"));
+  await screen.findByText("Multi-view mesh review");
+  await act(async () => finish({parts:[[1,"old review"]],split:[]}));
+  expect((screen.getByLabelText("Region name 1") as HTMLSelectElement).value).toBe("saddle");
+  expect(stubs.invoke.mock.calls.filter(([cmd])=>cmd==="inspect_white_mesh")).toHaveLength(3);
+});
+
 it("offers a second look at a single glued region without applying a no-op", async () => {
   const button = await startWhiteReview([1,1,1]);
   stubs.invoke.mockRejectedValueOnce(Error("offline"));

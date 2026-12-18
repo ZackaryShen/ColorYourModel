@@ -31,6 +31,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     if (!white) return ids;
     for (const [id,info] of white.names) if (info.poseConflict || info.poseEvidence) ids.add(id);
     for (const c of white.cuts) {
+      if (c.anchor && cuts.has(c.parent)) for (const child of c.children) ids.add(child.id);
       if (!c.limb) continue;
       const [isolated,remainder]=c.children;
       if (cuts.has(c.parent)) ids.add(isolated.id);
@@ -491,7 +492,9 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
     {review.cuts.map(c => <Fragment key={c.parent}>
       <label>
         <input type="checkbox" checked={r.cuts.has(c.parent)} onChange={e=>r.toggleCut(c.parent,e.target.checked)} />
-        {c.limb ? (zh ? "预览并采用肢段拆分" : "Preview and use limb split") :
+        {c.anchor?.kind === "hip" ? (zh ? "预览并采用髋部引导拆分" : "Preview and use hip-guided split") :
+          c.anchor?.kind === "shoulder" ? (zh ? "预览并采用肩部引导拆分" : "Preview and use shoulder-guided split") :
+          c.limb ? (zh ? "预览并采用肢段拆分" : "Preview and use limb split") :
           (zh ? "预览并采用 OpenSCAD 拆分" : "Preview and use OpenSCAD split")} · {c.children.map(g=>{
           const n=review.names.get(g.id)!;
           return "#"+n.number+" "+(n.suggested ?? (zh ? "待核对" : "Check"));
@@ -499,7 +502,9 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
       </label>
       {c.limb && <small>{zh ? "沿已测截面提取的肢段候选。请核对边界，剩余区域保留编号。" :
         "Candidate from measured limb sections. Check its boundary. The remainder keeps its ID."}</small>}
-      {c.reviewOnly && !c.limb && <small>{zh ? "背面与局部识别的拆分判断有分歧。可预览两块并手选名称。" :
+      {c.anchor && <small>{zh ? "沿实测连接定位截面。请核对边界，可为两个区域分别命名。" :
+        "The measured connection locates the cut. Check its boundary and name the two regions individually."}</small>}
+      {c.reviewOnly && !c.limb && !c.anchor && <small>{zh ? "背面与局部识别的拆分判断有分歧。可预览两块并手选名称。" :
         "The reverse and detail views disagree on the split. Preview both regions to choose names manually."}</small>}
       {c.children.some(g=>review.names.get(g.id)?.poseConflict) && <small>
         {zh ? "手臂与腿部的判断有冲突，请核对拆分后的名称。" :

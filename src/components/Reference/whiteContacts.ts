@@ -3,7 +3,7 @@ import type { MeshData } from "../../types/mesh";
 type Mesh = Pick<MeshData,"vertices"|"faces">;
 type Crossing = [face: number, length: number];
 type Section = {box:number[]; owner:number; crossings:Crossing[]};
-type Support = { end:number; boxes:number[][]; witnesses?: Crossing[][][] };
+type Support = { end:number; boxes:number[][]; witnesses?: Crossing[][][]; normal?: [number,number,number] };
 
 // Rasterize triangle/plane segments rather than sample vertex density. The
 // 256-cell grid joins small STL cracks, but never changes face ownership.
@@ -119,5 +119,7 @@ export function supportSections(mesh:Mesh, regions:number[][], axis:number[]): S
     witnesses.push([crossings,rest[j].crossings]);
     rest.splice(j,1);
   }
-  return {end, boxes:a.map(s=>[s.owner ? 1 : 0,...s.box]), witnesses};
+  const normal: [number,number,number] = [0,0,0];
+  normal[z] = sign;
+  return {end, boxes:a.map(s=>[s.owner ? 1 : 0,...s.box]), witnesses, normal};
 }

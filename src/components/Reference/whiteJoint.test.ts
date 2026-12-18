@@ -74,7 +74,8 @@ it("measures separate support sections without assigning anatomy, including a ro
     const k=i-i%3;
     return [100-mesh.vertices[k+2],mesh.vertices[k],mesh.vertices[k+1]][i%3];
   });
-  expect(supportSections({...mesh,vertices:rotated},groups,[-1,0,0])).toEqual(support);
+  expect(support.normal).toEqual([0,0,1]);
+  expect(supportSections({...mesh,vertices:rotated},groups,[-1,0,0])).toEqual({...support,normal:[-1,0,0]});
   const children=["a","b"].map(id=>({id,name:id,source:null,faceIndices:[]}));
   const cut={parent:"ab",children,joint:{axis:[0,0,1],center:[0,0,0],support}};
   const ids=new Map([["a",11],["b",23]]);

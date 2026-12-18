@@ -203,3 +203,30 @@ it("shows a pose candidate only after opening the split and keeps adoption and c
   expect(screen.queryByText("Multi-view mesh review")).toBeNull();
   expect(output.textContent).toBe("Original region");
 });
+
+it("keeps an anchor-guided partition off until selected and lets both children be named", () => {
+  const {result}=renderHook(()=>useGeometryReview([],undefined,true));
+  const group={id:"leg",name:"Original leg",faceIndices:[0,1],source:null};
+  const children=["shoe","shin"].map((id,i)=>({...group,id,name:id,faceIndices:[i]}));
+  act(()=>result.current.showLocal({groups:[group],split:0,pending:1}));
+  act(()=>result.current.showWhite({
+    names:new Map(children.map(({id},i)=>[id,{number:49+i,choices:[]}])),
+    cuts:[{parent:group.id,children,reviewOnly:true,
+      anchor:{kind:"hip",root:"trunk",limb:"leg",center:[0,0,1],axis:[0,0,-1],radius:1,witnesses:["trunk","leg"],
+        partitionPlane:{center:[0,0,0],axis:[0,0,-1]}}}],
+    merges:[],guides:[],detailIds:[],calls:3,
+  }));
+  expect(result.current.selected).toMatchObject([group]);
+  expect(result.current.manuallyNameable.size).toBe(0);
+  act(()=>result.current.toggleCut("leg",true));
+  expect(result.current.manuallyNameable).toEqual(new Set(["shoe","shin"]));
+  act(()=>{
+    result.current.setManualName("shoe","右鞋");
+    result.current.setManualName("shin","右小腿");
+  });
+  expect(result.current.selected).toMatchObject([
+    {id:"shoe",name:"右鞋",faceIndices:[0]},{id:"shin",name:"右小腿",faceIndices:[1]},
+  ]);
+  act(()=>result.current.toggleCut("leg",false));
+  expect(result.current.selected).toMatchObject([group]);
+});

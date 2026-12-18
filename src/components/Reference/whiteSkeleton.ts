@@ -8,6 +8,7 @@ type Mesh = Pick<MeshData,"vertices"|"faces">;
 export type SkeletonPlan = {
   upper?: string; lower?: string; tips: string[]; exclude: string[]; uncertain?: string[];
   weakRoots?: string[]; trunkCandidates?: string[];
+  captureAnchors?: boolean;
 };
 export type Branch = {
   target:string;
@@ -15,7 +16,10 @@ export type Branch = {
   lower?:Route;
   joint?:LimbJoint;
 };
-type Route = { root:string; distance:number; via:string[]; uncertain?:true };
+type Route = {
+  root:string; distance:number; via:string[]; uncertain?:true;
+  samples?: { point:[number,number,number]; region:string }[];
+};
 const anchorPatterns={
   upper:[/^(胸部?|胸甲|胸膛|胸肩躯干|上身|上半身|chest|breastplate|upper torso)$/,
     /^(颈部?|脖子|头部?|neck|head)$/, /^(脸部?|面部|face)$/, /^(马甲|背心|vest|waistcoat)$/],
@@ -195,7 +199,12 @@ export function traceSkeleton(mesh:Mesh, groups:Group[], plan:SkeletonPlan, scal
       if (!bypass(path,tip,root)) continue;
       // Ignore incidental grazes shorter than two normalized box units.
       const via=[...lengths].filter(([,length])=>length>=2).map(([key])=>key);
-      branch[side]={root:id,distance:Math.round(dist[tip]*scale),via,...(propLength>=2 ? {uncertain:true} : {})};
+      const samples = plan.captureAnchors ? path.flatMap((i, j) => {
+        const g = j === path.length-1 ? id : groups[region[i]]?.id;
+        return g ? [{ point: [v[3*i],v[3*i+1],v[3*i+2]] as [number,number,number], region:g }] : [];
+      }) : undefined;
+      branch[side]={root:id,distance:Math.round(dist[tip]*scale),via,...(propLength>=2 ? {uncertain:true} : {}),
+        ...(samples ? {samples} : {})};
     }
   }
   return branches.filter(b=>b.upper || b.lower);

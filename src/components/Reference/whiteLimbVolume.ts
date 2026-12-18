@@ -8,10 +8,20 @@ import { MAX_LIMB_TRACE_SECTIONS } from "./whiteLimbTrace";
 
 type Mesh = Pick<MeshData,"vertices"|"faces">;
 type Section = { center: readonly number[]; axis: readonly number[]; radius: number; reach: number };
+export type LimbCutPlane = { center: readonly number[]; axis: readonly number[] };
+type Volume = { origin: Vector3; scale: number; source: string; atEnd?: (point: Vector3) => boolean };
+
+function positivePrism(center: Vector3, axis: Vector3, reach: number) {
+  const x = (Math.abs(axis.x)<.8 ? new Vector3(1,0,0) : new Vector3(0,1,0)).projectOnPlane(axis).normalize();
+  const y = new Vector3().crossVectors(axis,x);
+  const matrix = [0,1,2].map(i=>[x.getComponent(i),y.getComponent(i),axis.getComponent(i),center.getComponent(i)]);
+  matrix.push([0,0,0,1]);
+  return `multmatrix(${JSON.stringify(matrix)}) translate([${-reach},${-reach},0]) cube([${2*reach},${2*reach},${reach}]);`;
+}
 
 // Keep coordinates local to minimize STL rounding and bound a single sweep by
 // the measured section planes. Orient each ring using the preceding frame.
-function tube(sections: readonly Section[], entryGap?: { before: Section }) {
+function tube(sections: readonly Section[], entryGap?: { before: Section }, clip?: LimbCutPlane): Volume | undefined {
   if (sections.length < 3 || sections.length > MAX_LIMB_TRACE_SECTIONS) return;
   const first=sections[0], last=sections[sections.length-1];
   const {center, radius: scale} = first;
@@ -53,10 +63,26 @@ function tube(sections: readonly Section[], entryGap?: { before: Section }) {
   faces.push(Array.from({length:sides},(_,i)=>i));
   faces.push(Array.from({length:sides},(_,i)=>points.length-1-i));
   const exit=new Vector3().fromArray(last.center);
-  return { origin, scale, source: `polyhedron(points=${JSON.stringify(points)},faces=${JSON.stringify(faces)});`,
+  let source = `polyhedron(points=${JSON.stringify(points)},faces=${JSON.stringify(faces)});`;
+  let clippedEnd: ((p: Vector3) => boolean) | undefined;
+  if (clip) {
+    const worldCenter = new Vector3().fromArray(clip.center);
+    const center = worldCenter.clone().sub(origin).divideScalar(scale);
+    const axis = new Vector3().fromArray(clip.axis).normalize();
+    if (![...center,...axis].every(Number.isFinite) || axis.lengthSq()<.99) return;
+    const delta = new Vector3();
+    const signed = points.map(point=>delta.fromArray(point).sub(center).dot(axis));
+    // The measured plane must cross this tube. Reject a detached or reversed
+    // cap before handing a degenerate intersection to OpenSCAD.
+    if (Math.min(...signed)>=-1e-5 || Math.max(...signed)<=1e-5) return;
+    const reach = 1+Math.max(...points.map(point=>delta.fromArray(point).distanceTo(center)));
+    source = `intersection() { ${source} ${positivePrism(center,axis,reach)} }`;
+    clippedEnd = p=>Math.abs(delta.copy(p).sub(worldCenter).dot(axis))<=.3*scale;
+  }
+  return { origin, scale, source,
     atEnd(p: Vector3) {
       const x=p.clone().sub(origin).dot(entryAxis), y=p.clone().sub(exit).dot(exitAxis);
-      return foldDepth>0 && x>=-foldDepth && x<=.12*scale || Math.abs(y)<=.3*last.radius;
+      return clippedEnd?.(p) || foldDepth>0 && x>=-foldDepth && x<=.12*scale || Math.abs(y)<=.3*last.radius;
     },
   };
 }
@@ -119,9 +145,37 @@ function connectedPartition(mesh: Mesh, group: Group, selected: Set<number>,
 
 export async function volumeLimbPartition(mesh: Mesh, group: Group, segment: {
   faceIndices: Iterable<number>; sections: readonly Section[]; seedFace?: number; entryGap?: { before: Section };
+  clip?: LimbCutPlane;
 }, render: (source:string)=>Promise<string>) {
-  const frame=tube(segment.sections,segment.entryGap);
+  const frame=tube(segment.sections,segment.entryGap,segment.clip);
   if (!frame) return;
+  return partitionVolume(mesh,group,frame,new Set(segment.faceIndices),segment.seedFace,render);
+}
+
+export async function volumeLimbPlanePartition(mesh: Mesh, group: Group, plane: LimbCutPlane & {
+  seedFace: number; faceIndices?: Iterable<number>;
+}, render: (source: string) => Promise<string>) {
+  const origin = new Vector3().fromArray(plane.center);
+  const axis = new Vector3().fromArray(plane.axis).normalize();
+  if (![...origin,...axis].every(Number.isFinite) || axis.lengthSq()<.99) return;
+  // Scale the finite slab to the selected original region, not the scene.
+  const offset = new Vector3();
+  let extent = 0, low = Infinity, high = -Infinity;
+  for (const face of group.faceIndices) for (let k=0;k<3;k++) {
+    offset.fromArray(mesh.vertices,3*mesh.faces[3*face+k]).sub(origin);
+    extent = Math.max(extent,offset.length());
+    const distance = offset.dot(axis);
+    low = Math.min(low,distance);
+    high = Math.max(high,distance);
+  }
+  if (!Number.isFinite(extent) || extent<=0 || low>=-.00001*extent || high<=.00001*extent) return;
+  const source = positivePrism(new Vector3(),axis,1.01);
+  const selected = plane.faceIndices ? new Set(plane.faceIndices) : undefined;
+  return partitionVolume(mesh,group,{origin,scale:extent,source},selected,plane.seedFace,render);
+}
+
+async function partitionVolume(mesh: Mesh, group: Group, frame: Volume, candidates: Set<number> | undefined,
+  seedFace: number | undefined, render: (source:string)=>Promise<string>) {
   const solid=new STLLoader().parse(new TextEncoder().encode(await render(frame.source)).buffer);
   try {
     if (solid.getAttribute("position").count<12) return;
@@ -130,19 +184,18 @@ export async function volumeLimbPartition(mesh: Mesh, group: Group, segment: {
     const ray=new Ray(new Vector3(),new Vector3(.93,.33,.15).normalize());
     const point=new Vector3();
     const selected=new Set<number>();
-    const candidates=new Set(segment.faceIndices);
     const contains=(face:number, cap=false) => {
       ray.origin.set(0,0,0);
       for (let i=0;i<3;i++) ray.origin.add(point.fromArray(mesh.vertices,3*mesh.faces[3*face+i]));
       ray.origin.divideScalar(3);
-      if (cap && !frame.atEnd(ray.origin)) return false;
+      if (cap && !frame.atEnd?.(ray.origin)) return false;
       ray.origin.sub(frame.origin).divideScalar(frame.scale);
       if (!solid.boundingBox!.containsPoint(ray.origin)) return false;
       const hit=tree.raycastFirst(ray,DoubleSide);
       return !!hit?.face && hit.face.normal.dot(ray.direction)>0;
     };
-    for (const face of group.faceIndices) if (candidates.has(face) && contains(face)) selected.add(face);
-    if (segment.seedFace!==undefined && !selected.has(segment.seedFace)) return;
+    for (const face of group.faceIndices) if ((!candidates || candidates.has(face)) && contains(face)) selected.add(face);
+    if (seedFace!==undefined && !selected.has(seedFace)) return;
     return connectedPartition(mesh,group,selected,face=>contains(face,true));
   } finally {
     solid.dispose();

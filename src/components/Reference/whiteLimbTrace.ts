@@ -402,3 +402,21 @@ export function traceLimbExtensions(
     return segments.length ? [{ proximal: joint.proximal, distal: joint.distal, segments }] : [];
   });
 }
+
+export function probeBodySections(
+  mesh: Mesh, groups: Group[], origin: Vector3, axis: Vector3, radius: number,
+  offsets: readonly number[], exclude: ReadonlySet<string>,
+) {
+  if (!Number.isFinite(radius) || radius <= 0 || axis.lengthSq() < .99) return [];
+  const owners = new Int32Array(mesh.faces.length / 3).fill(-1);
+  groups.forEach(({id,faceIndices}, i) => {
+    if (!exclude.has(id)) for (const face of faceIndices) owners[face] = i;
+  });
+  const surface = new LocalSurface(mesh, owners, origin, radius, new Set());
+  return offsets.map(offset => {
+    const center = origin.clone().addScaledVector(axis, offset * radius);
+    return surface.rings(center, axis, 1.6 * radius, 2.6 * radius).map(ring => ({
+      ...sectionOf(ring), faces: ring.faces, owner: groups[ring.parent]?.id,
+    }));
+  });
+}

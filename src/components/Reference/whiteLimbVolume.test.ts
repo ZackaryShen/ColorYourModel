@@ -2,7 +2,7 @@
 import { expect, it } from "vitest";
 import { createOpenSCAD } from "openscad-wasm";
 import { Quaternion, Vector3 } from "three";
-import { volumeLimbPartition } from "./whiteLimbVolume";
+import { volumeLimbPartition, volumeLimbPlanePartition } from "./whiteLimbVolume";
 
 it("clips a bounded sweep in OpenSCAD coordinates and conserves the indexed surface", async () => {
   const rotation=new Quaternion().setFromAxisAngle(new Vector3(1,2,3).normalize(),1.7);
@@ -33,6 +33,15 @@ it("clips a bounded sweep in OpenSCAD coordinates and conserves the indexed surf
     ...segment.sections[0],center:world(new Vector3(0,0,1.7*i/31)),
   }))};
   expect(await volumeLimbPartition({vertices,faces},group,longTrace,render)).toEqual(cut);
+  const axis = new Vector3(0,0,1).applyQuaternion(rotation);
+  const bounded = await volumeLimbPartition({vertices,faces},group,{
+    ...segment,clip:{center:world(new Vector3(0,0,1)),axis:axis.clone().negate().toArray()},
+  },render);
+  expect(bounded).toEqual([faceIndices.slice(0,2*sides),faceIndices.slice(2*sides)]);
+  const plane = {center:world(new Vector3(0,0,1)),axis:axis.toArray(),seedFace:2*sides};
+  expect(await volumeLimbPlanePartition({vertices,faces},group,plane,render))
+    .toEqual([faceIndices.slice(2*sides),faceIndices.slice(0,2*sides)]);
+  expect(await volumeLimbPlanePartition({vertices,faces},group,{...plane,seedFace:0},render)).toBeUndefined();
   // The uploaded shape alone does not pass. Restrict the rendered STL with
   // geometry that has the same coordinate frame but excludes the seed.
   const excluded=await volumeLimbPartition({vertices,faces},group,segment,
