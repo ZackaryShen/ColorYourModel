@@ -460,10 +460,10 @@ export function ReferenceDialog({
           config,images,visible,boxes,links,detail,language,...(joints?.length ? {joints} : {}),
           ...(contacts.length ? {contacts} : {}),...(paths.length ? {paths} : {}),...(limbs.length ? {limbs} : {}),
         }),
-        cut: (groups,requested,branches,exclude,anchorPlan,anchorContacts) => requestReferenceBand<WhiteCut[]>(
+        cut: (groups,requested,branches,exclude,anchorPlan,anchorContacts,shoePlan) => requestReferenceBand<WhiteCut[]>(
           () => new Worker(new URL("./band.worker.ts",import.meta.url),{type:"module"}),
           {mode:"white-split",mesh:{vertices:bound.mesh.vertices,faces:bound.mesh.faces},
-            groups,requested,branches,exclude,anchorPlan,anchorContacts},current),
+            groups,requested,branches,exclude,anchorPlan,anchorContacts,shoePlan},current),
         measureReverse: (groups,branches,plan,contacts) => requestReferenceBand<ReverseLimbEvidence[]>(
           () => new Worker(new URL("./band.worker.ts",import.meta.url),{type:"module"}),
           {mode:"white-reverse",mesh:{vertices:bound.mesh.vertices,faces:bound.mesh.faces},groups,branches,plan,contacts},current),

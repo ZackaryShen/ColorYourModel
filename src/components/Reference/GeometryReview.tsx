@@ -34,7 +34,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
       if (info.poseConflict || info.poseEvidence || info.reverseEvidence || info.articulationEvidence || info.mixedEnd) ids.add(id);
     }
     for (const c of white.cuts) {
-      if (c.anchor && cuts.has(c.parent)) for (const child of c.children) ids.add(child.id);
+      if ((c.anchor || c.shoe) && cuts.has(c.parent)) for (const child of c.children) ids.add(child.id);
       if (!c.limb) continue;
       const [isolated,remainder]=c.children;
       if (cuts.has(c.parent)) ids.add(isolated.id);
@@ -553,19 +553,24 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
     {review.cuts.map(c => <Fragment key={c.parent}>
       <label>
         <input type="checkbox" checked={r.cuts.has(c.parent)} onChange={e=>r.toggleCut(c.parent,e.target.checked)} />
-        {c.anchor?.kind === "hip" ? (zh ? "预览并采用髋部引导拆分" : "Preview and use hip-guided split") :
+        {c.shoe ? (zh ? "预览并采用鞋侧拆分" : "Preview and use shoe-side split") :
+          c.anchor?.kind === "hip" ? (zh ? "预览并采用髋部引导拆分" : "Preview and use hip-guided split") :
           c.anchor?.kind === "shoulder" ? (zh ? "预览并采用肩部引导拆分" : "Preview and use shoulder-guided split") :
           c.limb ? (zh ? "预览并采用肢段拆分" : "Preview and use limb split") :
           (zh ? "预览并采用 OpenSCAD 拆分" : "Preview and use OpenSCAD split")} · {c.children.map(g=>{
           const n=review.names.get(g.id)!;
-          return "#"+n.number+" "+(n.suggested ?? (zh ? "待核对" : "Check"));
+          const pending = c.shoe ? (g===c.children[0] ? (zh ? "鞋侧候选" : "Shoe-side candidate") :
+            (zh ? "相邻肢段待核对" : "Adjacent segment needs review")) : (zh ? "待核对" : "Check");
+          return "#"+n.number+" "+(n.suggested ?? pending);
         }).join(" / ")}
       </label>
+      {c.shoe && <small>{zh ? "相邻分区参与定位切口。请核对边界，可分别命名。" :
+        "Neighboring regions help locate the cut. Check the boundary and name each region independently."}</small>}
       {c.limb && <small>{zh ? "沿已测截面提取的肢段候选。请核对边界，剩余区域保留编号。" :
         "Candidate from measured limb sections. Check its boundary. The remainder keeps its ID."}</small>}
       {c.anchor && <small>{zh ? "沿实测连接定位截面。请核对边界，可为两个区域分别命名。" :
         "The measured connection locates the cut. Check its boundary and name the two regions individually."}</small>}
-      {c.reviewOnly && !c.limb && !c.anchor && <small>{zh ? "背面与局部识别的拆分判断有分歧。可预览两块并手选名称。" :
+      {c.reviewOnly && !c.limb && !c.anchor && !c.shoe && <small>{zh ? "背面与局部识别的拆分判断有分歧。可预览两块并手选名称。" :
         "The reverse and detail views disagree on the split. Preview both regions to choose names manually."}</small>}
       {c.children.some(g=>review.names.get(g.id)?.poseConflict) && <small>
         {zh ? "手臂与腿部的判断有冲突，请核对拆分后的名称。" :

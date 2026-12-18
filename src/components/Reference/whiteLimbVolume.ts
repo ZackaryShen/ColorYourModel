@@ -9,6 +9,7 @@ import { MAX_LIMB_TRACE_SECTIONS } from "./whiteLimbTrace";
 type Mesh = Pick<MeshData,"vertices"|"faces">;
 type Section = { center: readonly number[]; axis: readonly number[]; radius: number; reach: number };
 export type LimbCutPlane = { center: readonly number[]; axis: readonly number[] };
+type Rim = { inside: ReadonlySet<number>; tolerance: number };
 type Volume = { origin: Vector3; scale: number; source: string; atEnd?: (point: Vector3) => boolean };
 
 function positivePrism(center: Vector3, axis: Vector3, reach: number) {
@@ -153,7 +154,7 @@ export async function volumeLimbPartition(mesh: Mesh, group: Group, segment: {
 }
 
 export async function volumeLimbPlanePartition(mesh: Mesh, group: Group, plane: LimbCutPlane & {
-  seedFace: number; faceIndices?: Iterable<number>;
+  seedFace: number; faceIndices?: Iterable<number>; rim?: Rim;
 }, render: (source: string) => Promise<string>) {
   const origin = new Vector3().fromArray(plane.center);
   const axis = new Vector3().fromArray(plane.axis).normalize();
@@ -171,11 +172,14 @@ export async function volumeLimbPlanePartition(mesh: Mesh, group: Group, plane: 
   if (!Number.isFinite(extent) || extent<=0 || low>=-.00001*extent || high<=.00001*extent) return;
   const source = positivePrism(new Vector3(),axis,1.01);
   const selected = plane.faceIndices ? new Set(plane.faceIndices) : undefined;
-  return partitionVolume(mesh,group,{origin,scale:extent,source},selected,plane.seedFace,render);
+  const rim=plane.rim;
+  if (rim && (!(rim.tolerance>0 && rim.tolerance<extent) || selected)) return;
+  return partitionVolume(mesh,group,{origin,scale:extent,source},selected,plane.seedFace,render,
+    rim && { ...rim, axis });
 }
 
 async function partitionVolume(mesh: Mesh, group: Group, frame: Volume, candidates: Set<number> | undefined,
-  seedFace: number | undefined, render: (source:string)=>Promise<string>) {
+  seedFace: number | undefined, render: (source:string)=>Promise<string>, rim?: Rim & { axis: Vector3 }) {
   const solid=new STLLoader().parse(new TextEncoder().encode(await render(frame.source)).buffer);
   try {
     if (solid.getAttribute("position").count<12) return;
@@ -194,7 +198,15 @@ async function partitionVolume(mesh: Mesh, group: Group, frame: Volume, candidat
       const hit=tree.raycastFirst(ray,DoubleSide);
       return !!hit?.face && hit.face.normal.dot(ray.direction)>0;
     };
-    for (const face of group.faceIndices) if ((!candidates || candidates.has(face)) && contains(face)) selected.add(face);
+    for (const face of group.faceIndices) {
+      if (candidates && !candidates.has(face)) continue;
+      const inside=contains(face);
+      // Only the narrow cuff band may follow indexed folds instead of the
+      // planar STL cap. A disagreement elsewhere invalidates the entire cut.
+      const useFace=rim ? rim.inside.has(face) : inside;
+      if (rim && inside!==useFace && Math.abs(ray.origin.dot(rim.axis))*frame.scale>rim.tolerance) return;
+      if (useFace) selected.add(face);
+    }
     if (seedFace!==undefined && !selected.has(seedFace)) return;
     return connectedPartition(mesh,group,selected,face=>contains(face,true));
   } finally {

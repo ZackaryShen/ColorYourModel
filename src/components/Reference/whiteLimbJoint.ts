@@ -13,7 +13,7 @@ export type LimbJoint = {
 
 // Integrate along a single closed index cycle. Edge lengths keep the result
 // independent of how finely each part of the boundary was triangulated.
-function section(edges:Edge[], point:(i:number)=>Vector3) {
+export function section(edges:Edge[], point:(i:number)=>Vector3) {
   const links=new Map<number,number[]>();
   const center=new Vector3();
   let length=0;

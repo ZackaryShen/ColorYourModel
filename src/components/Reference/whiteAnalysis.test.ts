@@ -196,3 +196,59 @@ it("keeps a single torso and later pelvis as local hypotheses without adding a v
   expect(result?.articulation).toEqual([]);
   expect(result?.names.get("left")?.suggested).toBe("leg");
 });
+
+const crowded = [group("whole shoe",0,1,2),group("inner panel",3),group("outer panel",4),
+  group("torso",5),group("other 0",6,7),...Array.from({length:43},(_,i)=>group("other "+(i+1),i+8))];
+const shoeProposal: WhiteCut = {parent:"whole shoe",reviewOnly:true,
+  children:[group("shoe-side",0),group("adjacent-side",1,2)],
+  shoe:{panels:["inner panel","outer panel"],partitionPlane:{center:[0,0,0],axis:[0,0,-1]}},
+};
+function shoeFixture() {
+  const io = fixture([
+    {parts:[[1,"鞋"],[2,"裤腿"],[3,"裤腿"],[4,"胸部"]],split:[]},
+    {parts:[[1,"鞋"],[2,"裤腿"],[3,"小腿"],[4,"胸部"]],split:[]},
+    {parts:[[3,"裤腿"]],split:[]},
+  ]);
+  const topology = async (regions: Group[]) => ({
+    bounds:Object.fromEntries(regions.map(g=>[g.id,[0,0,0,12,14,40]])),
+    joins:["inner panel","outer panel"].map(b=>({a:"whole shoe",b,edges:6,length:15,angle:0,sharp:0})),
+  });
+  return {...io,topology,measureArticulation:vi.fn(async (): Promise<WhiteArticulationEvidence[]> => [])};
+}
+
+it("adds an optional local shoe split with all visual slots used and retains an earlier cut", async () => {
+  const io = shoeFixture();
+  const existing = {...ankleCut,parent:"other 0",children:[group("older a",6),group("older b",7)]};
+  io.cut.mockReset().mockResolvedValueOnce([existing]).mockResolvedValueOnce([shoeProposal]);
+  const result = await analyzeWhiteMesh(crowded,51,io);
+  expect(io.inspect.mock.calls[0][0].visible[0]).toHaveLength(48);
+  expect(io.inspect).toHaveBeenCalledTimes(3);
+  expect(io.cut.mock.calls[1][6]).toEqual({parent:"whole shoe",panels:["inner panel","outer panel"]});
+  expect(result?.cuts).toEqual([existing,shoeProposal]);
+  expect(result?.names.get("whole shoe")).toMatchObject({mixedEnd:true,choices:["鞋"]});
+  expect(result?.names.get("whole shoe")?.suggested).toBeUndefined();
+  expect(result?.names.get("shoe-side")).toEqual({number:51,choices:[]});
+  expect(result?.names.get("adjacent-side")).toEqual({number:52,choices:[]});
+  expect(result?.merges).toEqual([]);
+  expect(io.reviewReady.mock.calls.at(-1)?.[0].cuts).toEqual([existing]);
+});
+
+it("retains the mixed warning when a local shoe split fails, overlaps, or arrives after cancellation", async () => {
+  const invalid = {...shoeProposal,children:[group("shoe-side",0,1),group("adjacent-side",1,2)]};
+  for (const answer of [null,[invalid]]) {
+    const io = shoeFixture();
+    io.cut.mockReset().mockResolvedValueOnce([]).mockResolvedValueOnce(answer);
+    const result = await analyzeWhiteMesh(crowded,51,io);
+    expect(result?.cuts).toEqual([]);
+    expect(result?.names.get("whole shoe")?.mixedEnd).toBe(true);
+    expect(result?.names.get("whole shoe")?.suggested).toBeUndefined();
+  }
+  const io = shoeFixture();
+  io.cut.mockReset().mockResolvedValueOnce([]).mockImplementationOnce(async () => {
+    io.current.mockReturnValue(false);
+    return [shoeProposal];
+  });
+  await expect(analyzeWhiteMesh(crowded,51,io)).rejects.toMatchObject({name:"AbortError"});
+  expect(io.reviewReady.mock.calls.at(-1)?.[0].names.get("whole shoe")?.mixedEnd).toBe(true);
+  expect(io.reviewReady.mock.calls.at(-1)?.[0].cuts).toEqual([]);
+});

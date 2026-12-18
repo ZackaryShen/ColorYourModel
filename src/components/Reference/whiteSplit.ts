@@ -4,6 +4,7 @@ import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
 import { traceLimbExtensions } from "./whiteLimbTrace";
 import { volumeLimbPartition, volumeLimbPlanePartition, type LimbCutPlane } from "./whiteLimbVolume";
 import { anchoredLimbCandidates, type BodyAnchor, type BodyAnchorPlan } from "./whiteBodyAnchor";
+import { splitWhiteShoe, type ShoePlan } from "./whiteShoe";
 import type { Branch } from "./whiteSkeleton";
 import type { MeshData } from "../../types/mesh";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
@@ -12,11 +13,13 @@ type Mesh = Pick<MeshData, "vertices" | "faces">;
 export type SplitJob = {
   mode: "white-split"; mesh: Mesh; groups: Group[]; requested: string[]; branches?: Branch[]; exclude?: string[];
   anchorPlan?: BodyAnchorPlan; anchorContacts?: readonly WhiteCut[];
+  shoePlan?: ShoePlan;
 };
 export type WhiteCut = {
   parent: string; children: Group[]; joint?: Joint; reviewOnly?: true;
   limb?: { proximal: string; distal: string };
   anchor?: BodyAnchor & { partitionPlane: LimbCutPlane };
+  shoe?: { panels: string[]; partitionPlane: LimbCutPlane };
 };
 type Point = [number, number];
 
@@ -122,6 +125,8 @@ function trimsPastShoulder(mesh: Mesh, previous: WhiteCut, clipped: number[], pl
 }
 
 export async function splitWhiteMesh(job: SplitJob, render: (source:string) => Promise<string>) {
+  if (job.shoePlan) return job.requested.includes(job.shoePlan.parent)
+    ? splitWhiteShoe(job.mesh,job.groups,job.shoePlan,render) : [];
   if (job.anchorPlan) {
     const allowed = new Map(job.groups.filter(group=>job.requested.includes(group.id)).map(group=>[group.id,group]));
     const candidates = anchoredLimbCandidates({

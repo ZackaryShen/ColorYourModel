@@ -13,6 +13,7 @@ import type { BodyAnchor, BodyAnchorPlan } from "./whiteBodyAnchor";
 import type { ReverseEvidencePlan, ReverseLimbEvidence } from "./whiteReverseEvidence";
 import type { WhiteArticulationEvidence } from "./whiteArticulation";
 import { reviewWhiteArticulation } from "./whiteArticulationPolicy";
+import type { ShoePlan } from "./whiteShoe";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 
 type Atlas = ReturnType<typeof whiteAtlas>;
@@ -29,7 +30,7 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
     contacts: number[][]; paths: number[][]; limbs: number[][];
   }, detail: boolean) => Promise<unknown>;
   cut: (targets: Group[], requested: string[], branches?: Branch[], exclude?: string[],
-    anchorPlan?: BodyAnchorPlan, anchorContacts?: readonly WhiteCut[]) => Promise<WhiteCut[] | null>;
+    anchorPlan?: BodyAnchorPlan, anchorContacts?: readonly WhiteCut[], shoePlan?: ShoePlan) => Promise<WhiteCut[] | null>;
   measureReverse?: (regions: Group[], branches: Branch[], plan: ReverseEvidencePlan,
     contacts: readonly WhiteCut[]) => Promise<ReverseLimbEvidence[] | null>;
   measureArticulation?: (regions: Group[], branches: Branch[], plan: BodyAnchorPlan,
@@ -323,8 +324,32 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   check();
   if (!articulation) return review;
   const policy = reviewWhiteArticulation({names:review.names,evidence:articulation,poseVote,passes,visible,graph:poseGraph});
-  return {...review,articulation,articulationPostures:policy.postures,names:policy.names,
+  review = {...review,articulation,articulationPostures:policy.postures,names:policy.names,
     merges:mergeWhiteRegions(graph,passes,policy.names,mergeCuts,constraints,policy.mergeBlocks)};
+  if (review.cuts.length>=WHITE_CUT_LIMIT) return review;
+  const usedParents = new Set([...cuts,...review.cuts].map(cut=>cut.parent));
+  const mixed = policy.postures.find(({kind,members:[parent]})=>
+    kind==="mixed-end" && policy.names.get(parent)?.mixedEnd && !usedParents.has(parent) &&
+    groups.some(group=>group.id===parent));
+  if (!mixed) return review;
+  const [parent,...panels] = mixed.members;
+  const group = regions.find(region=>region.id===parent);
+  if (!group || panels.length<2 || panels.some(id=>!regions.some(region=>region.id===id))) return review;
+
+  // Publish the mixed-region warning before the optional split request.
+  io.reviewReady?.(review);
+  io.status("split");
+  const shoeCuts = await io.cut(regions,[parent],undefined,undefined,undefined,undefined,{parent,panels}).catch(()=>null);
+  check();
+  const shoe = shoeCuts?.find(cut=>cut.parent===parent && cut.shoe && cut.reviewOnly && cut.children.length===2);
+  if (!shoe || shoe.children[0].id===shoe.children[1].id) return review;
+  const remaining = new Set(group.faceIndices);
+  if (shoe.children.some(child=>!child.faceIndices.length || policy.names.has(child.id) ||
+      child.faceIndices.some(face=>!remaining.delete(face))) || remaining.size) return review;
+  const updatedNames = new Map(policy.names);
+  const lastNumber = Math.max(numbers.size,...[...updatedNames.values()].map(row=>row.number));
+  shoe.children.forEach((child,i)=>updatedNames.set(child.id,{number:lastNumber+i+1,choices:[]}));
+  return {...review,names:updatedNames,cuts:[...review.cuts,shoe]};
 }
 
 // A deck measurement is local to one cut. Never mix frames or leak hidden IDs.

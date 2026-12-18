@@ -321,3 +321,45 @@ it("shows measured contacts conservatively and keeps an overgrown limb-end name 
   fireEvent.change(name,{target:{value:"手持物"}});
   expect(name.value).toBe("手持物");
 });
+
+it("keeps both shoe-split names manual and restores the original mixed region when unchecked", () => {
+  const original={id:"original",name:"原混区",faceIndices:[0,1,2],source:null};
+  const children=[
+    {...original,id:"shoe-side",name:"原混区 · 1",faceIndices:[0]},
+    {...original,id:"adjacent",name:"原混区 · 2",faceIndices:[1,2]},
+  ];
+  function Harness() {
+    const review = useGeometryReview([],undefined,true);
+    useEffect(() => {
+      review.showLocal({groups:[original],pending:1,split:0});
+      review.showWhite({
+        names:new Map<string,WhiteName>([
+          ["original",{number:20,choices:["鞋","靴子"],mixedEnd:true}],
+          ["shoe-side",{number:49,choices:[]}],["adjacent",{number:50,choices:[]}],
+        ]),
+        cuts:[{parent:"original",children,reviewOnly:true,shoe:{panels:["a","b"],
+          partitionPlane:{center:[0,0,0],axis:[0,0,1]}}}],
+        merges:[],calls:3,guides:[],detailIds:[],
+      });
+    },[]);
+    return createElement("div",null,
+      createElement(GeometryReview,{review,zh:true,disabled:false,onPickStart:()=>{},items:[],onClassify:()=>{},references:[]}),
+      createElement("output",null,review.selected?.map(group=>group.name).join("|")));
+  }
+  render(createElement(Harness));
+  const checkbox = screen.getByRole("checkbox",{name:/预览并采用鞋侧拆分/}) as HTMLInputElement;
+  expect(checkbox.checked).toBe(false);
+  expect(checkbox.parentElement?.textContent).toContain("#49 鞋侧候选 / #50 相邻肢段待核对");
+  expect(screen.getByRole("status").textContent).toBe("原混区");
+  fireEvent.click(checkbox);
+  expect(screen.getByRole("status").textContent).toBe("原混区 · 1|原混区 · 2");
+  for (const n of [49,50]) {
+    const select = screen.getByLabelText("分区名称 "+n) as HTMLSelectElement;
+    expect(select.value).toBe("");
+    expect(select.options).toHaveLength(1);
+    expect(screen.getByLabelText("自填分区名称 "+n)).toBeTruthy();
+  }
+  fireEvent.click(checkbox);
+  expect(screen.getByRole("status").textContent).toBe("原混区");
+  expect((screen.getByLabelText("分区名称 20") as HTMLSelectElement).value).toBe("");
+});
