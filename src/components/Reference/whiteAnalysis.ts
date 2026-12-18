@@ -1,7 +1,9 @@
-import { orientJoints, skeletonPlan, skeletonHints, type SkeletonPlan } from "./whiteSkeleton";
+import { orientJoints, skeletonPlan, skeletonHints, limbHints, type SkeletonPlan } from "./whiteSkeleton";
+import { confirmedSkeletonPlan, sameSkeletonPlan, skeletalConstraints } from "./whiteConstraints";
 import { graphHints, type Topology } from "./whiteTopology";
 import { whiteAtlas, detailAtlas, type WhiteView } from "./whiteAtlas";
-import { mergeWhiteRegions, detailTargets, readNames, reconcile, replaceParents, splitTargets, type WhiteReview } from "./whiteReview";
+import { mergeWhiteRegions, detailTargets, readNames, reconcile, replaceParents, reviewWhiteCuts, splitTargets,
+  type Names, type WhiteReview } from "./whiteReview";
 import type { WhiteCut } from "./whiteSplit";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 
@@ -13,7 +15,9 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   status: (step: Step) => void;
   topology: (regions: Group[], skeleton?: SkeletonPlan) => Promise<Topology | null>;
   capture: (review: boolean, roll?: number) => WhiteView[];
-  inspect: (atlas: Atlas & ReturnType<typeof graphHints> & {contacts:number[][]; paths:number[][]}, detail: boolean) => Promise<unknown>;
+  inspect: (atlas: Atlas & ReturnType<typeof graphHints> & {
+    contacts: number[][]; paths: number[][]; limbs: number[][];
+  }, detail: boolean) => Promise<unknown>;
   cut: (targets: Group[], requested: string[]) => Promise<WhiteCut[] | null>;
 }): Promise<WhiteReview | null> {
   const check = () => {
@@ -38,7 +42,8 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
     calls++;
     const contacts = contactHints(cuts,atlas.numbers,atlas.visible);
     const paths=skeletonHints(graph.branches ?? [],atlas.numbers,atlas.visible);
-    const answer = await io.inspect({...atlas,contacts,paths,...graphHints(graph,atlas.numbers,atlas.visible)},detail);
+    const limbs = limbHints(graph.branches ?? [],atlas.numbers,atlas.visible);
+    const answer = await io.inspect({...atlas,contacts,paths,limbs,...graphHints(graph,atlas.numbers,atlas.visible)},detail);
     check();
     return readNames(answer, atlas.visible, atlas.numbers);
   };
@@ -59,10 +64,12 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   }
   io.status("rotate");
   const skeleton=skeletonPlan(first.names,cuts);
-  if (cuts.length || skeleton) graph = await buildGraph(replaceParents(groups,cuts),skeleton);
+  const regions = replaceParents(groups,cuts);
+  if (cuts.length || skeleton) graph = await buildGraph(regions,skeleton);
   const rear = io.capture(true,first.roll);
-  const second = await inspect(whiteAtlas(rear, replaceParents(groups,cuts), faceCount, numbers,
-    cuts, front));
+  const reverseAtlas = whiteAtlas(rear,regions,faceCount,numbers,cuts,front);
+  const second = await inspect(reverseAtlas);
+  let detail: Names | null = null;
   if (second) {
     passes.push(second);
     const focus = detailTargets(groups,cuts,first,second,numbers);
@@ -87,22 +94,34 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
         const pair=cut.children.map(g=>numbers.get(g.id) ?? 0);
         if (cut.joint && atlas.visible.some(row=>pair.every(id=>row.includes(id)))) atlas.joints.push(pair);
       }
-      const detail = await inspect(atlas,true);
+      detail = await inspect(atlas,true);
       if (detail) {
         detailIds.push(...atlas.visible);
         passes.push(detail);
       }
     }
   }
-  const names = reconcile(numbers,passes,cuts);
-  const merges = mergeWhiteRegions(graph,passes,names,cuts);
-  // Never expose a cut that the second camera set could not inspect.
-  cuts = cuts.filter(c => c.children.every(g => second?.names.has(g.id)) &&
-    passes.slice(1).some(p=>c.children.every(g=>p.names.has(g.id)) &&
-      new Set(c.children.map(g => p.names.get(g.id))).size === 2));
-  const available=new Set(replaceParents(groups,cuts).map(g=>g.id));
-  const branches=graph.branches?.filter(b=>available.has(b.target) && names.has(b.target));
-  return names.size ? {names,cuts,guides,detailIds,calls,merges,branches} : null;
+  const reviewedCuts = reviewWhiteCuts(cuts,{
+    second,detail,reverseShown:reverseAtlas.visible,detailShown:detailIds,numbers,branches:graph.branches ?? [],
+  });
+  // Re-evaluate disputed first-view landmarks before using geometry to
+  // constrain the review. This pass stays local to the mesh worker.
+  const active = new Set(regions.filter(g => numbers.has(g.id)).map(g => g.id));
+  const confirmed = confirmedSkeletonPlan(active,passes);
+  if (confirmed && !sameSkeletonPlan(skeleton,confirmed)) graph = await buildGraph(regions,confirmed);
+  const constraints = skeletalConstraints(graph.branches ?? [],confirmed);
+  const manual = new Map(reviewedCuts.filter(cut => cut.reviewOnly).map(cut => [cut.parent,cut]));
+  const names = reconcile(numbers,passes,cuts.map(cut => manual.get(cut.parent) ?? cut),constraints);
+  const merges = mergeWhiteRegions(graph,passes,names,cuts,constraints);
+  const available=new Set(replaceParents(groups,reviewedCuts).map(g=>g.id));
+  const branches = confirmed && graph.branches?.filter(b => available.has(b.target) && names.has(b.target))
+    .map(branch => {
+      const { joint } = branch;
+      if (joint && (!available.has(joint.proximal) || !available.has(joint.distal) ||
+        !constraints.blocksMerge(joint.proximal,joint.distal))) return { ...branch, joint: undefined };
+      return branch;
+    });
+  return names.size ? {names,cuts:reviewedCuts,guides,detailIds,calls,merges,branches} : null;
 }
 
 // A deck measurement is local to one cut. Never mix frames or leak hidden IDs.

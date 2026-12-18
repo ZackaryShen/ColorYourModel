@@ -1,4 +1,5 @@
 import type { Branch } from "./whiteSkeleton";
+import type { SkeletalConflict, SkeletalConstraints } from "./whiteConstraints";
 import type { Topology } from "./whiteTopology";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 import type { WhiteCut } from "./whiteSplit";
@@ -62,6 +63,37 @@ export function replaceParents(groups: Group[], cuts: WhiteCut[]) {
   return groups.flatMap(g => children.get(g.id) ?? [g]);
 }
 
+export function reviewWhiteCuts(cuts: WhiteCut[], review: {
+  second: Names | null;
+  detail: Names | null;
+  reverseShown: number[][];
+  detailShown: number[][];
+  numbers: Map<string, number>;
+  branches: Branch[];
+}) {
+  const { second, detail, reverseShown, detailShown, numbers, branches } = review;
+  if (!second) return [];
+  return cuts.flatMap(cut => {
+    const ids = cut.children.map(g => g.id);
+    if (ids.length !== 2) return [];
+    const distinct = (pass: Names) => {
+      const labels = ids.map(id => pass.names.get(id));
+      return labels.every(Boolean) && term(labels[0]!) !== term(labels[1]!);
+    };
+    if (ids.every(id => second.names.has(id)) && (distinct(second) || detail && distinct(detail))) return [cut];
+    // A disagreeing rear view may mark one child for another split. Keep
+    // the local result available for manual review when both surfaces were inspected.
+    const together = (rows: number[][]) => rows.some(row => ids.every(id => row.includes(numbers.get(id) ?? 0)));
+    const measured = cut.joint && branches.some(({joint}) =>
+      joint && ids.includes(joint.proximal) && ids.includes(joint.distal));
+    if (measured && detail && distinct(detail) && together(reverseShown) && together(detailShown) &&
+        ids.some(id => second.split.has(id)) && ids.every(id => second.names.has(id) || second.split.has(id))) {
+      return [{...cut,reviewOnly:true as const}];
+    }
+    return [];
+  });
+}
+
 export function detailTargets(groups: Group[], cuts: WhiteCut[], first: Names, second: Names,
   numbers: Map<string,number>) {
   const children = cuts.flatMap(c=>c.children);
@@ -75,7 +107,13 @@ export function detailTargets(groups: Group[], cuts: WhiteCut[], first: Names, s
   return [...children.filter(g=>numbers.has(g.id)), ...ordinary.filter(g=>priority(g.id)<3)].slice(0,12);
 }
 
-export interface WhiteName { number: number; choices: string[]; suggested?: string; poseConflict?: boolean }
+export interface WhiteName {
+  number: number;
+  choices: string[];
+  suggested?: string;
+  poseConflict?: boolean;
+  skeletalConflict?: SkeletalConflict;
+}
 export interface WhiteReview {
   names: Map<string, WhiteName>;
   cuts: WhiteCut[];
@@ -91,6 +129,7 @@ function term(name:string) {
   // Preserve all qualifiers (including left/right and front/rear).
   if (/^(边撑|侧支架)$/.test(key)) return "侧支架";
   if (/^(坐垫|座垫|座椅|车座)$/.test(key)) return "座垫";
+  if (/^(左|右)?(握拳的手|拳头)$/.test(key)) return key.replace("握拳的手","拳头");
   if (/^(手|脚|头|腿|颈|腰|脸|背|胸)部$/.test(key)) return key.slice(0,1);
   return key;
 }
@@ -99,11 +138,13 @@ function term(name:string) {
 // review calls it an arm and another calls it a leg. Keep both manual choices.
 export function limb(name:string) {
   const s=term(name);
-  if (/^(左|右)?(手|拳头|握拳的手|手腕|手掌|前臂|上臂|手臂|小臂|袖口|衣袖|手肘|肘部|手套|上肢)$|\b(arm|forearm|fist|hand|wrist|sleeve|elbow|glove)\b/.test(s)) return "arm";
+  if (/\b(swingarm|swing arm|control arm|wiper arm|bracket|mount|socket|coupler|connector|interface)\b/.test(s)) return;
+  if (/^(左|右)?(手|拳头|手腕|手掌|手指|张开的手|张开的手掌|前臂|上臂|手臂|小臂|袖口|衣袖|手肘|肘部|手套|上肢)$|\b(arm|forearm|fist|hand|wrist|sleeve|elbow|glove)\b/.test(s)) return "arm";
   if (/^(左|右)?(脚|鞋|靴子?|脚掌|踝部|脚踝|腿|小腿|大腿|裤腿|膝部|膝盖|下肢)$|\b(leg|calf|ankle|shoe|boot|foot|thigh|knee)\b/.test(s)) return "leg";
 }
 
-export function reconcile(numbers: Map<string, number>, observations: Names[], cuts:WhiteCut[] = []) {
+export function reconcile(numbers: Map<string, number>, observations: Names[], cuts:WhiteCut[] = [],
+  constraints?: SkeletalConstraints) {
   const result = new Map<string, WhiteName>();
   for (const [id, number] of numbers) {
     const votes = new Map<string, {name:string; count:number}>();
@@ -117,14 +158,20 @@ export function reconcile(numbers: Map<string, number>, observations: Names[], c
     if (!votes.size) continue;
     const ordered = [...votes.values()].sort((a,b) => b.count-a.count);
     const allow = ordered[0].count >= 2 && !observations.some(o => o.split.has(id));
-    result.set(id,{number,choices:ordered.map(v=>v.name),suggested:allow ? ordered[0].name : undefined});
+    const row: WhiteName = {number,choices:ordered.map(v=>v.name),suggested:allow ? ordered[0].name : undefined};
+    const conflict = row.suggested && constraints?.conflictingLabel(id,row.suggested);
+    if (conflict) {
+      row.skeletalConflict=conflict;
+      delete row.suggested;
+    }
+    result.set(id,row);
   }
   for (const cut of cuts) {
-    const rows=cut.children.map(c=>result.get(c.id));
-    const families=new Set(rows.flatMap(r=>r?.choices.map(limb).filter(Boolean) ?? []));
-    if (families.size>1) for (const row of rows) {
+    const families=new Set(cut.children.flatMap(c=>result.get(c.id)?.choices.map(limb).filter(Boolean) ?? []));
+    if (cut.reviewOnly || families.size>1) for (const child of cut.children) {
+      const row = result.get(child.id);
       if (!row) continue;
-      row.poseConflict=true;
+      if (families.size>1) row.poseConflict=true;
       delete row.suggested;
     }
   }
@@ -144,7 +191,7 @@ export type WhiteMerge = { name: string; members: string[] };
 // Greedily grow connected components. A veto between ANY two members also
 // blocks indirect paths through a third patch (e.g. around a sharp crease).
 export function mergeWhiteRegions(graph: Topology, observations: Names[],
-  names: Map<string,WhiteName>, cuts: WhiteCut[]) {
+  names: Map<string,WhiteName>, cuts: WhiteCut[], constraints?: SkeletalConstraints) {
   const edges: {a:string; b:string; votes:number; score:number}[] = [];
   const barriers = new Map<string,Set<string>>();
   function block(a:string,b:string) {
@@ -177,7 +224,8 @@ export function mergeWhiteRegions(graph: Topology, observations: Names[],
   const clusters = new Map<string,Set<string>>();
   for (const {a,b} of edges) {
     const x=clusters.get(a) ?? new Set([a]), y=clusters.get(b) ?? new Set([b]);
-    if (x===y || [...x].some(i=>[...y].some(j=>barriers.get(i)?.has(j)))) continue;
+    if (x===y || [...x].some(i=>[...y].some(j=>
+      barriers.get(i)?.has(j) || constraints?.blocksMerge(i,j)))) continue;
     const joined=new Set([...x,...y]);
     for (const key of joined) clusters.set(key,joined);
   }

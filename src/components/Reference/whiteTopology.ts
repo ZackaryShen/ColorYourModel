@@ -1,3 +1,4 @@
+import { limbJointCollector } from "./whiteLimbJoint";
 import { traceSkeleton, type Branch, type SkeletonPlan } from "./whiteSkeleton";
 import type { MeshData } from "../../types/mesh";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
@@ -79,6 +80,9 @@ export function whiteTopology({mesh: {vertices:v,faces:f},groups,skeleton}: Topo
     const u=v[k]-v[i], w=v[k+1]-v[i+1], t=v[k+2]-v[i+2];
     return [y*t-z*w,z*u-x*t,x*w-y*u];
   }
+  const mesh={vertices:v,faces:f};
+  const branches=skeleton && traceSkeleton(mesh,groups,skeleton,scale);
+  const limbs=branches?.length ? limbJointCollector(mesh,groups,owners,branches) : undefined;
   const pairs = new Map<number,Join>();
   sharedEdges(v.length/3,f.length/3,e=>f[e],(i,j,left,right)=>{
     const a=Math.min(owners[left],owners[right]), b=Math.max(owners[left],owners[right]);
@@ -89,6 +93,7 @@ export function whiteTopology({mesh: {vertices:v,faces:f},groups,skeleton}: Topo
     if (!Number.isFinite(dot)) return;
     const angle=Math.acos(Math.max(-1,Math.min(1,dot)))*180/Math.PI;
     const length=Math.hypot(v[3*i]-v[3*j],v[3*i+1]-v[3*j+1],v[3*i+2]-v[3*j+2]);
+    limbs?.visit(i,j,left,right,length);
     const pair=pairs.get(key) ?? {a:groups[a].id,b:groups[b].id,edges:0,length:0,angle:0,sharp:0};
     pair.edges++;
     pair.angle+=angle*length;
@@ -100,7 +105,7 @@ export function whiteTopology({mesh: {vertices:v,faces:f},groups,skeleton}: Topo
     p.angle/=p.length;
     p.sharp/=p.length;
   }
-  const branches=skeleton && traceSkeleton({vertices:v,faces:f},groups,skeleton,scale);
+  limbs?.finish();
   return {bounds, branches, joins:[...pairs.values()].sort((a,b)=>b.length-a.length)};
 }
 

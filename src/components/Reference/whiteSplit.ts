@@ -6,7 +6,7 @@ import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 
 type Mesh = Pick<MeshData, "vertices" | "faces">;
 export type SplitJob = { mode: "white-split"; mesh: Mesh; groups: Group[]; requested: string[] };
-export type WhiteCut = { parent: string; children: Group[]; joint?: Joint };
+export type WhiteCut = { parent: string; children: Group[]; joint?: Joint; reviewOnly?: true };
 type Point = [number, number];
 
 function hullArea(points: Point[]) {

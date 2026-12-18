@@ -200,6 +200,30 @@ fn skeleton_prompt(paths: &[[u32; 5]], shown: &BTreeSet<u32>) -> Result<String, 
     Ok(format!("{}Surface paths: {}. {hypotheses}", include_str!("white_skeleton.txt"), json!(paths)))
 }
 
+fn limb_prompt(limbs: &[[u32; 4]], visible: &[Vec<u32>]) -> Result<String, String> {
+    if limbs.is_empty() {
+        return Ok(String::new());
+    }
+    let mut seen = BTreeSet::new();
+    for &[proximal, distal, bend, root] in limbs {
+        if proximal == 0 || distal == 0 || proximal == distal || bend > 180 || root > 2
+            || !visible.iter().any(|row| row.contains(&proximal) && row.contains(&distal))
+            || !seen.insert((proximal.min(distal), proximal.max(distal)))
+        {
+            return Err("Invalid limb evidence".into());
+        }
+    }
+    Ok(format!(
+        "Local mesh connections [proximal ID, distal ID, bend degrees, root code]: {}. \
+         The bend is estimated using the centers of local sections on either side of the seam. \
+         Root codes are tentative attachments: 0 unknown, 1 upper body, 2 pelvis. \
+         Code 0 means this section does not establish its attachment. Treat surface distances as possibilities to check. \
+         Use the images and other surfaces to check the connection and names. \
+         The geometry alone does not identify a joint type or pose, or justify merging regions. ",
+        json!(limbs)
+    ))
+}
+
 #[tauri::command]
 pub async fn inspect_white_mesh(
     config: VisionConfig,
@@ -210,6 +234,7 @@ pub async fn inspect_white_mesh(
     joints: Option<Vec<[u32; 2]>>,
     contacts: Option<Vec<[u32; 5]>>,
     paths: Option<Vec<[u32; 5]>>,
+    limbs: Option<Vec<[u32; 4]>>,
     detail: bool,
     language: String,
 ) -> Result<Value, String> {
@@ -266,7 +291,8 @@ pub async fn inspect_white_mesh(
         format!("{}Joint pairs: {}. ", include_str!("white_joint.txt"), json!(joints))
     };
     let skeleton = skeleton_prompt(&paths.unwrap_or_default(), &shown)?;
-    let prompt = format!("{guide}{poses}{support}{skeleton}Visible IDs per image: {}. Boxes: {}. Links: {}. Write names in {lang}.",
+    let connections = limb_prompt(&limbs.unwrap_or_default(), &visible)?;
+    let prompt = format!("{guide}{poses}{support}{skeleton}{connections}Visible IDs per image: {}. Boxes: {}. Links: {}. Write names in {lang}.",
         json!(visible), json!(boxes), json!(links));
     let urls: Vec<_> = images.iter().map(String::as_str).collect();
     let result = complete_semantic(&config, &prompt, &urls).await?;
@@ -1360,6 +1386,20 @@ pub async fn analyze_semantic_reference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limb_evidence_requires_a_shared_view_and_valid_geometry() {
+        let visible = vec![vec![1, 2], vec![2, 3]];
+        let prompt = |rows: &[[u32; 4]]| limb_prompt(rows, &visible);
+        assert_eq!(prompt(&[]).unwrap(), "");
+        assert!(prompt(&[[1, 2, 180, 0], [2, 3, 0, 2]])
+            .unwrap()
+            .contains("[[1,2,180,0],[2,3,0,2]]"));
+        for invalid in [[1, 3, 0, 1], [1, 4, 0, 1], [1, 1, 0, 1], [1, 2, 181, 1], [1, 2, 0, 3]] {
+            assert!(prompt(&[invalid]).is_err());
+        }
+        assert!(prompt(&[[1, 2, 40, 1], [2, 1, 40, 1]]).is_err());
+    }
 
     #[test]
     fn skeletal_paths_require_two_consistent_routes_and_visible_ids() {

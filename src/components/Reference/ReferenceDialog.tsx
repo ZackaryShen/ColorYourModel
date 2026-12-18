@@ -449,8 +449,9 @@ export function ReferenceDialog({
           () => new Worker(new URL("./band.worker.ts",import.meta.url),{type:"module"}),
           {mode:"white-topology",mesh:{vertices:bound.mesh.vertices,faces:bound.mesh.faces},groups,skeleton},current),
         capture: (review,roll) => scene.meshViews(review,roll),
-        inspect: ({images,visible,boxes,links,joints,contacts,paths},detail) => invoke("inspect_white_mesh",{
-          config,images,visible,boxes,links,detail,language,...(joints?.length ? {joints} : {}),...(contacts.length ? {contacts} : {}),...(paths.length ? {paths} : {}),
+        inspect: ({images,visible,boxes,links,joints,contacts,paths,limbs},detail) => invoke("inspect_white_mesh",{
+          config,images,visible,boxes,links,detail,language,...(joints?.length ? {joints} : {}),
+          ...(contacts.length ? {contacts} : {}),...(paths.length ? {paths} : {}),...(limbs.length ? {limbs} : {}),
         }),
         cut: (groups,requested) => requestReferenceBand<WhiteCut[]>(
           () => new Worker(new URL("./band.worker.ts",import.meta.url),{type:"module"}),
@@ -1494,8 +1495,8 @@ export function ReferenceDialog({
                 l("配置白模识别服务", "Configure mesh recognition")}
             </button>
             {providerConfigured && <small style={{overflowWrap:"anywhere"}}>
-              {l("发送白模与局部视图、编号、相对尺寸、共边、支撑截面和人物肢体路径信息。不发送参考图或网格文件。最多请求 3 次。服务地址 ",
-                "Sends renders, IDs, normalized bounds, seams, support sections and limb paths. No photos or mesh files. Up to 3 requests to ")}
+              {l("发送白模与局部视图、编号、相对尺寸、共边、支撑截面、人物连接路径和局部折角。不发送参考图或网格文件。最多请求 3 次。服务地址 ",
+                "Sends renders, IDs, normalized bounds, seams, support sections, possible limb connections and local bend angles. No photos or mesh files. Up to 3 requests to ")}
               {config.endpoint}
             </small>}
           </>}

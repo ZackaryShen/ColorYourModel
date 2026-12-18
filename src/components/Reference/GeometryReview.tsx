@@ -301,11 +301,19 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
 
 function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
   const review = r.white!;
+  const manualCuts = new Set(review.cuts.filter(c => c.reviewOnly && r.cuts.has(c.parent))
+    .flatMap(c => c.children.map(g => g.id)));
   const rows = r.groups.flatMap(g => {
     const info = review.names.get(g.id);
     return info ? [{g,info}] : [];
-  }).sort((a,b) => Number(!!b.info.poseConflict)-Number(!!a.info.poseConflict) ||
+  }).sort((a,b) => Number(manualCuts.has(b.g.id))-Number(manualCuts.has(a.g.id)) ||
+    Number(!!(b.info.poseConflict || b.info.skeletalConflict)) -
+    Number(!!(a.info.poseConflict || a.info.skeletalConflict)) ||
     Number(!!b.info.suggested)-Number(!!a.info.suggested) || a.info.number-b.info.number);
+  const connections = new Map(review.branches?.flatMap(({joint}) => {
+    if (!joint || !review.names.has(joint.proximal) || !review.names.has(joint.distal)) return [];
+    return [[joint.distal,joint] as const];
+  }));
   const confirmed = rows.filter(row => row.info.suggested).length;
   return <>
     <strong>{zh ? "白模多视角识别" : "Multi-view mesh review"}</strong>
@@ -314,9 +322,15 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
     <small>{zh ? `多轮同名 ${confirmed} 区，其余 ${rows.length-confirmed} 区待核对。未选名称的区域保留编号。`
       : `${confirmed} names agree, ${rows.length-confirmed} need review. Unnamed regions keep their IDs.`}</small>
     {!!review.branches?.length && <details>
-      <summary>{zh ? "人物连接路径（假设）" : "Possible limb connections"}</summary>
-      <small>{zh ? "箭头标出沿网格途经的肢体分区。以首轮头胸和腰胯为终点，模型最长边计为 100。路径仅供核对。" :
-        "Arrows show limb regions along the surface to tentative upper and lower roots. The longest model span is 100. Check each path."}</small>
+      <summary>{zh ? "人物网格连接证据" : "Limb connection evidence"}</summary>
+      <small>{zh ? "路径沿网格连接到多视角支持的头胸或腰胯候选，模型最长边计为 100。" :
+        "Surface paths lead to possible upper-body or pelvis landmarks supported across views. The longest model span is 100."}</small>
+      {[...connections.values()].map(({proximal,distal,bendDegrees,root}) =>
+        <div key={distal}><small>
+          #{review.names.get(proximal)!.number} → #{review.names.get(distal)!.number} · {zh ? "截面折角" : "Bend at section"} {Math.round(bendDegrees)}°
+          {root === "upper" ? (zh ? " · 偏向头胸" : " · toward upper body") :
+            root === "lower" ? (zh ? " · 偏向腰胯" : " · toward pelvis") : (zh ? " · 归属待核对" : " · attachment unclear")}
+        </small></div>)}
       {review.branches.map(({target,upper,lower})=>{
         const path=(route:typeof upper, label:string)=> {
           if (!route) return null;
@@ -356,9 +370,15 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
           return "#"+n.number+" "+(n.suggested ?? (zh ? "待核对" : "Check"));
         }).join(" / ")}
       </label>
+      {c.reviewOnly && <small>{zh ? "背面与局部识别的拆分判断有分歧。可预览两块并手选名称。" :
+        "The reverse and detail views disagree on the split. Preview both regions to choose names manually."}</small>}
       {c.children.some(g=>review.names.get(g.id)?.poseConflict) && <small>
         {zh ? "手臂与腿部的判断有冲突，请核对拆分后的名称。" :
           "Arm and leg predictions conflict. Enable the split to check both names."}
+      </small>}
+      {c.children.some(g=>review.names.get(g.id)?.skeletalConflict) && <small>
+        {zh ? "网格连接与部分命名有冲突。展开拆分后可手选名称。" :
+          "Mesh connections conflict with some names. Preview the split to choose names manually."}
       </small>}
     </Fragment>)}
     <div className="reference-geometry-list">{rows.map(({g,info}) => <label key={g.id}>
@@ -375,7 +395,10 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
         <option value="">{zh ? "保留编号" : "Keep ID"}</option>
         {info.choices.map(name => <option key={name} value={name}>{name}</option>)}
       </select>
-      {!info.suggested && <small>{zh ? "待核对" : "Check"}</small>}
+      {info.skeletalConflict ? <small>{info.skeletalConflict.root === "upper"
+        ? (zh ? "多轮命名与通向头胸的连接冲突" : "Repeated name conflicts with upper-body connection")
+        : (zh ? "多轮命名与通向腰胯的连接冲突" : "Repeated name conflicts with pelvis connection")}</small>
+        : !info.suggested && <small>{zh ? "待核对" : "Check"}</small>}
     </label>)}</div>
     <details><summary>{zh ? "查看 AI 收到的白模视图" : "Inspect the views sent to AI"}</summary>
       {review.guides.map((url,i) => {

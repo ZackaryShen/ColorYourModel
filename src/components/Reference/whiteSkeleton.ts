@@ -2,35 +2,63 @@ import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 import type { MeshData } from "../../types/mesh";
 import type { WhiteCut } from "./whiteSplit";
 import { limb } from "./whiteReview";
+import type { LimbJoint } from "./whiteLimbJoint";
 
 type Mesh = Pick<MeshData,"vertices"|"faces">;
-export type SkeletonPlan = { upper?:string; lower?:string; tips:string[]; exclude:string[] };
+export type SkeletonPlan = { upper?:string; lower?:string; tips:string[]; exclude:string[]; uncertain?:string[] };
 export type Branch = {
   target:string;
   upper?:Route;
   lower?:Route;
+  joint?:LimbJoint;
 };
-type Route = { root:string; distance:number; via:string[] };
+type Route = { root:string; distance:number; via:string[]; uncertain?:true };
+const anchorPatterns={
+  upper:[/^(胸部?|胸甲|胸膛|胸肩躯干|上身|上半身|chest|breastplate|upper torso)$/,
+    /^(颈部?|脖子|头部?|neck|head)$/, /^(脸部?|面部|face)$/, /^(马甲|背心|vest|waistcoat)$/],
+  lower:[/^(骨盆|髋部?|腰部?|腰胯部?|pelvis|hips?|waist)$/, /^(臀部?|buttocks)$/, /^(腰带|belt)$/],
+};
+const normalize=(name:string)=>name.normalize("NFKC").trim().toLowerCase();
+export function skeletonAnchor(name:string) {
+  const label=normalize(name);
+  return (["upper","lower"] as const).find(side=>anchorPatterns[side].some(pattern=>pattern.test(label)));
+}
+
+export function skeletonLimb(name:string) {
+  const direction=/^(?:身体|侧面|左前|右前|左后|右后|左侧|右侧|前侧|后侧|内侧|外侧|左|右|前|后)[的\s]*/;
+  let label=normalize(name).replace(/(?:[的\s]*(?:左侧|右侧|前侧|后侧|内侧|外侧))$/, "");
+  while (direction.test(label)) {
+    if (limb(label)) return true;
+    label=label.replace(direction, "");
+  }
+  return Boolean(limb(label) || /^(upper limb|lower limb)$/.test(label));
+}
+
+export function skeletonUncertain(name:string) {
+  return /特效|树干|云团|火焰|鬼火|支撑|尖刺|烟雾|\b(effects?|flames?|smoke|props?|tree|trunk|supports?|spikes?)\b/.test(normalize(name));
+}
 
 // The first pass supplies hypotheses only. In particular a "shoe" and a
 // "hand" are identical requests for an independent trace to the same roots.
 export function skeletonPlan(names:Map<string,string>,cuts:WhiteCut[]):SkeletonPlan | undefined {
   const split = new Map(cuts.map(c=>[c.parent,c]));
-  const labels = [...names].map(([id,s])=>[id,s.normalize("NFKC").trim().toLowerCase()]);
+  const labels = [...names].map(([id,s])=>[id,normalize(s)]);
   const root = (...terms:RegExp[]) => {
     for (const pattern of terms) {
       const hits=labels.filter(([id,s])=>!split.has(id) && pattern.test(s));
       if (hits.length) return hits.length===1 ? hits[0][0] : undefined;
     }
   };
-  const upper=root(/^(胸部?|胸甲|胸膛|上身|上半身|chest|breastplate|upper torso)$/,
-    /^(颈部?|脖子|头部?|neck|head)$/, /^(马甲|背心|vest|waistcoat)$/);
-  const lower=root(/^(骨盆|髋部?|腰部?|pelvis|hips?|waist)$/, /^(腰带|belt)$/);
+  const upper=root(...anchorPatterns.upper), lower=root(...anchorPatterns.lower);
   const exclude=labels.filter(([,s])=>/^(底座|地台|平台|base|pedestal|platform)$/.test(s)).map(([id])=>id);
-  const limbs=labels.filter(([,s])=>limb(s) || /^(upper limb|lower limb)$/.test(s));
+  const limbs=labels.filter(([,s])=>skeletonLimb(s) && !skeletonUncertain(s));
   if ((!upper && !lower) || limbs.length<2) return;
   const tips=limbs.flatMap(([id])=>split.get(id)?.children.map(g=>g.id) ?? [id]);
-  return {upper,lower,tips,exclude};
+  // Props can carry the surface path in a fused print. Keep those paths as
+  // hypotheses but do not infer limb ownership from a route along a prop.
+  const uncertain=labels.filter(([,s])=>skeletonUncertain(s))
+    .flatMap(([id])=>split.get(id)?.children.map(g=>g.id) ?? [id]);
+  return {upper,lower,tips,exclude,...(uncertain.length ? {uncertain} : {})};
 }
 
 // Represent each surface by its indexed vertex nearest the area centroid.
@@ -62,7 +90,7 @@ function landmark({vertices:v,faces:f}:Mesh, group:Group) {
 // Never weld nearby vertices or reuse these paths as CYM merge permission.
 export function traceSkeleton(mesh:Mesh, groups:Group[], plan:SkeletonPlan, scale:number) {
   const {vertices:v,faces:f}=mesh, n=v.length/3;
-  const tips=new Set(plan.tips);
+  const tips=new Set(plan.tips), uncertain=new Set(plan.uncertain);
   const assembly=(id:string)=>id.split(":").slice(0,3).join(":");
   const ranges=new Map<string,number>();
   const part=new Int32Array(n);
@@ -158,16 +186,18 @@ export function traceSkeleton(mesh:Mesh, groups:Group[], plan:SkeletonPlan, scal
       const tip=marks.get(target)!;
       if (!Number.isFinite(dist[tip]) || tip===root) continue;
       const path=[tip], lengths=new Map<string,number>();
+      let propLength=0;
       for (let i:number=tip;i!==root;i=previous[i]) {
         path.push(previous[i]);
         const g=groups[region[i]]?.id;
-        if (g && g!==id && g!==target && tips.has(g))
-          lengths.set(g,(lengths.get(g) ?? 0)+(dist[i]-dist[previous[i]])*scale);
+        const length=(dist[i]-dist[previous[i]])*scale;
+        if (uncertain.has(g)) propLength+=length;
+        if (g && g!==id && g!==target && tips.has(g)) lengths.set(g,(lengths.get(g) ?? 0)+length);
       }
       if (!bypass(path,tip,root)) continue;
       // Ignore incidental grazes shorter than two normalized box units.
       const via=[...lengths].filter(([,length])=>length>=2).map(([key])=>key);
-      branch[side]={root:id,distance:Math.round(dist[tip]*scale),via};
+      branch[side]={root:id,distance:Math.round(dist[tip]*scale),via,...(propLength>=2 ? {uncertain:true} : {})};
     }
   }
   return branches.filter(b=>b.upper || b.lower);
@@ -189,11 +219,23 @@ export function skeletonHints(branches:Branch[], numbers:Map<string,number>, vis
   });
 }
 
-// A distal patch must pass through the same sibling on both routes. The
-// joint axis points from child 0 to child 1, independent of the camera.
+// Send joints only when both numbered regions are visible on the same sheet.
+export function limbHints(branches:Branch[], numbers:Map<string,number>, visible:number[][]) {
+  return branches.flatMap(({joint})=>{
+    if (!joint) return [];
+    const near=numbers.get(joint.proximal), far=numbers.get(joint.distal);
+    if (!near || !far || !visible.some(row=>row.includes(near) && row.includes(far))) return [];
+    return [[near,far,Math.round(joint.bendDegrees),joint.root==="upper" ? 1 : joint.root==="lower" ? 2 : 0]];
+  });
+}
+
 export function orientJoints(cuts:WhiteCut[], branches:Branch[]) {
   return cuts.map(cut=>{
     if (!cut.joint) return cut;
+    const ids=cut.children.map(g=>g.id);
+    const joint=branches.find(b=>b.joint && ids.includes(b.joint.proximal) && ids.includes(b.joint.distal))?.joint;
+    if (joint) return {...cut,joint:{...cut.joint,center:joint.center,axis:joint.axis.map(x=>-x),proximal:joint.proximal}};
+    // Keep the route-only camera angle separate from verified joint evidence.
     for (const [i,child] of cut.children.entries()) {
       const tip=branches.find(b=>b.target===child.id);
       const near=branches.find(b=>b.target===cut.children[1-i].id);
