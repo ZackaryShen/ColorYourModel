@@ -1,10 +1,11 @@
-import type { Branch } from "./whiteSkeleton";
+import { skeletonUncertain, type Branch } from "./whiteSkeleton";
 import { limb, qualifiedLimb, term } from "./whiteVocabulary";
 import type { SkeletalConflict, SkeletalConstraints } from "./whiteConstraints";
 import type { Topology } from "./whiteTopology";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 import type { WhiteCut } from "./whiteSplit";
 import type { PoseDecision, WhitePoseVote } from "./whitePoseVote";
+import type { ReverseLimbEvidence } from "./whiteReverseEvidence";
 
 export { limb } from "./whiteVocabulary";
 
@@ -125,6 +126,8 @@ export interface WhiteName {
   skeletalConflict?: SkeletalConflict;
   poseEvidence?: PoseDecision;
   poseSuggestion?: string;
+  reverseEvidence?: ReverseLimbEvidence;
+  reverseSuggestion?: { part: "forearm" | "hand"; name?: string };
 }
 export interface WhiteReview {
   names: Map<string, WhiteName>;
@@ -135,6 +138,7 @@ export interface WhiteReview {
   calls: number;
   branches?: Branch[];
   poseVote?: WhitePoseVote;
+  reverseEvidence?: ReverseLimbEvidence[];
 }
 
 export function reconcile(numbers: Map<string, number>, observations: Names[], cuts:WhiteCut[] = [],
@@ -221,6 +225,46 @@ export function applyWhitePoseVote(names: Map<string, WhiteName>, vote: WhitePos
   }
 }
 
+export function reverseLegName(name: string) {
+  return !skeletonUncertain(name) && (qualifiedLimb(name)==="leg" ||
+    /^(?:左侧|右侧|左|右)?(?:小腿|大腿|下肢|裤腿|脚踝|膝盖|鞋)(?:的)?(?:末端|近端|远端|上段|下段)$/.test(term(name)));
+}
+
+export function applyWhiteReverseEvidence(names: ReadonlyMap<string, WhiteName>, evidence: ReverseLimbEvidence[],
+  vote: WhitePoseVote, observations: Names[], visible: ReadonlySet<string>) {
+  const corrected = new Map(names);
+  const protectedIds = new Set([
+    ...vote.decisions.flatMap(decision=>decision.role==="unknown" ? [] : decision.members),
+    ...evidence.flatMap(chain=>chain.legSupports.flatMap(support=>support.members)),
+    ...evidence.flatMap(chain=>chain.hips.map(hip=>hip.limb)),
+  ]);
+  const split = new Set(observations.flatMap(pass=>[...pass.split]));
+  const hasLegName = (row?: WhiteName) => row?.choices.some(reverseLegName) ?? false;
+  const partNames = {
+    forearm:/^(?:(?:左|右|内侧|外侧|前侧|后侧)(?:的|\s)*)*(?:前臂|小臂)$|^(?:(?:left|right) )?(?:forearm|lower arm)$/,
+    hand:/^(?:左|右)?(?:手|手掌|拳头|张开的手|张开的手掌)$|^(?:(?:left|right) )?(?:hand|palm|fist|clenched hand)$/,
+  };
+  for (const chain of evidence) {
+    if (![chain.proximal,chain.distal].some(id=>hasLegName(names.get(id)))) continue;
+    const upper = chain.extraContact.member===chain.distal &&
+      chain.upperWitness?.proximalTube.members.includes(chain.proximal);
+    for (const [part,id] of [["forearm",chain.proximal],["hand",chain.distal]] as const) {
+      const row = names.get(id);
+      if (!row || !visible.has(id) || protectedIds.has(id) || row.skeletalConflict ||
+          (row.suggested && !reverseLegName(row.suggested))) continue;
+      const name = row.choices.find(choice=>partNames[part].test(term(choice)));
+      const maySuggest = upper && !split.has(id);
+      if (!hasLegName(row) && !(maySuggest && name)) continue;
+      const next: WhiteName = {...row,reverseEvidence:chain};
+      delete next.suggested;
+      delete next.poseSuggestion;
+      if (maySuggest) next.reverseSuggestion = {part,name};
+      corrected.set(id,next);
+    }
+  }
+  return corrected;
+}
+
 export function namedGroups(groups:Group[], review: WhiteReview, enabled: Set<string>, names: Map<string,string>) {
   const changed = replaceParents(groups,review.cuts.filter(c => enabled.has(c.parent)));
   return changed.map(g => {
@@ -245,7 +289,7 @@ export function mergeWhiteRegions(graph: Topology, observations: Names[],
   for (const {a,b,length,angle,sharp,edges:count} of graph.joins) {
     if (split.has(a) || split.has(b)) continue;
     const leftRow=names.get(a), rightRow=names.get(b);
-    if (leftRow?.poseSuggestion || rightRow?.poseSuggestion) continue;
+    if (leftRow?.poseSuggestion || rightRow?.poseSuggestion || leftRow?.reverseEvidence || rightRow?.reverseEvidence) continue;
     const left=leftRow?.suggested, right=rightRow?.suggested;
     if (!left || !right || term(left)!==term(right)) continue;
     // Distinct authored ranges are independent pieces even if welded by an importer.

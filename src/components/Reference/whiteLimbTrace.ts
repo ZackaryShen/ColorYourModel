@@ -3,6 +3,7 @@ import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 import type { MeshData } from "../../types/mesh";
 import type { LimbJoint } from "./whiteLimbJoint";
 import type { Branch } from "./whiteSkeleton";
+import { sharedEdges } from "./whiteTopology";
 
 type Mesh = Pick<MeshData, "vertices" | "faces">;
 export type LimbTraceSection = {
@@ -419,4 +420,42 @@ export function probeBodySections(
       ...sectionOf(ring), faces: ring.faces, owner: groups[ring.parent]?.id,
     }));
   });
+}
+
+export function measureCutRim(
+  mesh: Mesh, proximal: Group, distal: Group, direction: readonly number[],
+): Omit<LimbJoint,"bendDegrees" | "root"> | undefined {
+  const faces = [...proximal.faceIndices, ...distal.faceIndices];
+  const count = proximal.faceIndices.length;
+  const links = new Map<number, number[]>();
+  const vertices = mesh.vertices;
+  const center = new Vector3(), p = new Vector3(), q = new Vector3();
+  let perimeter = 0;
+  sharedEdges(vertices.length / 3, faces.length,
+    e => mesh.faces[3 * faces[Math.floor(e / 3)] + e % 3], (a,b,left,right)=>{
+      if ((left < count) === (right < count)) return;
+      links.set(a, [...links.get(a) ?? [], b]);
+      links.set(b, [...links.get(b) ?? [], a]);
+      const span = p.fromArray(vertices, 3*a).distanceTo(q.fromArray(vertices, 3*b));
+      perimeter += span;
+      center.addScaledVector(p.add(q), span / 2);
+    });
+  if (!(perimeter > 0) || links.size < 8 || [...links.values()].some(row=>row.length!==2)) return;
+  center.divideScalar(perimeter);
+  const normal = new Vector3();
+  const start = links.keys().next().value!;
+  let at = start, last = -1, visited = 0;
+  do {
+    const [a,b] = links.get(at)!;
+    const next = a === last ? b : a;
+    normal.add(p.fromArray(vertices, 3*at).sub(center).cross(q.fromArray(vertices, 3*next).sub(center)));
+    [last,at] = [at,next];
+    visited++;
+  } while (at !== start && visited < links.size);
+  if (visited !== links.size || at !== start) return;
+  const radius = Math.sqrt(normal.length() / (2 * Math.PI));
+  const axis = new Vector3().fromArray(direction).normalize();
+  if (!(radius > 0) || Math.abs(normal.normalize().dot(axis)) < .65 ||
+      [...links.keys()].some(vertex=>p.fromArray(vertices,3*vertex).distanceTo(center)>2.8*radius)) return;
+  return {proximal:proximal.id,distal:distal.id,center:center.toArray(),axis:axis.toArray(),radius};
 }

@@ -5,6 +5,7 @@ import { GeometryReview, useGeometryReview } from "./GeometryReview";
 import type { GeometryClass } from "./geometryClasses";
 import type { WhiteName } from "./whiteReview";
 import type { PoseDecision } from "./whitePoseVote";
+import type { ReverseLimbEvidence } from "./whiteReverseEvidence";
 
 it("leaves disputed names pending until chosen, without joining or retaining stale faces", () => {
   const ranges = [{ firstFace: 0, endFace: 4 }];
@@ -229,4 +230,53 @@ it("keeps an anchor-guided partition off until selected and lets both children b
   ]);
   act(()=>result.current.toggleCut("leg",false));
   expect(result.current.selected).toMatchObject([group]);
+});
+
+it("keeps reverse suggestions manual and identifies the two traced leg supports independently of raw choices", () => {
+  const ids = ["a","b","left","right","effect"];
+  const groups = ids.map((id,i)=>({id,name:id,faceIndices:[i],source:null}));
+  const hips: ReverseLimbEvidence["hips"] = ["left","right"].map((limb,i)=>({
+    kind:"hip",root:"hip",limb,center:[i,0,1],axis:[0,0,-1],radius:1,witnesses:["hip",limb],
+  })) as ReverseLimbEvidence["hips"];
+  const reverseEvidence: ReverseLimbEvidence = {
+    proximal:"a",distal:"b",members:["a","b"],hips,
+    legSupports:[{members:["left","effect"],center:[0,0,0]},{members:["right"],center:[1,0,0]}],
+    extraContact:{member:"b",center:[2,0,0]},
+    upperWitness:{proximalTube:{members:["a"],sections:5,length:1},terminal:{kind:"compact-end",reachRatio:1,relativeArea:1}},
+  };
+  function Harness() {
+    const review = useGeometryReview([],undefined,false);
+    useEffect(() => {
+      review.showLocal({groups,pending:groups.length,split:0});
+      review.showWhite({
+        names:new Map<string, WhiteName>([
+          ["a",{number:25,choices:["Calf"],suggested:"Calf",reverseEvidence,reverseSuggestion:{part:"forearm"}}],
+          ["b",{number:28,choices:["Fist"],reverseEvidence,reverseSuggestion:{part:"hand",name:"Fist"}}],
+          ["left",{number:15,choices:["Leg"],suggested:"Leg"}],
+          ["right",{number:16,choices:["Leg"],suggested:"Leg"}],
+          ["effect",{number:14,choices:["Effect"],suggested:"Effect"}],
+        ]),
+        cuts:[],merges:[{name:"Calf",members:["a","b"]}],guides:[],detailIds:[],calls:3,
+      });
+    },[]);
+    return createElement("div",null,
+      createElement(GeometryReview,{review,zh:false,disabled:false,onPickStart:()=>{},items:[],onClassify:()=>{},references:[]}),
+      createElement("output",null,review.selected?.map(part=>part.name).join("|")));
+  }
+  render(createElement(Harness));
+  const output = screen.getByRole("status");
+  const name = screen.getByLabelText("Region name 25") as HTMLSelectElement;
+  expect(name.value).toBe("");
+  expect(name.querySelector('optgroup[label="Geometry suggestion"]')?.textContent).toBe("Forearm");
+  expect(name.querySelector('optgroup[label="Original AI names"]')?.textContent).toBe("Calf");
+  const hand = screen.getByLabelText("Region name 28") as HTMLSelectElement;
+  expect(hand.querySelectorAll('option[value="Fist"]')).toHaveLength(1);
+  expect(screen.getByText(/3 names agree, 2 need review/)).toBeTruthy();
+  fireEvent.click(screen.getByText("Geometry checks on limb names"));
+  const explanation = screen.getByText(/Each hip connects to a separate foot support/);
+  expect(explanation.textContent).toContain("#15 / #16");
+  expect(explanation.textContent).not.toContain("#14");
+  fireEvent.change(name,{target:{value:"Forearm"}});
+  expect(output.textContent).toContain("Forearm");
+  expect((screen.getByRole("checkbox",{name:/Merge Calf/}) as HTMLInputElement).disabled).toBe(true);
 });

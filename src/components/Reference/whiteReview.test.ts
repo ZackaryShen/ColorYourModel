@@ -1,8 +1,10 @@
 // @vitest-environment node
 import { expect, it } from "vitest";
 import { createOpenSCAD } from "openscad-wasm";
-import { applyWhitePoseVote, mergeWhiteRegions, namedGroups, readNames, reconcile, reviewWhiteCuts, splitTargets } from "./whiteReview";
+import { applyWhitePoseVote, applyWhiteReverseEvidence, mergeWhiteRegions, namedGroups, readNames, reconcile,
+  reviewWhiteCuts, splitTargets } from "./whiteReview";
 import type { WhitePoseVote } from "./whitePoseVote";
+import type { ReverseLimbEvidence } from "./whiteReverseEvidence";
 import { splitWhiteMesh, type WhiteCut } from "./whiteSplit";
 
 const numbers = new Map([["a",1], ["b",2], ["c",3]]);
@@ -76,6 +78,49 @@ it("allows two agreeing observations but preserves qualifiers and vetoes a split
   expect(result.get("a")).toEqual({number:1, choices:["坐垫","油箱"], suggested:"坐垫"});
   expect(result.get("b")?.suggested).toBeUndefined();
   expect(reconcile(numbers,[read([],[1]),b,c]).get("a")?.suggested).toBeUndefined();
+});
+
+it("vetoes a repeated calf name without dropping AI options and only suggests a hand after independent evidence", () => {
+  const a = "geometry:0:8:a", b = "geometry:0:8:b", c = "geometry:0:8:c";
+  const map = new Map([[a,1],[b,2],[c,3]]);
+  const overview = readNames({parts:[[1,"小腿末端"],[2,"拳头"],[3,"小腿末端"]],split:[]},[[1,2,3]],map);
+  const second = readNames({parts:[[1,"小腿末端"],[3,"小腿末端"]],split:[]},[[1,2,3]],map);
+  const passes = [overview,second];
+  const rows = reconcile(map,passes);
+  const hips: ReverseLimbEvidence["hips"] = [c,"other leg"].map((limb,i) => ({
+    kind:"hip",center:[i,0,1],axis:[0,0,-1],radius:1,root:"torso",limb,witnesses:["torso",limb],
+  })) as ReverseLimbEvidence["hips"];
+  const evidence: ReverseLimbEvidence = {proximal:a,distal:b,members:[a,b],hips,
+    legSupports:[{members:[c],center:[0,0,0]},{members:["other leg"],center:[1,0,0]}],
+    extraContact:{member:b,center:[2,0,0]}};
+  const visible = new Set([a,b,c]);
+  const vote: WhitePoseVote = {hypotheses:[],decisions:[]};
+  const weak = applyWhiteReverseEvidence(rows,[evidence],vote,passes,visible);
+  expect(weak.get(a)?.choices).toEqual(["小腿末端"]);
+  expect(weak.get(a)?.suggested).toBeUndefined();
+  expect(weak.get(a)?.reverseSuggestion).toBeUndefined();
+  expect(weak.get(b)).toBe(rows.get(b));
+  expect(weak.get(c)?.suggested).toBe("小腿末端");
+  expect(rows.get(a)?.suggested).toBe("小腿末端");
+  const graph = {bounds:{},joins:[{a,b:c,edges:3,length:14,angle:0,sharp:0}]};
+  expect(mergeWhiteRegions(graph,passes,rows,[])).toHaveLength(1);
+  expect(mergeWhiteRegions(graph,passes,weak,[])).toEqual([]);
+
+  evidence.upperWitness = {
+    proximalTube:{members:[a],sections:4,length:4},
+    terminal:{kind:"compact-end",reachRatio:1.2,relativeArea:.6},
+  };
+  const arm = applyWhiteReverseEvidence(rows,[evidence],vote,passes,visible);
+  expect(arm.get(a)?.reverseSuggestion).toEqual({part:"forearm",name:undefined});
+  expect(arm.get(b)?.reverseSuggestion).toEqual({part:"hand",name:"拳头"});
+  const elbow = new Map(rows).set(b,{number:2,choices:["手肘","鞋"]});
+  expect(applyWhiteReverseEvidence(elbow,[evidence],vote,passes,visible).get(b)?.reverseSuggestion)
+    .toEqual({part:"hand",name:undefined});
+  const retained = new Map(rows).set(b,{number:2,choices:["拳头"],suggested:"拳头"});
+  expect(applyWhiteReverseEvidence(retained,[evidence],vote,passes,visible).get(b)).toBe(retained.get(b));
+
+  vote.decisions = [{members:[a],role:"leg",margin:4,scores:{leg:9,arm:5,unknown:5},reasons:[],suggestions:{}}];
+  expect(applyWhiteReverseEvidence(rows,[evidence],vote,passes,visible).get(a)).toBe(rows.get(a));
 });
 
 it("reserves space for both children and caps worker jobs", () => {

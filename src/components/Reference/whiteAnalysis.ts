@@ -4,15 +4,17 @@ import { qualifiedLimb, term } from "./whiteVocabulary";
 import { confirmedSkeletonPlan, poseSkeletonPlan, sameSkeletonPlan, skeletalConstraints, skeletonSupport } from "./whiteConstraints";
 import { graphHints, type Topology } from "./whiteTopology";
 import { whiteAtlas, detailAtlas, type WhiteView } from "./whiteAtlas";
-import { applyWhitePoseVote, mergeWhiteRegions, detailTargets, readNames, reconcile, replaceParents, reviewWhiteCuts, splitTargets,
+import { applyWhitePoseVote, applyWhiteReverseEvidence, mergeWhiteRegions, detailTargets, readNames, reconcile, replaceParents,
+  reviewWhiteCuts, reverseLegName, splitTargets,
   WHITE_CUT_LIMIT, WHITE_REGION_LIMIT, type Names, type WhiteReview } from "./whiteReview";
 import { voteWhitePose, type PoseObservation } from "./whitePoseVote";
 import type { WhiteCut } from "./whiteSplit";
 import type { BodyAnchorPlan } from "./whiteBodyAnchor";
+import type { ReverseEvidencePlan, ReverseLimbEvidence } from "./whiteReverseEvidence";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 
 type Atlas = ReturnType<typeof whiteAtlas>;
-type Step = "initial" | "split" | "rotate" | "detail";
+type Step = "initial" | "split" | "rotate" | "detail" | "verify";
 const anchorTorso = /^(躯干(?:外套)?|腰胯|腰布|裤腰|腰带|骨盆|髋部?|(?:upper |lower )?torso|pelvis|hips?|waistband)$/;
 
 export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
@@ -26,6 +28,8 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   }, detail: boolean) => Promise<unknown>;
   cut: (targets: Group[], requested: string[], branches?: Branch[], exclude?: string[],
     anchorPlan?: BodyAnchorPlan, anchorContacts?: readonly WhiteCut[]) => Promise<WhiteCut[] | null>;
+  measureReverse?: (regions: Group[], branches: Branch[], plan: ReverseEvidencePlan,
+    contacts: readonly WhiteCut[]) => Promise<ReverseLimbEvidence[] | null>;
 }): Promise<WhiteReview | null> {
   const check = () => {
     if (!io.current()) throw new DOMException("Cancelled", "AbortError");
@@ -181,8 +185,8 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   });
   const visible = new Set([...groups,...reviewedCuts.flatMap(cut=>cut.children)].map(g=>g.id));
   applyWhitePoseVote(names,poseVote,passes,reviewedCuts,visible);
-  const merges = mergeWhiteRegions(graph,passes,names,
-    cuts.filter(cut=>!cut.limb || manual.has(cut.parent)),constraints);
+  const mergeCuts = cuts.filter(cut=>!cut.limb || manual.has(cut.parent));
+  const merges = mergeWhiteRegions(graph,passes,names,mergeCuts,constraints);
   const available=new Set(replaceParents(groups,reviewedCuts).map(g=>g.id));
   const branches = confirmed && graph.branches?.filter(b => available.has(b.target) && names.has(b.target))
     .map(branch => {
@@ -192,10 +196,10 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
       return branch;
     });
   if (!names.size) return null;
-  const review = {names,cuts:reviewedCuts,guides,detailIds,calls,merges,branches,poseVote};
+  let review: WhiteReview = {names,cuts:reviewedCuts,guides,detailIds,calls,merges,branches,poseVote};
   const refinable = new Map(reviewedCuts.filter(cut=>cut.limb).map(cut=>[cut.parent,cut]));
   const hasRoom = reviewedCuts.length < WHITE_CUT_LIMIT;
-  if (!hasRoom && !refinable.size) return review;
+  if (!hasRoom && !refinable.size && !io.measureReverse) return review;
 
   const split = new Set(cuts.map(cut=>cut.parent));
   const votes = new Map<string, {arm: number; leg: number}>();
@@ -229,9 +233,9 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   const trunkCandidates = new Set([...(plan?.trunkCandidates ?? []),
     ...[...trunkCounts].flatMap(([id,count])=>count>=(plan ? 1 : 2) ? [id] : []),
   ].filter(id=>!excluded.has(id)));
-  if (!plan && (!trunkCandidates.size ||
-      armTips.filter(id=>classified.get(id)==="arm").length < 2 &&
-      legTips.filter(id=>classified.get(id)==="leg").length < 2)) return review;
+  const hasAnchorPlan = !!plan || trunkCandidates.size>0 &&
+    (armTips.filter(id=>classified.get(id)==="arm").length>=2 ||
+      legTips.filter(id=>classified.get(id)==="leg").length>=2);
   const recover = (id?:string) => id && active.has(id) && !excluded.has(id) ? id : undefined;
   const upper = recover(plan?.upper) ?? recover(skeleton?.upper);
   const lower = recover(plan?.lower) ?? recover(skeleton?.lower);
@@ -242,23 +246,54 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
     tips:plan?.tips ?? [],exclude:[...support],uncertain:[...uncertain]};
   const requested = groups.filter(g=>numbers.has(g.id) &&
     (refinable.has(g.id) || hasRoom && !split.has(g.id))).map(g=>g.id);
-  if (!requested.length || !(armTips.length || legTips.length)) return review;
+  const legHints = [...new Set(passes.flatMap(({names})=>[...names].flatMap(([id,name])=>
+    active.has(id) && !support.has(id) && reverseLegName(name) ? [id] : [])))];
+  const canSplit = hasAnchorPlan && requested.length > 0 && (armTips.length > 0 || legTips.length > 0);
+  const hasWitnesses = cuts.some(cut=>
+    (cut.joint?.support?.witnesses?.filter(depths=>depths.length===2 && depths.every(edges=>edges.length>0)).length ?? 0)>=3);
+  const measureReverse = hasWitnesses && legHints.length >= 2 && (lower || trunkCandidates.size)
+    ? io.measureReverse : undefined;
+  if (!canSplit && !measureReverse) return review;
 
   // The completed visual review is available even if this local refinement is stopped.
   io.reviewReady?.(review);
-  io.status("split");
-  const result = await io.cut(regions,requested,poseGraph.branches ?? [],anchorPlan.exclude,anchorPlan,cuts)
-    .catch(()=>null);
+  io.status(canSplit ? "split" : "verify");
+  const measuredBranches = poseGraph.branches ?? [];
+  const [result,reverseEvidence] = await Promise.all([
+    canSplit ? io.cut(regions,requested,measuredBranches,anchorPlan.exclude,anchorPlan,cuts).catch(()=>null) : null,
+    measureReverse ?
+      measureReverse(regions,measuredBranches,{...anchorPlan,legHints},cuts).catch(()=>null) : null,
+  ]);
   check();
-  const anchored = result?.find(cut=>cut.anchor && requested.includes(cut.parent));
-  if (!anchored) return review;
-  const prior = refinable.get(anchored.parent);
-  if (prior && anchored.anchor?.kind!=="shoulder") return review;
-  const updatedNames = new Map(names);
-  if (prior) for (const child of prior.children) updatedNames.delete(child.id);
-  // These numbers are local to the review and never enter a provider request.
-  anchored.children.forEach((child,i)=>updatedNames.set(child.id,{number:numbers.size+i+1,choices:[]}));
-  return {...review,names:updatedNames,cuts:reviewedCuts.filter(cut=>cut.parent!==prior?.parent).concat(anchored)};
+  let anchored = result?.find(cut=>cut.anchor && requested.includes(cut.parent));
+  if (!anchored && hasRoom && reverseEvidence?.length) {
+    const untouched = new Set(requested.filter(id=>!split.has(id)));
+    const paired = reverseEvidence.find(({hips,legSupports})=>
+      hips[0].root===hips[1].root && hips[0].limb!==hips[1].limb &&
+      hips.every((hip,i)=>hip.distalGuide && legSupports[i].members.includes(hip.limb)) &&
+      hips.some(hip=>untouched.has(hip.limb)));
+    if (paired) {
+      const targets = paired.hips.map(hip=>hip.limb).filter(id=>untouched.has(id));
+      io.status("split");
+      const retried = await io.cut(regions,targets,measuredBranches,anchorPlan.exclude,
+        {...anchorPlan,verifiedHips:paired.hips},cuts).catch(()=>null);
+      check();
+      anchored = retried?.find(cut=>cut.anchor?.kind==="hip" && targets.includes(cut.parent));
+    }
+  }
+  if (anchored) {
+    const prior = refinable.get(anchored.parent);
+    if (!prior || anchored.anchor?.kind==="shoulder") {
+      const updatedNames = new Map(names);
+      if (prior) for (const child of prior.children) updatedNames.delete(child.id);
+      // These numbers are local to the review and never enter a provider request.
+      anchored.children.forEach((child,i)=>updatedNames.set(child.id,{number:numbers.size+i+1,choices:[]}));
+      review = {...review,names:updatedNames,cuts:reviewedCuts.filter(cut=>cut.parent!==prior?.parent).concat(anchored)};
+    }
+  }
+  if (!reverseEvidence?.length) return review;
+  const corrected = applyWhiteReverseEvidence(review.names,reverseEvidence,poseVote,passes,visible);
+  return {...review,names:corrected,reverseEvidence,merges:mergeWhiteRegions(graph,passes,corrected,mergeCuts,constraints)};
 }
 
 // A deck measurement is local to one cut. Never mix frames or leak hidden IDs.

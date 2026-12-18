@@ -3,6 +3,7 @@ import { analyzeWhiteMesh } from "./whiteAnalysis";
 import type { WhiteView } from "./whiteAtlas";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 import type { WhiteCut } from "./whiteSplit";
+import type { ReverseLimbEvidence } from "./whiteReverseEvidence";
 
 vi.mock("./whiteAtlas", () => ({
   whiteAtlas(_views: WhiteView[], groups: Group[], _faces: number, numbers = new Map()) {
@@ -92,4 +93,59 @@ it("keeps the completed review when the optional anchor worker fails or is cance
   });
   await expect(analyzeWhiteMesh(groups,7,cancelled)).rejects.toMatchObject({name:"AbortError"});
   expect(cancelled.reviewReady).toHaveBeenCalledWith(expect.objectContaining({cuts:[oldCut],calls:3}));
+});
+
+it("can retry one unchanged OpenSCAD split with the measured hips and never edits the published preview", async () => {
+  const observed = answers.map((answer,i)=>i===0 ? answer : {...answer,parts:answer.parts.map(([id,name])=>
+    [id,id===6 ? "calf" : id===7 ? "shoe" : id===5 && i===1 ? "flame" : name])});
+  const io = fixture(observed);
+  const measuredCut: WhiteCut = {...oldCut,joint:{center:[0,0,0],axis:[0,0,1],support:{
+    end:1,boxes:[[0,0,0,1,1],[0,2,2,1,1],[1,4,4,1,1]],
+    witnesses:[[[[1,1]],[[2,1]]],[[[3,1]],[[4,1]]],[[[5,1]],[[6,1]]]],
+  }}};
+  io.cut.mockReset().mockResolvedValueOnce([measuredCut]).mockResolvedValueOnce([]).mockResolvedValueOnce([ankleCut]);
+  const hips: ReverseLimbEvidence["hips"] = ["left","right"].map((limb,i)=>({
+    kind:"hip",center:[i,0,2],axis:[0,0,-1],radius:1,root:"hip",limb,witnesses:["hip",limb],
+    distalGuide:{center:[i,0,1],axis:[0,0,-1],radius:1},
+  })) as ReverseLimbEvidence["hips"];
+  const reverseEvidence: ReverseLimbEvidence[] = [{proximal:"tip",distal:"end",members:["tip","end"],hips,
+    legSupports:[{members:["left"],center:[0,0,0]},{members:["right"],center:[1,0,0]}],
+    extraContact:{member:"end",center:[2,0,0]}}];
+  const measureReverse = vi.fn<NonNullable<Parameters<typeof analyzeWhiteMesh>[2]["measureReverse"]>>()
+    .mockResolvedValue(reverseEvidence);
+  const result = await analyzeWhiteMesh(groups,7,{...io,measureReverse});
+  expect(io.inspect).toHaveBeenCalledTimes(3);
+  expect(measureReverse.mock.calls[0][2]).toMatchObject({
+    legHints:expect.arrayContaining(["left","right"]),uncertain:expect.arrayContaining(["right"]),
+  });
+  expect(io.cut).toHaveBeenCalledTimes(3);
+  expect(io.cut.mock.calls[2][4]?.verifiedHips).toEqual(hips);
+  expect(result?.cuts).toEqual([measuredCut,ankleCut]);
+  expect(result?.names.get("tip")).toMatchObject({choices:["calf"],reverseEvidence:reverseEvidence[0]});
+  expect(result?.names.get("tip")?.suggested).toBeUndefined();
+  expect(io.reviewReady.mock.calls[0][0].names.get("tip").suggested).toBe("calf");
+  expect(io.reviewReady.mock.calls[0][0].names.get("tip").reverseEvidence).toBeUndefined();
+
+  const firstSucceeds = fixture(observed);
+  firstSucceeds.cut.mockReset().mockResolvedValueOnce([measuredCut]).mockResolvedValueOnce([ankleCut]);
+  await analyzeWhiteMesh(groups,7,{...firstSucceeds,measureReverse});
+  expect(firstSucceeds.cut).toHaveBeenCalledTimes(2);
+  expect(measureReverse).toHaveBeenCalledTimes(2);
+
+  const noContacts = fixture(observed);
+  noContacts.cut.mockResolvedValueOnce([]);
+  await analyzeWhiteMesh(groups,7,{...noContacts,measureReverse});
+  expect(measureReverse).toHaveBeenCalledTimes(2);
+
+  const cancelled = fixture(observed);
+  cancelled.cut.mockReset().mockResolvedValueOnce([measuredCut]).mockResolvedValueOnce([]);
+  await expect(analyzeWhiteMesh(groups,7,{
+    ...cancelled,
+    measureReverse:async () => {
+      cancelled.current.mockReturnValue(false);
+      return reverseEvidence;
+    },
+  })).rejects.toMatchObject({name:"AbortError"});
+  expect(cancelled.cut).toHaveBeenCalledTimes(2);
+  expect(cancelled.reviewReady.mock.calls[0][0].names.get("tip").suggested).toBe("calf");
 });

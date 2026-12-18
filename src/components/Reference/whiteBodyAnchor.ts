@@ -9,7 +9,10 @@ import { supportSections } from "./whiteContacts";
 
 type Mesh = Pick<MeshData, "vertices" | "faces">;
 type Point = [number, number, number];
-export type BodyAnchorPlan = SkeletonPlan & { armTips?: string[]; legTips?: string[] };
+export type BodyAnchorPlan = SkeletonPlan & {
+  armTips?: string[]; legTips?: string[];
+  verifiedHips?: readonly BodyAnchor[];
+};
 export type BodyAnchor = {
   kind: "shoulder" | "hip";
   // Mesh-space attachment estimate. Radius is the local contour scale.
@@ -351,7 +354,7 @@ export function shoulderClip(anchor: BodyAnchor, segment: LimbExtensionSegment) 
 }
 
 export function anchoredLimbCandidates(job: Job & { requested: readonly string[] }): AnchorSplitCandidate[] {
-  const anchors = deriveBodyAnchors(job);
+  const anchors = job.plan.verifiedHips ?? deriveBodyAnchors(job);
   const roles = new Map<string, Set<BodyAnchor["kind"]>>();
   for (const anchor of anchors) {
     const kinds = roles.get(anchor.limb) ?? new Set<BodyAnchor["kind"]>();
