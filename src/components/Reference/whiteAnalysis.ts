@@ -1,3 +1,4 @@
+import { applyFigureConsensus } from "./whiteFigureConsensus";
 import { orientJoints, skeletonPlan, skeletonHints, limbHints, skeletonAnchor, skeletonUncertain,
   type Branch, type SkeletonPlan } from "./whiteSkeleton";
 import { qualifiedLimb, term } from "./whiteVocabulary";
@@ -191,6 +192,7 @@ export async function analyzeWhiteMesh(groups: Group[], faceCount: number, io: {
   });
   const visible = new Set([...groups,...reviewedCuts.flatMap(cut=>cut.children)].map(g=>g.id));
   applyWhitePoseVote(names,poseVote,passes,reviewedCuts,visible);
+  applyFigureConsensus(names,passes,graph,cuts);
   const mergeCuts = cuts.filter(cut=>!cut.limb || manual.has(cut.parent));
   const merges = mergeWhiteRegions(graph,passes,names,mergeCuts,constraints);
   const available=new Set(replaceParents(groups,reviewedCuts).map(g=>g.id));

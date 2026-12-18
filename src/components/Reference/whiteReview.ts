@@ -124,6 +124,7 @@ export interface WhiteName {
   number: number;
   choices: string[];
   suggested?: string;
+  categoryOnly?: true;
   poseConflict?: boolean;
   skeletalConflict?: SkeletalConflict;
   poseEvidence?: PoseDecision;
@@ -304,7 +305,7 @@ export function mergeWhiteRegions(graph: Topology, observations: Names[],
   for (const {a,b,length,angle,sharp,edges:count} of graph.joins) {
     if (split.has(a) || split.has(b)) continue;
     const leftRow=names.get(a), rightRow=names.get(b);
-    if (leftRow?.poseSuggestion || rightRow?.poseSuggestion || leftRow?.reverseEvidence || rightRow?.reverseEvidence ||
+    if (leftRow?.categoryOnly || rightRow?.categoryOnly || leftRow?.poseSuggestion || rightRow?.poseSuggestion || leftRow?.reverseEvidence || rightRow?.reverseEvidence ||
         leftRow?.articulationSuggestion || rightRow?.articulationSuggestion || leftRow?.mixedEnd || rightRow?.mixedEnd) continue;
     const left=leftRow?.suggested, right=rightRow?.suggested;
     if (!left || !right || term(left)!==term(right)) continue;

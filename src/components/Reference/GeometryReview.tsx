@@ -31,7 +31,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     const ids=new Set<string>();
     if (!white) return ids;
     for (const [id,info] of white.names) {
-      if (info.poseConflict || info.poseEvidence || info.reverseEvidence || info.articulationEvidence || info.mixedEnd) ids.add(id);
+      if (info.categoryOnly || info.poseConflict || info.poseEvidence || info.reverseEvidence || info.articulationEvidence || info.mixedEnd) ids.add(id);
     }
     for (const c of white.cuts) {
       if ((c.anchor || c.shoe) && cuts.has(c.parent)) for (const child of c.children) ids.add(child.id);
@@ -458,7 +458,8 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
     return [[joint.distal,joint] as const];
   }));
   const confirmed = rows.filter(({info}) =>
-    info.suggested && !info.poseSuggestion && !info.reverseEvidence && !info.articulationSuggestion && !info.mixedEnd).length;
+    info.suggested && !info.categoryOnly && !info.poseSuggestion && !info.reverseEvidence && !info.articulationSuggestion && !info.mixedEnd).length;
+  const categories = rows.filter(({info})=>info.categoryOnly && info.suggested).length;
   const comparisons = new Set(rows.flatMap(({info}) => info.poseEvidence && !info.reverseEvidence ? [info.poseEvidence] : []));
   const corrections = new Set(rows.flatMap(({info})=>info.reverseEvidence ? [info.reverseEvidence] : []));
   const numbers = (ids: string[]) => ids.flatMap(id=>{
@@ -469,8 +470,8 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
     <strong>{zh ? "白模多视角识别" : "Multi-view mesh review"}</strong>
     <small>{zh ? `已请求 ${review.calls} 次，拆分默认关闭。名称一致仍需核对边界。` :
       `${review.calls} requests. Splits are off by default. Check boundaries even when names agree.`}</small>
-    <small>{zh ? `多轮同名 ${confirmed} 区，其余 ${rows.length-confirmed} 区待核对。未选名称的区域保留编号。`
-      : `${confirmed} names agree, ${rows.length-confirmed} need review. Unnamed regions keep their IDs.`}</small>
+    <small>{zh ? `多轮同名 ${confirmed} 区，${categories ? `仅类别一致 ${categories} 区，` : ""}其余 ${rows.length-confirmed-categories} 区待核对。未选名称的区域保留编号。`
+      : `${confirmed} names agree, ${categories ? `${categories} categories agree, ` : ""}${rows.length-confirmed-categories} need review. Unnamed regions keep their IDs.`}</small>
     {!!review.articulationPostures?.length && <details>
       <summary>{zh ? "姿态与接触实测" : "Measured pose and contacts"}</summary>
       {review.articulationPostures.map(({kind,members})=>{
@@ -633,6 +634,7 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
               : (zh ? "多轮命名与通向腰胯的连接冲突" : "Repeated name conflicts with pelvis connection")}</small>
             : info.poseConflict ? <small>{zh ? "手臂和腿部候选有分歧，待核对"
               : "Arm and leg candidates disagree · Check"}</small>
+            : info.categoryOnly && r.names.get(g.id)===info.suggested ? <small>{zh ? "仅类别一致" : "Category match"}</small>
             : !info.suggested && <small>{zh ? "待核对" : "Check"}</small>}
         </label>
         {r.manuallyNameable.has(g.id) && <CustomRegionName number={info.number} saved={manual}
