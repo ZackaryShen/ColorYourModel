@@ -65,7 +65,7 @@ it("keeps white splits opt-in, inherits selection and restores the original regi
   act(() => { result.current.showLocal({groups:[group],pending:1,split:0}); });
   act(() => result.current.showWhite({
     names:new Map([["a/cut0",{number:2,choices:["head"],suggested:"head"}]]),
-    cuts:[{parent:"a",children}], guides:[], detailIds:[], calls:3,
+    cuts:[{parent:"a",children}], guides:[], detailIds:[], calls:3, merges:[],
   }));
   expect(result.current.selected).toMatchObject([{name:"region",faceIndices:[0,1]}]);
   act(() => result.current.pick(0));
@@ -76,4 +76,25 @@ it("keeps white splits opt-in, inherits selection and restores the original regi
   act(() => result.current.clearWhite());
   expect(result.current.selected).toEqual([]);
   expect(result.current.groups).toMatchObject([group]);
+});
+
+it("previews only approved full merges, preserving exclusions and name overrides", () => {
+  const {result}=renderHook(()=>useGeometryReview([],undefined,true));
+  const members=["a","b","c"];
+  const groups=members.map((id,i)=>({id,name:id,faceIndices:[i],source:null}));
+  act(()=>{ result.current.showLocal({groups,split:0,pending:3}); });
+  act(()=>result.current.showWhite({
+    names:new Map(members.map((id,i)=>[id,{number:i+1,choices:["shell"],suggested:"shell"}])),
+    merges:[{name:"shell",members}],cuts:[],calls:2,guides:[],detailIds:[],
+  }));
+  expect(result.current.selected).toHaveLength(3);
+  act(()=>result.current.setJoins(new Set(["a"])));
+  expect(result.current.selected).toMatchObject([{name:"shell",faceIndices:[0,1,2]}]);
+  act(()=>result.current.pick(1));
+  expect(result.current.selected?.map(g=>g.faceIndices)).toEqual([[0],[2]]);
+  act(()=>result.current.pick(1));
+  act(()=>result.current.setNames(new Map([["a","shell"],["b","socket"],["c","shell"]])));
+  expect(result.current.selected).toHaveLength(3);
+  act(()=>result.current.clearWhite());
+  expect(result.current.groups).toMatchObject(groups);
 });

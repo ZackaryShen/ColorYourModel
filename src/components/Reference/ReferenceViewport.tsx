@@ -77,7 +77,7 @@ export interface LockedView {
   };
 }
 export interface ReferenceViewportHandle {
-  meshViews: (review: boolean) => WhiteView[];
+  meshViews: (review: boolean, roll?: number) => WhiteView[];
   capture: (mode?: "semantic" | "geometry", active?: () => boolean) => Promise<LockedView>;
   shapeGuide?: () => string | undefined;
 }
@@ -113,9 +113,9 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
     useImperativeHandle(
       ref,
       () => ({
-        meshViews(review) {
+        meshViews(review, roll) {
           if (!api.current) throw Error("3D view is unavailable");
-          return api.current.meshViews(review);
+          return api.current.meshViews(review, roll);
         },
         capture(mode, active) {
           if (!api.current) throw Error("3D view is unavailable");
@@ -281,10 +281,10 @@ export const ReferenceViewport = forwardRef<ReferenceViewportHandle, Props>(
         }
       }
       api.current = {
-        meshViews(review) {
+        meshViews(review, roll) {
           object.material = neutralMaterial;
           try {
-            return whiteViews(renderer, geometry, ids, camera, renderFrom, review);
+            return whiteViews(renderer, geometry, ids, camera, renderFrom, review, roll, draw);
           } finally {
             object.material = material;
             draw();

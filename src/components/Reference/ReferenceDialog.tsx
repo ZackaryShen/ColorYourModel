@@ -1,3 +1,4 @@
+import type { TopologyJob, Topology } from "./whiteTopology";
 import { analyzeWhiteMesh } from "./whiteAnalysis";
 import type { SplitJob, WhiteCut } from "./whiteSplit";
 import figureExtents from "./figureExtents.json";
@@ -81,7 +82,7 @@ function isMotorcycle({ subject, category }: Pick<SemanticAnalysis, "subject" | 
   return /摩托|机车|电单车|motorcycle|motorbike|dirt bike/i.test(subject + " " + category);
 }
 
-async function requestReferenceBand<T>(createWorker: () => Worker, job: {mode:"figure-envelope"} | SplitJob | StructureJob | ReferenceBandJob | TireJob | RimMaskJob | FinishJob, active: () => boolean): Promise<T | null> {
+async function requestReferenceBand<T>(createWorker: () => Worker, job: {mode:"figure-envelope"} | TopologyJob | SplitJob | StructureJob | ReferenceBandJob | TireJob | RimMaskJob | FinishJob, active: () => boolean): Promise<T | null> {
   try {
     const worker = createWorker();
     return await new Promise<T | null>(resolve => {
@@ -444,8 +445,11 @@ export function ReferenceDialog({
       await afterPaint();
       const result = await analyzeWhiteMesh(local.groups,bound.mesh.faceCount,{
         current, status: step => setAnalysisStatus(steps[step]),
-        capture: review => scene.meshViews(review),
-        inspect: ({images,visible},detail) => invoke("inspect_white_mesh",{config,images,visible,detail,language}),
+        topology: groups => requestReferenceBand<Topology>(
+          () => new Worker(new URL("./band.worker.ts",import.meta.url),{type:"module"}),
+          {mode:"white-topology",mesh:{vertices:bound.mesh.vertices,faces:bound.mesh.faces},groups},current),
+        capture: (review,roll) => scene.meshViews(review,roll),
+        inspect: ({images,visible,boxes,links},detail) => invoke("inspect_white_mesh",{config,images,visible,boxes,links,detail,language}),
         cut: (groups,requested) => requestReferenceBand<WhiteCut[]>(
           () => new Worker(new URL("./band.worker.ts",import.meta.url),{type:"module"}),
           {mode:"white-split",mesh:{vertices:bound.mesh.vertices,faces:bound.mesh.faces},groups,requested},current),
@@ -1488,8 +1492,8 @@ export function ReferenceDialog({
                 l("配置白模识别服务", "Configure mesh recognition")}
             </button>
             {providerConfigured && <small style={{overflowWrap:"anywhere"}}>
-              {l("仅发送白模渲染图和编号，不上传参考图或网格文件。最多请求 3 次。服务地址 ",
-                "Only mesh renders and IDs are sent, without photos or mesh files. Up to 3 requests to ")}
+              {l("发送白模与局部视图、编号、相对尺寸和共边信息。不发送参考图或网格文件。最多请求 3 次。服务地址 ",
+                "Sends renders, IDs, normalized bounds and seam data. No photos or mesh files. Up to 3 requests to ")}
               {config.endpoint}
             </small>}
           </>}

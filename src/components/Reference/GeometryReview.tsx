@@ -1,4 +1,4 @@
-import { namedGroups, type WhiteReview } from "./whiteReview";
+import { mergedSelection, namedGroups, type WhiteReview } from "./whiteReview";
 import type { BodyFit } from "./motorcycleSurfaces";
 import { useMemo, useState } from "react";
 import { geometryPreview, type GeometryPreview, type GeometryPreviewGroup } from "./geometryPreview";
@@ -15,6 +15,7 @@ type Classification = { classes: GeometryClass[]; conflicts: GeometryClass[]; gu
 export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | undefined, zh: boolean) {
   const [local, setLocal] = useState<GeometryPreview>();
   const [white, setWhite] = useState<WhiteReview>();
+  const [joins,setJoins] = useState(new Set<string>());
   const [cuts, setCuts] = useState(new Set<string>());
   const [names, setNames] = useState(new Map<string,string>());
   const [limit, setLimit] = useState(PAGE);
@@ -72,6 +73,12 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     classifiedSelection(groups, useNames ? classes : [], includePending, overrides, approved) : null,
     [enabled, preview, groups, useNames, classes, includePending, overrides, approved]);
   const chosen = result?.chosen ?? new Set<string>();
+  const canJoin = (members:string[]) => members.every(id=>
+    chosen.has(id) && names.has(id) && names.get(id)===white?.names.get(id)?.suggested);
+  const selected = useMemo(() => {
+    if (!result || !white || !joins.size) return result?.selected;
+    return mergedSelection(result.selected,white.merges.filter(m=>joins.has(m.members[0]) && canJoin(m.members)));
+  },[white,result,joins,names]);
   function toggle(group: GeometryPreviewGroup) {
     setOverrides(old => {
       const next = new Map(old);
@@ -104,6 +111,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     if (group) toggle(group);
   }
   function clearWhite() {
+    setJoins(new Set());
     if (white) setOverrides(previous => {
       const next = new Map(previous);
       for (const cut of white.cuts) for (const child of cut.children) next.delete(child.id);
@@ -114,6 +122,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
     setCuts(new Set());
   }
   function showWhite(result: WhiteReview) {
+    setJoins(new Set());
     setCuts(new Set());
     setWhite(result);
     setNames(new Map([...result.names].flatMap(([key, row]) => row.suggested ? [[key,row.suggested]] : [])));
@@ -135,7 +144,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
       return copy;
     });
   }
-  return { local, showLocal, white, showWhite, clearWhite, names, setNames, cuts, toggleCut, limit, more: () => setLimit(n => n+PAGE), pristine: enabled && !overrides.size && !classification && !includePending, groups, selected: result?.selected, chosen, toggle, preview, enabled, setEnabled, setLabels, reset,
+  return { local, showLocal, white, showWhite, clearWhite, names, setNames, cuts, toggleCut, limit, more: () => setLimit(n => n+PAGE), pristine: enabled && !overrides.size && !classification && !includePending, groups, selected, joins, setJoins, canJoin, chosen, toggle, preview, enabled, setEnabled, setLabels, reset,
     remaining, setPending, picking, setPicking, pick, eligible, classes, conflicts, classification, approved, setApproved,
     choices, setChoices,
     setClassification(next: Classification) {
@@ -303,6 +312,24 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
       `${review.calls} requests. Splits are off by default. Check boundaries even when names agree.`}</small>
     <small>{zh ? `多轮同名 ${confirmed} 区，其余 ${rows.length-confirmed} 区待核对。未选名称的区域保留编号。`
       : `${confirmed} names agree, ${rows.length-confirmed} need review. Unnamed regions keep their IDs.`}</small>
+    {review.merges.length>0 && <>
+      <small>{zh ? "共边合并建议 · 所有成员均选中且保留建议名称时可用" :
+        "Shared-edge merges require all members and their suggested names."}</small>
+      {review.merges.map(({members,name})=>{
+        const key=members[0], available=r.canJoin(members);
+        return <label key={key}>
+          <input type="checkbox" disabled={!available} checked={available && r.joins.has(key)}
+            onChange={e=>{
+              const next=new Set(r.joins);
+              if (e.target.checked) next.add(key);
+              else next.delete(key);
+              r.setJoins(next);
+            }} />
+          {zh ? "合并" : "Merge"} {name} · {members.map(id=>"#"+review.names.get(id)!.number).join(" + ")}
+        </label>;
+      })}
+      <small>{zh ? `确认后写入 ${r.selected?.length} 区` : `Will save ${r.selected?.length} regions`}</small>
+    </>}
     {review.cuts.map(c => <label key={c.parent}>
       <input type="checkbox" checked={r.cuts.has(c.parent)} onChange={e=>r.toggleCut(c.parent,e.target.checked)} />
       {zh ? "预览并采用 OpenSCAD 拆分" : "Preview and use OpenSCAD split"} · {c.children.map(g=>{
@@ -329,7 +356,7 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
     <details><summary>{zh ? "查看 AI 收到的白模视图" : "Inspect the views sent to AI"}</summary>
       {review.guides.map((url,i) => {
         const id = review.detailIds[i-review.guides.length+review.detailIds.length];
-        return <div key={i}>{id && "#"+id}<img loading="lazy" style={{width:"100%"}} src={url}
+        return <div key={i}>{id && "#"+id.join(" / #")}<img loading="lazy" style={{width:"100%"}} src={url}
           alt={(zh?"白模视图 ":"Mesh view ")+(i+1)} /></div>;
       })}
     </details>

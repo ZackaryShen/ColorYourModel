@@ -41,7 +41,8 @@ vi.mock("./VisionSettings", () => ({
 }));
 vi.mock("./whiteAtlas", () => ({
   whiteAtlas: (images: string[], groups: { id: string }[], _count: number, numbers = new Map()) => {
-    groups.forEach((g,i) => numbers.set(g.id,i+1));
+    // Only the visible region receives a badge in the real atlas.
+    numbers.set(groups[0].id,1);
     return {images, visible:[[1]], numbers};
   },
 }));
@@ -986,6 +987,14 @@ it("discards late local results after stopping and rejects a mismatched face cou
 });
 
 async function startWhiteReview(labels = [5,5,7]) {
+  vi.stubGlobal("Worker", class {
+    onmessage!: (event: unknown) => void;
+    postMessage(job: any) {
+      const bounds = Object.fromEntries(job.groups.map((g:any)=>[g.id,[0,0,0,100,100,100]]));
+      this.onmessage({data:{band:job.mode==="white-topology" ? {bounds,joins:[]} : []}});
+    }
+    terminate() {}
+  });
   stubs.invoke.mockResolvedValueOnce(labels);
   render(<ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={vi.fn()} />);
   const local = screen.getByText("Segment mesh locally") as HTMLButtonElement;
@@ -1000,17 +1009,12 @@ async function startWhiteReview(labels = [5,5,7]) {
 
 it("sends renders only on request and commits a corroborated name only on confirmation", async () => {
   const button = await startWhiteReview();
-  vi.stubGlobal("Worker", class {
-    onmessage!: (event: unknown) => void;
-    postMessage() { this.onmessage({data:{band:[]}}); }
-    terminate() {}
-  });
   const response = {parts:[[1,"saddle"],[2,"invisible"]],split:[]};
   stubs.invoke.mockResolvedValueOnce(response).mockResolvedValueOnce(response);
   fireEvent.click(button);
   await screen.findByText("Multi-view mesh review");
   expect(stubs.invoke.mock.calls.slice(1)).toEqual(["front","rear"].map(image => [
-    "inspect_white_mesh", {images:[image], visible:[[1]], language:"en",config:expect.any(Object),detail:false},
+    "inspect_white_mesh", {images:[image], visible:[[1]], boxes:[[1,0,0,0,100,100,100]],links:[],language:"en",config:expect.any(Object),detail:false},
   ]));
   expect((screen.getByLabelText("Region name 1") as HTMLSelectElement).value).toBe("saddle");
   fireEvent.click(screen.getByText("Confirm selected regions"));

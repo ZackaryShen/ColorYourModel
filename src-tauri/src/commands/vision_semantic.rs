@@ -174,6 +174,8 @@ pub async fn inspect_white_mesh(
     config: VisionConfig,
     images: Vec<String>,
     visible: Vec<Vec<u32>>,
+    boxes: Vec<[u32; 7]>,
+    links: Vec<[u32; 4]>,
     detail: bool,
     language: String,
 ) -> Result<Value, String> {
@@ -187,15 +189,23 @@ pub async fn inspect_white_mesh(
         return Err("Invalid mesh atlas".into());
     }
     let lang = if language == "zh" { "Simplified Chinese" } else { "English" };
+    let shown: BTreeSet<_> = visible.iter().flatten().copied().collect();
+    if boxes.len() > MAX_GEOMETRY_REGIONS as usize || links.len() > 144
+        || boxes.iter().any(|b| !shown.contains(&b[0]) || b[1..].iter().any(|x| *x > 100))
+        || links.iter().any(|[a,b,angle,sharp]| {
+            !shown.contains(a) || !shown.contains(b) || a == b || *angle > 180 || *sharp > 100
+        })
+        || (detail && visible.iter().any(|ids| !(1..=4).contains(&ids.len())))
+    {
+        return Err("Invalid mesh geometry hints".into());
+    }
     let guide = if detail {
-        if visible.iter().any(|ids| ids.len() != 1) {
-            return Err("Expected one region per detail".into());
-        }
         include_str!("white_detail.txt")
     } else {
         include_str!("white_mesh.txt")
     };
-    let prompt = format!("{guide}Visible IDs per image: {}. Write names in {lang}.", json!(visible));
+    let prompt = format!("{guide}Visible IDs per image: {}. Boxes: {}. Links: {}. Write names in {lang}.",
+        json!(visible), json!(boxes), json!(links));
     let urls: Vec<_> = images.iter().map(String::as_str).collect();
     let result = complete_semantic(&config, &prompt, &urls).await?;
     parse_model_json(&result)

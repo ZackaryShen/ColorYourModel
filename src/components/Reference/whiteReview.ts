@@ -1,3 +1,4 @@
+import type { Topology } from "./whiteTopology";
 import type { GeometryPreviewGroup as Group } from "./geometryPreview";
 import type { WhiteCut } from "./whiteSplit";
 
@@ -5,9 +6,9 @@ import type { WhiteCut } from "./whiteSplit";
 export const WHITE_REGION_LIMIT = 48;
 export const WHITE_CUT_LIMIT = 3;
 
-export type Names = { names: Map<string,string>; split: Set<string> };
+export type Names = { roll: number; merges: [string,string][]; names: Map<string,string>; split: Set<string> };
 export function readNames(raw: unknown, visible: number[][], numbers: Map<string, number>): Names {
-  const data = raw as {parts: unknown; split: unknown};
+  const data = raw as {parts: unknown; split: unknown; roll?: number; merges?: unknown};
   if (!Array.isArray(data?.parts) || !Array.isArray(data.split)) throw Error("Invalid region response");
   const shown = new Set(visible.flat());
   const keys = new Map([...numbers].filter(([,n]) => shown.has(n)).map(([key,n]) => [n,key]));
@@ -24,15 +25,34 @@ export function readNames(raw: unknown, visible: number[][], numbers: Map<string
     names.set(key,name);
   }
   for (const id of [...disputed,...split]) names.delete(id);
-  return {names,split};
+  const roll = [90,180,270].includes(data.roll ?? 0) ? data.roll! : 0;
+  const merges: [string,string][] = [];
+  if (Array.isArray(data.merges)) for (const pair of data.merges) {
+    if (!Array.isArray(pair) || pair.length !== 2) continue;
+    const a=keys.get(pair[0]), b=keys.get(pair[1]);
+    if (a && b && a!==b && names.has(a) && names.has(b)) merges.push([a,b]);
+  }
+  return {names,split,roll,merges};
 }
 
 // Bound worker cost and reserve two IDs per cut for the second inspection.
-export function splitTargets(groups: Group[], first: Names, numbers: Map<string,number>) {
+export function splitTargets(groups: Group[], first: Names, numbers: Map<string,number>, graph?: Topology) {
   const budget = Math.min(WHITE_CUT_LIMIT, Math.floor((WHITE_REGION_LIMIT-numbers.size)/2));
   const requested = groups.filter(g => first.split.has(g.id)).slice(0,budget);
   const large = groups.find(g => first.names.has(g.id));
   if (large && requested.length < budget) requested.push(large);
+  // Isolated elongated pieces lack seam evidence. Check their cross sections
+  // independently even when vision has given the entire piece a single name.
+  if (graph && requested.length < budget) {
+    const linked = new Set(graph.joins.filter(j=>j.edges>=2).flatMap(j=>[j.a,j.b]));
+    for (const g of groups) {
+      if (requested.includes(g) || linked.has(g.id) || !numbers.has(g.id)) continue;
+      const b = graph.bounds[g.id];
+      const spans = [b[3]-b[0],b[4]-b[1],b[5]-b[2]].sort((x,y)=>y-x);
+      if (spans[0] >= 1.5*spans[1]) requested.push(g);
+      if (requested.length === budget) break;
+    }
+  }
   return requested;
 }
 
@@ -43,11 +63,15 @@ export function replaceParents(groups: Group[], cuts: WhiteCut[]) {
 
 export function detailTargets(groups: Group[], cuts: WhiteCut[], first: Names, second: Names,
   numbers: Map<string,number>) {
-  const disputed = groups.filter(g => first.names.has(g.id) && second.names.has(g.id) &&
-    first.names.get(g.id) !== second.names.get(g.id));
-  // Earlier numbers have larger projected footprints in the initial atlas.
-  disputed.sort((a,b) => numbers.get(a.id)!-numbers.get(b.id)!);
-  return [...cuts.flatMap(c => c.children), ...disputed].filter(g => numbers.has(g.id)).slice(0,3);
+  const children = cuts.flatMap(c=>c.children);
+  const ordinary = replaceParents(groups,cuts).filter(g=>!children.includes(g) && numbers.has(g.id));
+  const priority = (id:string) => {
+    const a=first.names.get(id), b=second.names.get(id);
+    if (a && b) return term(a)===term(b) ? 3 : 0;
+    return a || b ? 1 : 2;
+  };
+  ordinary.sort((a,b)=>priority(a.id)-priority(b.id) || numbers.get(a.id)!-numbers.get(b.id)!);
+  return [...children.filter(g=>numbers.has(g.id)), ...ordinary.filter(g=>priority(g.id)<3)].slice(0,12);
 }
 
 export interface WhiteName { number: number; choices: string[]; suggested?: string }
@@ -55,13 +79,15 @@ export interface WhiteReview {
   names: Map<string, WhiteName>;
   cuts: WhiteCut[];
   guides: string[];
-  detailIds: number[];
+  detailIds: number[][];
+  merges: WhiteMerge[];
   calls: number;
 }
 
 function term(name:string) {
   const key = name.normalize("NFKC").toLowerCase().trim();
   // Preserve all qualifiers (including left/right and front/rear).
+  if (/^(边撑|侧支架)$/.test(key)) return "侧支架";
   if (/^(坐垫|座垫|座椅|车座)$/.test(key)) return "座垫";
   if (/^(手|脚|头|腿|颈|腰|脸|背|胸)部$/.test(key)) return key.slice(0,1);
   return key;
@@ -92,4 +118,65 @@ export function namedGroups(groups:Group[], review: WhiteReview, enabled: Set<st
     const name = names.get(g.id);
     return name ? {...g,name} : g;
   });
+}
+
+export type WhiteMerge = { name: string; members: string[] };
+
+// Greedily grow connected components. A veto between ANY two members also
+// blocks indirect paths through a third patch (e.g. around a sharp crease).
+export function mergeWhiteRegions(graph: Topology, observations: Names[],
+  names: Map<string,WhiteName>, cuts: WhiteCut[]) {
+  const edges: {a:string; b:string; votes:number; score:number}[] = [];
+  const barriers = new Map<string,Set<string>>();
+  function block(a:string,b:string) {
+    if (!barriers.has(a)) barriers.set(a,new Set());
+    barriers.get(a)!.add(b);
+  }
+  const split = new Set(cuts.flatMap(c=>[c.parent,...c.children.map(g=>g.id)]));
+  for (const {a,b,length,angle,sharp,edges:count} of graph.joins) {
+    if (split.has(a) || split.has(b)) continue;
+    const left=names.get(a)?.suggested, right=names.get(b)?.suggested;
+    if (!left || !right || term(left)!==term(right)) continue;
+    // Distinct authored ranges are independent pieces even if welded by an importer.
+    if (a.split(":").slice(0,3).join(":")!==b.split(":").slice(0,3).join(":")) continue;
+    // Preview threshold: twice CYM's 15° planar tolerance; reject seams with
+    // more than a quarter of their length bent past 45° even if the mean is low.
+    if (angle>30 || sharp>.25) {
+      block(a,b); block(b,a);
+      continue;
+    }
+    if (count<2) continue;
+    let votes=0, requests=0;
+    for (const pass of observations) {
+      if (term(pass.names.get(a) ?? "")!==term(left) || term(pass.names.get(b) ?? "")!==term(left)) continue;
+      votes++;
+      if (pass.merges.some(([x,y])=>x===a && y===b || x===b && y===a)) requests++;
+    }
+    if (votes>=2 || requests) edges.push({a,b,votes:votes+requests,score:length/(1+angle)});
+  }
+  edges.sort((x,y)=>y.votes-x.votes || y.score-x.score);
+  const clusters = new Map<string,Set<string>>();
+  for (const {a,b} of edges) {
+    const x=clusters.get(a) ?? new Set([a]), y=clusters.get(b) ?? new Set([b]);
+    if (x===y || [...x].some(i=>[...y].some(j=>barriers.get(i)?.has(j)))) continue;
+    const joined=new Set([...x,...y]);
+    for (const key of joined) clusters.set(key,joined);
+  }
+  return [...new Set(clusters.values())].map(ids=>{
+    const members=[...ids];
+    return {name:names.get(members[0])!.suggested!,members};
+  });
+}
+
+export function mergedSelection<T extends Group>(selected:T[], merges:WhiteMerge[]) {
+  const byId=new Map(selected.map(g=>[g.id,g]));
+  const joined=new Map<string,T>();
+  const hidden=new Set<string>();
+  for (const {members,name} of merges) {
+    if (!members.every(id=>byId.has(id))) continue;
+    const [first,...rest]=members;
+    joined.set(first,{...byId.get(first)!,name,faceIndices:members.flatMap(id=>byId.get(id)!.faceIndices)});
+    for (const id of rest) hidden.add(id);
+  }
+  return selected.filter(g=>!hidden.has(g.id)).map(g=>joined.get(g.id) ?? g);
 }

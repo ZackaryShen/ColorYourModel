@@ -5,18 +5,24 @@ import { readReferenceFaceRaster } from "./referenceFaceRaster";
 import type { GeometryPreviewGroup } from "./geometryPreview";
 
 // Each view pairs the actual neutral render with its exact z-buffered region map.
-export interface WhiteView { image: HTMLCanvasElement; ids: Int32Array | Uint32Array }
+export interface WhiteView { image: HTMLCanvasElement; ids: Int32Array | Uint32Array;
+  restore: () => void;
+  isolate: (faces:number[],ctx:CanvasRenderingContext2D,y:number,side:number)=>void;
+}
 export const SIDE = 800;
 
 export function whiteViews(renderer: T.WebGLRenderer, geometry: T.BufferGeometry,
   faceIds: number[], current: T.OrthographicCamera, render: (view: T.OrthographicCamera) => void,
-  review: boolean) {
+  review: boolean, roll = 0, restore = () => {}) {
   const { center, radius } = geometry.boundingSphere!;
   const up = new T.Vector3(0, 1, 0).applyQuaternion(current.quaternion);
   const front = current.getWorldDirection(new T.Vector3()).negate();
   // Keep the user's orientation as the anchor. Inspect the far side in pass two.
-  const angles = review ? [[-125, -15], [125, -15], [0, 38]] : [[0, 0], [-65, 15], [65, 15]];
-  return angles.map(([yaw, pitch]) => {
+  // A print-bed pose can be inverted even if the model reports zero roll.
+  // Keep two rear views aligned, and challenge the pose with a rolled oblique.
+  const angles = review ? [[-125, -15, roll], [125, -15, roll], [18, -22, roll || 180]]
+    : [[0, 0, 0], [-65, 15, 0], [65, 15, 0]];
+  return angles.map(([yaw, pitch, clockwise]) => {
     const axis = front.clone().applyAxisAngle(up, yaw * Math.PI / 180);
     const dir = axis.addScaledVector(up, Math.tan(pitch * Math.PI / 180)).normalize();
     const r = Math.max(radius * 1.03, .001);
@@ -24,13 +30,50 @@ export function whiteViews(renderer: T.WebGLRenderer, geometry: T.BufferGeometry
     cam.up.copy(up);
     cam.position.copy(center).addScaledVector(dir, r * 4);
     cam.lookAt(center);
+    cam.rotateZ(clockwise * Math.PI / 180);
     cam.updateMatrixWorld();
     render(cam);
     const image = document.createElement("canvas");
     image.width = image.height = SIDE;
     image.getContext("2d")!.drawImage(renderer.domElement, 0, 0, SIDE, SIDE);
     const ids = readReferenceFaceRaster(renderer, geometry, faceIds, cam, SIDE, SIDE).firstHit;
-    return { image, ids };
+    return { image, ids, restore, isolate(faces:number[], ctx:CanvasRenderingContext2D,y:number,side:number) {
+      // Local mode excludes hidden faces, so original and render order agree.
+      if (faces.some(f=>faceIds[f]!==f)) throw Error("Mesh order changed");
+      const patch = new T.BufferGeometry();
+      const material = new T.MeshStandardMaterial({color:0xdce4eb,roughness:1,side:T.DoubleSide});
+      try {
+        const pos = geometry.getAttribute("position");
+        const xyz = new Float32Array(faces.length*9);
+        faces.forEach((face,i)=>{
+          for (let j=0;j<9;j++) xyz[i*9+j]=pos.array[face*9+j];
+        });
+        patch.setAttribute("position",new T.BufferAttribute(xyz,3));
+        patch.computeVertexNormals();
+        patch.computeBoundingSphere();
+        const scene = new T.Scene();
+        scene.background=new T.Color("#343c46");
+        const light=new T.DirectionalLight(0xffffff,2);
+        scene.add(new T.Mesh(patch,material),new T.HemisphereLight(0xffffff,0x747e91,1.35),light,light.target);
+        const {center,radius}=patch.boundingSphere!;
+        const r=Math.max(radius*1.06,.001);
+        light.target.position.copy(center);
+        for (let i=0;i<2;i++) {
+          const forward=dir.clone().applyAxisAngle(up,i*Math.PI/2);
+          const local=new T.OrthographicCamera(-r,r,r,-r,r*.01,r*10);
+          local.up.copy(up);
+          local.position.copy(center).addScaledVector(forward,4*r);
+          local.lookAt(center);
+          local.rotateZ(clockwise*Math.PI/180);
+          light.position.copy(local.position).addScaledVector(up,r*3);
+          renderer.render(scene,local);
+          ctx.drawImage(renderer.domElement,(2+i)*side,y,side,side);
+        }
+      } finally {
+        patch.dispose();
+        material.dispose();
+      }
+    }};
   });
 }
 
@@ -95,6 +138,9 @@ export function detailAtlas(views: WhiteView[], targets: GeometryPreviewGroup[],
   numbers: Map<string,number>, count: number) {
   const images: string[] = [], visible: number[][] = [];
   const mask = new Uint8Array(count);
+  const tile=400;
+  let canvas: HTMLCanvasElement;
+  let row=0;
   for (const group of targets) {
     const id = numbers.get(group.id);
     if (!id) continue;
@@ -107,11 +153,14 @@ export function detailAtlas(views: WhiteView[], targets: GeometryPreviewGroup[],
       if (n > pixels) { best = v; pixels = n; }
     }
     if (!best) continue;
-    const canvas = document.createElement("canvas");
-    canvas.width = 2*SIDE; canvas.height = SIDE;
-    const ctx = canvas.getContext("2d")!;
-    ctx.drawImage(best.image,0,0);
-    const layer = ctx.getImageData(0,0,SIDE,SIDE);
+    if (!row) {
+      canvas = document.createElement("canvas");
+      canvas.width=canvas.height=tile*4;
+      visible.push([]);
+    }
+    const ctx=canvas!.getContext("2d")!;
+    const y=row*tile;
+    const layer=best.image.getContext("2d")!.getImageData(0,0,SIDE,SIDE);
     let x0=SIDE,y0=SIDE,x1=0,y1=0;
     for (let i=0; i<best.ids.length; i++) {
       if (!mask[best.ids[i]]) continue;
@@ -120,13 +169,32 @@ export function detailAtlas(views: WhiteView[], targets: GeometryPreviewGroup[],
       const shade = layer.data[i*4];
       layer.data.set([shade*.06,shade,shade*.87,255],i*4);
     }
-    ctx.putImageData(layer,0,0);
+    const tinted=document.createElement("canvas");
+    tinted.width=tinted.height=SIDE;
+    tinted.getContext("2d")!.putImageData(layer,0,0);
+    ctx.drawImage(tinted,0,y,tile,tile);
     const side = Math.min(SIDE, Math.ceil(1.45*Math.max(x1-x0+1,y1-y0+1)));
     const origin = (a:number,b:number) => Math.max(0,Math.min(SIDE-side,Math.floor((a+b-side)/2)));
-    ctx.drawImage(canvas,origin(x0,x1),origin(y0,y1),side,side,SIDE,0,SIDE,SIDE);
-    images.push(canvas.toDataURL("image/jpeg",.92));
-    visible.push([id]);
-    if (images.length===3) break;
+    ctx.drawImage(tinted,origin(x0,x1),origin(y0,y1),side,side,tile,y,tile,tile);
+    best.isolate(group.faceIndices,ctx,y,tile);
+    ctx.fillStyle="#101828";
+    ctx.fillRect(0,y,80,46);
+    ctx.fillStyle="white";
+    ctx.font="bold 32px sans-serif";
+    ctx.fillText("#"+id,5,y+34);
+    visible[visible.length-1].push(id);
+    if (++row===4) {
+      images.push(canvas!.toDataURL("image/jpeg",.92));
+      row=0;
+      if (images.length===3) break;
+    }
+  }
+  if (row) {
+    const cropped=document.createElement("canvas");
+    cropped.width=tile*4;
+    cropped.height=tile*row;
+    cropped.getContext("2d")!.drawImage(canvas!,0,0);
+    images.push(cropped.toDataURL("image/jpeg",.92));
   }
   return {images, visible, numbers};
 }
