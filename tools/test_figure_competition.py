@@ -60,6 +60,26 @@ class CompetitionTest(unittest.TestCase):
         self.assertEqual(review.call_args.kwargs['expected_roles'], {'clothing'})
         self.assertEqual(len(review.call_args.args[6]), 1)
 
+    def test_ankle_fit_uses_only_competing_cameras_and_a_leg_shoe_pair(self):
+        self.args.ankle = True
+        self.proposal.layers = dict(body='leg', surface='clothing')
+        self.proposal.name = 'leg/clothing'
+        self.proposal.target = {'leg/clothing'}
+        self.proposal.roles = {1: 'leg/clothing', 2: 'foot/shoe'}
+        def fit(v, f, parent, rows, *, shoe_positive):
+            self.assertFalse(shoe_positive)
+            return rows, dict(constraints=dict(positive=[0], negative=[5]))
+        with patch('figure_ankle.ankle_constraints', side_effect=fit) as fit_call, \
+                patch('repartition_figure.solve', side_effect=lambda *a, **kw: ({}, None)) as solve:
+            self.run_cut()
+            self.assertEqual([''.join(r['view'] for r in c.args[3]) for c in fit_call.call_args_list],
+                             ['ABC', 'AB', 'AC', 'BC'])
+            self.assertEqual(solve.call_args.kwargs['constraints']['positive'], [0])
+            self.proposal.roles[2] = 'foot/skin'
+            self.run_cut()
+            self.assertEqual(fit_call.call_count, 4)
+            self.assertNotIn('constraints', solve.call_args.kwargs)
+
     def test_reobserve_only_for_missing_coverage(self):
         flags = dict(status='no geometry consensus', competition=dict(
             vote=dict(reason='insufficient_votes'), cuts={'BC': dict(excluded='insufficient anchors')}))
@@ -71,6 +91,30 @@ class CompetitionTest(unittest.TestCase):
 
     def test_choose_jointly_visible_patches_before_raw_badge_count(self):
         self.assertEqual(best_triple([{4, 5, 6, 7}, {2, 3}, {1, 2, 3}, {2, 3}, {7, 8}]), (1, 2, 3))
+
+    def test_external_retry_requires_same_object_and_keeps_blind_layer_review(self):
+        self.args.layers = True
+        (self.args.output/'markers.json').write_text('{}')
+        (self.args.output/'locate.json').write_text('{}')
+        layers = dict(body='none', surface='effect')
+        first = Proposal('none/effect', [], {}, {'none/effect'}, layers)
+        retry = Proposal('clouds', [], {}, {'effect'})
+        def locate(args, *unused, **kwargs):
+            if args.layers:
+                return first, self.zones
+            (args.output/'angles.json').write_text(json.dumps(kwargs['angles']))
+            return retry, self.zones
+        failure = dict(status='no geometry consensus', preview=None, competition=dict(
+            vote=dict(reason='insufficient_votes'), cuts={'AC': dict(excluded='insufficient anchors')}))
+        second = dict(status='review', preview=None, competition=dict(cuts={}))
+        with patch('figure_atlas.locate_patches', side_effect=locate), \
+                patch('repartition_figure.compete', side_effect=[failure, second]) as solve:
+            result = vote_atlas(self.args, self.v, self.f, self.parent, 0, 10)
+        self.assertEqual(solve.call_count, 2)
+        self.assertEqual(solve.call_args.args[6].layers, layers)
+        self.assertEqual(retry.target, {'effect'})
+        self.assertIsNone(result['preview'])
+        self.assertTrue(self.args.layers)
 
     def test_one_retry_cannot_change_target(self):
         output = self.args.output

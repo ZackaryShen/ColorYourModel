@@ -369,10 +369,20 @@ def vote_atlas(args, v, f, parent, az, el):
     extra.output.mkdir()
     if args.replay:
         extra.replay = args.replay/'second'
+    # Independent objects have no anatomical layer. Reinspect their shape on
+    # an uncolored assembly, without giving the next classifier the target.
+    expected = atlas[0].target if atlas else None
+    layers = atlas[0].layers if atlas else None
+    if layers and layers['body'] == 'none':
+        expected = {layers['surface']}
+        extra.layers = False
     retry = locate_patches(extra, v, f, parent, az, el, project, infer, angles=angles)
     angles = json.loads((extra.output/'angles.json').read_text())
-    if not retry or (atlas and retry[0].target != atlas[0].target):
+    if not retry or (expected and retry[0].target != expected):
         return dict(first, secondAngles=angles, secondStatus='missing or inconsistent target')
+    if layers and layers['body'] == 'none':
+        retry[0].layers = layers
+        retry[0].name = atlas[0].name
     result = compete(extra, v, f, parent, *angles[0], *retry)
     (extra.output/'result.json').write_text(json.dumps(result, indent=2))
     if result['preview']:
