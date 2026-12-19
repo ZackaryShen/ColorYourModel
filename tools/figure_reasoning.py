@@ -1,0 +1,151 @@
+"""Reconcile independent observations only after the geometry vote has passed."""
+import hashlib
+import json
+
+from figure_layers import BODY
+
+
+JOINTS = {
+    ('hand', 'arm'): 'wrist', ('arm', 'torso'): 'shoulder',
+    ('leg', 'foot'): 'ankle', ('leg', 'torso'): 'hip',
+    ('head', 'neck'): 'neck', ('head', 'torso'): 'neck', ('neck', 'torso'): 'neck',
+}
+
+
+def attachment(body, role_check):
+    """Require a unique anatomical counterpart on the other side of the cut."""
+    other = {role.split('/')[0] for role, detail in role_check.items()
+             if not detail['target'] and '/' in role}
+    if len(other) != 1:
+        return None
+    neighbor = other.pop()
+    joint = JOINTS.get((body, neighbor)) or JOINTS.get((neighbor, body))
+    if joint:
+        return dict(joint=joint, neighbor=neighbor)
+
+
+def resolve(layers, expected, geometry, verdict, history):
+    """A shape objection, a different body, or conflicting history blocks promotion."""
+    body, surface = layers['body'], layers['surface']
+    seen = verdict.get('body'), verdict.get('surface')
+    observed = verdict.get('joint'), verdict.get('neighbor')
+    agrees = expected and observed == (expected['joint'], expected['neighbor'])
+
+    def decision(status, reason):
+        return dict(status=status, reason=reason,
+                    body=body if status != 'review' else None,
+                    surface=surface if status == 'preview' else None,
+                    joint=expected['joint'] if agrees and geometry and status != 'review' else None)
+
+    if verdict.get('shapeDecision') != 'keep':
+        return decision('review', 'unverified shape or coverage')
+    if seen[0] != body:
+        return decision('review', 'body identity conflict')
+    if expected and not agrees:
+        return decision('review', 'unconfirmed anatomical neighbor')
+    previous = [row['decision'] for row in history
+                if isinstance(row.get('decision'), dict) and row['decision'].get('body')]
+    if any(row['body'] != body for row in previous):
+        return decision('review', 'prior body conflict')
+    if expected and any(row.get('joint') not in (None, expected['joint']) for row in previous):
+        return decision('review', 'prior joint conflict')
+    conflict = any(row.get('surface') not in (None, surface) for row in previous)
+    if verdict['decision'] == 'keep' and not conflict:
+        return decision('preview', 'independent agreement')
+    # Only a joint separating two distinct anatomical segments can survive
+    # a material disagreement. Never reinterpret a hair/face or costume split.
+    if (agrees and geometry and body in BODY and surface in ('skin', 'clothing', 'armor')
+            and seen[1] in ('skin', 'clothing', 'armor', 'unknown')):
+        return decision('anatomy', 'surface undecided')
+    return decision('review', 'unresolved surface')
+
+
+def reconcile(args, proposal, selected, record, joints, result):
+    meta = record['cuts'][record['winner']]
+    seam = joints['seam']
+    expected = attachment(proposal.layers['body'], meta['roleCheck'])
+    geometry = seam['supported']
+    if expected and expected['joint'] == 'ankle' and meta.get('ankle', {}).get('terminals'):
+        geometry = True
+    verdict = result['verdict']
+    if not expected:
+        verdict['shapeDecision'] = verdict['decision']
+    history = args.scene.history(args.label, selected)
+    decision = resolve(proposal.layers, expected, geometry, verdict, history)
+    archive = args.replay or args.output
+    inputs = {stage: (archive/(stage+'.sha256')).read_text() for stage in ('locate', 'verify')}
+    fields = ('body', 'surface', 'joint', 'neighbor', 'shapeDecision', 'decision')
+    if record['vote'].get('crossCheck'):
+        inputs['firstLocate'] = (archive.parent/'locate.sha256').read_text()
+    evidence = dict(inputs=inputs, proposal=proposal.layers, roles=meta['roleCheck'],
+                    expected=expected, geometry=geometry, voters=record['vote']['voters'],
+                    review={key: verdict.get(key) for key in fields})
+    if decision['body'] and expected and not geometry and seam.get('bestContinuation'):
+        decision['jointCandidate'] = expected['joint']
+    evidence['id'] = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+    evidence['decision'] = decision
+    node = args.scene.observe(args.label, selected, joints, evidence)
+    result.update(resolution=decision, node=node, status=decision['status'],
+                  preview=meta['directory'] if decision['status'] == 'preview' else None)
+    if decision['status'] == 'anatomy':
+        result['anatomyPreview'] = meta['directory']
+
+
+def pair_witness(proposal, record, eligible, angles):
+    """Only insufficient camera coverage can be repaired by reobservation."""
+    vote = record['vote']
+    if (vote['reason'] != 'insufficient_votes' or len(vote['voters']) != 1 or
+            'ABC' not in eligible or not proposal.layers or
+            any(not score['agrees'] for score in vote['pair_scores']) or
+            any(cut.get('excluded') not in (None, 'insufficient anchors')
+                for cut in record['cuts'].values())):
+        return None
+    key = vote['voters'][0]
+    link = attachment(proposal.layers['body'], record['cuts'][key]['roleCheck'])
+    if not link:
+        return None
+    cameras = {(angles[i][0] % 360, angles[i][1]) for i, view in enumerate('ABC') if view in key}
+    return dict(key=key, cameras=cameras, mask=eligible[key], layers=proposal.layers,
+                link=link, rows=proposal.rows)
+
+
+def cross_check(first, second, areas, baseline):
+    """Require two disjoint pairs, reciprocal anchors, and agreement on BOTH sides."""
+    import numpy as np
+    from figure_vote import MIN_IOU
+
+    if (not first or not second or first['link'] != second['link'] or
+            first['layers'] != second['layers'] or len(first['cameras'] | second['cameras']) != 4):
+        return None
+    a, b = first['mask'], second['mask']
+    for source, other in ((first, second), (second, first)):
+        for side, expected in [('positive', True), ('negative', False)]:
+            seen = {i for row in other['rows'] for i in row[side]}
+            ids = {i for row in source['rows'] if row['view'] in source['key'] for i in row[side]}
+            if not ids - seen or any(other['mask'][i] != expected or baseline[i] != expected for i in ids):
+                return None
+
+    def overlap(x, y):
+        union = areas[x | y].sum()
+        return float(areas[x & y].sum() / union) if union else 0.
+
+    # Areas outside the mixed region must be zero. ABC may represent both
+    # pairs but never contributes a vote.
+    target = min(overlap(a, b), overlap(a, baseline), overlap(b, baseline))
+    remainder = min(overlap(~a, ~b), overlap(~a, ~baseline), overlap(~b, ~baseline))
+    if not np.isfinite([target, remainder]).all() or min(target, remainder) < MIN_IOU:
+        return None
+    return dict(disputed_area=float(areas[a ^ b].sum()), voters=['first/' + first['key'], 'second/' + second['key']],
+                cameras=[sorted(row['cameras']) for row in (first, second)],
+                target_iou=target, complement_iou=remainder)
+
+
+def needs_joint_view(result, layers):
+    """When every cut fails patch coverage, try new cameras, never relax coverage."""
+    if not layers or result['status'] != 'no geometry consensus':
+        return False
+    record = result['competition']
+    cuts = record['cuts']
+    return (record['vote']['reason'] == 'insufficient_votes' and 'ABC' in cuts and
+            all(cut.get('excluded') == 'region evidence' for cut in cuts.values()) and
+            attachment(layers['body'], cuts['ABC']['roleCheck']) is not None)

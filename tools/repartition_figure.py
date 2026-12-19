@@ -19,6 +19,10 @@ the run. In automatic voting mode the reviewer receives no candidate label.
 --layers separates anatomy from surface type. Add --ankle to constrain leg/shoe
 cuts with a 3D section where the geometry and independent cameras support it.
 
+--graph with --layers records the winning face set, adjacent regions and
+joint hypotheses in graph.json. Use --previous-graph to extend that graph on
+the same indexed mesh. Anatomy-only previews leave the surface undecided.
+
 Example: python tools/repartition_figure.py mesh_dir 123 output --part hair --prepare
 The result points to a proposed subset of global face IDs. Its complement inside
 the original label stays unnamed. A rejected proposal is for inspection only.
@@ -269,7 +273,7 @@ def held_out(row, mask, used):
     return checks
 
 
-def compete(args, v, f, parent, az, el, proposal, zones):
+def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
     from figure_atlas import surface_areas
     from figure_vote import elect
     from figure_review import review
@@ -316,6 +320,19 @@ def compete(args, v, f, parent, az, el, proposal, zones):
 
     winner, vote = elect(areas, parent, eligible)
     record = dict(winner=winner, vote=vote, cuts=summaries)
+    if winner is None and witnesses is not None and getattr(args, 'graph', False):
+        from figure_reasoning import cross_check, pair_witness
+        angles = json.loads((args.output/'angles.json').read_text())
+        current = pair_witness(proposal, record, eligible, angles)
+        if current and witnesses:
+            bridge = cross_check(witnesses[0], current, areas, eligible['ABC'])
+            if bridge:
+                winner = record['winner'] = 'ABC'
+                vote.update(winner=winner, reason='cross-view consensus', voters=bridge['voters'],
+                            consensus=bridge['voters'], disputed_area=bridge['disputed_area'],
+                            support_groups=[bridge['voters']], crossCheck=bridge)
+        elif current:
+            witnesses.append(current)
     (args.output/'competition.json').write_text(json.dumps(record, indent=2))
     if winner is None:
         return dict(status='no geometry consensus', competition=record, preview=None, candidates=[])
@@ -323,7 +340,19 @@ def compete(args, v, f, parent, az, el, proposal, zones):
         summaries[winner]['layers'] = proposal.layers
     checks = (dict(expected_layers=proposal.layers) if proposal.layers else
               dict(expected_roles=None if args.part else proposal.target))
-    result = review(args, v, f, parent, az, el, [(summaries[winner], eligible[winner])], infer, **checks)
+    selected = eligible[winner]
+    graph = getattr(args, 'graph', False)
+    if graph:
+        from figure_joints import joint_evidence
+        from figure_reasoning import attachment
+        joints = joint_evidence(v, f, parent, selected, args.mesh_labels)
+        # A hairline or detached effect has no anatomical joint to identify.
+        if attachment(proposal.layers['body'], summaries[winner]['roleCheck']):
+            checks['joints'] = joints
+    result = review(args, v, f, parent, az, el, [(summaries[winner], selected)], infer, **checks)
+    if graph:
+        from figure_reasoning import reconcile
+        reconcile(args, proposal, selected, record, joints, result)
     return dict(result, competition=record)
 
 
@@ -350,7 +379,8 @@ def vote_atlas(args, v, f, parent, az, el):
     atlas = locate_patches(args, v, f, parent, az, el, project, infer)
     if args.prepare:
         return dict(status='prepared')
-    first = (compete(args, v, f, parent, az, el, *atlas) if atlas else
+    witnesses = []
+    first = (compete(args, v, f, parent, az, el, *atlas, witnesses=witnesses) if atlas else
              dict(status='insufficient multi-view evidence', preview=None))
     if not args.reobserve or first['status'] not in ('insufficient multi-view evidence', 'no geometry consensus'):
         return first
@@ -359,11 +389,15 @@ def vote_atlas(args, v, f, parent, az, el):
         return first
     angles = second_angles(az, el, first, json.loads((args.output/'markers.json').read_text()),
                            json.loads(locate.read_text()))
+    if not angles and getattr(args, 'graph', False) and atlas:
+        from figure_reasoning import needs_joint_view
+        from figure_atlas import atlas_angles
+        if needs_joint_view(first, atlas[0].layers):
+            angles = atlas_angles(az+30, el)
     if not angles:
         return first
 
-    # Keep the two attempts separate. The new cameras must independently earn
-    # a majority, and a change of target cannot resolve an earlier split.
+    # Keep both classifications separate. Only matching targets can share evidence.
     extra = copy(args)
     extra.output = args.output/'second'
     extra.output.mkdir()
@@ -383,10 +417,11 @@ def vote_atlas(args, v, f, parent, az, el):
     if layers and layers['body'] == 'none':
         retry[0].layers = layers
         retry[0].name = atlas[0].name
-    result = compete(extra, v, f, parent, *angles[0], *retry)
+    result = compete(extra, v, f, parent, *angles[0], *retry, witnesses=witnesses)
     (extra.output/'result.json').write_text(json.dumps(result, indent=2))
-    if result['preview']:
-        result['preview'] = 'second/' + result['preview']
+    for key in ('anatomyPreview', 'preview'):
+        if result.get(key):
+            result[key] = 'second/' + result[key]
     cuts = result['competition']['cuts']
     for cut in cuts.values():
         if 'directory' in cut:
@@ -401,12 +436,20 @@ def run(args):
     out.mkdir(parents=True, exist_ok=True)
     v = np.fromfile(mesh/'v', '<f4').reshape(-1, 3)
     f = np.fromfile(mesh/'f', '<u4').reshape(-1, 3)
-    parent = np.fromfile(mesh/'labels', '<u4') == args.label
+    labels = np.fromfile(mesh/'labels', '<u4')
+    parent = labels == args.label
     if len(parent) != len(f) or not parent.any() or f.max() >= len(v) or not np.isfinite(v).all():
         raise ValueError('Invalid mesh or missing parent')
     az, el = json.loads((mesh/'camera.json').read_text())
     if args.vote:
-        return vote_atlas(args, v, f, parent, az, el)
+        if getattr(args, 'graph', False):
+            from figure_graph import FigureGraph
+            args.mesh_labels = labels
+            args.scene = FigureGraph.open(v, f, labels, args.previous_graph)
+        result = vote_atlas(args, v, f, parent, az, el)
+        if getattr(args, 'graph', False) and not args.prepare:
+            args.scene.save(out/'graph.json')
+        return result
     atlas = None
     if args.atlas:
         from figure_atlas import locate_patches
@@ -503,15 +546,22 @@ if __name__ == '__main__':
                         help='Require agreement of view-pair cuts before atlas review.')
     parser.add_argument('--layers', action='store_true',
                         help='Classify anatomy and exposed surface separately in automatic voting mode.')
+    parser.add_argument('--graph', action='store_true',
+                        help='Persist a 3D semantic graph and compare anatomy across a measured seam.')
+    parser.add_argument('--previous-graph', type=Path, help='Read earlier graph.json for the same indexed mesh.')
     parser.add_argument('--ankle', action='store_true',
                         help='Use a supported 3D cross-section to constrain leg/shoe splits.')
     parser.add_argument('--reobserve', action='store_true',
-                        help='Allow one additional atlas request if voting lacks view coverage.')
+                        help='Allow one extra atlas request for missing views or insufficient joint coverage.')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--prepare', action='store_true')
     mode.add_argument('--relay', type=Path)
     mode.add_argument('--replay', type=Path, metavar='DIR', help='Recorded session to verify offline')
     args = parser.parse_args()
+    if args.previous_graph and not args.graph:
+        parser.error('--previous-graph requires --graph')
+    if args.graph and not args.layers:
+        parser.error('--graph requires --layers')
     if args.ankle and not args.layers:
         parser.error('--ankle requires --layers')
     if args.layers and (not args.vote or args.part):
