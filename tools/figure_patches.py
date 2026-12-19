@@ -64,18 +64,23 @@ def patches(v, f, parent, limit=12):
     Positive IDs are connected by manifold edges within the parent label.
     Components smaller than a quarter of the nominal patch area are omitted.
     """
+    return patch_layout(v, f, parent, limit)[0]
+
+
+def patch_layout(v, f, parent, limit):
+    """Also return neighboring patch IDs on the original manifold dual graph."""
     limit = operator.index(limit)
     result = np.zeros(len(f), dtype=np.int32)
     face_ids = np.flatnonzero(parent)
     if limit <= 0 or not len(face_ids):
-        return result
+        return result, {}
     graph, centers, areas = _surface_graph(v, f, face_ids, parent)
     n_components, component = connected_components(graph, directed=False)
     area_by_component = np.bincount(component, areas, minlength=n_components)
     order = np.argsort(-area_by_component, kind='stable')
     largest = area_by_component[order[0]]
     if largest == 0:
-        return result
+        return result, {}
     # Tiny disconnected islands should not consume the patch budget of the
     # main surface. A component earns a seed up front by relative area.
     substantial = order[area_by_component[order] >= largest / (4 * limit)]
@@ -110,4 +115,10 @@ def patches(v, f, parent, limit=12):
     seed_labels = np.zeros(len(face_ids), dtype=np.int32)
     seed_labels[seeds] = np.arange(1, len(seeds) + 1, dtype=np.int32)
     result[face_ids[active]] = seed_labels[sources[active]]
-    return result
+    a, b = graph.nonzero()
+    ids = result[face_ids]
+    cross = (ids[a] != ids[b]) & (ids[a] > 0) & (ids[b] > 0)
+    neighbors = {i: set() for i in range(1, len(seeds)+1)}
+    for left, right in zip(ids[a[cross]], ids[b[cross]]):
+        neighbors[int(left)].add(int(right))
+    return result, neighbors

@@ -5,6 +5,10 @@ a CYM diagnostic relay, or --replay DIR for offline verification of recorded
 inputs. Use a new output directory for each run. Requires NumPy, SciPy, Pillow
 10.1+, Node and the installed project dependencies.
 
+Use --atlas to classify numbered patches of a mixed parent as figure parts,
+then review the isolated extraction and its complement. With --part the user
+chooses the target. Otherwise the tool selects one supported category.
+
 Example: python tools/repartition_figure.py mesh_dir 123 output --part hair --prepare
 The result points to a proposed subset of global face IDs. Its complement inside
 the original label stays unnamed. A rejected proposal is for inspection only.
@@ -230,7 +234,12 @@ def run(args):
     if len(parent) != len(f) or not parent.any() or f.max() >= len(v) or not np.isfinite(v).all():
         raise ValueError('Invalid mesh or missing parent')
     az, el = json.loads((mesh/'camera.json').read_text())
-    if args.part:
+    atlas = None
+    if args.atlas:
+        from figure_atlas import locate_patches
+        atlas = locate_patches(args, v, f, parent, az, el, project, infer)
+        candidates = [(atlas[0].name, atlas[0].rows)] if atlas else []
+    elif args.part:
         candidates = locate(args, v, f, parent, az, el)
     else:
         candidates = discover(args, v, f, parent, az, el)
@@ -257,6 +266,14 @@ def run(args):
             options.append((dict(result, label=label, directory=target.name), mask))
     if not options:
         return {'status': 'rejected by geometry'}
+    if atlas:
+        from figure_review import review
+        proposal, zones = atlas
+        meta, mask = options[0]
+        meta['roleCheck'] = proposal.assess(zones, v, f, mask)
+        if not all(entry['agrees'] for entry in meta['roleCheck'].values()):
+            return dict(status='rejected by region evidence', candidates=[meta], preview=None)
+        return review(args, v, f, parent, az, el, options, infer)
     paths = []
     for i, angle in enumerate([(az, el), (az+155, 19), (az-90, -16)]):
         ids, shade = project(v, f, parent, angle)
@@ -319,6 +336,8 @@ if __name__ == '__main__':
     parser.add_argument('label', type=int)
     parser.add_argument('output', type=Path)
     parser.add_argument('--part', help='Specific part to isolate. Omit to discover surrounding effects.')
+    parser.add_argument('--atlas', action='store_true',
+                        help='Group numbered geometric patches across views, optionally with --part.')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--prepare', action='store_true')
     mode.add_argument('--relay', type=Path)
