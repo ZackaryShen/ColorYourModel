@@ -64,6 +64,25 @@ class ConstellationTest(unittest.TestCase):
         self.reply['targets'][1] = target('X02', 'arm', ['terminal'])
         self.assertEqual(self.reports()['A hand']['status'], 'conflict')
 
+    def test_partial_pair_is_only_a_hint_and_never_a_vote(self):
+        pair_row = self.reply['pairs'][0]
+        pair_row['observations'] = pair_row['observations'][:1]
+        report = self.reports()['A hand']
+        relation = report['relations']['B hand']
+        self.assertEqual(report['status'], 'uncertain')
+        self.assertEqual(relation['status'], 'unknown')
+        self.assertFalse(relation['observations'])
+        self.assertTrue(relation['partialDifferent'])
+        for relation in ('same', 'unknown', 'not_applicable'):
+            pair_row['observations'][0]['relation'] = relation
+            self.assertFalse(self.reports()['A hand']['relations']['B hand']['partialDifferent'])
+        pair_row['observations'][0]['relation'] = 'different'
+        self.pixels['V1']['X02'] = 0
+        self.assertNotIn('partialDifferent', self.reports()['A hand']['relations']['B hand'])
+        self.pixels['V1']['X02'] = 100
+        pair_row['observations'] *= 2
+        self.assertNotIn('partialDifferent', self.reports()['A hand']['relations']['B hand'])
+
     def test_same_limb_distinct_segments_or_duplicate_segment(self):
         self.reply['pairs'][0] = pair('X01', 'X02', 'same')
         reports = self.reports()

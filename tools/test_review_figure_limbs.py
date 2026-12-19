@@ -76,7 +76,10 @@ class JointPassTest(unittest.TestCase):
 
     def test_confirmed_origin_and_distinct_anchors_allow_anatomy_only(self):
         self.propose_hand()
-        self.assertEqual(self.decide()['c']['status'], 'anatomy')
+        decision = self.decide()['c']
+        self.assertEqual(decision['status'], 'anatomy')
+        self.assertEqual(decision['body'], 'hand')
+        self.assertEqual(decision['selectedNode'], self.records['c']['distal'])
         self.routes['b']['path'].append(0)
         self.assertFalse(separate(self.routes['a'], self.routes['b']))
         self.assertEqual(self.decide()['c']['status'], 'review')

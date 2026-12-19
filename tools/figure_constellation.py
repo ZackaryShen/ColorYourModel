@@ -296,6 +296,13 @@ def _target(rows, pixels, badge):
 
 
 def _relation(rows, pixels, pair, reports):
+    # Preserve incomplete separation evidence for an independent shape
+    # check. Never treat a partial response as a four-view relationship.
+    partial = isinstance(rows, list) and 0 < len(rows) < len(VIEWS)
+    if partial:
+        missing = [v for v in VIEWS if not any(isinstance(row, dict) and row.get('view') == v
+                                               for row in rows)]
+        rows = rows + [dict(view=v, relation='unknown', detail='') for v in missing]
     rows = _view_rows(rows)
     if rows is not None:
         for view, row in rows.items():
@@ -307,6 +314,11 @@ def _relation(rows, pixels, pair, reports):
                 break
     if rows is None:
         return dict(status='unknown', observations=[], reason='Invalid pair observations')
+
+    if partial:
+        known = {r['relation'] for r in rows.values()} - {'unknown'}
+        return dict(status='unknown', observations=[],
+                    partialDifferent=known == {'different'}, reason='Incomplete pair observations')
 
     status, conflict = _choices(row['relation'] for row in rows.values())
     kinds = [reports[badge]['kind'] for badge in pair]

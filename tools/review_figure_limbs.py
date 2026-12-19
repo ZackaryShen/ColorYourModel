@@ -3,7 +3,10 @@
 Use --previous-graph in successive local runs, then pass the final graph.json and
 the matching --pose-replay directory here. Use --coverage-views to select
 angles by measured visibility. One anonymous whole-body check, plus
-one optional diagnostic trace per disputed limb with --reobserve. The result references
+one optional diagnostic trace per disputed limb with --reobserve. With
+--compare-terminals, a traced reversal can trigger one extra shape request.
+Use selectedNode for the output face set. The original local node stays in node.
+The wrist or ankle boundary still requires review. The result references
 the original graph nodes. Pass reviewed-graph.json to the next --previous-graph
 to exclude vetoed local decisions. The original graph is left untouched.
 """
@@ -144,7 +147,8 @@ def choose(records, reports, routes, origins):
                         and reports[a]['relations'][b]['status'] not in ('same', 'conflict')
                         for a, b in combinations([k, *rivals], 2))):
             entry.update(status='anatomy', reason='independent origin and two distinct opposite limbs',
-                         anchors=rivals)
+                         body='hand' if kind == 'arm' else 'foot', selectedNode=entry['distal'],
+                         surface=None, anchors=rivals)
         else:
             entry.update(status='review', kind=None)
     return decisions
@@ -205,7 +209,13 @@ def run(args):
             answer = review_origin(probe, v, f, az, el, infer)
             origins[key] = origin_support(answer, 'arm') or origin_support(answer, 'leg')
     decisions = choose(records, reports, routes, origins)
+    comparisons = {}
+    if getattr(args, 'compare_terminals', False):
+        from figure_terminals import adjudicate
+        comparisons = adjudicate(args, scene, v, f, tips, upstream, records, decisions,
+                                 reports, routes, origins, infer)
     for key, entry in decisions.items():
+        entry.setdefault('selectedNode', None if entry['status'] == 'review' else entry['node'])
         evidence = records[key]['observation']['evidence']
         # Preserve independently traced objections, even if their identity is
         # unresolved. Only revoke support from a rejected local positive.
@@ -213,7 +223,7 @@ def run(args):
                 and entry['local']['status'] in ('preview', 'anatomy')):
             scene.withhold_support(int(key), entry['node'], evidence['id'], entry['reason'])
     scene.save(args.output/'reviewed-graph.json')
-    return dict(decisions=decisions, origins=origins,
+    return dict(decisions=decisions, origins=origins, terminalChecks=comparisons,
                 routes=routes, reports=reports, trunk=skeleton['trunk'],
                 poseInput=(args.pose_replay/'pose.sha256').read_text(),
                 reviewInput=((args.replay or args.output)/'constellation.sha256').read_text())
@@ -228,6 +238,8 @@ if __name__ == '__main__':
                         help='Also review an unsplit region without assigning it a joint.')
     parser.add_argument('--coverage-views', action='store_true',
                         help='Choose four separated cameras by visibility of the least exposed regions.')
+    parser.add_argument('--compare-terminals', action='store_true',
+                        help='Check traced hand/foot reversals with paired isolated and in-place views.')
     parser.add_argument('--reobserve', action='store_true')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--relay', type=Path)
