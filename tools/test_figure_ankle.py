@@ -103,6 +103,18 @@ class AnkleConstraintsTest(unittest.TestCase):
         self.assertEqual(diagnostics['withdrawn']['A']['positive'], [72*15 + 18])
         self.assertNotIn('view', diagnostics['constraints'])
 
+    def test_shoe_tongue_marker_cannot_hide_a_supported_ankle(self):
+        rows = observations()
+        misplaced = 72*20 + 12
+        rows[1]['positive'].append(misplaced)
+        _, default = ankle_constraints(*limb(), rows, shoe_positive=False)
+        self.assertNotIn('constraints', default)
+        retained, fitted = ankle_constraints(*limb(), rows, shoe_positive=False, allow_outlier=True)
+        self.assertIn('constraints', fitted)
+        self.assertNotIn(misplaced, retained[1]['positive'])
+        _, flat = ankle_constraints(*limb(flare=False), rows, shoe_positive=False, allow_outlier=True)
+        self.assertNotIn('constraints', flat)
+
     def test_single_distinct_witness_is_insufficient(self):
         rows = observations()
         for row in rows:

@@ -78,6 +78,7 @@ class Proposal:
     roles: dict
     target: set
     layers: dict | None = None
+    alternate: bool = False
 
     def assess(self, zones, vertices, faces, selected):
         """Check all observed roles, including the anchors withdrawn near a junction."""
@@ -100,7 +101,7 @@ class Proposal:
         return report
 
 
-def consensus(reply, maps, neighbors, part=None, *, layered=False):
+def consensus(reply, maps, neighbors, part=None, *, layered=False, branch=None, diagnostics=None):
     """Use one physical role per patch and only its explicitly attested views."""
     records = reply.get('patches')
     if reply.get('figure') is not True or not isinstance(records, list) or len(records) > len(neighbors):
@@ -126,6 +127,11 @@ def consensus(reply, maps, neighbors, part=None, *, layered=False):
         if len(valid) >= 2:
             labels[i] = (role, valid)
 
+    change = None
+    if diagnostics is not None:
+        from figure_pose import reconcile_roles, terminal_hint
+        labels, change = reconcile_roles(branch, labels)
+        diagnostics.update(change=change, terminal=terminal_hint(labels, reply))
     roles = {role for role, _ in labels.values()}
     scopes = [(part, {'target'}, set())] if part else SCOPES
     layers = None
@@ -146,7 +152,7 @@ def consensus(reply, maps, neighbors, part=None, *, layered=False):
         negative = labels.keys() - positive
         rows = anchors(maps, neighbors, labels, positive, negative)
         if rows:
-            return Proposal(name, rows, {i: role for i, (role, _) in labels.items()}, group, layers)
+            return Proposal(name, rows, {i: role for i, (role, _) in labels.items()}, group, layers, change == "alternate")
         return None
     return None
 
@@ -286,7 +292,14 @@ a seam. List view letters only where the visible badge center supports BOTH fiel
 Use only these IDs by view: {json.dumps(visible)}. Return JSON only:
 {{"figure":true,"subject":"pose and connections","patches":[
 {{"id":1,"shape":"short physical description","body":"one segment","surface":"one surface","views":"AC"}}]}}."""
+    if layered and getattr(args, 'has_limbs', False):
+        from figure_pose import guidance
+        prompt = guidance(args.branch) + '\n' + prompt
     evidence = [maps, hashlib.sha256(zones.tobytes()).hexdigest()]
     reply = infer(args, 'locate', prompt, paths, evidence)
-    proposal = consensus(reply, maps, neighbors, args.part, layered=layered)
+    diagnostics = {} if layered and getattr(args, 'skeleton', False) else None
+    proposal = consensus(reply, maps, neighbors, args.part, layered=layered,
+                         branch=getattr(args, 'branch', None), diagnostics=diagnostics)
+    if diagnostics is not None:
+        (args.output/'alignment.json').write_text(json.dumps(diagnostics))
     return (proposal, zones) if proposal else None

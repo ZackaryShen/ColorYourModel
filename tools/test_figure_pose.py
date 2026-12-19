@@ -1,0 +1,134 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import numpy as np
+
+from figure_atlas import consensus
+from figure_pose import cameras, match_branch, origin_support, reconstruct, trace_surface
+from figure_reasoning import reconcile
+from refine_geometry import frame
+
+
+class PoseTest(unittest.TestCase):
+    def setUp(self):
+        # A bent arm reaching below the hips. Its extremity remains a hand
+        # after inversion, even if an unrelated surface is nearby.
+        self.angles = [(0, 12), (-67, 0), (84, 15), (152, 30)]
+        self.limb = np.array([[1., 0, 7], [3, 0, 5], [3, 0, 1], [3, 0, 0]])
+        self.spine = np.array([[0., 0, 7], [0, 0, 3]])
+        points = np.vstack([np.linspace(a, b, 20, endpoint=False)
+                            for a, b in zip(self.limb, self.limb[1:])] + [self.limb[-1:]])
+        self.v = np.repeat(points, 2, axis=0)
+        self.v[1::2, 1] += .2
+        self.v = np.vstack((self.v, self.spine, [-1, 0, 8]))
+        self.f = np.array([[i, i+1, i+2] for i in range(120)])
+        self.parent = np.arange(len(self.f)) >= 60
+
+    def estimate(self, rotation, outlier=None):
+        v = self.v @ rotation
+        views, trunk = {}, {}
+        for key, (m, b) in cameras(v, self.angles).items():
+            views[key] = (self.limb @ rotation @ m.T + b).tolist()
+            trunk[key] = (self.spine @ rotation @ m.T + b).tolist()
+        if outlier:
+            views[outlier] = [[2, 3]]*4
+        reply = dict(figure=True, trunk=trunk, limbs=[dict(kind='arm', views=views)])
+        return reconstruct(v, self.angles, reply)
+
+    def test_camera_maps_agree_with_raster(self):
+        for (matrix, shift), angle in zip(cameras(self.v, self.angles).values(), self.angles):
+            np.testing.assert_allclose(self.v @ matrix.T + shift, frame(self.v, *angle, 1000)[:, :2])
+
+    def test_low_hand_and_inversion_with_one_bad_view(self):
+        for rot in (np.eye(3), np.diag([1, -1, -1])):
+            model = self.estimate(rot, 'B')
+            match = match_branch(self.v @ rot, self.f, self.parent, model)
+            self.assertEqual(match['kind'], 'arm')
+            self.assertNotIn('B', match['views'])
+            np.testing.assert_allclose(match['points'], self.limb @ rot, atol=1e-8)
+            self.assertIn(match['path'][0], self.f[self.parent])
+
+    def test_reject_disconnected_or_ambiguous_paths(self):
+        s = self.estimate(np.eye(3))
+        branch = s['branches'][0]
+        gap = np.arange(len(self.f)) != 42
+        gap[43] = False
+        self.assertIsNone(trace_surface(self.v, self.f[gap], self.parent[gap], branch['fits'][0]))
+        s['branches'].append(dict(branch, kind='leg'))
+        self.assertIsNone(match_branch(self.v, self.f, self.parent, s))
+
+    def test_no_anatomy_from_an_object_bust_or_single_view(self):
+        for row in [dict(figure=False), dict(figure=True, limbs=[]),
+                    dict(figure=True, limbs=[{}], trunk={'A': [[1, 2], [3, 4]]}),
+                    dict(figure=True, limbs=[{}], trunk={'A': [None, False], 'B': [[3, 4], [5, 6]]})]:
+            self.assertEqual(reconstruct(self.v, self.angles, row)['branches'], [])
+
+    def test_alternate_requires_a_complete_bare_limb(self):
+        maps = {v: {1: i, 2: i+5} for i, v in enumerate('ABC')}
+        edges = {1: {2}, 2: {1}}
+        for kind, other, tip, expected in [('arm', 'leg', 'foot', 'hand'), ('leg', 'arm', 'hand', 'leg')]:
+            reply = dict(figure=True, patches=[dict(id=1, body=other, surface='skin', views='AB'),
+                                               dict(id=2, body=tip, surface='skin', views='ABC')])
+            opts = dict(layered=True, branch=dict(kind=kind), diagnostics={})
+            p = consensus(reply, maps, edges, **opts)
+            self.assertTrue(p.alternate)
+            self.assertEqual(p.layers['body'], expected)
+            reply['patches'][1]['surface'] = 'clothing'
+            self.assertIsNone(consensus(reply, maps, edges, **opts))
+            self.assertEqual(opts['diagnostics']['change'], 'conflict')
+
+    def test_unattached_terminal_hint_never_creates_a_split(self):
+        maps = {v: {1: i, 2: i+5} for i, v in enumerate('ABC')}
+        rows = [dict(id=i, body='hand', surface='skin', views='ABC') for i in (1, 2)]
+        diag = {}
+        self.assertIsNone(consensus(dict(figure=True, patches=rows), maps, {1: set(), 2: set()},
+                                    layered=True, diagnostics=diag))
+        self.assertEqual(diag['terminal']['body'], 'hand')
+        for row in rows:
+            row['views'] = 'AB'
+        consensus(dict(figure=True, patches=rows), maps, {1: set(), 2: set()}, layered=True, diagnostics=diag)
+        self.assertIsNone(diag['terminal'])
+
+    def test_origin_never_fabricates_an_occluded_joint(self):
+        rows = [dict(view=v, root='shoulder', middle='unknown', detail='visible root') for v in 'XYZ']
+        self.assertEqual(origin_support(dict(observations=rows), 'arm')['joints'], 0)
+        self.assertFalse(origin_support(dict(observations=rows), 'leg'))
+        rows[0]['middle'] = 'knee'
+        self.assertFalse(origin_support(dict(observations=rows), 'arm'))
+        self.assertFalse(origin_support(dict(observations=[rows[1]] * 3), 'arm'))
+
+    def test_origin_suggestion_cannot_override_blind_rejection(self):
+        with tempfile.TemporaryDirectory() as path:
+            for stage in ('locate', 'verify', 'origin'):
+                (Path(path)/(stage+'.sha256')).write_text(stage)
+            scene = Mock()
+            scene.history.return_value = []
+            args = SimpleNamespace(output=Path(path), replay=None, pose_key='pose', scene=scene,
+                                   branch=dict(kind='arm'), label=1, skeleton=True)
+            proposal = SimpleNamespace(layers=dict(body='hand', surface='skin'), alternate=True)
+            record = dict(cuts=dict(ABC=dict(roleCheck={'arm/skin': dict(target=False)}, directory='ABC')),
+                          winner='ABC', vote=dict(voters=['AB', 'BC']))
+            result = dict(origin=dict(roots=3, joints=0),
+                          verdict=dict(body='foot', shapeDecision='keep', decision='review'))
+            reconcile(args, proposal, self.parent, record, dict(seam=dict(supported=True)), result)
+            self.assertEqual(result['resolution']['suggestion'], 'hand')
+            self.assertEqual(result['status'], 'review')
+            self.assertIsNone(result['preview'])
+            self.assertNotIn('anatomyPreview', result)
+
+    def test_both_joint_types_drop_withdrawn_cross_view_witnesses(self):
+        from figure_reasoning import pair_witness
+        for body, neighbor, joint in [('hand', 'arm', 'wrist'), ('leg', 'foot', 'ankle')]:
+            cut = {'roleCheck': {neighbor + '/skin': dict(target=False)},
+                   joint: {'withdrawn': {'A': {'positive': [1]}}}}
+            record = dict(vote=dict(reason='insufficient_votes', voters=['AB'], pair_scores=[]),
+                          cuts={'AB': cut})
+            rows = [dict(view='A', positive=[1, 2], negative=[3])]
+            proposal = SimpleNamespace(layers=dict(body=body), rows=rows)
+            pair = pair_witness(proposal, record, {'AB': self.parent, 'ABC': self.parent},
+                                [(0, 0), (30, 0), (60, 0)])
+            self.assertEqual(pair['rows'][0]['positive'], [2])
+            self.assertEqual(rows[0]['positive'], [1, 2])

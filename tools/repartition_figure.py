@@ -23,6 +23,13 @@ cuts with a 3D section where the geometry and independent cameras support it.
 joint hypotheses in graph.json. Use --previous-graph to extend that graph on
 the same indexed mesh. Anatomy-only previews leave the surface undecided.
 
+--skeleton with --graph adds one whole-body pose request over four cameras.
+--pose-replay DIR shares that recording across regions with identical pose inputs.
+Its 3D branches constrain limb identity and enable independent wrist sections.
+With --reobserve, an unresolved wrist vs ankle conflict may cost one further
+origin check (five requests maximum including pose, classification, retry, review).
+A reviewCandidate is a diagnostic only and must not be treated as a preview.
+
 Example: python tools/repartition_figure.py mesh_dir 123 output --part hair --prepare
 The result points to a proposed subset of global face IDs. Its complement inside
 the original label stays unnamed. A rejected proposal is for inspection only.
@@ -281,20 +288,33 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
     rows = {r['view']: r for r in proposal.rows}
     fit_ankle = (getattr(args, 'ankle', False) and proposal.layers and
                  proposal.layers['body'] == 'leg' and
-                 set(proposal.roles.values()) == {proposal.name, 'foot/shoe'})
+                 (set(proposal.roles.values()) == {proposal.name, 'foot/shoe'} or
+                  (proposal.alternate and set(proposal.roles.values()) == {'leg/skin', 'foot/skin'})))
+    branch = getattr(args, 'branch', None)
+    fit_wrist = (branch and branch['kind'] == 'arm' and proposal.layers and
+                 proposal.layers['body'] == 'hand' and
+                 {r.split('/')[0] for r in proposal.roles.values()} == {'arm', 'hand'})
     areas = surface_areas(v, f, parent)
     summaries, eligible = {}, {}
     for key in ('ABC', 'AB', 'AC', 'BC'):
         used = [rows[view] for view in key]
         options, diagnostics = {}, {}
-        if fit_ankle:
-            from figure_ankle import ankle_constraints
-            used, section = ankle_constraints(v, f, parent, used, shoe_positive=False)
+        if fit_ankle or fit_wrist:
+            if fit_wrist:
+                from figure_wrist import wrist_constraints
+                used, section = wrist_constraints(v, f, parent, used)
+            else:
+                from figure_ankle import ankle_constraints
+                used, section = ankle_constraints(v, f, parent, used, shoe_positive=False)
+                if (branch and branch['kind'] == 'leg' and
+                        section['reason'] == 'no supported ankle section'):
+                    used, section = ankle_constraints(v, f, parent, used, shoe_positive=False,
+                                                      allow_outlier=True)
             limits = section.pop('constraints', None)
             if limits:
                 options['constraints'] = limits
                 section['terminals'] = {side: len(ids) for side, ids in limits.items()}
-            diagnostics['ankle'] = section
+            diagnostics['wrist' if fit_wrist else 'ankle'] = section
         # Each solve needs two distinct witnesses of each side across two cameras.
         if any(sum(bool(r[side]) for r in used) < 2 or
                len({i for r in used for i in r[side]}) < 2 for side in ('positive', 'negative')):
@@ -305,6 +325,9 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
         summaries[key] = meta
         if mask is None:
             meta['excluded'] = 'geometry'
+            continue
+        if proposal.alternate and not options:
+            meta['excluded'] = 'unconfirmed joint section'
             continue
         meta['roleCheck'] = proposal.check_areas(zones, areas, mask)
         if len(key) == 2:
@@ -352,6 +375,17 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
     result = review(args, v, f, parent, az, el, [(summaries[winner], selected)], infer, **checks)
     if graph:
         from figure_reasoning import reconcile
+        verdict = result['verdict']
+        # No extra review of a shape failure. Challenge a distal identity only
+        # when the measured wrist separates the endpoint from its upstream path.
+        if (proposal.alternate and args.reobserve and verdict.get('shapeDecision') == 'keep'
+                and proposal.layers['body'] == 'hand' and verdict.get('body') == 'foot'
+                and verdict.get('neighbor') == 'leg' and verdict.get('joint') == 'ankle'
+                and joints['seam']['supported'] and joints['seam']['closed']
+                and args.branch['path'][0] not in f[selected]):
+            from figure_pose import review_origin, origin_support
+            origin = review_origin(args, v, f, az, el, infer)
+            result['origin'] = origin_support(origin, args.branch['kind'])
         reconcile(args, proposal, selected, record, joints, result)
     return dict(result, competition=record)
 
@@ -379,6 +413,11 @@ def vote_atlas(args, v, f, parent, az, el):
     atlas = locate_patches(args, v, f, parent, az, el, project, infer)
     if args.prepare:
         return dict(status='prepared')
+    alignment = args.output/'alignment.json'
+    if not atlas and alignment.exists():
+        hint = json.loads(alignment.read_text()).get('terminal')
+        if hint:
+            return dict(status='unsplit terminal', terminal=hint, preview=None)
     witnesses = []
     first = (compete(args, v, f, parent, az, el, *atlas, witnesses=witnesses) if atlas else
              dict(status='insufficient multi-view evidence', preview=None))
@@ -419,7 +458,7 @@ def vote_atlas(args, v, f, parent, az, el):
         retry[0].name = atlas[0].name
     result = compete(extra, v, f, parent, *angles[0], *retry, witnesses=witnesses)
     (extra.output/'result.json').write_text(json.dumps(result, indent=2))
-    for key in ('anatomyPreview', 'preview'):
+    for key in ('anatomyPreview', 'preview', 'reviewCandidate'):
         if result.get(key):
             result[key] = 'second/' + result[key]
     cuts = result['competition']['cuts']
@@ -446,7 +485,21 @@ def run(args):
             from figure_graph import FigureGraph
             args.mesh_labels = labels
             args.scene = FigureGraph.open(v, f, labels, args.previous_graph)
+        if getattr(args, 'skeleton', False) and not args.prepare:
+            from figure_pose import pose_views, reconstruct, match_branch
+            pose_args = copy(args)
+            if args.pose_replay:
+                pose_args.replay = args.pose_replay
+            angles, reply = pose_views(pose_args, v, f, az, el, infer, add_grid)
+            skeleton = reconstruct(v, angles, reply)
+            args.has_limbs = bool(skeleton['branches'])
+            args.branch = match_branch(v, f, parent, skeleton)
+            pose_dir = pose_args.replay or out
+            args.pose_key = (pose_dir/'pose.sha256').read_text()
+            (out/'skeleton.json').write_text(json.dumps(skeleton, indent=2))
         result = vote_atlas(args, v, f, parent, az, el)
+        if getattr(args, 'skeleton', False) and not args.prepare:
+            result['branch'] = args.branch
         if getattr(args, 'graph', False) and not args.prepare:
             args.scene.save(out/'graph.json')
         return result
@@ -548,6 +601,8 @@ if __name__ == '__main__':
                         help='Classify anatomy and exposed surface separately in automatic voting mode.')
     parser.add_argument('--graph', action='store_true',
                         help='Persist a 3D semantic graph and compare anatomy across a measured seam.')
+    parser.add_argument('--skeleton', action='store_true', help='Fit whole-body limb chains before local voting.')
+    parser.add_argument('--pose-replay', type=Path, help='Reuse a matching whole-body pose recording.')
     parser.add_argument('--previous-graph', type=Path, help='Read earlier graph.json for the same indexed mesh.')
     parser.add_argument('--ankle', action='store_true',
                         help='Use a supported 3D cross-section to constrain leg/shoe splits.')
@@ -558,6 +613,10 @@ if __name__ == '__main__':
     mode.add_argument('--relay', type=Path)
     mode.add_argument('--replay', type=Path, metavar='DIR', help='Recorded session to verify offline')
     args = parser.parse_args()
+    if args.pose_replay and not args.skeleton:
+        parser.error('--pose-replay requires --skeleton')
+    if args.skeleton and not args.graph:
+        parser.error('--skeleton requires --graph')
     if args.previous_graph and not args.graph:
         parser.error('--previous-graph requires --graph')
     if args.graph and not args.layers:

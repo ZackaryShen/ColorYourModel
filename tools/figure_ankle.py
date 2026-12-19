@@ -85,7 +85,7 @@ def _section(tri, edge_ids, coordinates, belongs, height, axis):
     return Section(center, float(radius), float(perimeter), float(support[group]))
 
 
-def ankle_constraints(v, f, parent, rows, *, shoe_positive):
+def ankle_constraints(v, f, parent, rows, *, shoe_positive, allow_outlier=False):
     """Return retained observations and geometric face constraints, if supported.
 
     Call only when the observed roles are shoe and its proximal leg. The original
@@ -129,7 +129,11 @@ def ankle_constraints(v, f, parent, rows, *, shoe_positive):
     high_leg = coordinate[leg][coordinate[leg] > lower + step]
     if len(high_leg) < 2:
         return rows, {'reason': 'overlapping roles'}
-    upper = min(high_leg.min() + step, lower + .25 * span)
+    # With a separately supported leg chain, one misplaced shin marker
+    # on a shoe tongue need not truncate the search. Keep the span cap,
+    # closed-ring test and two-camera checks on both sides unchanged.
+    limit = np.partition(high_leg, 1)[1] if allow_outlier else high_leg.min()
+    upper = min(limit + step, lower + .25 * span)
 
     # Restrict the contour calculation to the limb and its immediate neighbors.
     # Full-mesh triangles outside the original label may close the ring, but

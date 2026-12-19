@@ -65,7 +65,7 @@ def reconcile(args, proposal, selected, record, joints, result):
     seam = joints['seam']
     expected = attachment(proposal.layers['body'], meta['roleCheck'])
     geometry = seam['supported']
-    if expected and expected['joint'] == 'ankle' and meta.get('ankle', {}).get('terminals'):
+    if expected and meta.get(expected['joint'], {}).get('terminals'):
         geometry = True
     verdict = result['verdict']
     if not expected:
@@ -80,6 +80,20 @@ def reconcile(args, proposal, selected, record, joints, result):
     evidence = dict(inputs=inputs, proposal=proposal.layers, roles=meta['roleCheck'],
                     expected=expected, geometry=geometry, voters=record['vote']['voters'],
                     review={key: verdict.get(key) for key in fields})
+    if getattr(args, 'skeleton', False):
+        evidence.update(branch=args.branch, alternate=proposal.alternate)
+        inputs['pose'] = args.pose_key
+        if 'origin' in result:
+            inputs['origin'] = (archive/'origin.sha256').read_text()
+            support = evidence['origin'] = result['origin']
+            # A proximal trace can explain a disagreement, never override
+            # blind identity rejection or create a confirmed surface.
+            if (expected and support and support['roots'] == 3 and decision['reason'] == 'body identity conflict'
+                    and not any(row.get('decision', {}).get('body') not in (None, proposal.layers['body'])
+                                for row in history)):
+                decision['suggestion'] = proposal.layers['body']
+                decision['jointCandidate'] = expected['joint']
+                result['reviewCandidate'] = meta['directory']
     if decision['body'] and expected and not geometry and seam.get('bestContinuation'):
         decision['jointCandidate'] = expected['joint']
     evidence['id'] = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
@@ -105,8 +119,12 @@ def pair_witness(proposal, record, eligible, angles):
     if not link:
         return None
     cameras = {(angles[i][0] % 360, angles[i][1]) for i, view in enumerate('ABC') if view in key}
+    # Never reuse a withdrawn seam marker as an independent cross-view witness.
+    withdrawn = record['cuts'][key].get(link['joint'], {}).get('withdrawn', {})
+    rows = [{**row, **{side: [i for i in row[side] if i not in withdrawn.get(row['view'], {}).get(side, [])]
+                        for side in ('positive', 'negative')}} for row in proposal.rows]
     return dict(key=key, cameras=cameras, mask=eligible[key], layers=proposal.layers,
-                link=link, rows=proposal.rows)
+                link=link, rows=rows)
 
 
 def cross_check(first, second, areas, baseline):
