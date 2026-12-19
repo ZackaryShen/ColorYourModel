@@ -48,6 +48,13 @@ class AtlasTest(unittest.TestCase):
                           patch(4, 'torso'), patch(5, 'torso'))
         self.assertEqual(p.rows[0], dict(view='A', positive=[1, 2, 3], negative=[4, 5]))
 
+    def test_joint_restores_least_exposed_witness_when_all_are_on_boundary(self):
+        self.graph.update({1: {2, 3}, 2: {1, 3, 4}, 3: {1, 2, 4, 5}, 4: {2, 3}, 5: {3}})
+        p = self.proposal(patch(1, 'head'), patch(2, 'neck'), patch(3, 'neck'),
+                          patch(4, 'torso'), patch(5, 'torso'))
+        self.assertEqual(p.rows[0], dict(view='A', positive=[1, 2], negative=[4, 5]))
+        self.assertEqual(p.roles[3], 'neck')
+
     def test_area_majority_not_face_count_and_no_tie(self):
         p = Proposal('hair', [], {1: 'hair', 2: 'head'}, {'hair'})
         zones = np.array([0, 1, 1, 1, 2, 2])

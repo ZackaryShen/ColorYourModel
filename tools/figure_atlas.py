@@ -139,7 +139,12 @@ def anchors(maps, neighbors, labels, positive, negative):
     # A combined part (head + neck) must keep witnesses for every named
     # subpart. Withdrawing all of one role shortens the cut to the next fold.
     retained = {labels[i][0] for i in tips}
-    tips.update(i for i in positive if labels[i][0] not in retained)
+    for role in {labels[i][0] for i in positive} - retained:
+        # If all witnesses are junctions, prefer the ones touching the fewest
+        # opposing patches. A projected badge can otherwise land on a shoulder.
+        exposed = {i: len(neighbors[i] & negative) for i in positive if labels[i][0] == role}
+        least = min(exposed.values())
+        tips.update(i for i, count in exposed.items() if count == least)
     if len(witnesses(tips)) >= 2:
         positive = tips
     # An adjacent coarse patch can straddle the seam (e.g. jaw and neck).
