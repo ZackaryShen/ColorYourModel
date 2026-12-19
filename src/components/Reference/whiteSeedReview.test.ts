@@ -19,3 +19,12 @@ it("rejects a side made only of unsupported islands and rejects wrong-side votes
   expect(unsupportedIslands(9, f, parent, selected, [first,{...second,negative:[3]}])).toBeUndefined();
   expect(unsupportedIslands(9, f, parent, selected, [{...first,negative:[5]},second])).toBeUndefined();
 });
+
+it("never treats section terminals as independent observations", () => {
+  const views = [{...first, negative: [0]}, second];
+  const check = (positive: number[], negative: number[]) =>
+    unsupportedIslands(9, f, parent, selected, views, {positive, negative});
+  expect(check([3], [1])).toEqual(new Set());
+  expect(check([3], [5])).toBeUndefined(); // unobserved negative island
+  expect(check([1], [0])).toBeUndefined(); // wrong side
+});

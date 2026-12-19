@@ -7,7 +7,7 @@ type Cores = { positive: number[]; negative: number[] };
 // Count independent views for each connected island, not for the union of a
 // whole semantic class. A lone wrong mark can otherwise punch a hole in a face.
 export function unsupportedIslands(vertexCount: number, f: Uint32Array, parent: number[],
-  selected: number[], observations: SeedView[]) {
+  selected: number[], observations: SeedView[], required?: Cores) {
   const side = new Int8Array(f.length / 3);
   for (const id of parent) side[id] = -1;
   for (const id of selected) side[id] = 1;
@@ -35,6 +35,16 @@ export function unsupportedIslands(vertexCount: number, f: Uint32Array, parent: 
         const id = root(face);
         if (!votes.has(id)) votes.set(id, new Set());
         votes.get(id)!.add(row.view);
+      }
+    }
+  }
+  // Inferred terminals must lie on the correct side and be corroborated
+  // by real views on the same island, including after a second cut.
+  if (required) {
+    for (const key of ["positive", "negative"] as const) {
+      for (const face of required[key]) {
+        if (side[face] !== (key === "positive" ? 1 : -1) || (votes.get(root(face))?.size ?? 0) < 2)
+          return;
       }
     }
   }

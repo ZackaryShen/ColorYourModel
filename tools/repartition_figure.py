@@ -16,6 +16,9 @@ With --reobserve a missing view can trigger one extra classification and
 up to four more cuts before review. Conflicting votes or a failed review end
 the run. In automatic voting mode the reviewer receives no candidate label.
 
+--layers separates anatomy from surface type. Add --ankle to constrain leg/shoe
+cuts with a 3D section where the geometry and independent cameras support it.
+
 Example: python tools/repartition_figure.py mesh_dir 123 output --part hair --prepare
 The result points to a proposed subset of global face IDs. Its complement inside
 the original label stays unnamed. A rejected proposal is for inspection only.
@@ -231,9 +234,11 @@ def discover(args, v, f, parent, az, el):
     return read_pixels(reply, rasters, parent)
 
 
-def solve(args, parent, label, rows, directory):
+def solve(args, parent, label, rows, directory, constraints=None):
     target = args.output / directory
     target.mkdir()
+    if constraints:
+        (target/'constraints.json').write_text(json.dumps(constraints))
     (target/'seeds.json').write_text(json.dumps(rows))
     subprocess.run([str(ROOT/'node_modules/.bin/vite-node'), 'tools/repartition_mesh.ts',
                     str(args.mesh.resolve()), str(args.label), str(target.resolve())], cwd=ROOT, check=True)
@@ -270,16 +275,29 @@ def compete(args, v, f, parent, az, el, proposal, zones):
     from figure_review import review
 
     rows = {r['view']: r for r in proposal.rows}
+    fit_ankle = (getattr(args, 'ankle', False) and proposal.layers and
+                 proposal.layers['body'] == 'leg' and
+                 set(proposal.roles.values()) == {proposal.name, 'foot/shoe'})
     areas = surface_areas(v, f, parent)
     summaries, eligible = {}, {}
     for key in ('ABC', 'AB', 'AC', 'BC'):
         used = [rows[view] for view in key]
+        options, diagnostics = {}, {}
+        if fit_ankle:
+            from figure_ankle import ankle_constraints
+            used, section = ankle_constraints(v, f, parent, used, shoe_positive=False)
+            limits = section.pop('constraints', None)
+            if limits:
+                options['constraints'] = limits
+                section['terminals'] = {side: len(ids) for side, ids in limits.items()}
+            diagnostics['ankle'] = section
         # Each solve needs two distinct witnesses of each side across two cameras.
         if any(sum(bool(r[side]) for r in used) < 2 or
                len({i for r in used for i in r[side]}) < 2 for side in ('positive', 'negative')):
-            summaries[key] = dict(excluded='insufficient anchors')
+            summaries[key] = dict(excluded='insufficient anchors', **diagnostics)
             continue
-        meta, mask = solve(args, parent, proposal.name, used, 'candidate-' + key)
+        meta, mask = solve(args, parent, proposal.name, used, 'candidate-' + key, **options)
+        meta.update(diagnostics)
         summaries[key] = meta
         if mask is None:
             meta['excluded'] = 'geometry'
@@ -475,6 +493,8 @@ if __name__ == '__main__':
                         help='Require agreement of view-pair cuts before atlas review.')
     parser.add_argument('--layers', action='store_true',
                         help='Classify anatomy and exposed surface separately in automatic voting mode.')
+    parser.add_argument('--ankle', action='store_true',
+                        help='Use a supported 3D cross-section to constrain leg/shoe splits.')
     parser.add_argument('--reobserve', action='store_true',
                         help='Allow one additional atlas request if voting lacks view coverage.')
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -482,6 +502,8 @@ if __name__ == '__main__':
     mode.add_argument('--relay', type=Path)
     mode.add_argument('--replay', type=Path, metavar='DIR', help='Recorded session to verify offline')
     args = parser.parse_args()
+    if args.ankle and not args.layers:
+        parser.error('--ankle requires --layers')
     if args.layers and (not args.vote or args.part):
         parser.error('--layers requires --atlas --vote without --part')
     if args.reobserve and not args.vote:
