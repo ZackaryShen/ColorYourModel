@@ -1,6 +1,6 @@
 """Experimental local re-partition of a mixed CYM label. No change to the project.
 Input: little-endian v (float32), f and labels (uint32), camera.json [az,el].
-Use --prepare for offline inspection, --relay for at most two requests through
+Use --prepare for offline inspection, --relay for up to two requests by default through
 a CYM diagnostic relay, or --replay DIR for offline verification of recorded
 inputs. Use a new output directory for each run. Requires NumPy, SciPy, Pillow
 10.1+, Node and the installed project dependencies.
@@ -8,6 +8,13 @@ inputs. Use a new output directory for each run. Requires NumPy, SciPy, Pillow
 Use --atlas to classify numbered patches of a mixed parent as figure parts,
 then review the isolated extraction and its complement. With --part the user
 chooses the target. Otherwise the tool selects one supported category.
+
+Add --vote to --atlas to test stability under omission of each camera.
+This uses up to four local cuts but still at most one classification and one
+visual review. The view pairs share one semantic interpretation.
+With --reobserve a missing view can trigger one extra classification and
+up to four more cuts before review. Conflicting votes or a failed review end
+the run. In automatic voting mode the reviewer receives no candidate label.
 
 Example: python tools/repartition_figure.py mesh_dir 123 output --part hair --prepare
 The result points to a proposed subset of global face IDs. Its complement inside
@@ -18,6 +25,7 @@ import base64
 import hashlib
 import json
 import subprocess
+from copy import copy
 from pathlib import Path
 
 import numpy as np
@@ -223,6 +231,138 @@ def discover(args, v, f, parent, az, el):
     return read_pixels(reply, rasters, parent)
 
 
+def solve(args, parent, label, rows, directory):
+    target = args.output / directory
+    target.mkdir()
+    (target/'seeds.json').write_text(json.dumps(rows))
+    subprocess.run([str(ROOT/'node_modules/.bin/vite-node'), 'tools/repartition_mesh.ts',
+                    str(args.mesh.resolve()), str(args.label), str(target.resolve())], cwd=ROOT, check=True)
+    result = json.loads((target/'partition.json').read_text())
+    meta = dict(result, label=label, directory=directory)
+    if not result['count']:
+        return meta, None
+    chosen = json.loads((target/'faces.json').read_text())
+    if not all(type(i) is int and 0 <= i < len(parent) and parent[i] for i in chosen):
+        raise ValueError('Out-of-parent face')
+    mask = np.zeros(len(parent), bool)
+    mask[chosen] = True
+    if not mask.sum() == len(chosen) == result['count'] < parent.sum():
+        raise ValueError('Invalid partition size')
+    return meta, mask
+
+
+def held_out(row, mask, used):
+    # Only new face IDs can challenge the cut. Check the two sides separately
+    # so many easy points on a large surface cannot hide a missed small part.
+    seen = {i for r in used for side in ('positive', 'negative') for i in r[side]}
+    checks = {}
+    for side in ('positive', 'negative'):
+        ids = set(row[side]) - seen
+        if ids:
+            hits = sum(bool(mask[i]) == (side == 'positive') for i in ids)
+            checks[side] = dict(hits=hits, total=len(ids), agrees=2*hits > len(ids))
+    return checks
+
+
+def compete(args, v, f, parent, az, el, proposal, zones):
+    from figure_atlas import surface_areas
+    from figure_vote import elect
+    from figure_review import review
+
+    rows = {r['view']: r for r in proposal.rows}
+    areas = surface_areas(v, f, parent)
+    summaries, eligible = {}, {}
+    for key in ('ABC', 'AB', 'AC', 'BC'):
+        used = [rows[view] for view in key]
+        # Each solve needs two distinct witnesses of each side across two cameras.
+        if any(sum(bool(r[side]) for r in used) < 2 or
+               len({i for r in used for i in r[side]}) < 2 for side in ('positive', 'negative')):
+            summaries[key] = dict(excluded='insufficient anchors')
+            continue
+        meta, mask = solve(args, parent, proposal.name, used, 'candidate-' + key)
+        summaries[key] = meta
+        if mask is None:
+            meta['excluded'] = 'geometry'
+            continue
+        meta['roleCheck'] = proposal.check_areas(zones, areas, mask)
+        if len(key) == 2:
+            omitted = next(view for view in rows if view not in key)
+            meta['heldOut'] = held_out(rows[omitted], mask, used)
+            if not meta['heldOut'] or not all(x['agrees'] for x in meta['heldOut'].values()):
+                meta['excluded'] = 'omitted view unconfirmed'
+                continue
+        if not all(x['agrees'] for x in meta['roleCheck'].values()):
+            meta['excluded'] = 'region evidence'
+            continue
+        eligible[key] = mask
+
+    winner, vote = elect(areas, parent, eligible)
+    record = dict(winner=winner, vote=vote, cuts=summaries)
+    (args.output/'competition.json').write_text(json.dumps(record, indent=2))
+    if winner is None:
+        return dict(status='no geometry consensus', competition=record, preview=None, candidates=[])
+    result = review(args, v, f, parent, az, el, [(summaries[winner], eligible[winner])], infer,
+                    expected_roles=None if args.part else proposal.target)
+    return dict(result, competition=record)
+
+
+def second_angles(az, el, result, markers, response):
+    from figure_atlas import atlas_angles
+    # Missing polarity in one camera can make two pairs ineligible. Turn by
+    # half the original front/oblique spacing to expose a different surface.
+    if result['status'] == 'no geometry consensus':
+        record = result['competition']
+        if (record['vote']['reason'] == 'insufficient_votes' and
+                any(row.get('excluded') == 'insufficient anchors' for row in record['cuts'].values())):
+            return atlas_angles(az+30, el)
+    # Probe both sides of the most exposed view with the same 30-degree
+    # spacing. Occlusion can make just one side of the arc useful.
+    if (result['status'] == 'insufficient multi-view evidence' and response.get('figure') is True
+            and isinstance(response.get('patches'), list) and response['patches']):
+        index = max(range(3), key=lambda i: len(markers['ABC'[i]]))
+        yaw, pitch = atlas_angles(az, el)[index]
+        return [(yaw+offset, pitch) for offset in (-60, -30, 0, 30, 60)]
+
+
+def vote_atlas(args, v, f, parent, az, el):
+    from figure_atlas import locate_patches
+    atlas = locate_patches(args, v, f, parent, az, el, project, infer)
+    if args.prepare:
+        return dict(status='prepared')
+    first = (compete(args, v, f, parent, az, el, *atlas) if atlas else
+             dict(status='insufficient multi-view evidence', preview=None))
+    if not args.reobserve or first['status'] not in ('insufficient multi-view evidence', 'no geometry consensus'):
+        return first
+    locate = (args.replay or args.output)/'locate.json'
+    if not locate.exists():
+        return first
+    angles = second_angles(az, el, first, json.loads((args.output/'markers.json').read_text()),
+                           json.loads(locate.read_text()))
+    if not angles:
+        return first
+
+    # Keep the two attempts separate. The new cameras must independently earn
+    # a majority, and a change of target cannot resolve an earlier split.
+    extra = copy(args)
+    extra.output = args.output/'second'
+    extra.output.mkdir()
+    if args.replay:
+        extra.replay = args.replay/'second'
+    retry = locate_patches(extra, v, f, parent, az, el, project, infer, angles=angles)
+    angles = json.loads((extra.output/'angles.json').read_text())
+    if not retry or (atlas and retry[0].target != atlas[0].target):
+        return dict(first, secondAngles=angles, secondStatus='missing or inconsistent target')
+    result = compete(extra, v, f, parent, *angles[0], *retry)
+    (extra.output/'result.json').write_text(json.dumps(result, indent=2))
+    if result['preview']:
+        result['preview'] = 'second/' + result['preview']
+    cuts = result['competition']['cuts']
+    for cut in cuts.values():
+        if 'directory' in cut:
+            cut['directory'] = 'second/' + cut['directory']
+    return dict(result, firstAttempt=first, secondAngles=angles)
+
+
 def run(args):
     mesh, out = args.mesh, args.output
     if out.exists() and any(out.iterdir()):
@@ -234,6 +374,8 @@ def run(args):
     if len(parent) != len(f) or not parent.any() or f.max() >= len(v) or not np.isfinite(v).all():
         raise ValueError('Invalid mesh or missing parent')
     az, el = json.loads((mesh/'camera.json').read_text())
+    if args.vote:
+        return vote_atlas(args, v, f, parent, az, el)
     atlas = None
     if args.atlas:
         from figure_atlas import locate_patches
@@ -249,21 +391,9 @@ def run(args):
         return {'status': 'insufficient multi-view evidence'}
     options = []
     for i, (label, rows) in enumerate(candidates):
-        target = out / f'candidate-{i}'
-        target.mkdir(exist_ok=True)
-        (target/'seeds.json').write_text(json.dumps(rows))
-        subprocess.run([str(ROOT/'node_modules/.bin/vite-node'), 'tools/repartition_mesh.ts',
-                        str(mesh.resolve()), str(args.label), str(target.resolve())], cwd=ROOT, check=True)
-        result = json.loads((target/'partition.json').read_text())
-        if result['count']:
-            chosen = json.loads((target/'faces.json').read_text())
-            if not all(type(i) is int and 0 <= i < len(f) and parent[i] for i in chosen):
-                raise ValueError('Out-of-parent face')
-            mask = np.zeros(len(f), bool)
-            mask[chosen] = True
-            if not mask.sum() == len(chosen) == result['count'] < parent.sum():
-                raise ValueError('Invalid partition size')
-            options.append((dict(result, label=label, directory=target.name), mask))
+        meta, mask = solve(args, parent, label, rows, f'candidate-{i}')
+        if mask is not None:
+            options.append((meta, mask))
     if not options:
         return {'status': 'rejected by geometry'}
     if atlas:
@@ -338,11 +468,19 @@ if __name__ == '__main__':
     parser.add_argument('--part', help='Specific part to isolate. Omit to discover surrounding effects.')
     parser.add_argument('--atlas', action='store_true',
                         help='Group numbered geometric patches across views, optionally with --part.')
+    parser.add_argument('--vote', action='store_true',
+                        help='Require agreement of view-pair cuts before atlas review.')
+    parser.add_argument('--reobserve', action='store_true',
+                        help='Allow one additional atlas request if voting lacks view coverage.')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--prepare', action='store_true')
     mode.add_argument('--relay', type=Path)
     mode.add_argument('--replay', type=Path, metavar='DIR', help='Recorded session to verify offline')
     args = parser.parse_args()
+    if args.reobserve and not args.vote:
+        parser.error('--reobserve requires --vote')
+    if args.vote and not args.atlas:
+        parser.error('--vote requires --atlas')
     report = json.dumps(run(args), ensure_ascii=False, indent=2)
     (args.output/'result.json').write_text(report)
     print(report)

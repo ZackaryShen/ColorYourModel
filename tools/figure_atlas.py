@@ -1,5 +1,6 @@
 """Cross-view labels for geometric cores. Never transfer a whole patch by name."""
 from dataclasses import dataclass
+from itertools import combinations
 import hashlib
 import json
 
@@ -62,6 +63,13 @@ SCOPES = [
 ROLES = sorted(set.union(*(group for _, group, _ in SCOPES), {'limb', 'torso'}))
 
 
+def surface_areas(vertices, faces, active):
+    areas = np.zeros(len(faces))
+    a, b, c = vertices[faces[active]].astype(float).transpose(1, 0, 2)
+    areas[active] = np.linalg.norm(np.cross(b-a, c-a), axis=1) * .5
+    return areas
+
+
 @dataclass
 class Proposal:
     name: str
@@ -71,9 +79,11 @@ class Proposal:
 
     def assess(self, zones, vertices, faces, selected):
         """Check all observed roles, including the anchors withdrawn near a junction."""
+        return self.check_areas(zones, surface_areas(vertices, faces, zones > 0), selected)
+
+    def check_areas(self, zones, weights, selected):
         active = zones > 0
-        a, b, c = vertices[faces[active]].astype(float).transpose(1, 0, 2)
-        areas = np.linalg.norm(np.cross(b-a, c-a), axis=1) * .5
+        areas = weights[active]
         total = np.bincount(zones[active], areas)
         chosen = np.bincount(zones[active], areas * selected[active])
         report = {}
@@ -175,11 +185,34 @@ def context(v, f, angle, size):
     return Image.fromarray(image)
 
 
-def locate_patches(args, v, f, parent, az, el, project, infer):
+def atlas_angles(az, el):
+    return [(az, el), (az-63, 10), (az+150, 12)]
+
+
+def best_triple(visible):
+    """Prefer shared badge IDs, then the weakest camera and angular spread."""
+    def quality(indices):
+        hits = [set(visible[i]) for i in indices]
+        return (len(set.intersection(*hits)), min(map(len, hits)), indices[-1]-indices[0])
+
+    return max(combinations(range(len(visible)), 3), key=quality)
+
+
+def locate_patches(args, v, f, parent, az, el, project, infer, *, angles=None):
     zones, neighbors = patch_layout(v, f, parent, limit=len(COLORS))
+    angles = angles or atlas_angles(az, el)
+    if len(angles) > 3:
+        # Probe visibility on the white mesh locally. Only the winning three
+        # views are labeled by the model or used as sources of constraints.
+        projections = [project(v, f, parent, angle) for angle in angles]
+        indices = best_triple([annotate(ids, shade, zones, '')[1] for ids, shade in projections])
+        angles = [angles[i] for i in indices]
+        projections = [projections[i] for i in indices]
+    else:
+        projections = (project(v, f, parent, angle) for angle in angles)
+    (args.output/'angles.json').write_text(json.dumps(angles))
     paths, maps = [], {}
-    for view, angle in zip('ABC', [(az, el), (az-63, 10), (az+150, 12)]):
-        ids, shade = project(v, f, parent, angle)
+    for view, angle, (ids, shade) in zip('ABC', angles, projections):
         image, maps[view] = annotate(ids, shade, zones, view)
         paths.append(args.output / f'atlas-{view}.jpg')
         side = image.width
