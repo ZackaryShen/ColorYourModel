@@ -1,9 +1,11 @@
 """Estimate a shared 3D pose without seeing any proposed cuts or part labels."""
-from itertools import combinations
+from itertools import combinations, product
 
 import numpy as np
 from PIL import ImageDraw, ImageFont
 from scipy.spatial import cKDTree
+
+from figure_competition import Candidate, branch_indices, compete
 
 SIZE = 1000
 VIEWS = 'ABCD'
@@ -108,38 +110,49 @@ def reconstruct(vertices, angles, reply):
         return result
     result['trunk'] = spine.tolist()
     tree = cKDTree(vertices)
-    for idx, limb in enumerate(limbs):
-        if not isinstance(limb, dict) or limb.get('kind') not in ('arm', 'leg'):
-            continue
-        kind = limb['kind']
-        rows = measurements(limb.get('views'), camera, 4)
-        good = [k for k, row in rows.items() if all(q is not None for q in row)]
-        options = []
+    candidates = []
+    kinds = [limb.get('kind') if isinstance(limb, dict) else None for limb in limbs]
+    for side, kind in enumerate(('arm', 'leg')):
+        source_rows = {view: [] for view in camera}
+        for idx, limb in enumerate(limbs):
+            if kinds[idx] != kind:
+                continue
+            for view, row in measurements(limb.get('views'), camera, 4).items():
+                if all(q is not None for q in row):
+                    source_rows[view].append((idx, row))
+        good = [view for view, rows in source_rows.items() if rows]
         for n in range(2, len(good)+1):
             for views in combinations(good, n):
-                points = [fit(rows, camera, views, i) for i in range(4)]
-                if not all(points):
-                    continue
-                xyz, error = map(np.array, zip(*points))
-                if max(error) > 75 or max(error[2:]) > 55:
-                    continue
-                root = np.linalg.norm(xyz[0]-spine, axis=1)
-                side = int(kind == 'leg')
-                if root[side] > length or root[side] >= root[1-side]:
-                    continue
-                # Reject projected crossings in free space. Sample between
-                # joints too, so a correct tip can't validate a floating arm.
-                samples = np.linspace(xyz[:-1], xyz[1:], 9, axis=1)
-                gap = tree.query(samples)[0]
-                if gap.max() > .085*span or gap[-1].mean() > .055*span:
-                    continue
-                if np.min(np.linalg.norm(np.diff(xyz, axis=0), axis=1)) < .01*span:
-                    continue
-                options.append(dict(views=''.join(views), points=xyz.tolist(),
-                                    error=float(max(error)), gap=float(gap.mean()/span)))
-        if options:
-            options.sort(key=lambda x: (-len(x['views']), x['gap']+x['error']/SIZE))
-            result['branches'].append(dict(kind=kind, index=idx, fits=options))
+                for choice in product(*(source_rows[view] for view in views)):
+                    indices, observations = zip(*choice)
+                    rows = dict(zip(views, observations))
+                    points = [fit(rows, camera, views, i) for i in range(4)]
+                    if not all(points):
+                        continue
+                    xyz, error = map(np.array, zip(*points))
+                    if max(error) > 75 or max(error[2:]) > 55:
+                        continue
+                    root = np.linalg.norm(xyz[0]-spine, axis=1)
+                    if root[side] > length or root[side] >= root[1-side]:
+                        continue
+                    # A correct tip cannot validate a floating chain.
+                    samples = np.linspace(xyz[:-1], xyz[1:], 9, axis=1)
+                    gap = tree.query(samples)[0]
+                    if gap.max() > .085*span or gap[-1].mean() > .055*span:
+                        continue
+                    if np.min(np.linalg.norm(np.diff(xyz, axis=0), axis=1)) < .01*span:
+                        continue
+                    # Experimental ranking, not a probability. One camera
+                    # outweighs a 5% gap plus 50 px reprojection error.
+                    # Two reassigned rows cost one ambiguity margin.
+                    residual = float(max(error))
+                    clearance = float(gap.mean()/span)
+                    switches = n-max(indices.count(i) for i in indices)
+                    score = .35*(n-1) + .20 - 4*clearance - 3*residual/SIZE - .05*switches
+                    if score > 0:
+                        candidates.append(Candidate(kind, tuple(zip(views, indices)),
+                                                    xyz, residual, clearance, score))
+    result['branches'] = branch_indices(compete(candidates, span), kinds)
     return result
 
 
@@ -169,16 +182,17 @@ def match_branch(vertices, faces, parent, skeleton):
             score = (np.average(d, weights=weights) + distances.mean()) / extent
             matches.append(dict(kind=branch['kind'], index=branch['index'], **fit_row,
                                 coverage=float(coverage), distance=float(score)))
-    if not matches:
-        return None
     matches.sort(key=lambda m: (m['distance'] + m['gap'] + m['error']/SIZE/3, -len(m['views'])))
-    best = matches[0]
-    if any(m['kind'] != best['kind'] for m in matches):
-        return None
-    path = trace_surface(vertices, faces, parent, best)
-    if path:
-        return dict(best, path=path)
-    return None
+    best = None
+    for match in matches:
+        if best and best['kind'] == match['kind']:
+            continue
+        path = trace_surface(vertices, faces, parent, match)
+        if path:
+            if best:
+                return None
+            best = dict(match, path=path)
+    return best
 
 
 def guidance(branch):

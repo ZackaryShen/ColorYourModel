@@ -1,0 +1,126 @@
+import unittest
+
+import numpy as np
+
+from figure_graph import FigureGraph
+from figure_routes import root_paths, separate
+from review_figure_limbs import choose, collect
+
+
+class JointPassTest(unittest.TestCase):
+    def setUp(self):
+        self.records, self.reports, self.routes = {}, {}, {}
+        for index, key in enumerate(('a', 'b', 'c')):
+            decision = dict(status='preview', body='leg', joint='ankle')
+            evidence = dict(expected=dict(joint='ankle'), review=dict(shapeDecision='keep'),
+                            decision=decision, geometry=True, inputs=dict(pose='pose', poseFit='joint fit'))
+            self.records[key] = dict(observation=dict(evidence=evidence), node=key, distal=key)
+            self.reports[key] = dict(kind='leg', terminal='foot', segments=['terminal'],
+                                     status='uncertain', observations=[1, 2], relations={t: dict(status='different',
+                                     observations=[1, 2]) for t in 'abc' if t != key})
+            self.routes[key] = dict(kind='leg', path=[index], center=[index*3., 0, 0], radius=1.)
+        self.origins = {}
+
+    def decide(self):
+        return choose(self.records, self.reports, self.routes, self.origins)
+
+    def propose_hand(self):
+        ev = self.records['c']['observation']['evidence']
+        ev.update(branch=dict(kind='arm', index=0, views='AB', sources={'A': 0, 'B': 0}), expected=dict(joint='wrist'),
+                  decision=dict(status='review', suggestion='hand', jointCandidate='wrist'))
+        self.origins['c'] = dict(root='shoulder', roots=3)
+        self.reports['c'].update(kind='arm', terminal='hand')
+        self.routes['c']['kind'] = 'arm'
+
+    def test_three_claims_abstain_on_tie_without_forcing_a_hand(self):
+        self.assertEqual({d['status'] for d in self.decide().values()}, {'review'})
+        self.routes['c']['kind'] = None
+        result = self.decide()
+        self.assertEqual([result[k]['status'] for k in 'abc'], ['retained', 'retained', 'review'])
+        self.assertIsNone(result['c']['kind'])
+
+    def test_opposite_path_vetoes_even_unanimous_local_votes(self):
+        self.routes['c']['kind'] = 'arm'
+        result = self.decide()
+        self.assertEqual(result['c']['reason'], 'opposite torso attachment')
+        self.assertIsNone(result['c']['kind'])
+
+    def test_confirmed_origin_and_distinct_anchors_allow_anatomy_only(self):
+        self.propose_hand()
+        self.assertEqual(self.decide()['c']['status'], 'anatomy')
+        self.routes['b']['path'].append(0)
+        self.assertFalse(separate(self.routes['a'], self.routes['b']))
+        self.assertEqual(self.decide()['c']['status'], 'review')
+        self.routes['b']['path'] = [1]
+        self.routes['b']['radius'] = 2.
+        self.assertEqual(self.decide()['c']['status'], 'review')
+
+    def test_no_promotion_with_hidden_conflicting_or_proximal_only_votes(self):
+        self.propose_hand()
+        self.reports['c'].update(kind='leg', terminal='foot')
+        self.assertEqual(self.decide()['c']['status'], 'review')
+        self.reports['c'].update(kind='unknown', terminal='unknown', segments=[])
+        self.assertEqual(self.decide()['c']['status'], 'review')
+        self.propose_hand()
+        self.reports['c']['segments'] = ['middle']
+        self.assertEqual(self.decide()['c']['status'], 'review')
+        self.reports['c']['segments'] = ['terminal']
+        self.reports['a']['relations']['b'].update(status='unknown', observations=[])
+        self.assertEqual(self.decide()['c']['status'], 'review')
+
+    def test_shared_camera_measurement_cannot_support_distinct_branches(self):
+        self.propose_hand()
+        for i, key in enumerate('ab'):
+            self.records[key]['observation']['evidence']['branch'] = dict(
+                kind='leg', index=i+2, views='AB', sources={'A': 3, 'B': i+2})
+        self.assertEqual({d['status'] for d in self.decide().values()}, {'review'})
+
+    def test_index_alone_is_not_an_identity_across_reconstructions(self):
+        self.propose_hand()
+        for key in 'ab':
+            evidence = self.records[key]['observation']['evidence']
+            evidence['inputs']['poseFit'] = key
+            evidence['branch'] = dict(kind='leg', index=3, sources={'A': 3, 'B': 3})
+        self.assertEqual(self.decide()['a']['status'], 'retained')
+        self.reports['a']['observations'] = []
+        self.assertEqual(self.decide()['a']['status'], 'review')
+        self.assertEqual(self.decide()['c']['status'], 'review')
+
+    def test_graph_masks_use_distal_half_and_do_not_assign_controls(self):
+        v = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0], [2, 1, 0]])
+        f = np.array([[0, 1, 2], [1, 3, 2], [1, 4, 3]])
+        labels = np.array([4, 4, 8])
+        scene = FigureGraph(v, f, labels)
+        evidence = dict(id='x', expected=dict(joint='ankle'), proposal=dict(body='leg'))
+        scene.observe(4, np.array([True, False, False]),
+                      dict(neighbors=[]), evidence)
+        tips, proximal, records = collect(scene, labels, [8])
+        self.assertEqual(tips['4'].tolist(), [False, True, False])
+        self.assertEqual(proximal['4'].tolist(), [True, False, False])
+        self.assertEqual(set(records), {'4'})
+        with self.assertRaises(ValueError):
+            collect(scene, labels, [4])
+
+    def test_routes_start_at_real_seam_and_follow_proximal_surface(self):
+        # Narrow strip extends from the hip past the shoulder into a hand.
+        v = np.array([[x, y, 0.] for x in range(18) for y in (0, .1)])
+        f = np.array([t for a in range(0, 34, 2) for t in
+                      [(a, a+2, a+1), (a+1, a+2, a+3)]])
+        trunk = [[9., 0, 0], [1., 0, 0]]
+        tip = np.arange(len(f)) >= 30
+        upper = (np.arange(len(f)) >= 24) & ~tip
+        paths = root_paths(v, f, trunk, {1: tip}, {1: upper})
+        self.assertEqual(paths[1]['kind'], 'arm')
+        self.assertIn(paths[1]['path'][0], (30, 31))
+        # A lone shared vertex or an immediate jump into an unrelated limb
+        # is insufficient even if the torso is reachable.
+        self.assertFalse(root_paths(v, f, trunk, {1: tip}, {1: np.arange(len(f)) == 27}))
+        self.assertFalse(root_paths(v, f, trunk, {1: tip}, {1: np.arange(len(f)) == 29}))
+        self.assertFalse(root_paths(v, f, None, {1: tip}, {1: upper}))
+
+    def test_nonlimb_is_not_a_second_leg(self):
+        from figure_constellation import _relation, VIEWS
+        pixels = {view: {'a': 500, 'b': 500} for view in VIEWS}
+        rows = [dict(view=view, relation='different', detail='leg vs prop') for view in VIEWS]
+        result = _relation(rows, pixels, ('a', 'b'), {'a': dict(kind='leg'), 'b': dict(kind='other')})
+        self.assertEqual(result['status'], 'not_applicable')

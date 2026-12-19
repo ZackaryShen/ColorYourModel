@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -60,11 +60,78 @@ class PoseTest(unittest.TestCase):
         s['branches'].append(dict(branch, kind='leg'))
         self.assertIsNone(match_branch(self.v, self.f, self.parent, s))
 
+    def test_competing_parent_requires_a_connected_path_for_both_kinds(self):
+        skeleton = self.estimate(np.eye(3))
+        skeleton['branches'].append(dict(skeleton['branches'][0], kind='leg'))
+        with patch('figure_pose.trace_surface',
+                   side_effect=lambda v, f, parent, fit: [60, 0] if fit['kind'] == 'arm' else None):
+            match = match_branch(self.v, self.f, self.parent, skeleton)
+        self.assertEqual(match['kind'], 'arm')
+        self.assertEqual(match['path'], [60, 0])
+
     def test_no_anatomy_from_an_object_bust_or_single_view(self):
         for row in [dict(figure=False), dict(figure=True, limbs=[]),
                     dict(figure=True, limbs=[{}], trunk={'A': [[1, 2], [3, 4]]}),
                     dict(figure=True, limbs=[{}], trunk={'A': [None, False], 'B': [[3, 4], [5, 6]]})]:
             self.assertEqual(reconstruct(self.v, self.angles, row)['branches'], [])
+
+    def compete_arms(self, swap=(), duplicate=False, split=False):
+        mirrored = self.limb * [-1, 1, 1]
+        mesh = np.vstack((self.v, self.v * [-1, 1, 1]))
+        rows = [{}, {}]
+        trunk = {}
+        for view, (m, b) in cameras(mesh, self.angles).items():
+            arms = [self.limb, self.limb if duplicate else mirrored]
+            if view in swap:
+                arms.reverse()
+            trunk[view] = (self.spine @ m.T+b).tolist()
+            for i, arm in enumerate(arms):
+                rows[i][view] = (arm @ m.T+b).tolist()
+        if split:
+            rows = [rows[0]]
+        reply = dict(figure=True, trunk=trunk,
+                     limbs=[dict(kind='arm', views=row) for row in rows])
+        return reconstruct(mesh, self.angles, reply)['branches']
+
+    def test_joint_competition_recovers_swapped_camera_rows(self):
+        branches = self.compete_arms(swap='BD')
+        self.assertEqual(len(branches), 2)
+        self.assertEqual({branch['index'] for branch in branches}, {0, 1})
+        candidates = [branch['fits'][0] for branch in branches]
+        for fit in candidates:
+            self.assertEqual(fit['views'], 'ABCD')
+            self.assertEqual(fit['sources']['A'], fit['sources']['C'])
+            self.assertEqual(fit['sources']['B'], fit['sources']['D'])
+            self.assertNotEqual(fit['sources']['A'], fit['sources']['B'])
+        np.testing.assert_allclose(sorted(fit['points'][-1][0] for fit in candidates), [-3, 3])
+
+    def test_joint_competition_deduplicates_reported_limbs(self):
+        branches = self.compete_arms(duplicate=True)
+        self.assertEqual(len(branches), 1)
+        self.assertEqual(branches[0]['fits'][0]['views'], 'ABCD')
+
+    def test_joint_competition_abstains_when_one_row_has_two_equally_valid_chains(self):
+        self.assertEqual(self.compete_arms(swap='CD', split=True), [])
+
+    def test_two_view_repair_needs_reciprocal_evidence(self):
+        from figure_competition import Candidate, compete
+        mixed = Candidate('arm', (('A', 0), ('B', 1)), self.limb, 0, 0, .6)
+        unrelated = Candidate('arm', (('A', 1), ('C', 1)), self.limb+[-4, 0, 0], 0, 0, .6)
+        paired = Candidate('arm', (('A', 1), ('B', 0)), unrelated.points, 0, 0, .6)
+        self.assertEqual(compete([mixed], 8.), [])
+        self.assertEqual([c for c, _ in compete([mixed, unrelated], 8.)], [unrelated])
+        self.assertCountEqual([c for c, _ in compete([mixed, paired], 8.)], [mixed, paired])
+
+    def test_joint_competition_abstains_on_equal_claim_to_one_terminal(self):
+        from figure_competition import Candidate, compete
+        points = self.limb.copy()
+        leg = points.copy()
+        leg[:2] += [0, 2, 0]
+        candidates = [Candidate('arm', (('A', 0), ('B', 0)), points, 0, 0, .6),
+                      Candidate('leg', (('A', 1), ('B', 1)), leg, 0, 0, .6),
+                      Candidate('leg', (('A', 2), ('B', 2)), points+[-4, 0, 0], 0, 0, .6)]
+        selected = compete(candidates, 8.)
+        self.assertEqual([candidate for candidate, _ in selected], [candidates[2]])
 
     def test_alternate_requires_a_complete_bare_limb(self):
         maps = {v: {1: i, 2: i+5} for i, v in enumerate('ABC')}

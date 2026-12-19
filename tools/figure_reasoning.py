@@ -83,6 +83,24 @@ def reconcile(args, proposal, selected, record, joints, result):
     if getattr(args, 'skeleton', False):
         evidence.update(branch=args.branch, alternate=proposal.alternate)
         inputs['pose'] = args.pose_key
+        if getattr(args, 'pose_fit_key', None):
+            inputs['poseFit'] = args.pose_fit_key
+        # Without a fitted limb, two local views can agree on the wrong
+        # anatomy. A clear opposite attachment vetoes even a plausible seam.
+        if (not args.branch and getattr(args, 'trunk', None) is not None and expected
+                and expected['joint'] in ('wrist', 'ankle') and decision['body']):
+            from figure_routes import root_paths
+            parent = args.mesh_labels == args.label
+            distal = selected if decision['body'] in ('hand', 'foot') else parent & ~selected
+            path = root_paths(args.vertices, args.faces, args.trunk,
+                              {args.label: distal}, {args.label: parent & ~distal}).get(args.label)
+            if path:
+                result['route'] = evidence['route'] = path
+                expected_kind = 'arm' if expected['joint'] == 'wrist' else 'leg'
+                if path['kind'] and path['kind'] != expected_kind:
+                    decision = dict(status='review', reason='opposite torso attachment',
+                                    body=None, surface=None, joint=None)
+                    result['reviewCandidate'] = meta['directory']
         if 'origin' in result:
             inputs['origin'] = (archive/'origin.sha256').read_text()
             support = evidence['origin'] = result['origin']

@@ -167,6 +167,21 @@ class FigureGraph:
                             neighbor_id not in nodes):
                         raise ValueError('Invalid figure graph adjacency')
 
+    def terminal_splits(self):
+        """Expose the distal side of voted wrist/ankle cuts, even for a shin selection."""
+        for candidate, hypothesis in self._data['hypotheses'].items():
+            latest = hypothesis['observations'][-1]
+            evidence = latest['evidence']
+            joint = (evidence.get('expected') or {}).get('joint')
+            if joint not in ('wrist', 'ankle'):
+                continue
+            body = evidence['proposal']['body']
+            if body not in (('arm', 'hand') if joint == 'wrist' else ('leg', 'foot')):
+                raise ValueError('Inconsistent joint and proposed body')
+            distal = candidate if body in ('hand', 'foot') else hypothesis['remainder']
+            label = self._data['nodes'][candidate]['label']
+            yield (label, candidate, distal, self.face_indices(distal), deepcopy(latest))
+
     def history(self, parent_label, selected):
         """Return copies of previously recorded evidence for this exact face set."""
         label, _, selected = self._subset(parent_label, selected)

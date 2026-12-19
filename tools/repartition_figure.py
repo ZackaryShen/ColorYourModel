@@ -29,6 +29,8 @@ Its 3D branches constrain limb identity and enable independent wrist sections.
 With --reobserve, an unresolved wrist vs ankle conflict may cost one further
 origin check (five requests maximum including pose, classification, retry, review).
 A reviewCandidate is a diagnostic only and must not be treated as a preview.
+For a single humanoid, run review_figure_limbs.py on the accumulated graph
+to resolve competing terminal claims across parents before using local previews.
 
 Example: python tools/repartition_figure.py mesh_dir 123 output --part hair --prepare
 The result points to a proposed subset of global face IDs. Its complement inside
@@ -492,10 +494,14 @@ def run(args):
                 pose_args.replay = args.pose_replay
             angles, reply = pose_views(pose_args, v, f, az, el, infer, add_grid)
             skeleton = reconstruct(v, angles, reply)
+            args.vertices, args.faces = v, f
+            args.trunk = skeleton['trunk']
             args.has_limbs = bool(skeleton['branches'])
             args.branch = match_branch(v, f, parent, skeleton)
             pose_dir = pose_args.replay or out
             args.pose_key = (pose_dir/'pose.sha256').read_text()
+            # Identical camera inputs can yield different model replies.
+            args.pose_fit_key = hashlib.sha256(json.dumps(skeleton, sort_keys=True).encode()).hexdigest()
             (out/'skeleton.json').write_text(json.dumps(skeleton, indent=2))
         result = vote_atlas(args, v, f, parent, az, el)
         if getattr(args, 'skeleton', False) and not args.prepare:
