@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 from PIL import Image
 
-from figure_review import _panels, _verdict, review
+from figure_review import PANEL_SIZE, _panels, _verdict, review
 
 
 def observation(view, panel='I', cell='B2', finding='target_shape'):
@@ -61,6 +61,34 @@ class FigureReviewTest(unittest.TestCase):
                 contradicted = dict(reply, observations=reply['observations'] + [row])
                 self.assertEqual(_verdict(contradicted, self.occupied)['decision'], 'review')
 
+    def test_blind_verdict_requires_a_matching_independent_role(self):
+        for role in ('limb', 'unknown', 'invented', [], None):
+            with self.subTest(role=role):
+                reply = self.reply if role is None else dict(self.reply, role=role)
+                verdict = _verdict(reply, self.occupied, expected_roles={'effect'})
+                self.assertEqual(verdict['decision'], 'review')
+                self.assertEqual(verdict['choice'], 0)
+                self.assertEqual(verdict['observations'], self.reply['observations'])
+        match = dict(self.reply, role='effect')
+        self.assertEqual(_verdict(match, self.occupied, expected_roles={'effect'})['decision'], 'keep')
+
+    def test_combined_head_and_neck_requires_the_principal_role_head(self):
+        expected = {'head', 'neck', 'hair'}
+        for role, decision in [('head', 'keep'), ('hair', 'review'), ('neck', 'review')]:
+            with self.subTest(role=role):
+                verdict = _verdict(dict(self.reply, role=role), self.occupied, expected_roles=expected)
+                self.assertEqual(verdict['decision'], decision)
+        verdict = _verdict(dict(self.reply, role='hair'), self.occupied, expected_roles={'hair'})
+        self.assertEqual(verdict['decision'], 'keep')
+
+    def test_blind_role_does_not_relax_geometry_and_evidence_checks(self):
+        defect = [observation(view, finding='foreign_shape') for view in ('V1', 'V2')]
+        mixed = dict(self.reply, role='effect', identity='mixed', observations=defect)
+        self.assertEqual(_verdict(mixed, self.occupied, expected_roles={'effect'})['decision'], 'reject')
+        self.assertEqual(_verdict(mixed, self.occupied, expected_roles={'limb'})['decision'], 'review')
+        cited_whole = dict(self.reply, role='effect', observations=[observation('V1'), observation('V2', 'W')])
+        self.assertEqual(_verdict(cited_whole, self.occupied, expected_roles={'effect'})['decision'], 'review')
+
     def test_context_can_hide_selected_geometry_still_present_in_isolation(self):
         vertices = np.array([[-1, 0, 0], [1, 0, 0], [0, 0, 2],
                              [-1, -1, 0], [1, -1, 0], [0, -1, 2]], float)
@@ -71,6 +99,29 @@ class FigureReviewTest(unittest.TestCase):
         self.assertTrue(occupied['I']['target_shape'])
         self.assertFalse(occupied['C']['foreign_shape'])
         self.assertTrue(occupied['C']['target_left_behind'])
+
+    def test_whole_panel_preserves_the_grid_panels_and_shows_the_actual_assembly(self):
+        vertices = np.array([[-2, 0, 0], [-1, 0, 0], [-2, 0, 1],
+                             [1, 0, -2], [2, 0, -2], [1, 0, -1],
+                             [-10, 0, 7], [10, 0, 7], [0, 0, 9]], float)
+        faces = np.arange(9).reshape(-1, 3)
+        parent = np.array([True, True, False])
+        selected = np.array([True, False, False])
+        standard, cells = _panels(vertices, faces, parent, selected, (0, 0))
+        blind, blind_cells = _panels(vertices, faces, parent, selected, (0, 0), whole=True)
+        self.assertEqual(list(blind), ['W', 'I', 'C', 'R'])
+        self.assertEqual(blind_cells, cells)
+        for key, image in standard.items():
+            np.testing.assert_array_equal(np.asarray(image), np.asarray(blind[key]))
+        r, g, b = np.asarray(blind['W'], dtype=int).transpose(2, 0, 1)
+        teal = np.argwhere(g - r > 80)
+        orange = np.argwhere(r - b > 80)
+        self.assertGreater(len(teal), 0)
+        self.assertGreater(len(orange), 0)
+        self.assertLess(teal[:, 0].max(), orange[:, 0].min())
+        self.assertLess(teal[:, 1].max(), orange[:, 1].min())
+        gray = (r < g) & (g < b) & (b < 200)
+        self.assertTrue(gray[:PANEL_SIZE//2].any())
 
     def test_review_renders_and_checks_once_for_disconnected_selected_faces(self):
         vertices = np.array([[-2, 0, 0], [-1, 1, 0], [-1, 0, 2],
@@ -87,7 +138,8 @@ class FigureReviewTest(unittest.TestCase):
             self.assertEqual(len(paths), 3)
             for path in paths:
                 with Image.open(path) as image:
-                    self.assertGreater(image.width, image.height)
+                    self.assertEqual(image.width, 3 * PANEL_SIZE + 4 * 14)
+            self.assertEqual(set(evidence), {'selected', 'cells'})
             observations = [observation(view, cell=panels['I']['target_shape'][0])
                             for view, panels in evidence['cells'].items()
                             if panels['I']['target_shape']]
@@ -101,6 +153,42 @@ class FigureReviewTest(unittest.TestCase):
         self.assertEqual(result['status'], 'preview')
         self.assertEqual(result['preview'], 'candidate-0')
         self.assertEqual(result['candidates'], [meta])
+
+    def test_blind_review_checks_once_without_telling_the_model_the_expected_role(self):
+        vertices = np.array([[-2, 0, 0], [0, 0, 0], [-1, 0, 2],
+                             [0, 0, 0], [2, 0, 0], [1, 0, 2]], float)
+        faces = np.arange(6).reshape(-1, 3)
+        parent = np.ones(2, bool)
+        selected = np.array([True, False])
+        calls = []
+
+        def infer(args, stage, prompt, paths, evidence):
+            self.assertNotIn('hidden target description', prompt)
+            self.assertNotIn('hidden candidate label', prompt)
+            self.assertIn('W (left)', prompt)
+            self.assertIn('"role"', prompt)
+            images = []
+            for path in paths:
+                with Image.open(path) as image:
+                    self.assertEqual(image.width, 4 * PANEL_SIZE + 5 * 14)
+                images.append(path.read_bytes())
+            calls.append((stage, prompt, images, evidence))
+            observations = [observation(view, cell=panels['I']['target_shape'][0])
+                            for view, panels in evidence['cells'].items()]
+            return dict(self.reply, role='limb', observations=observations)
+
+        with tempfile.TemporaryDirectory() as output:
+            args = SimpleNamespace(output=Path(output), part='hidden target description')
+            meta = dict(label='hidden candidate label', directory='candidate-0')
+            options = [(meta, selected)]
+            for role, status, preview in [('effect', 'review', None), ('limb', 'preview', 'candidate-0')]:
+                with self.subTest(role=role):
+                    result = review(args, vertices, faces, parent, 0, 0, options, infer,
+                                    expected_roles={role})
+                    self.assertEqual(result['status'], status)
+                    self.assertEqual(result['preview'], preview)
+        self.assertEqual([call[0] for call in calls], ['verify', 'verify'])
+        self.assertEqual(calls[0], calls[1])
 
 
 if __name__ == '__main__':
