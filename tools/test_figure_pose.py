@@ -171,16 +171,18 @@ class PoseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as path:
             for stage in ('locate', 'verify', 'origin'):
                 (Path(path)/(stage+'.sha256')).write_text(stage)
+                (Path(path)/(stage+'.json')).write_text('{}')
             scene = Mock()
             scene.history.return_value = []
             args = SimpleNamespace(output=Path(path), replay=None, pose_key='pose', scene=scene,
                                    branch=dict(kind='arm'), label=1, skeleton=True)
             proposal = SimpleNamespace(layers=dict(body='hand', surface='skin'), alternate=True)
             record = dict(cuts=dict(ABC=dict(roleCheck={'arm/skin': dict(target=False)}, directory='ABC')),
-                          winner='ABC', vote=dict(voters=['AB', 'BC']))
+                          winner='ABC', vote=dict(voters=['AB', 'BC'], cameraGroups=[]))
             result = dict(origin=dict(roots=3, joints=0),
                           verdict=dict(body='foot', shapeDecision='keep', decision='review'))
-            reconcile(args, proposal, self.parent, record, dict(seam=dict(supported=True)), result)
+            reconcile(args, proposal, self.parent, record, dict(seam=dict(supported=True)), result,
+                      np.ones(len(self.parent)))
             self.assertEqual(result['resolution']['suggestion'], 'hand')
             self.assertEqual(result['status'], 'review')
             self.assertIsNone(result['preview'])

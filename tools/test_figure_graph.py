@@ -94,6 +94,57 @@ class FigureGraphTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
             self.open_graph(self.path)
 
+    def test_current_split_survives_reopen_and_can_clear_a_failed_round(self):
+        from review_figure_limbs import collect
+
+        graph = self.open_graph()
+        first = dict(id='first', expected={'joint': 'wrist'}, proposal={'body': 'hand'},
+                     decision={'status': 'anatomy'})
+        second = dict(first, id='second', decision={'status': 'review'})
+        first_node = graph.observe(5, self.selected, self.joints, first)
+        other_side = (self.labels == 5) & ~self.selected
+        second_node = graph.observe(5, other_side, self.joints, second)
+        graph.observe(7, np.arange(len(self.labels)) == 2, {'neighbors': []}, first)
+        with self.assertRaisesRegex(ValueError, 'competing cuts'):
+            collect(graph, self.labels, [])
+
+        graph.set_active_split(5, second_node, 'second')
+        graph.save(self.path)
+        graph = self.open_graph(self.path)
+        masks, _, records = collect(graph, self.labels, [])
+        self.assertEqual(masks['5'].tolist(), other_side.tolist())
+        self.assertEqual(records['5']['observation']['evidence'], second)
+        self.assertEqual(set(masks), {'5', '7'})
+        self.assertEqual(graph.split_history(5), ((first_node, (first,)), (second_node, (second,))))
+
+        graph.set_active_split(5)
+        graph.save(self.path)
+        graph = self.open_graph(self.path)
+        _, _, records = collect(graph, self.labels, [])
+        self.assertEqual(set(records), {'7'})
+        self.assertEqual(len(graph.split_history(5)), 2)
+
+    def test_replaying_a_deduplicated_split_selects_its_exact_observation(self):
+        graph = self.open_graph()
+        first = dict(id='first', expected={'joint': 'ankle'}, proposal={'body': 'foot'})
+        later = dict(first, id='later', expected=None)
+        node = graph.observe(5, self.selected, self.joints, first)
+        graph.observe(5, self.selected, self.joints, later)
+        self.assertEqual(graph.observe(5, self.selected, self.joints, first), node)
+        self.assertEqual(list(graph.terminal_splits()), [])
+        graph.set_active_split(5, node, 'first')
+        _, _, _, _, observation = next(graph.terminal_splits())
+        self.assertEqual(observation['evidence'], first)
+
+        with self.assertRaisesRegex(ValueError, 'recorded observation of its parent'):
+            graph.set_active_split(7, node, 'first')
+        graph.save(self.path)
+        data = json.loads(self.path.read_text())
+        data['active_splits']['5']['evidence_id'] = 'missing'
+        self.path.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, 'recorded observation of its parent'):
+            self.open_graph(self.path)
+
 
 if __name__ == '__main__':
     unittest.main()

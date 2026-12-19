@@ -4,7 +4,7 @@ import numpy as np
 
 from figure_graph import FigureGraph
 from figure_routes import root_paths, separate
-from review_figure_limbs import choose, collect
+from review_figure_limbs import choose, collect, repeated_cut
 
 
 class JointPassTest(unittest.TestCase):
@@ -31,6 +31,35 @@ class JointPassTest(unittest.TestCase):
         self.origins['c'] = dict(root='shoulder', roots=3)
         self.reports['c'].update(kind='arm', terminal='hand')
         self.routes['c']['kind'] = 'arm'
+
+    def test_repeated_cut_requires_two_supported_localizations(self):
+        ev = self.records['a']['observation']['evidence']
+        ev.update(proposal=dict(body='leg'), voters=['AB', 'AC', 'BC'], inputs=dict(locate='one'))
+        ev['expected']['neighbor'] = 'foot'
+        ev['review'].update(body='leg', joint='ankle', neighbor='foot')
+        old = dict(ev, inputs=dict(locate='two'))
+        self.assertTrue(repeated_cut(ev, [old]))
+        for bad in (ev, dict(old, historyChoice='prior'), dict(old, voters=['AB']),
+                    dict(old, geometry=False), dict(old, decision=dict(status='review'))):
+            self.assertFalse(repeated_cut(ev, [bad]))
+
+    def test_mixed_extent_only_keeps_repeated_anatomy_and_cannot_anchor(self):
+        self.propose_hand()
+        report = self.reports['a']
+        report.update(status='supported', segments=['middle', 'terminal'])
+        self.assertEqual(self.decide()['a']['status'], 'review')
+        self.records['a']['repeated'] = True
+        result = self.decide()
+        self.assertEqual(result['a']['status'], 'anatomy')
+        self.assertTrue(result['a']['boundaryReview'])
+        self.assertFalse(result['a']['terminalCorroborated'])
+        self.assertEqual(result['c']['status'], 'review')
+        for route in (None, 'arm'):
+            self.routes['a']['kind'] = route
+            self.assertEqual(self.decide()['a']['status'], 'review')
+        self.routes['a']['kind'] = 'leg'
+        report['status'] = 'conflict'
+        self.assertEqual(self.decide()['a']['status'], 'review')
 
     def test_three_claims_abstain_on_tie_without_forcing_a_hand(self):
         self.assertEqual({d['status'] for d in self.decide().values()}, {'review'})
@@ -100,6 +129,20 @@ class JointPassTest(unittest.TestCase):
         self.assertEqual(set(records), {'4'})
         with self.assertRaises(ValueError):
             collect(scene, labels, [4])
+
+    def test_neighbor_only_completes_context_across_dominant_shared_edges(self):
+        from review_figure_limbs import visual_context
+        v = np.array([[0., 0, 0], [4, 0, 0], [0, 1, 0], [0, -1, 0], [-1, 0, 0]])
+        f = np.array([[0, 1, 2], [1, 0, 3], [0, 2, 4]])
+        labels = np.array([1, 2, 1])
+        tips = {'1': np.array([True, False, False])}
+        upstream = {'1': np.array([False, False, True])}
+        context = visual_context(v, f, labels, tips, upstream)
+        self.assertEqual(context['1'].tolist(), [False, True, True])
+        self.assertEqual(upstream['1'].tolist(), [False, False, True])
+        v[1, 0] = 1
+        self.assertEqual(visual_context(v, f, labels, tips, upstream)['1'].tolist(),
+                         [False, False, True])
 
     def test_routes_start_at_real_seam_and_follow_proximal_surface(self):
         # Narrow strip extends from the hip past the shoulder into a hand.

@@ -101,3 +101,43 @@ class CrossCheckTest(unittest.TestCase):
         self.assertIsNotNone(pair_witness(witness, record, eligible, angles))
         record['vote']['pair_scores'][0]['agrees'] = False
         self.assertIsNone(pair_witness(witness, record, eligible, angles))
+
+
+class TerminalHistoryTest(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+        from unittest.mock import Mock
+        self.parent = np.arange(120) < 100
+        self.proximal = (np.arange(120) >= 40) & self.parent
+        self.weights = np.ones(120)
+        self.scene = Mock()
+        self.scene.face_indices.return_value = np.arange(41)
+        self.prior = dict(id='old', geometry=True, expected=dict(joint='wrist'),
+                          proposal=dict(body='hand'), origin=dict(root='shoulder', roots=3),
+                          decision=dict(status='review', suggestion='hand', jointCandidate='wrist'))
+        self.scene.split_history.return_value = [('old-hand', [self.prior])]
+
+    def check(self, body='leg', joint='ankle'):
+        from figure_reasoning import opposed_terminal
+        return opposed_terminal(self.scene, 7, self.parent, self.proximal, self.weights,
+                                body, dict(joint=joint))
+
+    def test_swapped_sides_with_independent_origin_block_the_wrong_extremity(self):
+        conflict = self.check()
+        self.assertAlmostEqual(conflict['distalIoU'], 40/41)
+        self.assertAlmostEqual(conflict['proximalIoU'], 59/60)
+        self.assertIsNone(self.check('foot'))
+        self.assertIsNone(self.check('arm', 'wrist'))
+        self.prior['origin']['roots'] = 2
+        self.assertIsNone(self.check())
+        self.prior['decision'] = dict(status='preview', joint='wrist')
+        self.assertEqual(self.check()['source'], 'old')
+        self.prior['historyChoice'] = {'source': 'earlier'}
+        self.assertIsNone(self.check())
+
+    def test_no_veto_for_small_side_drift_or_unsupported_joint(self):
+        self.weights[40] = 5
+        self.assertIsNone(self.check())
+        self.weights[40] = 1
+        self.prior['geometry'] = False
+        self.assertIsNone(self.check())

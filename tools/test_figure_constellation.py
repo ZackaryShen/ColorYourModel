@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from figure_constellation import ANATOMY, SIZE, VIEWS, _reports, _sheet, review
+from figure_constellation import ANATOMY, MIN_PIXELS, SIZE, VIEWS, _reports, _sheet, review
 
 
 def target(badge, kind, segments=()):
@@ -45,6 +45,24 @@ class ConstellationTest(unittest.TestCase):
         self.assertEqual([row['status'] for row in reports.values()], ['supported'] * 3)
         self.assertEqual(reports['A hand']['relations']['B hand']['status'], 'different')
         self.assertEqual(reports['A fold']['kind'], 'other')
+
+    def test_cross_kind_na_abstains_only_on_corroborated_distinct_terminals(self):
+        self.reply['targets'][1] = target('X02', 'leg', ['terminal'])
+        self.reply['pairs'][0] = pair('X01', 'X02', 'not_applicable')
+        rows = self.reply['pairs'][0]['observations']
+        for row in rows[2:]:
+            row['relation'] = 'unknown'
+        report = self.reports()['A hand']
+        self.assertEqual(report['relations']['B hand']['status'], 'unknown')
+        self.assertFalse(report['relations']['B hand']['observations'])
+        self.assertNotEqual(report['status'], 'conflict')
+        rows[2]['relation'] = 'same'
+        self.assertEqual(self.reports()['A hand']['status'], 'conflict')
+        rows[2]['relation'] = 'unknown'
+        self.reply['targets'][1]['observations'][0]['terminal'] = 'unknown'
+        self.assertEqual(self.reports()['A hand']['status'], 'conflict')
+        self.reply['targets'][1] = target('X02', 'arm', ['terminal'])
+        self.assertEqual(self.reports()['A hand']['status'], 'conflict')
 
     def test_same_limb_distinct_segments_or_duplicate_segment(self):
         self.reply['pairs'][0] = pair('X01', 'X02', 'same')
@@ -154,6 +172,35 @@ class ConstellationTest(unittest.TestCase):
         self.assertEqual(len(signatures), 2)
         self.assertEqual(signatures[0], signatures[1])
         self.assertEqual(set(reports), set(targets))
+
+    def test_coverage_review_keeps_two_visible_views_of_occluded_targets(self):
+        triangle = np.array([[-1., 0, -1], [1., 0, -1], [0., 0, 1]])
+        v = np.concatenate((triangle, triangle+[0, -1, 0]))
+        f = np.array([[0, 1, 2], [3, 4, 5]])
+        targets = {'first target': np.array([True, False]),
+                   'second target': np.array([False, True])}
+        calls = []
+
+        def infer(args, stage, prompt, paths, evidence):
+            self.assertEqual(stage, 'constellation')
+            self.assertEqual(len(paths), 4)
+            self.assertIn('Occlusion or an incomplete outline alone cannot establish', prompt)
+            self.assertNotIn('first target', prompt + str(evidence))
+            for badge in evidence['masks']:
+                visible = sum(row[badge] >= MIN_PIXELS for row in evidence['visiblePixels'].values())
+                self.assertGreaterEqual(visible, 2)
+            yaw = [evidence['angles'][view][0] for view in VIEWS]
+            self.assertTrue(all(60 <= gap <= 120 for gap in np.diff([*yaw, yaw[0]+360])))
+            calls.append((evidence, [path.read_bytes() for path in paths]))
+            return {}
+
+        with tempfile.TemporaryDirectory() as output:
+            args = SimpleNamespace(output=Path(output), coverage_views=True)
+            review(args, v, f, 0, 0, targets, infer)
+            self.assertEqual(len(calls), 1)
+            renamed = {'new second': targets['second target'], 'new first': targets['first target']}
+            review(args, v, f, 0, 0, renamed, infer)
+        self.assertEqual(calls[0], calls[1])
 
 
 if __name__ == '__main__':

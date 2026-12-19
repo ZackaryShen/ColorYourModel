@@ -16,12 +16,15 @@ With --reobserve a missing view can trigger one extra classification and
 up to four more cuts before review. Conflicting votes or a failed review end
 the run. In automatic voting mode the reviewer receives no candidate label.
 
---layers separates anatomy from surface type. Add --ankle to constrain leg/shoe
-cuts with a 3D section where the geometry and independent cameras support it.
+--layers separates anatomy from surface type. Add --ankle to constrain leg/foot
+or bare-foot cuts with a 3D section where the geometry and independent cameras support it.
 
 --graph with --layers records the winning face set, adjacent regions and
 joint hypotheses in graph.json. Use --previous-graph to extend that graph on
-the same indexed mesh. Anatomy-only previews leave the surface undecided.
+the same indexed mesh. A prior independent split can support an agreeing
+current view pair. Both sides must match and the result still needs blind review.
+A failed round deactivates the parent for joint review without erasing history.
+Anatomy-only previews leave the surface undecided.
 
 --skeleton with --graph adds one whole-body pose request over four cameras.
 --pose-replay DIR shares that recording across regions with identical pose inputs.
@@ -282,6 +285,53 @@ def held_out(row, mask, used):
     return checks
 
 
+def history_competition(args, proposal, zones, areas, parent, eligible, record):
+    """An independent prior may support a fresh cut, never supply its verdict."""
+    from figure_history import choose_history
+
+    vote = record['vote']
+    if 'crossCheck' in vote:
+        vote['cameraGroups'] = vote['crossCheck']['cameras']
+        return
+    angles = json.loads((args.output/'angles.json').read_text())
+    pairs = vote['consensus'] or vote['voters']
+    groups = [[[az % 360, el] for view, (az, el) in zip('ABC', angles) if view in pair]
+              for pair in pairs]
+    vote['cameraGroups'] = groups
+    if not args.previous_graph:
+        return
+    if record.get('failedCrossCheck'):
+        record['history'] = dict(reason='current camera pairs failed reciprocal checks')
+        return
+    archive = args.replay or args.output
+    choice, audit = choose_history(args.scene, args.label, proposal, zones, areas, parent,
+                                   eligible, record, (archive/'locate.sha256').read_text(),
+                                   camera_groups=groups)
+    record['history'] = audit
+    if not choice:
+        return
+    prior = {key: choice[key] for key in ('mode', 'node', 'source')}
+    prior['localWinner'] = record['winner']
+    if choice['mode'] == 'recover':
+        winner = 'ABC'
+        # Keep the actual view-pair count. ABC is a representative, never a vote.
+        vote['reason'] = 'historical geometry corroborated'
+    else:
+        winner = 'history'
+        selected = choice['mask']
+        target = args.output/'candidate-history'
+        target.mkdir()
+        ids = np.flatnonzero(selected).tolist()
+        meta = dict(parent=int(parent.sum()), count=len(ids), remainder=int(parent.sum())-len(ids))
+        (target/'faces.json').write_text(json.dumps(ids))
+        (target/'partition.json').write_text(json.dumps(meta))
+        record['cuts'][winner] = dict(meta, directory=target.name, label=proposal.name,
+                                      roleCheck=choice['roleCheck'])
+        eligible[winner] = selected
+    record['winner'] = vote['winner'] = winner
+    vote['historyChoice'] = prior
+
+
 def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
     from figure_atlas import surface_areas
     from figure_vote import elect
@@ -291,7 +341,7 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
     fit_ankle = (getattr(args, 'ankle', False) and proposal.layers and
                  proposal.layers['body'] == 'leg' and
                  (set(proposal.roles.values()) == {proposal.name, 'foot/shoe'} or
-                  (proposal.alternate and set(proposal.roles.values()) == {'leg/skin', 'foot/skin'})))
+                  set(proposal.roles.values()) == {'leg/skin', 'foot/skin'}))
     branch = getattr(args, 'branch', None)
     fit_wrist = (branch and branch['kind'] == 'arm' and proposal.layers and
                  proposal.layers['body'] == 'hand' and
@@ -356,8 +406,13 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
                 vote.update(winner=winner, reason='cross-view consensus', voters=bridge['voters'],
                             consensus=bridge['voters'], disputed_area=bridge['disputed_area'],
                             support_groups=[bridge['voters']], crossCheck=bridge)
+            else:
+                record['failedCrossCheck'] = True
         elif current:
             witnesses.append(current)
+    if getattr(args, 'graph', False) and proposal.layers:
+        history_competition(args, proposal, zones, areas, parent, eligible, record)
+        winner = record['winner']
     (args.output/'competition.json').write_text(json.dumps(record, indent=2))
     if winner is None:
         return dict(status='no geometry consensus', competition=record, preview=None, candidates=[])
@@ -388,7 +443,7 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
             from figure_pose import review_origin, origin_support
             origin = review_origin(args, v, f, az, el, infer)
             result['origin'] = origin_support(origin, args.branch['kind'])
-        reconcile(args, proposal, selected, record, joints, result)
+        reconcile(args, proposal, selected, record, joints, result, areas)
     return dict(result, competition=record)
 
 
@@ -507,6 +562,7 @@ def run(args):
         if getattr(args, 'skeleton', False) and not args.prepare:
             result['branch'] = args.branch
         if getattr(args, 'graph', False) and not args.prepare:
+            args.scene.set_active_split(args.label, result.get('node'), result.get('evidenceId'))
             args.scene.save(out/'graph.json')
         return result
     atlas = None
@@ -611,7 +667,7 @@ if __name__ == '__main__':
     parser.add_argument('--pose-replay', type=Path, help='Reuse a matching whole-body pose recording.')
     parser.add_argument('--previous-graph', type=Path, help='Read earlier graph.json for the same indexed mesh.')
     parser.add_argument('--ankle', action='store_true',
-                        help='Use a supported 3D cross-section to constrain leg/shoe splits.')
+                        help='Use a supported 3D cross-section to constrain leg/foot splits.')
     parser.add_argument('--reobserve', action='store_true',
                         help='Allow one extra atlas request for missing views or insufficient joint coverage.')
     mode = parser.add_mutually_exclusive_group(required=True)

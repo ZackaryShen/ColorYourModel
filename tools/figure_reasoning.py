@@ -60,7 +60,47 @@ def resolve(layers, expected, geometry, verdict, history):
     return decision('review', 'unresolved surface')
 
 
-def reconcile(args, proposal, selected, record, joints, result):
+def opposed_terminal(scene, label, parent, selected, areas, body, expected):
+    """Compare distal surfaces even if the selected side changed between rounds."""
+    import numpy as np
+    from figure_vote import MIN_IOU
+
+    joint = expected['joint']
+    if joint not in ('wrist', 'ankle'):
+        return None
+    current = selected[parent] if body in ('hand', 'foot') else ~selected[parent]
+    other, tip, root = (('ankle', 'foot', 'hip') if joint == 'wrist' else
+                        ('wrist', 'hand', 'shoulder'))
+    weights = areas[parent]
+
+    def overlap(a, b):
+        union = weights[a | b].sum()
+        return float(weights[a & b].sum() / union) if union else 0.
+
+    for node, entries in scene.split_history(label):
+        for row in entries:
+            if (row.get('historyChoice') or (row.get('expected') or {}).get('joint') != other
+                    or not row.get('geometry')):
+                continue
+            prior = row.get('decision', {})
+            origin = row.get('origin') or {}
+            # A disputed identity with three traced roots can block a reversal,
+            # but it can never turn into a positive hand/foot vote.
+            signed = prior.get('status') in ('anatomy', 'preview') and prior.get('joint') == other
+            traced = (prior.get('suggestion') == tip and origin.get('root') == root
+                      and origin.get('roots') == 3 and prior.get('jointCandidate') == other)
+            if not signed and not traced:
+                continue
+            mask = np.zeros_like(parent)
+            mask[scene.face_indices(node)] = True
+            old = mask[parent] if row['proposal']['body'] == tip else ~mask[parent]
+            distal, proximal = overlap(old, current), overlap(~old, ~current)
+            if min(distal, proximal) >= MIN_IOU:
+                return dict(node=node, source=row['id'], joint=other,
+                            distalIoU=distal, proximalIoU=proximal)
+
+
+def reconcile(args, proposal, selected, record, joints, result, areas):
     meta = record['cuts'][record['winner']]
     seam = joints['seam']
     expected = attachment(proposal.layers['body'], meta['roleCheck'])
@@ -74,12 +114,18 @@ def reconcile(args, proposal, selected, record, joints, result):
     decision = resolve(proposal.layers, expected, geometry, verdict, history)
     archive = args.replay or args.output
     inputs = {stage: (archive/(stage+'.sha256')).read_text() for stage in ('locate', 'verify')}
+    for stage in ('locate', 'verify'):
+        reply = json.loads((archive/(stage+'.json')).read_text())
+        inputs[stage+'Reply'] = hashlib.sha256(json.dumps(reply, sort_keys=True).encode()).hexdigest()
     fields = ('body', 'surface', 'joint', 'neighbor', 'shapeDecision', 'decision')
     if record['vote'].get('crossCheck'):
         inputs['firstLocate'] = (archive.parent/'locate.sha256').read_text()
     evidence = dict(inputs=inputs, proposal=proposal.layers, roles=meta['roleCheck'],
                     expected=expected, geometry=geometry, voters=record['vote']['voters'],
+                    cameraGroups=record['vote']['cameraGroups'],
                     review={key: verdict.get(key) for key in fields})
+    if record['vote'].get('historyChoice'):
+        evidence['historyChoice'] = record['vote']['historyChoice']
     if getattr(args, 'skeleton', False):
         evidence.update(branch=args.branch, alternate=proposal.alternate)
         inputs['pose'] = args.pose_key
@@ -112,12 +158,21 @@ def reconcile(args, proposal, selected, record, joints, result):
                 decision['suggestion'] = proposal.layers['body']
                 decision['jointCandidate'] = expected['joint']
                 result['reviewCandidate'] = meta['directory']
+    if decision['body'] and expected and expected['joint'] in ('wrist', 'ankle') and args.previous_graph:
+        parent = args.mesh_labels == args.label
+        conflict = opposed_terminal(args.scene, args.label, parent, selected, areas,
+                                    decision['body'], expected)
+        if conflict:
+            evidence['terminalConflict'] = result['terminalConflict'] = conflict
+            decision = dict(status='review', reason='conflicting historical attachment',
+                            body=None, surface=None, joint=None)
+            result['reviewCandidate'] = meta['directory']
     if decision['body'] and expected and not geometry and seam.get('bestContinuation'):
         decision['jointCandidate'] = expected['joint']
-    evidence['id'] = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
     evidence['decision'] = decision
+    evidence['id'] = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
     node = args.scene.observe(args.label, selected, joints, evidence)
-    result.update(resolution=decision, node=node, status=decision['status'],
+    result.update(resolution=decision, node=node, evidenceId=evidence['id'], status=decision['status'],
                   preview=meta['directory'] if decision['status'] == 'preview' else None)
     if decision['status'] == 'anatomy':
         result['anatomyPreview'] = meta['directory']

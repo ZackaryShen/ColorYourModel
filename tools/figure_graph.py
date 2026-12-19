@@ -167,10 +167,51 @@ class FigureGraph:
                             neighbor_id not in nodes):
                         raise ValueError('Invalid figure graph adjacency')
 
+        active = self._data.get('active_splits', {})
+        if not isinstance(active, dict):
+            raise ValueError('Invalid active figure splits')
+        for key, split in active.items():
+            label = int(key)
+            if str(label) != key or not np.any(self._labels == label):
+                raise ValueError('Invalid active figure split label')
+            if split is not None:
+                self._split_observation(label, split['candidate'], split['evidence_id'])
+
+    def _split_observation(self, label, candidate, evidence_id):
+        hypothesis = self._data['hypotheses'].get(candidate)
+        if hypothesis is not None and self._data['nodes'][candidate]['label'] == label:
+            for observation in hypothesis['observations']:
+                if observation['evidence']['id'] == evidence_id:
+                    return observation
+        raise ValueError('Active figure split must name a recorded observation of its parent')
+
+    def set_active_split(self, parent_label, candidate=None, evidence_id=None):
+        """Select this round's observation, or explicitly record no candidate."""
+        if (not isinstance(parent_label, (int, np.integer)) or isinstance(parent_label, bool) or
+                not np.any(self._labels == parent_label)):
+            raise ValueError('Expected an existing integer parent label')
+        if candidate is None and evidence_id is None:
+            split = None
+        else:
+            if not isinstance(candidate, str) or not isinstance(evidence_id, str):
+                raise ValueError('Expected candidate and evidence IDs for an active split')
+            self._split_observation(int(parent_label), candidate, evidence_id)
+            split = {'candidate': candidate, 'evidence_id': evidence_id}
+        self._data.setdefault('active_splits', {})[str(int(parent_label))] = split
+
     def terminal_splits(self):
-        """Expose the distal side of voted wrist/ankle cuts, even for a shin selection."""
+        """Expose current distal wrist/ankle cuts, or historical cuts on legacy parents."""
+        active = self._data.get('active_splits', {})
         for candidate, hypothesis in self._data['hypotheses'].items():
-            latest = hypothesis['observations'][-1]
+            label = self._data['nodes'][candidate]['label']
+            key = str(label)
+            if key in active:
+                split = active[key]
+                if split is None or split['candidate'] != candidate:
+                    continue
+                latest = self._split_observation(label, candidate, split['evidence_id'])
+            else:
+                latest = hypothesis['observations'][-1]
             evidence = latest['evidence']
             joint = (evidence.get('expected') or {}).get('joint')
             if joint not in ('wrist', 'ankle'):
@@ -179,8 +220,21 @@ class FigureGraph:
             if body not in (('arm', 'hand') if joint == 'wrist' else ('leg', 'foot')):
                 raise ValueError('Inconsistent joint and proposed body')
             distal = candidate if body in ('hand', 'foot') else hypothesis['remainder']
-            label = self._data['nodes'][candidate]['label']
             yield (label, candidate, distal, self.face_indices(distal), deepcopy(latest))
+
+    def withhold_support(self, label, candidate, evidence_id, reason):
+        """Keep the observation for inspection without using it to support future cuts."""
+        observation = self._split_observation(label, candidate, evidence_id)
+        observation['withheld'] = reason
+
+    def split_history(self, parent_label):
+        """Return candidate nodes with usable evidence, in recording order."""
+        return tuple(
+            (candidate, tuple(deepcopy(entry['evidence']) for entry in hypothesis['observations']
+                              if not entry.get('withheld')))
+            for candidate, hypothesis in self._data['hypotheses'].items()
+            if self._data['nodes'][candidate]['label'] == parent_label
+        )
 
     def history(self, parent_label, selected):
         """Return copies of previously recorded evidence for this exact face set."""
@@ -189,7 +243,8 @@ class FigureGraph:
         hypothesis = self._data['hypotheses'].get(candidate)
         if hypothesis is None:
             return []
-        return [deepcopy(entry['evidence']) for entry in hypothesis['observations']]
+        return [deepcopy(entry['evidence']) for entry in hypothesis['observations']
+                if not entry.get('withheld')]
 
     def observe(self, parent_label, selected, joints, evidence):
         """Record one observation of a split and return the candidate node ID."""

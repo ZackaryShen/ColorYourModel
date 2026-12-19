@@ -1,9 +1,11 @@
 """Joint pass over one character's voted wrist/ankle splits from repartition_figure.py.
 
 Use --previous-graph in successive local runs, then pass the final graph.json and
-the matching --pose-replay directory here. One anonymous whole-body check, plus
+the matching --pose-replay directory here. Use --coverage-views to select
+angles by measured visibility. One anonymous whole-body check, plus
 one optional diagnostic trace per disputed limb with --reobserve. The result references
-the original graph nodes. No mesh, material, or prior observations are overwritten.
+the original graph nodes. Pass reviewed-graph.json to the next --previous-graph
+to exclude vetoed local decisions. The original graph is left untouched.
 """
 import argparse
 from copy import copy
@@ -15,9 +17,30 @@ import numpy as np
 
 from figure_constellation import review
 from figure_graph import FigureGraph
+from figure_vote import VOTERS
 from figure_routes import root_paths, separate
 from figure_pose import origin_support, pose_views, reconstruct, review_origin
 from repartition_figure import add_grid, infer
+
+
+def repeated_cut(current, history):
+    """Require the exact same faces from two distinct, non-inherited localizations."""
+    body = current['proposal']['body']
+    link = current['expected']
+
+    def supported(row):
+        decision = row.get('decision') or {}
+        review = row.get('review') or {}
+        return (row.get('geometry') and not row.get('historyChoice') and not row.get('terminalConflict')
+                and set(row.get('voters') or ()) == set(VOTERS) and row.get('expected') == link
+                and decision.get('status') in ('preview', 'anatomy') and decision.get('body') == body
+                and decision.get('joint') == link['joint'] and review.get('body') == body
+                and review.get('shapeDecision') == 'keep' and all(review.get(k) == v for k, v in link.items()))
+
+    locate = current.get('inputs', {}).get('locate')
+    return bool(locate and supported(current) and any(
+        row.get('inputs', {}).get('locate') not in (None, '', locate) and supported(row)
+        for row in history))
 
 
 def collect(scene, labels, controls):
@@ -29,7 +52,9 @@ def collect(scene, labels, controls):
         tips[key] = np.zeros(len(labels), bool)
         tips[key][ids] = True
         upstream[key] = (labels == label) & ~tips[key]
-        records[key] = dict(node=node, distal=distal, observation=observation)
+        history = next(rows for candidate, rows in scene.split_history(label) if candidate == node)
+        records[key] = dict(node=node, distal=distal, observation=observation,
+                            repeated=repeated_cut(observation['evidence'], history))
     for label in controls:
         if str(label) in tips or not (labels == label).any():
             raise ValueError('Expected a distinct existing control region')
@@ -55,12 +80,21 @@ def choose(records, reports, routes, origins):
         confirmed = (report['kind'] == kind and report['terminal'] == terminal
                      and report['segments'] == ['terminal'] and report['status'] != 'conflict')
         entry['terminalCorroborated'] = confirmed
-        if not report['observations']:
+        if ev.get('terminalConflict'):
+            entry['reason'] = local['reason']
+        elif not report['observations']:
             entry['reason'] = 'missing or invalid joint review'
         elif verdict.get('shapeDecision') != 'keep':
             entry['reason'] = 'shape objection'
         elif (route and route != kind) or (root and root != kind):
             entry['reason'] = 'opposite torso attachment'
+        elif (signed and record.get('repeated') and route == kind and report['status'] == 'supported'
+              and report['kind'] == kind and report['terminal'] == terminal
+              and report['segments'] == ['middle', 'terminal']):
+            # The limb is consistent but the reviewer disputes how far the
+            # highlight extends. Do not endorse the seam or use it as an anchor.
+            entry.update(kind=kind, status='anatomy', boundaryReview=True,
+                         reason='repeated cut with disputed terminal extent')
         elif (report['status'] == 'conflict' or report['kind'] not in ('unknown', kind)
               or (report['segments'] and report['segments'] != ['terminal'])):
             entry['reason'] = 'contradictory whole-body observations'
@@ -116,6 +150,26 @@ def choose(records, reports, routes, origins):
     return decisions
 
 
+def visual_context(v, f, labels, tips, upstream):
+    """Complete truncated close-ups with a dominant edge-connected neighbor in gray."""
+    from figure_joints import _boundary_pairs
+
+    context = dict(upstream)
+    for key, mask in upstream.items():
+        edges, pairs = _boundary_pairs(f, tips[key], len(v))
+        if not len(edges):
+            continue
+        # Compare physical lengths, not triangle counts. A minority contact
+        # (base, adjacent knee or prop) cannot supply the missing outline.
+        lengths = np.linalg.norm(v[edges[:, 0]]-v[edges[:, 1]], axis=1)
+        ids, inverse = np.unique(labels[pairs[:, 1]], return_inverse=True)
+        shared = np.bincount(inverse, weights=lengths)
+        dominant = shared.argmax()
+        if ids[dominant] != int(key) and shared[dominant] > lengths.sum()/2:
+            context[key] = mask | (labels == ids[dominant])
+    return context
+
+
 def run(args):
     mesh = args.mesh
     v = np.fromfile(mesh/'v', '<f4').reshape(-1, 3)
@@ -132,7 +186,8 @@ def run(args):
     angles, reply = pose_views(pose, v, f, az, el, infer, add_grid)
     skeleton = reconstruct(v, angles, reply)
     routes = root_paths(v, f, skeleton['trunk'], tips, upstream)
-    reports = review(args, v, f, az, el, tips, infer, upstream=upstream)
+    context = visual_context(v, f, labels, tips, upstream) if getattr(args, 'coverage_views', False) else upstream
+    reports = review(args, v, f, az, el, tips, infer, upstream=context)
     origins = {}
     for key, record in records.items():
         ev = record['observation']['evidence']
@@ -149,7 +204,16 @@ def run(args):
             probe.branch = route
             answer = review_origin(probe, v, f, az, el, infer)
             origins[key] = origin_support(answer, 'arm') or origin_support(answer, 'leg')
-    return dict(decisions=choose(records, reports, routes, origins), origins=origins,
+    decisions = choose(records, reports, routes, origins)
+    for key, entry in decisions.items():
+        evidence = records[key]['observation']['evidence']
+        # Preserve independently traced objections, even if their identity is
+        # unresolved. Only revoke support from a rejected local positive.
+        if ((entry['status'] == 'review' or entry.get('boundaryReview'))
+                and entry['local']['status'] in ('preview', 'anatomy')):
+            scene.withhold_support(int(key), entry['node'], evidence['id'], entry['reason'])
+    scene.save(args.output/'reviewed-graph.json')
+    return dict(decisions=decisions, origins=origins,
                 routes=routes, reports=reports, trunk=skeleton['trunk'],
                 poseInput=(args.pose_replay/'pose.sha256').read_text(),
                 reviewInput=((args.replay or args.output)/'constellation.sha256').read_text())
@@ -162,6 +226,8 @@ if __name__ == '__main__':
     parser.add_argument('--pose-replay', required=True, type=Path)
     parser.add_argument('--control', type=int, action='append', default=[],
                         help='Also review an unsplit region without assigning it a joint.')
+    parser.add_argument('--coverage-views', action='store_true',
+                        help='Choose four separated cameras by visibility of the least exposed regions.')
     parser.add_argument('--reobserve', action='store_true')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--relay', type=Path)
