@@ -89,6 +89,45 @@ class FigureReviewTest(unittest.TestCase):
         cited_whole = dict(self.reply, role='effect', observations=[observation('V1'), observation('V2', 'W')])
         self.assertEqual(_verdict(cited_whole, self.occupied, expected_roles={'effect'})['decision'], 'review')
 
+    def test_blind_layers_require_both_fields_to_match(self):
+        for body, surface in [('head', 'skin'), ('head', 'hair'), ('foot', 'shoe'),
+                              ('leg', 'clothing'), ('leg', 'skin'), ('none', 'effect')]:
+            with self.subTest(body=body, surface=surface):
+                layers = dict(body=body, surface=surface)
+                verdict = _verdict(dict(self.reply, **layers), self.occupied, expected_layers=layers)
+                self.assertEqual(verdict['decision'], 'keep')
+                self.assertEqual((verdict['body'], verdict['surface']), (body, surface))
+
+        for layers in [dict(body='leg', surface='skin'), dict(body='head', surface='clothing'),
+                       dict(body='none', surface='skin'), dict(body='leg', surface='unknown'),
+                       dict(body='unknown', surface='clothing'), dict(body='leg'),
+                       dict(body=[], surface='clothing'), dict(role='limb')]:
+            with self.subTest(layers=layers):
+                verdict = _verdict(dict(self.reply, **layers), self.occupied,
+                                   expected_layers=dict(body='leg', surface='clothing'))
+                self.assertEqual(verdict['decision'], 'review')
+                self.assertEqual(verdict['choice'], 0)
+                self.assertEqual(verdict['observations'], self.reply['observations'])
+                for field in layers.keys() & {'body', 'surface'}:
+                    self.assertEqual(verdict[field], layers[field])
+
+    def test_blind_layers_keep_visual_evidence_requirements(self):
+        layers = dict(body='foot', surface='shoe')
+        for row in [observation('V1'), observation('V2', 'W')]:
+            reply = dict(self.reply, **layers, observations=[observation('V1'), row])
+            self.assertEqual(_verdict(reply, self.occupied, expected_layers=layers)['decision'], 'review')
+
+        missing = [observation(view, 'R', 'C1', 'target_left_behind') for view in ('V1', 'V2')]
+        reply = dict(self.reply, **layers, observations=self.reply['observations'] + missing)
+        verdict = _verdict(reply, self.occupied, expected_layers=layers)
+        self.assertEqual(verdict['decision'], 'review')
+        self.assertEqual((verdict['body'], verdict['surface']), ('foot', 'shoe'))
+
+        reply['coverage'] = 'substantial_target_left'
+        self.assertEqual(_verdict(reply, self.occupied, expected_layers=layers)['decision'], 'reject')
+        wrong_layers = dict(body='leg', surface='clothing')
+        self.assertEqual(_verdict(reply, self.occupied, expected_layers=wrong_layers)['decision'], 'review')
+
     def test_context_can_hide_selected_geometry_still_present_in_isolation(self):
         vertices = np.array([[-1, 0, 0], [1, 0, 0], [0, 0, 2],
                              [-1, -1, 0], [1, -1, 0], [0, -1, 2]], float)
@@ -154,7 +193,7 @@ class FigureReviewTest(unittest.TestCase):
         self.assertEqual(result['preview'], 'candidate-0')
         self.assertEqual(result['candidates'], [meta])
 
-    def test_blind_review_checks_once_without_telling_the_model_the_expected_role(self):
+    def test_blind_review_checks_once_without_revealing_the_expected_classification(self):
         vertices = np.array([[-2, 0, 0], [0, 0, 0], [-1, 0, 2],
                              [0, 0, 0], [2, 0, 0], [1, 0, 2]], float)
         faces = np.arange(6).reshape(-1, 3)
@@ -166,7 +205,9 @@ class FigureReviewTest(unittest.TestCase):
             self.assertNotIn('hidden target description', prompt)
             self.assertNotIn('hidden candidate label', prompt)
             self.assertIn('W (left)', prompt)
-            self.assertIn('"role"', prompt)
+            if '"role"' not in prompt:
+                self.assertIn('"body"', prompt)
+                self.assertIn('"surface"', prompt)
             images = []
             for path in paths:
                 with Image.open(path) as image:
@@ -175,20 +216,35 @@ class FigureReviewTest(unittest.TestCase):
             calls.append((stage, prompt, images, evidence))
             observations = [observation(view, cell=panels['I']['target_shape'][0])
                             for view, panels in evidence['cells'].items()]
-            return dict(self.reply, role='limb', observations=observations)
+            classification = dict(role='limb') if '"role"' in prompt else dict(body='leg', surface='clothing')
+            return dict(self.reply, observations=observations, **classification)
 
         with tempfile.TemporaryDirectory() as output:
             args = SimpleNamespace(output=Path(output), part='hidden target description')
             meta = dict(label='hidden candidate label', directory='candidate-0')
             options = [(meta, selected)]
-            for role, status, preview in [('effect', 'review', None), ('limb', 'preview', 'candidate-0')]:
-                with self.subTest(role=role):
-                    result = review(args, vertices, faces, parent, 0, 0, options, infer,
-                                    expected_roles={role})
+            expectations = [
+                (dict(expected_roles={'effect'}), 'review', None),
+                (dict(expected_roles={'limb'}), 'preview', 'candidate-0'),
+                (dict(expected_layers=dict(body='leg', surface='skin')), 'review', None),
+                (dict(expected_layers=dict(body='leg', surface='clothing')), 'preview', 'candidate-0'),
+            ]
+            for expectation, status, preview in expectations:
+                with self.subTest(expectation=expectation):
+                    result = review(args, vertices, faces, parent, 0, 0, options, infer, **expectation)
                     self.assertEqual(result['status'], status)
                     self.assertEqual(result['preview'], preview)
-        self.assertEqual([call[0] for call in calls], ['verify', 'verify'])
+            with self.assertRaises(ValueError):
+                review(args, vertices, faces, parent, 0, 0, options, infer,
+                       expected_roles={'limb'}, expected_layers=dict(body='leg', surface='clothing'))
+            with self.assertRaises(ValueError):
+                review(args, vertices, faces, parent, 0, 0, options, infer,
+                       expected_layers=dict(body='leg'))
+        self.assertEqual([call[0] for call in calls], ['verify'] * 4)
+        self.assertIn('"role"', calls[0][1])
+        self.assertNotIn('"role"', calls[2][1])
         self.assertEqual(calls[0], calls[1])
+        self.assertEqual(calls[2], calls[3])
 
 
 if __name__ == '__main__':

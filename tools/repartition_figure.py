@@ -301,8 +301,11 @@ def compete(args, v, f, parent, az, el, proposal, zones):
     (args.output/'competition.json').write_text(json.dumps(record, indent=2))
     if winner is None:
         return dict(status='no geometry consensus', competition=record, preview=None, candidates=[])
-    result = review(args, v, f, parent, az, el, [(summaries[winner], eligible[winner])], infer,
-                    expected_roles=None if args.part else proposal.target)
+    if proposal.layers:
+        summaries[winner]['layers'] = proposal.layers
+    checks = (dict(expected_layers=proposal.layers) if proposal.layers else
+              dict(expected_roles=None if args.part else proposal.target))
+    result = review(args, v, f, parent, az, el, [(summaries[winner], eligible[winner])], infer, **checks)
     return dict(result, competition=record)
 
 
@@ -470,6 +473,8 @@ if __name__ == '__main__':
                         help='Group numbered geometric patches across views, optionally with --part.')
     parser.add_argument('--vote', action='store_true',
                         help='Require agreement of view-pair cuts before atlas review.')
+    parser.add_argument('--layers', action='store_true',
+                        help='Classify anatomy and exposed surface separately in automatic voting mode.')
     parser.add_argument('--reobserve', action='store_true',
                         help='Allow one additional atlas request if voting lacks view coverage.')
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -477,6 +482,8 @@ if __name__ == '__main__':
     mode.add_argument('--relay', type=Path)
     mode.add_argument('--replay', type=Path, metavar='DIR', help='Recorded session to verify offline')
     args = parser.parse_args()
+    if args.layers and (not args.vote or args.part):
+        parser.error('--layers requires --atlas --vote without --part')
     if args.reobserve and not args.vote:
         parser.error('--reobserve requires --vote')
     if args.vote and not args.atlas:
