@@ -29,6 +29,9 @@ Anatomy-only previews leave the surface undecided.
 --skeleton with --graph adds one whole-body pose request over four cameras.
 --pose-replay DIR shares that recording across regions with identical pose inputs.
 Its 3D branches constrain limb identity and enable independent wrist sections.
+With --reobserve, an open wrist contact can instead trigger a second atlas
+of both interiors and an unconstrained check against the original views.
+It needs whole-body corroboration and never certifies the seam or material.
 With --reobserve, an unresolved wrist vs ankle conflict may cost one further
 origin check (five requests maximum including pose, classification, retry, review).
 A reviewCandidate is a diagnostic only and must not be treated as a preview.
@@ -298,6 +301,10 @@ def history_competition(args, proposal, zones, areas, parent, eligible, record):
     groups = [[[az % 360, el] for view, (az, el) in zip('ABC', angles) if view in pair]
               for pair in pairs]
     vote['cameraGroups'] = groups
+    if getattr(args, 'contact', None):
+        if vote.get('atlasCheck'):
+            vote['cameraGroups'] = vote['atlasCheck']['cameras']
+        return
     if not args.previous_graph:
         return
     if record.get('failedCrossCheck'):
@@ -343,6 +350,7 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
                  (set(proposal.roles.values()) == {proposal.name, 'foot/shoe'} or
                   set(proposal.roles.values()) == {'leg/skin', 'foot/skin'}))
     branch = getattr(args, 'branch', None)
+    contact = getattr(args, 'contact', None)
     fit_wrist = (branch and branch['kind'] == 'arm' and proposal.layers and
                  proposal.layers['body'] == 'hand' and
                  {r.split('/')[0] for r in proposal.roles.values()} == {'arm', 'hand'})
@@ -351,7 +359,18 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
     for key in ('ABC', 'AB', 'AC', 'BC'):
         used = [rows[view] for view in key]
         options, diagnostics = {}, {}
-        if fit_ankle or fit_wrist:
+        if contact:
+            from figure_wrist import wrist_constraints
+            used, section = wrist_constraints(v, f, parent, used, contact_only=True)
+            limits = section.pop('constraints', None)
+            diagnostics['contact'] = section
+            if not limits or any(row[side] for row in section['withdrawn'].values() for side in row):
+                reason = ('insufficient anchors' if section['reason'] == 'insufficient observations'
+                          else 'unconfirmed contact section')
+                summaries[key] = dict(excluded=reason, **diagnostics)
+                continue
+            options['constraints'] = limits
+        elif fit_ankle or fit_wrist:
             if fit_wrist:
                 from figure_wrist import wrist_constraints
                 used, section = wrist_constraints(v, f, parent, used)
@@ -391,11 +410,25 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
         if not all(x['agrees'] for x in meta['roleCheck'].values()):
             meta['excluded'] = 'region evidence'
             continue
+        if contact:
+            from figure_contact import initial_roles, preserves_anchors
+            meta['initialRoles'] = initial_roles(contact, areas, mask)
+            if (not preserves_anchors(contact['retained'], mask)
+                    or not all(row['agrees'] for row in meta['initialRoles'].values())):
+                meta['excluded'] = 'initial evidence conflict'
+                continue
         eligible[key] = mask
 
     winner, vote = elect(areas, parent, eligible)
     record = dict(winner=winner, vote=vote, cuts=summaries)
-    if winner is None and witnesses is not None and getattr(args, 'graph', False):
+    if contact:
+        from figure_contact import confirm_contact
+        agreement = confirm_contact(args, parent, areas, proposal, eligible, record, solve)
+        winner = 'ABC' if agreement else None
+        vote.update(reason='contact atlas agreement' if agreement else 'unconfirmed contact cut',
+                    winner=winner, atlasCheck=agreement)
+        record['winner'] = winner
+    elif winner is None and witnesses is not None and getattr(args, 'graph', False):
         from figure_reasoning import cross_check, pair_witness
         angles = json.loads((args.output/'angles.json').read_text())
         current = pair_witness(proposal, record, eligible, angles)
@@ -475,6 +508,14 @@ def vote_atlas(args, v, f, parent, az, el):
         hint = json.loads(alignment.read_text()).get('terminal')
         if hint:
             return dict(status='unsplit terminal', terminal=hint, preview=None)
+    from figure_contact import contact_probe
+    probe = contact_probe(args, v, f, parent, atlas[0], az) if atlas else None
+    if probe:
+        probe['initialZones'] = atlas[1]
+        probe['firstAngles'] = json.loads((args.output/'angles.json').read_text())
+        (args.output/'contact.json').write_text(json.dumps(probe['section'], indent=2))
+        return reobserve(args, v, f, parent, atlas, probe['angles'],
+                         dict(status='open contact'), [], probe)
     witnesses = []
     first = (compete(args, v, f, parent, az, el, *atlas, witnesses=witnesses) if atlas else
              dict(status='insufficient multi-view evidence', preview=None))
@@ -493,6 +534,11 @@ def vote_atlas(args, v, f, parent, az, el):
     if not angles:
         return first
 
+    return reobserve(args, v, f, parent, atlas, angles, first, witnesses)
+
+
+def reobserve(args, v, f, parent, atlas, angles, first, witnesses, probe=None):
+    from figure_atlas import locate_patches
     # Keep both classifications separate. Only matching targets can share evidence.
     extra = copy(args)
     extra.output = args.output/'second'
@@ -506,9 +552,15 @@ def vote_atlas(args, v, f, parent, az, el):
     if layers and layers['body'] == 'none':
         expected = {layers['surface']}
         extra.layers = False
-    retry = locate_patches(extra, v, f, parent, az, el, project, infer, angles=angles)
+    extra.contact = probe
+    retry = locate_patches(extra, v, f, parent, *angles[0], project, infer, angles=angles,
+                           cores=probe['zones'] if probe else None)
+    if probe:
+        from figure_contact import compatible
+        if not retry or not compatible(probe, retry[0]):
+            return dict(status='unconfirmed contact roles', preview=None, secondAngles=angles)
     angles = json.loads((extra.output/'angles.json').read_text())
-    if not retry or (expected and retry[0].target != expected):
+    if not retry or (not probe and expected and retry[0].target != expected):
         return dict(first, secondAngles=angles, secondStatus='missing or inconsistent target')
     if layers and layers['body'] == 'none':
         retry[0].layers = layers

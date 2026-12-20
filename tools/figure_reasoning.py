@@ -111,19 +111,33 @@ def reconcile(args, proposal, selected, record, joints, result, areas):
     if not expected:
         verdict['shapeDecision'] = verdict['decision']
     history = args.scene.history(args.label, selected)
-    decision = resolve(proposal.layers, expected, geometry, verdict, history)
+    contact = meta.get('contact', {}).get('contact')
+    continuation = bool(contact and seam.get('bestContinuation'))
+    decision = resolve(proposal.layers, expected, geometry or continuation, verdict, history)
+    if contact and not continuation:
+        decision = dict(status='review', body=None, surface=None, joint=None,
+                        reason='missing open contact continuation')
+    elif contact and decision['body']:
+        # Open sections establish direction but cannot certify the exact seam.
+        decision.update(status='anatomy', surface=None, joint=None, jointCandidate='wrist',
+                        reason='open contact requires boundary review')
     archive = args.replay or args.output
     inputs = {stage: (archive/(stage+'.sha256')).read_text() for stage in ('locate', 'verify')}
     for stage in ('locate', 'verify'):
         reply = json.loads((archive/(stage+'.json')).read_text())
         inputs[stage+'Reply'] = hashlib.sha256(json.dumps(reply, sort_keys=True).encode()).hexdigest()
     fields = ('body', 'surface', 'joint', 'neighbor', 'shapeDecision', 'decision')
-    if record['vote'].get('crossCheck'):
+    if contact or record['vote'].get('crossCheck'):
         inputs['firstLocate'] = (archive.parent/'locate.sha256').read_text()
+    if contact:
+        reply = json.loads((archive.parent/'locate.json').read_text())
+        inputs['firstReply'] = hashlib.sha256(json.dumps(reply, sort_keys=True).encode()).hexdigest()
     evidence = dict(inputs=inputs, proposal=proposal.layers, roles=meta['roleCheck'],
                     expected=expected, geometry=geometry, voters=record['vote']['voters'],
                     cameraGroups=record['vote']['cameraGroups'],
                     review={key: verdict.get(key) for key in fields})
+    if contact:
+        evidence['contact'] = dict(meta['contact'], atlasCheck=record['vote']['atlasCheck'])
     if record['vote'].get('historyChoice'):
         evidence['historyChoice'] = record['vote']['historyChoice']
     if getattr(args, 'skeleton', False):
@@ -200,13 +214,15 @@ def pair_witness(proposal, record, eligible, angles):
                 link=link, rows=rows)
 
 
-def cross_check(first, second, areas, baseline):
-    """Require two disjoint pairs, reciprocal anchors, and agreement on BOTH sides."""
+def cross_check(first, second, areas, baseline, *, full_atlas=False):
+    """Require disjoint camera sets, reciprocal anchors and agreement on both sides."""
     import numpy as np
     from figure_vote import MIN_IOU
 
+    counts = (2, 3) if full_atlas else (2,)
     if (not first or not second or first['link'] != second['link'] or
-            first['layers'] != second['layers'] or len(first['cameras'] | second['cameras']) != 4):
+            first['layers'] != second['layers'] or not first['cameras'].isdisjoint(second['cameras'])
+            or any(len(row['cameras']) not in counts for row in (first, second))):
         return None
     a, b = first['mask'], second['mask']
     for source, other in ((first, second), (second, first)):
@@ -220,8 +236,7 @@ def cross_check(first, second, areas, baseline):
         union = areas[x | y].sum()
         return float(areas[x & y].sum() / union) if union else 0.
 
-    # Areas outside the mixed region must be zero. ABC may represent both
-    # pairs but never contributes a vote.
+    # Areas outside the mixed region must be zero. The baseline is never an extra voter.
     target = min(overlap(a, b), overlap(a, baseline), overlap(b, baseline))
     remainder = min(overlap(~a, ~b), overlap(~a, ~baseline), overlap(~b, ~baseline))
     if not np.isfinite([target, remainder]).all() or min(target, remainder) < MIN_IOU:

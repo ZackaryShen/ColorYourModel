@@ -79,7 +79,67 @@ def _neck_candidates(tri, axis, origin, observed):
     return choices
 
 
-def wrist_constraints(v, f, parent, rows):
+def _section_arcs(tri, projection, edges, hit, height):
+    if not hit.any():
+        return 0., False
+    segments, keys = _intersections(tri[hit], projection[hit] - height, edges[hit])
+    _, indices, degree = np.unique(keys, return_inverse=True, return_counts=True)
+    links = indices.reshape(-1, 2)
+    components = _components(links, len(degree))
+    lengths = np.linalg.norm(segments[:, 1] - segments[:, 0], axis=1)
+    arc_lengths = np.bincount(components[links[:, 0]], weights=lengths)
+    dominant = arc_lengths.argmax()
+    nodes = degree[components == dominant]
+    open_arc = (nodes == 1).sum() == 2 and (nodes <= 2).all()
+    return (arc_lengths[dominant] / lengths.sum() if lengths.sum() > 0 else 0.), open_arc
+
+
+def _contact_candidates(tri, faces, axis, origin, observed):
+    """Find the end of the taper where several arcs merge into one open section."""
+    projection = (tri - origin) @ axis
+    step = np.ptp(projection) / 128
+    if step <= 0:
+        return []
+    heights = projection.min() + step * (np.arange(128) + .5)
+    lower, upper = projection.min(1), projection.max(1)
+    endpoints = np.sort(faces[:, [[0, 1], [1, 2], [2, 0]]], axis=2).reshape(-1, 2)
+    _, keys = np.unique(endpoints, axis=0, return_inverse=True)
+    edges = keys.reshape(-1, 3)
+    sections = [_section(tri, projection, lower, upper, h) for h in heights]
+    arcs = [_section_arcs(tri, projection, edges, (lower <= h) & (upper > h), h) for h in heights]
+    # Ignore minor slivers. Leave a gap between fragmented (at least 15%
+    # elsewhere) and joined (at most 10% elsewhere) to reject gradual noise.
+    separate = np.array([0 < share <= .85 for share, _ in arcs])
+    joined = np.array([share >= .90 and open_arc for share, open_arc in arcs])
+    choices = []
+    for i in np.flatnonzero(joined & ~np.r_[False, joined[:-1]]):
+        height, section = heights[i], sections[i]
+        if section is None or not (.40 <= section.roundness and 3.8 <= section.length / section.radius <= 9.):
+            continue
+        # Compare over roughly half a local radius and require the merged
+        # arc to persist for a full radius, independent of mesh units.
+        gap = max(2, round(.55 * section.radius / step))
+        if i < gap or i + 2 * gap >= len(sections):
+            continue
+        if separate[i-gap:i].mean() < .75 or not joined[i:i+2*gap].all():
+            continue
+        distal, proximal = sections[i-gap], sections[i+gap]
+        if distal is None or proximal is None:
+            continue
+        # A converging taper should flatten into the arm, even when a
+        # neighbor leaves the open arc visible beyond the wrist.
+        approach = (distal.radius - section.radius) / (gap * step)
+        departure = (section.radius - proximal.radius) / (gap * step)
+        if approach < .15 or departure > .65 * approach or distal.breadth < 1.15 * proximal.breadth:
+            continue
+        if any(sum(np.max(sign * (points - height)) > -.25 * section.radius for points in observed[side]) < 2
+               for side, sign in (('positive', -1), ('negative', 1))):
+            continue
+        choices.append((approach - departure, height, section))
+    return choices
+
+
+def wrist_constraints(v, f, parent, rows, *, contact_only=False):
     """Return camera observations and mesh constraints for positive hand and negative arm."""
     ids = np.flatnonzero(parent)
     sides = ('positive', 'negative')
@@ -109,9 +169,14 @@ def wrist_constraints(v, f, parent, rows):
     if direction @ axis < 0:
         axis = -axis
     observed = {side: [sample @ axis for sample in points[side]] for side in sides}
-    choices = _neck_candidates(tri, axis, origin, observed)
+    choices = (_contact_candidates(tri, f[ids], axis, origin, observed) if contact_only else
+               _neck_candidates(tri, axis, origin, observed))
     if not choices:
+        if contact_only:
+            return rows, {'reason': 'no supported wrist contact transition', 'contact': False}
         return rows, {'reason': 'no supported wrist section'}
+    if contact_only and len(choices) > 1:
+        return rows, {'reason': 'ambiguous wrist contact transitions', 'contact': False}
     best, height, section = max(choices, key=lambda item: item[0])
     radius = section.radius
     if any(score >= .93 * best and abs(other - height) > 1.25 * radius for score, other, _ in choices):
@@ -155,4 +220,5 @@ def wrist_constraints(v, f, parent, rows):
         'constraints': constraints,
         'withdrawn': {row['view']: {side: sorted(set(row[side]) - set(new[side])) for side in sides}
                       for row, new in zip(rows, retained)},
+        **({'contact': True} if contact_only else {}),
     }

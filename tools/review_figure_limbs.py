@@ -101,6 +101,12 @@ def choose(records, reports, routes, origins):
         elif (report['status'] == 'conflict' or report['kind'] not in ('unknown', kind)
               or (report['segments'] and report['segments'] != ['terminal'])):
             entry['reason'] = 'contradictory whole-body observations'
+        elif signed and ev.get('contact'):
+            if confirmed:
+                entry.update(kind=kind, status='anatomy', boundaryReview=True, surface=None,
+                             body=terminal, reason='open contact corroborated by whole-body views')
+            else:
+                entry['reason'] = 'unconfirmed open contact'
         elif signed:
             entry.update(kind=kind, status='retained', reason='consistent existing split')
         elif (confirmed and local.get('suggestion') == terminal

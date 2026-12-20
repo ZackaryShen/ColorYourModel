@@ -222,9 +222,13 @@ def best_triple(visible):
     return max(combinations(range(len(visible)), 3), key=quality)
 
 
-def locate_patches(args, v, f, parent, az, el, project, infer, *, angles=None):
+def locate_patches(args, v, f, parent, az, el, project, infer, *, angles=None, cores=None):
     layered = getattr(args, "layers", False)
-    zones, neighbors = patch_layout(v, f, parent, limit=len(COLORS))
+    if cores is None:
+        zones, neighbors = patch_layout(v, f, parent, limit=len(COLORS))
+    else:
+        # The unlabelled transition belt separates the two measured interiors.
+        zones, neighbors = cores, {1: set(), 2: set()}
     angles = angles or atlas_angles(az, el)
     if len(angles) > 3:
         # Probe visibility on the white mesh locally. Only the winning three
@@ -295,6 +299,15 @@ Use only these IDs by view: {json.dumps(visible)}. Return JSON only:
     if layered and getattr(args, 'has_limbs', False):
         from figure_pose import guidance
         prompt = guidance(args.branch) + '\n' + prompt
+    if cores is not None:
+        prompt += """
+This region is near other surfaces. In the clearest view, trace the entire
+orange silhouette and its ends. Check a short opposing projection and parallel
+rounded ridges for thumb and fingers, or a continuous sole and heel for a foot.
+A gray crossing can conceal the joint between badges. Ignore apparent height.
+Check the other views for a competing explanation such as fabric or an effect.
+Do not infer a name from the badge number, color or location alone.
+For each badge report all supported view letters together (e.g. ABC), no spaces."""
     evidence = [maps, hashlib.sha256(zones.tobytes()).hexdigest()]
     reply = infer(args, 'locate', prompt, paths, evidence)
     diagnostics = {} if layered and getattr(args, 'skeleton', False) else None

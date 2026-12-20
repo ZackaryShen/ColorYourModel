@@ -32,6 +32,20 @@ class JointPassTest(unittest.TestCase):
         self.reports['c'].update(kind='arm', terminal='hand')
         self.routes['c']['kind'] = 'arm'
 
+    def test_open_contact_requires_whole_body_and_never_certifies_material(self):
+        self.propose_hand()
+        ev = self.records['c']['observation']['evidence']
+        ev.update(contact=dict(contact=True), decision=dict(status='anatomy', body='hand', joint=None))
+        outcome = self.decide()['c']
+        self.assertEqual(outcome['status'], 'anatomy')
+        self.assertIsNone(outcome['surface'])
+        self.assertTrue(outcome['boundaryReview'])
+        self.reports['c']['terminal'] = 'unknown'
+        self.assertEqual(self.decide()['c']['status'], 'review')
+        self.reports['c']['terminal'] = 'hand'
+        self.routes['c']['kind'] = 'leg'
+        self.assertEqual(self.decide()['c']['status'], 'review')
+
     def test_repeated_cut_requires_two_supported_localizations(self):
         ev = self.records['a']['observation']['evidence']
         ev.update(proposal=dict(body='leg'), voters=['AB', 'AC', 'BC'], inputs=dict(locate='one'))

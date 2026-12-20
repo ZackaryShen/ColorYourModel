@@ -312,6 +312,11 @@ def review(args, v, f, parent, az, el, options, infer, *, expected_roles=None, e
     paths, occupied = [], {}
     angles = [(az, el), (az + 115, 17), (az - 115, -19)]
     graph = joints is not None
+    contact = graph and getattr(args, 'contact', None) is not None
+    if contact:
+        # Inspect the exposed arc from either side. At the usual rear angles
+        # an overlapping body part can completely hide both surfaces.
+        angles = [(az, el), (az - 45, el + 10), (az + 45, el - 10)]
     seam = joints['seam'] if graph else {}
     junction = seam.get('center') if seam.get('supported') else None
     for i, angle in enumerate(angles, 1):
@@ -326,7 +331,17 @@ def review(args, v, f, parent, az, el, options, infer, *, expected_roles=None, e
     evidence = dict(selected=hashlib.sha256(selected.tobytes()).hexdigest(), cells=occupied)
     if graph:
         evidence['junction'] = junction
-    reply = infer(args, 'verify', _prompt(target, blind=blind, layers=layered, graph=graph), paths, evidence)
+    prompt = _prompt(target, blind=blind, layers=layered, graph=graph)
+    if contact:
+        prompt += '''
+These are open triangle patches. The hollow back, holes and cut rims are
+artifacts of removing adjacent geometry. They cannot establish fabric or a cuff.
+In C first identify the solid object completed by the adjacent gray surfaces.
+Look for an opposed digit and grouped fingers versus folds, toes, a heel or a sole.
+Distinguish a supporting surface in contact from the continuation through the joint.
+Use at least two orientations to check the physical landmarks in I.
+If attachment remains uncertain report unknown.'''
+    reply = infer(args, 'verify', prompt, paths, evidence)
     verdict = _verdict(reply, occupied, expected_roles=expected_roles, expected_layers=expected_layers)
     if graph:
         # Validate shape and coverage independently before reconciling names.
