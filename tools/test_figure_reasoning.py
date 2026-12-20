@@ -86,6 +86,35 @@ class CrossCheckTest(unittest.TestCase):
         self.first['link']['joint'] = 'ankle'
         self.assertIsNone(self.check())
 
+    def test_full_ankle_atlas_requires_measurement_on_both_sides(self):
+        from figure_reasoning import cross_check
+        for row in [self.first, self.second]:
+            row.update(link=dict(joint='ankle', neighbor='foot'), layers=dict(body='leg'))
+        self.first.update(key='ABC', measuredAnkle=True)
+        def compare():
+            return cross_check(self.first, self.second, self.areas, self.mask, full_atlas=True)
+        self.assertIsNone(compare())
+        self.second['measuredAnkle'] = True
+        self.assertIsNotNone(compare())
+
+    def test_sparse_ankle_requires_a_measured_section_and_no_contrary_vote(self):
+        from types import SimpleNamespace
+        from figure_reasoning import pair_witness
+        baseline = dict(roleCheck={'foot/skin': dict(target=False)}, ankle={})
+        record = dict(vote=dict(reason='insufficient_votes', voters=[], pair_scores=[]),
+                      cuts={'ABC': baseline, 'AB': dict(excluded='omitted view unconfirmed', heldOut={})})
+        item = SimpleNamespace(layers=dict(body='leg'), rows=self.first['rows'])
+        def witness():
+            return pair_witness(item, record, {'ABC': self.mask}, [(0, 0), (30, 0), (60, 0)])
+        self.assertIsNone(witness())
+        baseline['ankle']['terminals'] = dict(positive=10, negative=10)
+        self.assertEqual(witness()['key'], 'ABC')
+        record['cuts']['AB']['roleCheck'] = {'foot/skin': dict(agrees=False)}
+        self.assertIsNone(witness())
+        record['cuts']['AB'].pop('roleCheck')
+        record['cuts']['AB']['heldOut'] = {'positive': dict(agrees=False)}
+        self.assertIsNone(witness())
+
     def test_an_omitted_view_conflict_cannot_be_repaired_by_combining_votes(self):
         from types import SimpleNamespace
         from figure_reasoning import pair_witness

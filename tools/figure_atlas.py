@@ -79,6 +79,7 @@ class Proposal:
     target: set
     layers: dict | None = None
     alternate: bool = False
+    centers: dict | None = None
 
     def assess(self, zones, vertices, faces, selected):
         """Check all observed roles, including the anchors withdrawn near a junction."""
@@ -98,6 +99,20 @@ class Proposal:
             # retain a strict area majority on its intended side.
             report[role] = dict(target=expected, fraction=float(hit/area) if area else None,
                                 agrees=bool((hit if expected else area-hit) > area/2))
+        # A badge describes its center. A coarse patch spanning a fold
+        # can have most of its area on the other side of the seam. Only
+        # pool adjacent segments of the same exposed surface, with all
+        # their independently observed centers on the selected side.
+        targets = {role for role, item in report.items() if item['target']}
+        if (self.layers and len(targets) > 1 and len({r.split('/')[-1] for r in targets}) == 1
+                and any(not report[r]['agrees'] for r in targets)):
+            ids = [i for i, r in self.roles.items() if r in targets]
+            centers = self.centers or {}
+            if (chosen[ids].sum() > total[ids].sum()/2
+                    and all(len(centers.get(k, ())) >= 2 and all(selected[i] for i in centers[k])
+                            for k in ids)):
+                for role in targets:
+                    report[role].update(agrees=True, pooledSurface=True)
         return report
 
 
@@ -150,9 +165,19 @@ def consensus(reply, maps, neighbors, part=None, *, layered=False, branch=None, 
             continue
         positive = {i for i, (role, _) in labels.items() if role in group}
         negative = labels.keys() - positive
-        rows = anchors(maps, neighbors, labels, positive, negative)
+        seeds = labels
+        if layered and group == {'head/skin', 'neck/skin'} and group <= roles:
+            # Jaw and neck form one surface. A changing name at the jaw
+            # must not move the seed to a hub spanning both shoulders.
+            boundary = {i for i in positive if neighbors[i] & negative}
+            if boundary and positive - boundary:
+                seeds = {i: ('junction' if i in boundary else role, views)
+                         for i, (role, views) in labels.items()}
+        rows = anchors(maps, neighbors, seeds, positive, negative)
         if rows:
-            return Proposal(name, rows, {i: role for i, (role, _) in labels.items()}, group, layers, change == "alternate")
+            centers = {i: {maps[view][i] for view in views} for i, (_, views) in labels.items()}
+            return Proposal(name, rows, {i: role for i, (role, _) in labels.items()}, group,
+                            layers, change == "alternate", centers)
         return None
     return None
 
@@ -299,6 +324,13 @@ Use only these IDs by view: {json.dumps(visible)}. Return JSON only:
     if layered and getattr(args, 'has_limbs', False):
         from figure_pose import guidance
         prompt = guidance(args.branch) + '\n' + prompt
+    if getattr(args, 'inspect_boundary', False):
+        prompt += """
+Check whether the region ends at the wrist or continues onto a sleeve, cuff,
+forearm, shin or shoe. Follow the actual exterior across a ridge or fold.
+A wrist band on a sleeve is arm/clothing. A glove covering fingers belongs to
+hand/clothing. A fold alone is not proof. Do not extend skin under a covering.
+If every badge is on one object, say so. A split is not required."""
     if cores is not None:
         prompt += """
 This region is near other surfaces. In the clearest view, trace the entire

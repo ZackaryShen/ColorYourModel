@@ -41,6 +41,10 @@ to resolve competing terminal claims across parents before using local previews.
 Example: python tools/repartition_figure.py mesh_dir 123 output --part hair --prepare
 The result points to a proposed subset of global face IDs. Its complement inside
 the original label stays unnamed. A rejected proposal is for inspection only.
+In graph mode paintable.faces points to a file of global face IDs for a
+provisional preview, excluding faces proven enclosed by a separate shell.
+Unsplit hints cannot confirm a material or override a disputed boundary.
+For requiresJointReview, only the whole-body output can publish these IDs.
 """
 import argparse
 import base64
@@ -428,19 +432,33 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
         vote.update(reason='contact atlas agreement' if agreement else 'unconfirmed contact cut',
                     winner=winner, atlasCheck=agreement)
         record['winner'] = winner
-    elif winner is None and witnesses is not None and getattr(args, 'graph', False):
+    elif (getattr(args, 'surface_dispute', None)
+          or (winner is None and witnesses is not None and getattr(args, 'graph', False))):
         from figure_reasoning import cross_check, pair_witness
         angles = json.loads((args.output/'angles.json').read_text())
         current = pair_witness(proposal, record, eligible, angles)
+        dispute = getattr(args, 'surface_dispute', None)
+        if dispute:
+            winner = record['winner'] = None
+            vote.update(winner=None, surfaceDispute=dispute, reason='unconfirmed surface disagreement')
         if current and witnesses:
-            bridge = cross_check(witnesses[0], current, areas, eligible['ABC'])
+            first = witnesses[0]
+            if dispute:
+                # Only the anatomical segment can be corroborated across
+                # differing finishes. Keep the joint and both sets of anchors.
+                first = dict(first, layers=dict(body=first['layers']['body']))
+                current = dict(current, layers=dict(body=current['layers']['body']))
+            bridge = cross_check(first, current, areas, eligible['ABC'],
+                                 full_atlas='ABC' in (first['key'], current['key']))
             if bridge:
                 winner = record['winner'] = 'ABC'
-                vote.update(winner=winner, reason='cross-view consensus', voters=bridge['voters'],
-                            consensus=bridge['voters'], disputed_area=bridge['disputed_area'],
-                            support_groups=[bridge['voters']], crossCheck=bridge)
+                vote.update(winner=winner, reason='joint corroborated' if dispute else 'cross-view consensus',
+                            voters=bridge['voters'], consensus=bridge['voters'], crossCheck=bridge,
+                            disputed_area=bridge['disputed_area'], support_groups=[bridge['voters']])
             else:
                 record['failedCrossCheck'] = True
+        elif dispute:
+            record['failedCrossCheck'] = True
         elif current:
             witnesses.append(current)
     if getattr(args, 'graph', False) and proposal.layers:
@@ -507,7 +525,22 @@ def vote_atlas(args, v, f, parent, az, el):
     if not atlas and alignment.exists():
         hint = json.loads(alignment.read_text()).get('terminal')
         if hint:
-            return dict(status='unsplit terminal', terminal=hint, preview=None)
+            from figure_pose import is_rectilinear_insert
+            if is_rectilinear_insert(v, f, parent):
+                return dict(status='review', reason='rectilinear geometry contradicts terminal', preview=None)
+            first = dict(status='unsplit terminal', terminal=hint, preview=None)
+            if args.reobserve and getattr(args, 'branch', None):
+                # A fitted limb can hide the near end of a cuff behind a
+                # hand. Challenge the observation without fabricating a cut.
+                extra = copy(args)
+                extra.inspect_boundary = True
+                from figure_contact import contact_angles
+                from figure_wrist import wrist_interiors
+                cores = wrist_interiors(v, f, parent, args.branch) if hint['body'] == 'hand' else None
+                if cores is not None:
+                    angles = contact_angles(v, f, cores, az)
+                    return reobserve(extra, v, f, parent, None, angles, first, [], cores=cores)
+            return first
     from figure_contact import contact_probe
     probe = contact_probe(args, v, f, parent, atlas[0], az) if atlas else None
     if probe:
@@ -537,7 +570,7 @@ def vote_atlas(args, v, f, parent, az, el):
     return reobserve(args, v, f, parent, atlas, angles, first, witnesses)
 
 
-def reobserve(args, v, f, parent, atlas, angles, first, witnesses, probe=None):
+def reobserve(args, v, f, parent, atlas, angles, first, witnesses, probe=None, *, cores=None):
     from figure_atlas import locate_patches
     # Keep both classifications separate. Only matching targets can share evidence.
     extra = copy(args)
@@ -554,14 +587,23 @@ def reobserve(args, v, f, parent, atlas, angles, first, witnesses, probe=None):
         extra.layers = False
     extra.contact = probe
     retry = locate_patches(extra, v, f, parent, *angles[0], project, infer, angles=angles,
-                           cores=probe['zones'] if probe else None)
+                           cores=probe['zones'] if probe else cores)
     if probe:
         from figure_contact import compatible
         if not retry or not compatible(probe, retry[0]):
             return dict(status='unconfirmed contact roles', preview=None, secondAngles=angles)
     angles = json.loads((extra.output/'angles.json').read_text())
-    if not retry or (not probe and expected and retry[0].target != expected):
+    if retry and getattr(extra, 'inspect_boundary', False):
+        if (retry[0].alternate or set(retry[0].roles) != {1, 2}
+                or not retry[0].roles[1].startswith('hand/') or not retry[0].roles[2].startswith('arm/')):
+            return dict(first, secondAngles=angles, secondStatus='unconfirmed terminal boundary')
+    if not retry:
         return dict(first, secondAngles=angles, secondStatus='missing or inconsistent target')
+    if not probe and expected and retry[0].target != expected:
+        from figure_reasoning import same_joint_different_finish
+        if not witnesses or not same_joint_different_finish(atlas[0], retry[0]):
+            return dict(first, secondAngles=angles, secondStatus='missing or inconsistent target')
+        extra.surface_dispute = [atlas[0].name, retry[0].name]
     if layers and layers['body'] == 'none':
         retry[0].layers = layers
         retry[0].name = atlas[0].name
@@ -616,6 +658,17 @@ def run(args):
         if getattr(args, 'graph', False) and not args.prepare:
             args.scene.set_active_split(args.label, result.get('node'), result.get('evidenceId'))
             args.scene.save(out/'graph.json')
+            from figure_exposure import paintable_sets
+            ids = None
+            # A locally convincing foot can still be a supporting fist.
+            if result.get('requiresJointReview'):
+                return result
+            if result['status'] in ('preview', 'anatomy') and result.get('node'):
+                ids = args.scene.face_indices(result['node'])
+            elif result['status'] == 'unsplit terminal' and not getattr(args, 'branch', None):
+                ids = np.flatnonzero(parent)
+            if ids is not None:
+                result['paintable'] = paintable_sets(out, v, f, {'candidate': ids})['candidate']
         return result
     atlas = None
     if args.atlas:

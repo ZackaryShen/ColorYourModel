@@ -319,6 +319,21 @@ def review(args, v, f, parent, az, el, options, infer, *, expected_roles=None, e
         angles = [(az, el), (az - 45, el + 10), (az + 45, el - 10)]
     seam = joints['seam'] if graph else {}
     junction = seam.get('center') if seam.get('supported') else None
+    # Printing orientation can invert a bust. Reorient the mesh and seam
+    # together, without giving the blind reviewer a proposed label.
+    if graph and expected_layers and expected_layers['body'] == 'head':
+        tip = v[np.unique(f[selected]), 2]
+        support = v[np.unique(f[parent & ~selected]), 2]
+        if (tip.min() + tip.max()) < (support.min() + support.max()):
+            rotate = np.array([1, -1, -1], dtype=v.dtype)
+            v = v * rotate
+            if junction is not None:
+                junction = (np.asarray(junction) * rotate).tolist()
+            # Inspect beneath the overhang and around the full silhouette.
+            offset = v[np.unique(f[selected])].mean(0) - v[np.unique(f[parent & ~selected])].mean(0)
+            yaw = np.degrees(np.arctan2(offset[0], -offset[1]))
+            angles = [(yaw + turn, pitch) for turn, pitch in
+                      ((0, -30), (90, -10), (180, 10), (270, 15))]
     for i, angle in enumerate(angles, 1):
         view = f'V{i}'
         panels, occupied[view] = _panels(v, f, parent, selected, angle, whole=blind, junction=junction)
@@ -341,6 +356,12 @@ Look for an opposed digit and grouped fingers versus folds, toes, a heel or a so
 Distinguish a supporting surface in contact from the continuation through the joint.
 Use at least two orientations to check the physical landmarks in I.
 If attachment remains uncertain report unknown.'''
+    if getattr(args, 'surface_dispute', None) or getattr(args, 'inspect_boundary', False):
+        prompt += """
+Assess only the paintable exterior. Do not require any surface underneath
+a covering. If coverage is sufficient, do not emit a target_left_behind
+observation, even to describe the absence of a defect. Give positive
+observations only in I. Use unknown for a disputed surface material."""
     reply = infer(args, 'verify', prompt, paths, evidence)
     verdict = _verdict(reply, occupied, expected_roles=expected_roles, expected_layers=expected_layers)
     if graph:

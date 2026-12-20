@@ -35,10 +35,17 @@ def layer_scope(roles):
     """Choose a joint or material boundary. Never join distant limbs by fabric."""
     if 'none/effect' in roles:
         return 'none/effect', {'none/effect'}
-    if 'head/skin' in roles and any(r.startswith('torso/') for r in roles):
-        return 'head/skin', {'head/skin', 'head/hair', 'neck/skin'}
     if 'head/hair' in roles and 'head/skin' in roles:
         return 'head/hair', {'head/hair'}
+    if 'head/skin' in roles and any(r.startswith('torso/') for r in roles):
+        return 'head/skin', {'head/skin', 'neck/skin'}
+    # A single limb may have exposed skin next to a glove or partial armor.
+    # Split the visible layer before attempting a joint across both surfaces.
+    for part in BODY:
+        if part + '/skin' in roles:
+            for cover in ('armor', 'clothing', 'shoe'):
+                if part + '/' + cover in roles:
+                    return part + '/' + cover, {part + '/' + cover}
     for segment, support in [('leg', 'foot/'), ('hand', 'arm/')]:
         if any(r.startswith(support) for r in roles):
             candidates = [r for r in roles if r.startswith(segment + '/')]

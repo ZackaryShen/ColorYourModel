@@ -114,6 +114,9 @@ def reconcile(args, proposal, selected, record, joints, result, areas):
     contact = meta.get('contact', {}).get('contact')
     continuation = bool(contact and seam.get('bestContinuation'))
     decision = resolve(proposal.layers, expected, geometry or continuation, verdict, history)
+    disputed = record['vote'].get('surfaceDispute')
+    if disputed and decision.get('body'):
+        decision.update(status='anatomy', surface=None, reason='surface differs across views')
     if contact and not continuation:
         decision = dict(status='review', body=None, surface=None, joint=None,
                         reason='missing open contact continuation')
@@ -136,6 +139,8 @@ def reconcile(args, proposal, selected, record, joints, result, areas):
                     expected=expected, geometry=geometry, voters=record['vote']['voters'],
                     cameraGroups=record['vote']['cameraGroups'],
                     review={key: verdict.get(key) for key in fields})
+    if disputed:
+        evidence['surfaceDispute'] = disputed
     if contact:
         evidence['contact'] = dict(meta['contact'], atlasCheck=record['vote']['atlasCheck'])
     if record['vote'].get('historyChoice'):
@@ -186,6 +191,8 @@ def reconcile(args, proposal, selected, record, joints, result, areas):
     evidence['decision'] = decision
     evidence['id'] = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
     node = args.scene.observe(args.label, selected, joints, evidence)
+    if expected and expected['joint'] in ('ankle', 'wrist'):
+        result['requiresJointReview'] = True
     result.update(resolution=decision, node=node, evidenceId=evidence['id'], status=decision['status'],
                   preview=meta['directory'] if decision['status'] == 'preview' else None)
     if decision['status'] == 'anatomy':
@@ -194,24 +201,56 @@ def reconcile(args, proposal, selected, record, joints, result, areas):
 
 def pair_witness(proposal, record, eligible, angles):
     """Only insufficient camera coverage can be repaired by reobservation."""
-    vote = record['vote']
-    if (vote['reason'] != 'insufficient_votes' or len(vote['voters']) != 1 or
-            'ABC' not in eligible or not proposal.layers or
-            any(not score['agrees'] for score in vote['pair_scores']) or
-            any(cut.get('excluded') not in (None, 'insufficient anchors')
-                for cut in record['cuts'].values())):
+    vote, cuts = record['vote'], record['cuts']
+    if (vote['reason'] != 'insufficient_votes' or 'ABC' not in eligible or not proposal.layers
+            or any(not score['agrees'] for score in vote['pair_scores'])):
         return None
-    key = vote['voters'][0]
-    link = attachment(proposal.layers['body'], record['cuts'][key]['roleCheck'])
+    for cut in cuts.values():
+        # No unseen markers means no vote. A single actual held-out
+        # objection must still veto the batch.
+        if cut.get('excluded') == 'omitted view unconfirmed' and cut.get('heldOut') == {}:
+            if any(not role['agrees'] for role in cut.get('roleCheck', {}).values()):
+                return None
+            continue
+        if cut.get('excluded') not in (None, 'insufficient anchors'):
+            return None
+    if len(vote['voters']) == 1:
+        key = vote['voters'][0]
+    elif not vote['voters'] and cuts['ABC'].get('ankle', {}).get('terminals'):
+        # An ankle may be visible on only one side in each camera pair.
+        # Its full atlas must face a separate measured atlas, never itself.
+        key = 'ABC'
+    else:
+        return None
+    link = attachment(proposal.layers['body'], cuts[key]['roleCheck'])
     if not link:
         return None
-    cameras = {(angles[i][0] % 360, angles[i][1]) for i, view in enumerate('ABC') if view in key}
-    # Never reuse a withdrawn seam marker as an independent cross-view witness.
-    withdrawn = record['cuts'][key].get(link['joint'], {}).get('withdrawn', {})
+    withdrawn = cuts[key].get(link['joint'], {}).get('withdrawn', {})
     rows = [{**row, **{side: [i for i in row[side] if i not in withdrawn.get(row['view'], {}).get(side, [])]
                         for side in ('positive', 'negative')}} for row in proposal.rows]
+    cameras = {(az % 360, el) for row, (az, el) in zip(rows, angles)
+               if row['view'] in key and (row['positive'] or row['negative'])}
     return dict(key=key, cameras=cameras, mask=eligible[key], layers=proposal.layers,
-                link=link, rows=rows)
+                measuredAnkle=bool(cuts[key].get('ankle', {}).get('terminals')), link=link, rows=rows)
+
+
+def same_joint_different_finish(first, second):
+    """Permit disagreement about a covering only on one whole segment of a limb."""
+    if not first or not second or first.alternate or second.alternate:
+        return False
+    def endpoints(proposal):
+        if not proposal.layers or proposal.target != {proposal.name}:
+            return None
+        body = proposal.layers['body']
+        neighbor = {'hand': 'arm', 'leg': 'foot'}.get(body)
+        roles = set(proposal.roles.values())
+        if (neighbor and proposal.layers['surface'] in ('skin', 'clothing', 'armor')
+                and len(roles) == 2 and proposal.name in roles):
+            other = (roles - proposal.target).pop()
+            if other.startswith(neighbor + '/'):
+                return body, other
+    ends = endpoints(first)
+    return bool(ends and ends == endpoints(second) and first.name != second.name)
 
 
 def cross_check(first, second, areas, baseline, *, full_atlas=False):
@@ -223,6 +262,9 @@ def cross_check(first, second, areas, baseline, *, full_atlas=False):
     if (not first or not second or first['link'] != second['link'] or
             first['layers'] != second['layers'] or not first['cameras'].isdisjoint(second['cameras'])
             or any(len(row['cameras']) not in counts for row in (first, second))):
+        return None
+    if (first['link']['joint'] == 'ankle' and 'ABC' in (first['key'], second['key'])
+            and not all(row.get('measuredAnkle') for row in (first, second))):
         return None
     a, b = first['mask'], second['mask']
     for source, other in ((first, second), (second, first)):

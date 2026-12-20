@@ -8,7 +8,8 @@ one optional diagnostic trace per disputed limb with --reobserve. With
 extra shape request, including when whole views only see the extremity.
 With --coverage-views and --compare-terminals, unrecognized contacts may trigger one
 additional full-model batch focused on those contacts.
-Use selectedNode for the output face set. The original local node stays in node.
+Use paintable.faces for the surface preview. selectedNode identifies the
+underlying anatomical region. The original local node stays in node.
 The wrist or ankle boundary still requires review. The result references
 the original graph nodes. Pass reviewed-graph.json to the next --previous-graph
 to exclude vetoed local decisions. The original graph is left untouched.
@@ -272,6 +273,11 @@ def run(args):
         if ((entry['status'] == 'review' or entry.get('boundaryReview'))
                 and entry['local']['status'] in ('preview', 'anatomy')):
             scene.withhold_support(int(key), entry['node'], evidence['id'], entry['reason'])
+    from figure_exposure import paintable_sets
+    selections = {k: scene.face_indices(d['selectedNode']) for k, d in decisions.items()
+                  if d['selectedNode'] and d['status'] != 'review'}
+    for key, surface in paintable_sets(args.output, v, f, selections).items():
+        decisions[key]['paintable'] = surface
     scene.save(args.output/'reviewed-graph.json')
     return dict(decisions=decisions, origins=origins, terminalChecks=comparisons,
                 routes=routes, reports=original, focused=focused, trunk=skeleton['trunk'],

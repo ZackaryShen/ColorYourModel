@@ -55,8 +55,9 @@ def _neck_candidates(tri, axis, origin, observed):
         # open ring at a braced hand can qualify, but an isolated arc cannot.
         if not (.40 <= section.roundness and 3.8 <= section.length / radius <= 9.0):
             continue
-        if any(sum(np.max(sign * (points - height)) > -.25 * radius for points in observed[side]) < 2
-               for side, sign in (('positive', -1), ('negative', 1))):
+        if observed is not None and any(
+                sum(np.max(sign * (points - height)) > -.25 * radius for points in observed[side]) < 2
+                for side, sign in (('positive', -1), ('negative', 1))):
             continue
         gap = max(2, round(.85 * radius / step))
         if i - 3 * gap < 0 or i + 2 * gap >= len(sections):
@@ -222,3 +223,40 @@ def wrist_constraints(v, f, parent, rows, *, contact_only=False):
                       for row, new in zip(rows, retained)},
         **({'contact': True} if contact_only else {}),
     }
+
+
+def wrist_interiors(v, f, parent, branch):
+    """Provide unlabeled cores for a second look, never cut from a pose alone."""
+    if branch['kind'] != 'arm':
+        return None
+    tri = v[f[parent]].astype(float)
+    positions = tri.mean(1)
+    weights = np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1)
+    if not weights.sum():
+        return None
+    origin = np.average(positions, axis=0, weights=weights)
+    centered = positions - origin
+    values, axes = np.linalg.eigh(centered.T @ (centered * weights[:, None]))
+    axis = axes[:, -1]
+    _, elbow, wrist, tip = np.asarray(branch['points'])
+    direction = elbow - tip
+    if values[-1] < 1.6 * values[-2] or not np.linalg.norm(direction):
+        return None
+    if direction @ axis < 0:
+        axis = -axis
+    choices = _neck_candidates(tri, axis, origin, None)
+    if not choices:
+        return None
+    best, height, section = max(choices, key=lambda row: row[0])
+    # A bent wrist need not follow the forearm axis. Require its endpoints
+    # to straddle the measured fold and the fitted joint to lie within one diameter.
+    if ((elbow - section.center) @ axis <= 0 or (tip - section.center) @ axis >= 0
+            or np.linalg.norm(section.center - wrist) > 2 * section.radius or
+            any(score >= .93 * best and abs(h - height) > 1.25 * section.radius
+                for score, h, _ in choices)):
+        return None
+    offsets = centered @ axis - height
+    zones = np.zeros(len(f), np.int32)
+    zones[parent] = np.where(offsets < -.65 * section.radius, 1,
+                             np.where(offsets > .65 * section.radius, 2, 0))
+    return zones

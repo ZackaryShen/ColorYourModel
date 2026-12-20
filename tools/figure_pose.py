@@ -30,6 +30,71 @@ Return only JSON {"figure":true,"pose":"short description",
 "A":[[x,y],[x,y],[x,y],[x,y]],"B":[...],"C":[...],"D":[...]}}]}."""
 
 
+def is_rectilinear_insert(v, f, parent):
+    """Identify strong box-like geometry in a parent surface."""
+    triangles = np.asarray(v[f[parent]], dtype=np.float64)
+    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    areas = np.linalg.norm(normals, axis=1)
+    valid = np.isfinite(areas) & (areas > 0)
+    if not valid.any():
+        return False
+    triangles, areas = triangles[valid], areas[valid]
+    normals = normals[valid] / areas[:, None]
+    areas /= areas.sum()
+
+    # Group both windings together when estimating the frame. Weight by area
+    # so triangulating a flat face more finely does not make it more important.
+    # Allow chamfers and fillets but require roughly three quarters of the
+    # surface to be planar, with no axis represented by a narrow bevel alone.
+    min_axis, min_total = .08, .72
+    largest_component = normals[np.arange(len(normals)), np.abs(normals).argmax(axis=1)]
+    canonical = normals * np.sign(largest_component)[:, None]
+    _, bins = np.unique(np.rint(canonical * 12).astype(np.int8),
+                         axis=0, return_inverse=True)
+    bins = bins.reshape(-1)
+    weights = np.bincount(bins, weights=areas)
+    if weights.max() < min_axis:
+        return False
+    directions = np.column_stack([np.bincount(bins, weights=areas * component)
+                                  for component in canonical.T])
+    directions /= np.linalg.norm(directions, axis=1)[:, None]
+    first = directions[weights.argmax()]
+    angular_tolerance = np.deg2rad(8)
+    cross_axis = np.abs(directions @ first) <= np.sin(angular_tolerance)
+    if not cross_axis.any():
+        return False
+    second = directions[np.argmax(weights * cross_axis)]
+    second = second - (second @ first) * first
+    second /= np.linalg.norm(second)
+    frame = np.array([first, second, np.cross(first, second)])
+    aligned = np.abs(normals @ frame.T) >= np.cos(angular_tolerance)
+    aligned_area = areas @ aligned
+    if aligned_area.min() < min_axis or aligned_area.sum() < min_total:
+        return False
+
+    # Each axis needs actual plane patches. Normal alignment alone can also
+    # occur in a staircase with many parallel planes at different offsets.
+    projected = triangles @ frame.T
+    lower = projected.min(axis=(0, 1))
+    span = projected.max(axis=(0, 1)) - lower
+    if (span <= 0).any():
+        return False
+    projected = (projected - lower) / span
+    plane_areas = []
+    for axis in range(3):
+        offsets = projected[:, :, axis]
+        flat = aligned[:, axis] & (np.ptp(offsets, axis=1) <= .03)
+        area_by_offset, _ = np.histogram(offsets[flat].mean(axis=1), bins=100,
+                                        range=(0, 1), weights=areas[flat])
+        windows = np.convolve(area_by_offset, np.ones(5), mode='same')
+        best = int(windows.argmax())
+        area = windows[best]
+        # Five bins per plane window, with no overlapping bins counted twice.
+        windows[max(0, best-4):best+5] = 0
+        plane_areas.append(area + windows.max())
+    return bool(min(plane_areas) >= min_axis and sum(plane_areas) >= min_total)
+
+
 def pose_views(args, vertices, faces, az, el, infer, grid):
     from figure_atlas import context
 

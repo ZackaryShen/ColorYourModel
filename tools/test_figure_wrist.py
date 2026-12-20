@@ -3,7 +3,7 @@ import unittest
 
 import numpy as np
 
-from figure_wrist import wrist_constraints
+from figure_wrist import wrist_constraints, wrist_interiors
 
 
 def hand_and_arm(*, flare=True, contact=False):
@@ -40,6 +40,16 @@ def observations():
 
 
 class WristConstraintsTest(unittest.TestCase):
+    def test_reobserve_requires_real_fold_and_straddling_arm(self):
+        branch = dict(kind='arm', points=[[0, 0, 22], [0, 0, 16], [0, 0, 7], [0, 0, 3]])
+        v, f, parent = hand_and_arm()
+        zones = wrist_interiors(v, f, parent, branch)
+        self.assertEqual(set(zones), {0, 1, 2})
+        self.assertIsNone(wrist_interiors(*hand_and_arm(flare=False), branch))
+        self.assertIsNone(wrist_interiors(v, f, parent, dict(branch, kind='leg')))
+        branch['points'][3] = [0, 0, 12]
+        self.assertIsNone(wrist_interiors(v, f, parent, branch))
+
     def test_wrist_keeps_the_palm_on_an_oblique_transformed_axis(self):
         v, f, parent = hand_and_arm()
         rows = observations()

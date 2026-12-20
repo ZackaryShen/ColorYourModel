@@ -7,9 +7,61 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from figure_atlas import consensus
-from figure_pose import cameras, match_branch, origin_support, reconstruct, trace_surface
+from figure_pose import cameras, is_rectilinear_insert, match_branch, origin_support, reconstruct, trace_surface
 from figure_reasoning import reconcile
 from refine_geometry import frame
+
+
+class RectilinearInsertTest(unittest.TestCase):
+    def test_open_box_stays_rectilinear_after_rotation_and_subdivision(self):
+        vertices = np.array([[0., 0, 0], [3, 0, 0], [3, 4, 0], [0, 4, 0],
+                             [0, 0, 5], [3, 0, 5], [3, 4, 5], [0, 4, 5]])
+        faces = np.array([[0, 1, 2], [0, 2, 3],
+                          [0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+                          [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]])
+        self.assertTrue(is_rectilinear_insert(vertices, faces, np.ones(len(faces), bool)))
+
+        # Concentrate the extra triangles on just one plane.
+        triangles = vertices[faces[:2]]
+        for _ in range(4):
+            a, b, c = triangles.transpose(1, 0, 2)
+            ab, bc, ca = (a+b)/2, (b+c)/2, (c+a)/2
+            triangles = np.concatenate([np.stack(corners, axis=1) for corners in
+                                        ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))])
+        triangles = np.concatenate((triangles, vertices[faces[2:]],
+                                    vertices[[[4, 5, 6], [4, 6, 7]]]))
+        rotation, _ = np.linalg.qr([[3., 2, -1], [1, -3, 2], [3, 4, 5]])
+        vertices = triangles.reshape(-1, 3) @ rotation * .02 + [1., -2, 5]
+        faces = np.arange(len(vertices)).reshape(-1, 3)
+        # The actual parent excludes the two top-cap faces.
+        self.assertTrue(is_rectilinear_insert(vertices, faces, np.arange(len(faces)) < len(faces)-2))
+
+    def test_unanimous_hand_claim_cannot_publish_a_box(self):
+        from repartition_figure import vote_atlas
+        vertices = np.array([[0., 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]])
+        faces = np.array([[0, 1, 2], [0, 2, 3], [0, 1, 3]])
+        with tempfile.TemporaryDirectory() as directory:
+            args = SimpleNamespace(output=Path(directory), prepare=False, reobserve=True)
+            (args.output/'alignment.json').write_text('{"terminal":{"body":"hand"}}')
+            with patch('figure_atlas.locate_patches', return_value=None):
+                result = vote_atlas(args, vertices, faces, np.ones(3, bool), 0, 0)
+        self.assertEqual(result['status'], 'review')
+        self.assertNotIn('terminal', result)
+
+    def test_flat_and_capped_cylinder_are_not_rectilinear(self):
+        size = 24
+        angle = np.arange(size) * 2*np.pi / size
+        ring = np.column_stack((np.cos(angle), np.sin(angle), np.zeros(size)))
+        vertices = np.vstack((ring, ring + [0, 0, 2], [0, 0, 0], [0, 0, 2]))
+        i = np.arange(size)
+        j = (i + 1) % size
+        bottom = np.column_stack((i, j, np.full(size, 2*size)))
+        cylinder = np.vstack((bottom, bottom + [size, size, 1],
+                             np.column_stack((i, j, j+size)),
+                             np.column_stack((i, j+size, i+size))))
+        self.assertFalse(is_rectilinear_insert(vertices, cylinder, np.arange(len(cylinder)) < size))
+        self.assertFalse(is_rectilinear_insert(vertices, cylinder, np.ones(len(cylinder), bool)))
+        self.assertFalse(is_rectilinear_insert(vertices, cylinder, np.zeros(len(cylinder), bool)))
 
 
 class PoseTest(unittest.TestCase):
@@ -183,6 +235,7 @@ class PoseTest(unittest.TestCase):
                           verdict=dict(body='foot', shapeDecision='keep', decision='review'))
             reconcile(args, proposal, self.parent, record, dict(seam=dict(supported=True)), result,
                       np.ones(len(self.parent)))
+            self.assertTrue(result['requiresJointReview'])
             self.assertEqual(result['resolution']['suggestion'], 'hand')
             self.assertEqual(result['status'], 'review')
             self.assertIsNone(result['preview'])
