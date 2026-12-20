@@ -7,7 +7,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from figure_atlas import surface_areas
 from figure_reasoning import opposed_terminal
-from figure_routes import separate
+from figure_routes import same_branch, separate
 from figure_vote import VOTERS
 from geometry_views import rasterize
 from refine_geometry import frame
@@ -164,7 +164,14 @@ def proposals(records, decisions, reports, routes, origins):
             continue
         ev = records[key]['observation']['evidence']
         report = reports[key]
-        direct = entry['reason'] == 'origin requires independent corroboration'
+        # A braced extremity can look like a foot in every distant view.
+        # Only challenge the tip label if those views could not trace the limb.
+        disputed = (entry['reason'] == 'contradictory whole-body observations'
+                    and report['status'] == 'uncertain' and entry['local']['status'] == 'review'
+                    and entry['local'].get('jointCandidate') == ev['expected']['joint']
+                    and all(row['root'] == row['middle'] == 'unknown'
+                            and not set(row['segments']) - {'terminal'} for row in report['observations']))
+        direct = disputed or entry['reason'] == 'origin requires independent corroboration'
         if not direct and entry['reason'] not in ('opposite torso attachment', 'conflicting historical attachment'):
             continue
         voters = set(ev.get('voters', ()))
@@ -189,11 +196,17 @@ def proposals(records, decisions, reports, routes, origins):
                        for row in report['observations'])):
             continue
         agrees = report['kind'] == kind and report['terminal'] == tip
-        if direct and not (agrees and route == kind and trace.get('roots') == 3
+        if disputed:
+            if report['kind'] != opposite or report['terminal'] != ('foot' if wrist else 'hand'):
+                continue
+        elif direct:
+            if not agrees or route != kind:
+                continue
+        elif not agrees and route != kind:
+            continue
+        if direct and not (trace.get('roots') == 3
                            and trace.get('root') == root and (ev.get('branch') or {}).get('kind') == kind
                            and entry['local'].get('suggestion') == tip):
-            continue
-        if not agrees and route != kind:
             continue
         anchors = [k for k, d in decisions.items() if d['kind'] == opposite and d['status'] == 'retained'
                    and d['terminalCorroborated'] and d['local'].get('joint')
@@ -203,7 +216,7 @@ def proposals(records, decisions, reports, routes, origins):
         def distinct(a, b):
             relation = reports[a]['relations'][b]
             return separate(routes[a], routes[b]) and (
-                relation['status'] == 'different' or (direct and relation.get('partialDifferent')))
+                relation['status'] == 'different' or (direct and not disputed and relation.get('partialDifferent')))
 
         if len(anchors) != 2 or not all(distinct(a, b) for a, b in combinations([key, *anchors], 2)):
             continue
@@ -235,7 +248,9 @@ def adjudicate(args, scene, v, f, tips, upstream, records, decisions, reports, r
             continue
         for key in matched:
             other = [k for k in matched + allocated if k != key]
-            if any(not _distinct(v, f, tips[key], tips[k]) for k in other):
+            evidence = records[key]['observation']['evidence']
+            if any(same_branch(evidence, records[k]['observation']['evidence'])
+                   or not _distinct(v, f, tips[key], tips[k]) for k in other):
                 continue
             entry = decisions[key]
             entry.update(status='anatomy', kind=kind, body=candidates[key]['body'], surface=None,

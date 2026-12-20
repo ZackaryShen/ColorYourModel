@@ -107,6 +107,45 @@ class TerminalTest(unittest.TestCase):
         self.assertEqual(self.check(), 1)
         self.assertEqual(self.entry['status'], 'anatomy')
 
+    def disputed_tip(self):
+        self.entry.update(reason='contradictory whole-body observations',
+                          local=dict(status='review', suggestion='hand', jointCandidate='wrist'))
+        self.ev.update(expected=dict(joint='wrist'), branch=dict(kind='arm'), voters=['AC', 'BC'])
+        self.origins['x'] = dict(roots=3, root='shoulder')
+        self.reports['x']['observations'][0].update(kind='leg', terminal='foot', segments=['terminal'])
+
+    def test_only_terminal_disputed_requires_independent_shape(self):
+        self.disputed_tip()
+        self.routes['x']['kind'] = None
+        self.assertEqual(self.check('foot', prior=False), 1)
+        self.assertEqual(self.entry['status'], 'review')
+        self.assertEqual(self.check(prior=False), 1)
+        self.assertEqual(self.entry['body'], 'hand')
+        self.assertTrue(self.entry['boundaryReview'])
+        self.assertFalse(self.entry['terminalCorroborated'])
+
+    def test_uncertain_terminal_cannot_override_attachment_or_weak_evidence(self):
+        self.disputed_tip()
+        report = self.reports['x']
+        for obj, field, value in [
+            (report['observations'][0], 'segments', ['middle', 'terminal']),
+            (report, 'status', 'supported'), (report['observations'][0], 'middle', 'knee'),
+            (report['observations'][0], 'root', 'hip'), (self.routes['x'], 'kind', 'leg'),
+            (self.origins['x'], 'roots', 2), (self.ev, 'voters', ['AC']),
+            (self.ev['branch'], 'kind', 'leg'), (self.entry['local'], 'jointCandidate', 'ankle'),
+            (report['relations']['a'], 'status', 'unknown'),
+        ]:
+            with self.subTest(field=field, value=value), patch.dict(obj, {field: value}):
+                self.assertEqual(self.check(), 0)
+                self.assertEqual(self.entry['status'], 'review')
+
+    def test_recovered_tip_may_not_claim_an_occupied_pose_branch(self):
+        self.disputed_tip()
+        self.ev['inputs']['poseFit'] = 'same-pose'
+        self.ev['branch'].update(index=0, sources={'A': 1})
+        self.check()
+        self.assertEqual(self.entry['status'], 'review')
+
     def test_overlapping_claims_and_full_slots_never_promote(self):
         self.tips['c'] = self.tips['x']
         self.check()

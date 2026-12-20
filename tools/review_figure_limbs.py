@@ -4,7 +4,8 @@ Use --previous-graph in successive local runs, then pass the final graph.json an
 the matching --pose-replay directory here. Use --coverage-views to select
 angles by measured visibility. One anonymous whole-body check, plus
 one optional diagnostic trace per disputed limb with --reobserve. With
---compare-terminals, a traced reversal can trigger one extra shape request.
+--compare-terminals, disputed tips with traced attachments can trigger one
+extra shape request, including when whole views only see the extremity.
 Use selectedNode for the output face set. The original local node stays in node.
 The wrist or ankle boundary still requires review. The result references
 the original graph nodes. Pass reviewed-graph.json to the next --previous-graph
@@ -21,7 +22,7 @@ import numpy as np
 from figure_constellation import review
 from figure_graph import FigureGraph
 from figure_vote import VOTERS
-from figure_routes import root_paths, separate
+from figure_routes import root_paths, same_branch, separate
 from figure_pose import origin_support, pose_views, reconstruct, review_origin
 from repartition_figure import add_grid, infer
 
@@ -120,13 +121,7 @@ def choose(records, reports, routes, origins):
         if not left['kind'] or not right['kind']:
             continue
         ea, eb = [records[k]['observation']['evidence'] for k in (a, b)]
-        branches = [e.get('branch') for e in (ea, eb)]
-        # Indices identify slots only within one reconstructed skeleton.
-        fit = ea['inputs'].get('poseFit')
-        same_branch = (all(branches) and fit and fit == eb['inputs'].get('poseFit')
-                       and (branches[0]['index'] == branches[1]['index']
-                            or not set(branches[0]['sources'].items()).isdisjoint(branches[1]['sources'].items())))
-        if same_branch or reports[a]['relations'][b]['status'] == 'same':
+        if same_branch(ea, eb) or reports[a]['relations'][b]['status'] == 'same':
             blocked.update((a, b))
     for kind in ('arm', 'leg'):
         slots = [k for k, d in decisions.items() if d['kind'] == kind and k not in blocked]

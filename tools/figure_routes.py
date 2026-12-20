@@ -77,3 +77,11 @@ def separate(a, b):
     """Two anchors need disjoint terminal bounds as well as distinct paths."""
     return (np.linalg.norm(np.asarray(a['center']) - b['center']) > a['radius'] + b['radius']
             and set(a['path']).isdisjoint(b['path']))
+
+
+def same_branch(left, right):
+    """Branch indices and camera assignments are local to one pose fit."""
+    fit = left['inputs'].get('poseFit')
+    a, b = left.get('branch'), right.get('branch')
+    return bool(a and b and fit and fit == right['inputs'].get('poseFit') and (
+        a['index'] == b['index'] or not set(a['sources'].items()).isdisjoint(b['sources'].items())))
