@@ -1,10 +1,11 @@
 import unittest
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
 from figure_graph import FigureGraph
 from figure_routes import root_paths, separate
-from review_figure_limbs import choose, collect, repeated_cut
+from review_figure_limbs import choose, collect, focus_contacts, repeated_cut, unseen_contacts
 
 
 class JointPassTest(unittest.TestCase):
@@ -45,6 +46,34 @@ class JointPassTest(unittest.TestCase):
         self.reports['c']['terminal'] = 'hand'
         self.routes['c']['kind'] = 'leg'
         self.assertEqual(self.decide()['c']['status'], 'review')
+
+    def test_only_complete_unanimous_abstentions_trigger_another_view(self):
+        decisions = {'x': dict(reason='unconfirmed open contact')}
+        relation = dict(status='unknown', observations=[1]*4)
+        report = dict(status='uncertain', observations=[dict(kind='unknown') for _ in range(4)],
+                      relations={'y': relation})
+        self.assertEqual(list(unseen_contacts(decisions, {'x': report})), ['x'])
+        for obj, field, value in [(relation, 'status', 'same'), (relation, 'observations', []),
+                                  (report, 'observations', []), (report, 'status', 'conflict'),
+                                  (report['observations'][0], 'kind', 'leg')]:
+            with patch.dict(obj, {field: value}):
+                self.assertEqual(list(unseen_contacts(decisions, {'x': report})), [])
+
+    def test_focus_keeps_original_pair_evidence_and_rejects_mixed_segments(self):
+        report = dict(status='uncertain', kind='arm', terminal='hand', segments=['terminal'], relations={})
+        original = {'x': dict(kind='unknown', relations={'y': dict(status='different')})}
+        args = MagicMock(replay=None)
+        with patch('review_figure_limbs.review', return_value={'x': report}):
+            def attempt():
+                return focus_contacts(args, None, None, 0, 0, {'x': 1, 'y': 3}, {'x': 2}, ['x'], original)[1]
+            self.assertEqual(attempt()['x']['kind'], 'arm')
+            self.assertEqual(attempt()['x']['relations'], original['x']['relations'])
+            self.assertEqual(original['x']['kind'], 'unknown')
+            with patch.dict(original['x']['relations']['y'], status='unknown'), \
+                    patch('figure_terminals._distinct', return_value=False):
+                self.assertEqual(attempt(), original)
+            report['segments'].append('middle')
+            self.assertEqual(attempt(), original)
 
     def test_repeated_cut_requires_two_supported_localizations(self):
         ev = self.records['a']['observation']['evidence']

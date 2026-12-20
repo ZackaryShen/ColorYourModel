@@ -6,6 +6,8 @@ angles by measured visibility. One anonymous whole-body check, plus
 one optional diagnostic trace per disputed limb with --reobserve. With
 --compare-terminals, disputed tips with traced attachments can trigger one
 extra shape request, including when whole views only see the extremity.
+With --coverage-views and --compare-terminals, unrecognized contacts may trigger one
+additional full-model batch focused on those contacts.
 Use selectedNode for the output face set. The original local node stays in node.
 The wrist or ankle boundary still requires review. The result references
 the original graph nodes. Pass reviewed-graph.json to the next --previous-graph
@@ -19,7 +21,7 @@ from pathlib import Path
 
 import numpy as np
 
-from figure_constellation import review
+from figure_constellation import VIEWS, review
 from figure_graph import FigureGraph
 from figure_vote import VOTERS
 from figure_routes import root_paths, same_branch, separate
@@ -175,6 +177,46 @@ def visual_context(v, f, labels, tips, upstream):
     return context
 
 
+def unseen_contacts(decisions, reports):
+    """Allow a second look only for valid abstentions, never against a visible objection."""
+    for key, entry in decisions.items():
+        report = reports[key]
+        if entry['reason'] != 'unconfirmed open contact' or report['status'] != 'uncertain':
+            continue
+        views = report['observations']
+        if len(views) != len(VIEWS) or any(row['kind'] != 'unknown' for row in views):
+            continue
+        if all(rel['status'] in ('different', 'unknown') and len(rel['observations']) == len(VIEWS)
+               for rel in report['relations'].values()):
+            yield key
+
+
+def focus_contacts(args, v, f, az, el, tips, context, keys, reports):
+    """Reframe the whole model. Preserve the original inter-limb relationships."""
+    probe = copy(args)
+    probe.output = args.output / 'focus'
+    probe.output.mkdir()
+    if args.replay:
+        probe.replay = args.replay / 'focus'
+    # Offset by half a yaw step to avoid repeating any camera in the first sweep.
+    extra = review(probe, v, f, az+15, el, {k: tips[k] for k in keys}, infer,
+                   upstream={k: context[k] for k in keys})
+    from figure_terminals import _distinct
+    merged = dict(reports)
+    for key, report in extra.items():
+        if (report['status'] == 'conflict' or report['kind'] != 'arm' or report['terminal'] != 'hand'
+                or report['segments'] != ['terminal']
+                or any(rel['status'] in ('same', 'conflict') for rel in report['relations'].values())):
+            continue
+        # The new framing omits other highlights. An unknown pair must be
+        # separable in 3D before we accept a second tip without pair votes.
+        if any(rel['status'] == 'unknown' and not _distinct(v, f, tips[key], tips[other])
+               for other, rel in reports[key]['relations'].items()):
+            continue
+        merged[key] = dict(report, relations=reports[key]['relations'])
+    return extra, merged
+
+
 def run(args):
     mesh = args.mesh
     v = np.fromfile(mesh/'v', '<f4').reshape(-1, 3)
@@ -210,6 +252,13 @@ def run(args):
             answer = review_origin(probe, v, f, az, el, infer)
             origins[key] = origin_support(answer, 'arm') or origin_support(answer, 'leg')
     decisions = choose(records, reports, routes, origins)
+    focused = {}
+    original = reports
+    if getattr(args, 'coverage_views', False) and getattr(args, 'compare_terminals', False):
+        keys = list(unseen_contacts(decisions, reports))
+        if keys:
+            focused, reports = focus_contacts(args, v, f, az, el, tips, context, keys, reports)
+            decisions = choose(records, reports, routes, origins)
     comparisons = {}
     if getattr(args, 'compare_terminals', False):
         from figure_terminals import adjudicate
@@ -225,7 +274,7 @@ def run(args):
             scene.withhold_support(int(key), entry['node'], evidence['id'], entry['reason'])
     scene.save(args.output/'reviewed-graph.json')
     return dict(decisions=decisions, origins=origins, terminalChecks=comparisons,
-                routes=routes, reports=reports, trunk=skeleton['trunk'],
+                routes=routes, reports=original, focused=focused, trunk=skeleton['trunk'],
                 poseInput=(args.pose_replay/'pose.sha256').read_text(),
                 reviewInput=((args.replay or args.output)/'constellation.sha256').read_text())
 
