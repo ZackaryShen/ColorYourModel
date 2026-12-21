@@ -12,12 +12,14 @@ chooses the target. Otherwise the tool selects one supported category.
 Add --vote to --atlas to test stability under omission of each camera.
 This uses up to four local cuts but still at most one classification and one
 visual review. The view pairs share one semantic interpretation.
-With --reobserve a missing view can trigger one extra classification and
-up to four more cuts before review. Conflicting votes or a failed review end
+With --reobserve a missing view can trigger another classification and
+up to four cuts per atlas before review. Conflicting votes or a failed review end
 the run. In automatic voting mode the reviewer receives no candidate label.
 
 --layers separates anatomy from surface type. Add --ankle to constrain leg/foot
 or bare-foot cuts with a 3D section where the geometry and independent cameras support it.
+With --graph, kneeReview points to diagnostic subsets of the leg candidate.
+These do not name a separate knee or authorize painting.
 
 --graph with --layers records the winning face set, adjacent regions and
 joint hypotheses in graph.json. Use --previous-graph to extend that graph on
@@ -33,7 +35,8 @@ With --reobserve, an open wrist contact can instead trigger a second atlas
 of both interiors and an unconstrained check against the original views.
 It needs whole-body corroboration and never certifies the seam or material.
 With --reobserve, an unresolved wrist vs ankle conflict may cost one further
-origin check (five requests maximum including pose, classification, retry, review).
+origin check. An unmeasured ankle or a missing second vote can instead trigger
+one final three-region atlas before blind review (five requests including pose).
 A reviewCandidate is a diagnostic only and must not be treated as a preview.
 For a single humanoid, run review_figure_limbs.py on the accumulated graph
 to resolve competing terminal claims across parents before using local previews.
@@ -309,7 +312,7 @@ def history_competition(args, proposal, zones, areas, parent, eligible, record):
         if vote.get('atlasCheck'):
             vote['cameraGroups'] = vote['atlasCheck']['cameras']
         return
-    if not args.previous_graph:
+    if getattr(args, 'shin_probe', None) or proposal.mixed_leg or not args.previous_graph:
         return
     if record.get('failedCrossCheck'):
         record['history'] = dict(reason='current camera pairs failed reciprocal checks')
@@ -349,10 +352,13 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
     from figure_review import review
 
     rows = {r['view']: r for r in proposal.rows}
+    mixed_leg = proposal.mixed_leg
+    shin = getattr(args, 'shin_probe', None)
+    roles = set(proposal.roles.values())
     fit_ankle = (getattr(args, 'ankle', False) and proposal.layers and
                  proposal.layers['body'] == 'leg' and
-                 (set(proposal.roles.values()) == {proposal.name, 'foot/shoe'} or
-                  set(proposal.roles.values()) == {'leg/skin', 'foot/skin'}))
+                 (mixed_leg or bool(shin) or roles == {proposal.name, 'foot/shoe'}
+                  or roles == {'leg/skin', 'foot/skin'}))
     branch = getattr(args, 'branch', None)
     contact = getattr(args, 'contact', None)
     fit_wrist = (branch and branch['kind'] == 'arm' and proposal.layers and
@@ -390,6 +396,9 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
                 options['constraints'] = limits
                 section['terminals'] = {side: len(ids) for side, ids in limits.items()}
             diagnostics['wrist' if fit_wrist else 'ankle'] = section
+        if (mixed_leg or shin) and not options.get('constraints'):
+            summaries[key] = dict(excluded='unconfirmed joint section', **diagnostics)
+            continue
         # Each solve needs two distinct witnesses of each side across two cameras.
         if any(sum(bool(r[side]) for r in used) < 2 or
                len({i for r in used for i in r[side]}) < 2 for side in ('positive', 'negative')):
@@ -404,7 +413,8 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
         if proposal.alternate and not options:
             meta['excluded'] = 'unconfirmed joint section'
             continue
-        meta['roleCheck'] = proposal.check_areas(zones, areas, mask)
+        meta['roleCheck'] = (proposal.check_areas(zones, areas, mask, retained=used)
+                             if mixed_leg else proposal.check_areas(zones, areas, mask))
         if len(key) == 2:
             omitted = next(view for view in rows if view not in key)
             meta['heldOut'] = held_out(rows[omitted], mask, used)
@@ -414,6 +424,11 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
         if not all(x['agrees'] for x in meta['roleCheck'].values()):
             meta['excluded'] = 'region evidence'
             continue
+        if shin:
+            from figure_ankle import supports_shaft
+            if not supports_shaft(shin, meta['ankle'], mask):
+                meta['excluded'] = 'inconsistent shaft or ankle'
+                continue
         if contact:
             from figure_contact import initial_roles, preserves_anchors
             meta['initialRoles'] = initial_roles(contact, areas, mask)
@@ -461,6 +476,8 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
             record['failedCrossCheck'] = True
         elif current:
             witnesses.append(current)
+    if shin:
+        vote['shaftGuide'] = shin
     if getattr(args, 'graph', False) and proposal.layers:
         history_competition(args, proposal, zones, areas, parent, eligible, record)
         winner = record['winner']
@@ -477,6 +494,9 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
         from figure_joints import joint_evidence
         from figure_reasoning import attachment
         joints = joint_evidence(v, f, parent, selected, args.mesh_labels)
+        if (fit_ankle and not shin and getattr(args, 'reobserve', False) and not joints['seam']['supported']
+                and not summaries[winner].get('ankle', {}).get('terminals')):
+            return dict(status='unmeasured ankle', competition=record, preview=None)
         # A hairline or detached effect has no anatomical joint to identify.
         if attachment(proposal.layers['body'], summaries[winner]['roleCheck']):
             checks['joints'] = joints
@@ -495,6 +515,13 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
             origin = review_origin(args, v, f, az, el, infer)
             result['origin'] = origin_support(origin, args.branch['kind'])
         reconcile(args, proposal, selected, record, joints, result, areas)
+        measured = summaries[winner].get('ankle')
+        if measured and result['resolution'].get('joint') == 'ankle':
+            from figure_knee import knee_review
+            diagnostic = knee_review(v, f, selected, measured)
+            if diagnostic:
+                result['kneeReview'] = 'knee-review.json'
+                (args.output/result['kneeReview']).write_text(json.dumps(diagnostic))
     return dict(result, competition=record)
 
 
@@ -514,6 +541,20 @@ def second_angles(az, el, result, markers, response):
         index = max(range(3), key=lambda i: len(markers['ABC'[i]]))
         yaw, pitch = atlas_angles(az, el)[index]
         return [(yaw+offset, pitch) for offset in (-60, -30, 0, 30, 60)]
+
+
+def missing_ankle_views(record):
+    # An empty holdout means there was no independent witness. A dissenting
+    # witness, failed geometry or an actual vote must keep the normal path.
+    vote = record.get('vote', {})
+    if vote.get('reason') != 'insufficient_votes' or vote.get('voters'):
+        return False
+    cuts = record['cuts']
+    if 'excluded' in cuts['ABC'] or not cuts['ABC'].get('ankle', {}).get('terminals'):
+        return False
+    return all(cut.get('excluded') == 'insufficient anchors' or
+               (cut.get('excluded') == 'omitted view unconfirmed' and cut.get('heldOut') == {})
+               for key, cut in cuts.items() if key != 'ABC')
 
 
 def vote_atlas(args, v, f, parent, az, el):
@@ -552,8 +593,13 @@ def vote_atlas(args, v, f, parent, az, el):
     witnesses = []
     first = (compete(args, v, f, parent, az, el, *atlas, witnesses=witnesses) if atlas else
              dict(status='insufficient multi-view evidence', preview=None))
+    if first['status'] == 'unmeasured ankle':
+        return observe_shaft(args, v, f, parent, atlas[0], first)
     if not args.reobserve or first['status'] not in ('insufficient multi-view evidence', 'no geometry consensus'):
         return first
+    if (atlas and getattr(args, 'ankle', False) and getattr(args, 'graph', False)
+            and missing_ankle_views(first.get('competition', {}))):
+        return observe_shaft(args, v, f, parent, atlas[0], first)
     locate = (args.replay or args.output)/'locate.json'
     if not locate.exists():
         return first
@@ -609,14 +655,52 @@ def reobserve(args, v, f, parent, atlas, angles, first, witnesses, probe=None, *
         retry[0].name = atlas[0].name
     result = compete(extra, v, f, parent, *angles[0], *retry, witnesses=witnesses)
     (extra.output/'result.json').write_text(json.dumps(result, indent=2))
-    for key in ('anatomyPreview', 'preview', 'reviewCandidate'):
+    if result['status'] == 'unmeasured ankle':
+        previous = first.get('competition', {}).get('vote', {}).get('reason')
+        if getattr(extra, 'opposing_anatomy', False) or previous in ('no_agreement', 'chain_conflict'):
+            return dict(first, secondStatus='conflicting earlier evidence')
+        return observe_shaft(args, v, f, parent, retry[0],
+                             dict(result, firstAttempt=first, secondAngles=angles))
+    return nested_result(result, 'second', firstAttempt=first, secondAngles=angles)
+
+
+def observe_shaft(args, v, f, parent, proposal, failed):
+    from figure_ankle import shin_guide
+    from figure_atlas import locate_patches
+    from figure_contact import contact_angles
+
+    if getattr(args, 'opposing_anatomy', False):
+        return dict(failed, shaftStatus='conflicting earlier evidence')
+    guide = shin_guide(v, f, parent, proposal)
+    if not guide:
+        return failed
+    extra = copy(args)
+    extra.output = args.output/'shaft'
+    extra.output.mkdir()
+    if args.replay:
+        extra.replay = args.replay/'shaft'
+    zones = guide.pop('zones')
+    extra.shin_probe = guide
+    az, _ = json.loads((args.mesh/'camera.json').read_text())
+    angles = contact_angles(v, f, zones, az, cores=3)
+    retry = locate_patches(extra, v, f, parent, *angles[0], project, infer, angles=angles, cores=zones)
+    if not retry or retry[0].alternate or retry[0].roles != {
+            1: 'foot/unknown', 2: 'leg/unknown', 3: 'leg/unknown'}:
+        return dict(failed, shaftStatus='inconclusive shaft observations')
+    result = compete(extra, v, f, parent, *angles[0], *retry)
+    (extra.output/'result.json').write_text(json.dumps(result, indent=2))
+    return nested_result(result, 'shaft', beforeShaft=failed, shaftAngles=angles)
+
+
+def nested_result(result, directory, **details):
+    for key in ('anatomyPreview', 'preview', 'reviewCandidate', 'kneeReview'):
         if result.get(key):
-            result[key] = 'second/' + result[key]
+            result[key] = directory + '/' + result[key]
     cuts = result['competition']['cuts']
     for cut in cuts.values():
         if 'directory' in cut:
-            cut['directory'] = 'second/' + cut['directory']
-    return dict(result, firstAttempt=first, secondAngles=angles)
+            cut['directory'] = directory + '/' + cut['directory']
+    return dict(result, **details)
 
 
 def run(args):

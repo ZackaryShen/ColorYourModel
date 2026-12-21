@@ -69,6 +69,18 @@ class AnkleConstraintsTest(unittest.TestCase):
                 self.assertEqual(retained, rows)
                 self.assertNotIn('constraints', diagnostics)
 
+    def test_shoe_marker_changes_do_not_move_the_section_planes(self):
+        mesh = limb()
+        rows = observations()
+        _, original = ankle_constraints(*mesh, rows, shoe_positive=False)
+        self.assertIn('constraints', original, original)
+
+        rows[0]['negative'] = [72 * 21 + 2]
+        _, moved = ankle_constraints(*mesh, rows, shoe_positive=False)
+        self.assertIn('constraints', moved, moved)
+        self.assertEqual(original['center'], moved['center'])
+        self.assertEqual(original['constraints'], moved['constraints'])
+
     def test_missing_surface_does_not_close_with_an_assumed_chord(self):
         v, f, parent = limb()
         center = v[f].mean(1)

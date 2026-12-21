@@ -8,7 +8,7 @@ from geometry_views import rasterize
 from refine_geometry import frame
 
 
-def contact_angles(v, f, zones, az):
+def contact_angles(v, f, zones, az, *, cores=2):
     """Rank views by the weaker core's visibility, with three distinct directions."""
     # Sample half steps between common front/side views. Both badges must fit
     # on the full-resolution rerender, which supplies the actual face IDs.
@@ -16,7 +16,7 @@ def contact_angles(v, f, zones, az):
     counts = []
     for angle in angles:
         ids = rasterize(frame(v, *angle, 256), f, 256)
-        counts.append(np.bincount(zones[ids[ids >= 0]], minlength=3)[1:3])
+        counts.append(np.bincount(zones[ids[ids >= 0]], minlength=cores+1)[1:cores+1])
     counts = np.asarray(counts)
     quality = counts / np.maximum(1, counts.max(axis=0))
     triples = np.array(list(combinations(range(len(angles)), 3)))
@@ -28,6 +28,11 @@ def contact_angles(v, f, zones, az):
     # Require one broad view of the distal silhouette. A balanced count
     # alone can hide the one projection that distinguishes a thumb from folds.
     clear = scores.min(axis=(1, 2))
+    if cores > 2:
+        # Occlusion can hide opposite ends in complementary views. Each
+        # region still needs two clear cameras and a visible shaft in all.
+        clear = np.sort(scores, axis=1)[:, 1, :].min(axis=1)
+        clear = np.minimum(clear, scores[:, :, 1].min(axis=1))
     wide = scores[:, :, 0].max(axis=1)
     best = np.lexsort((scores.mean(axis=(1, 2)), clear, wide * clear))[-1]
     return [angles[i] for i in sorted(triples[best], key=lambda i: -quality[i, 0])]

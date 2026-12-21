@@ -303,7 +303,9 @@ def review(args, v, f, parent, az, el, options, infer, *, expected_roles=None, e
         if expected_roles is not None:
             raise ValueError('expected_roles and expected_layers are mutually exclusive')
         if (not isinstance(expected_layers, dict) or expected_layers.keys() != {'body', 'surface'} or
-                not valid_pair(expected_layers['body'], expected_layers['surface'])):
+                not (valid_pair(expected_layers['body'], expected_layers['surface']) or
+                     (getattr(args, 'graph', False) and joints and
+                      expected_layers == {'body': 'leg', 'surface': 'unknown'}))):
             raise ValueError('expected_layers must contain a valid body and surface pair')
     if expected_roles is not None:
         expected_roles = frozenset(expected_roles)

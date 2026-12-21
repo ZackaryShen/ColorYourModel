@@ -50,6 +50,11 @@ def resolve(layers, expected, geometry, verdict, history):
     if expected and any(row.get('joint') not in (None, expected['joint']) for row in previous):
         return decision('review', 'prior joint conflict')
     conflict = any(row.get('surface') not in (None, surface) for row in previous)
+    if surface == 'unknown':
+        if (body == 'leg' and agrees and geometry and expected['joint'] == 'ankle'
+                and seen[1] in ('skin', 'clothing', 'armor', 'unknown')):
+            return decision('anatomy', 'surface undecided')
+        return decision('review', 'unresolved surface')
     if verdict['decision'] == 'keep' and not conflict:
         return decision('preview', 'independent agreement')
     # Only a joint separating two distinct anatomical segments can survive
@@ -139,6 +144,8 @@ def reconcile(args, proposal, selected, record, joints, result, areas):
                     expected=expected, geometry=geometry, voters=record['vote']['voters'],
                     cameraGroups=record['vote']['cameraGroups'],
                     review={key: verdict.get(key) for key in fields})
+    if record['vote'].get('shaftGuide'):
+        evidence['shaftGuide'] = record['vote']['shaftGuide']
     if disputed:
         evidence['surfaceDispute'] = disputed
     if contact:

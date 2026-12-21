@@ -67,6 +67,41 @@ class AtlasTest(unittest.TestCase):
         good = p.assess(zones, v, f, np.array([0, 1, 0, 0, 0, 0], bool))
         self.assertTrue(all(entry['agrees'] for entry in good.values()))
 
+    def test_mixed_leg_requires_a_foot_and_excludes_other_body_parts(self):
+        def classify(*roles, enabled=True):
+            patches = [dict(id=i, body=body, surface=surface, views='AB')
+                       for i, (body, surface) in enumerate(roles, 1)]
+            return consensus(dict(figure=True, patches=patches), self.maps, self.graph,
+                             layered=True, allow_mixed_leg=enabled)
+
+        shin = ('leg', 'skin')
+        clothing = ('leg', 'clothing')
+        shoe = ('foot', 'shoe')
+        proposal = classify(shin, clothing, shoe)
+        self.assertTrue(proposal.mixed_leg)
+        self.assertEqual(proposal.target, {'leg/skin', 'leg/clothing'})
+        self.assertEqual(proposal.rows[0], dict(view='A', positive=[1, 2], negative=[3]))
+        self.assertFalse(classify(shin, clothing).mixed_leg)
+        self.assertFalse(classify(shin, clothing, shoe, ('arm', 'skin')).mixed_leg)
+        self.assertFalse(classify(shin, clothing, shoe, enabled=False).mixed_leg)
+
+    def test_mixed_leg_requires_pooled_area_and_both_anchor_polarities(self):
+        proposal = Proposal('leg/skin', [], {1: 'leg/skin', 2: 'leg/clothing', 3: 'foot/shoe'},
+                            {'leg/skin', 'leg/clothing'}, mixed_leg=True)
+        zones = np.array([1, 1, 2, 3, 3])
+        weights = np.array([1., 3., 4., 1., 3.])
+        selected = np.array([True, False, True, False, False])
+        retained = [dict(view='A', positive=[0], negative=[3])]
+        good = proposal.check_areas(zones, weights, selected, retained=retained)
+        self.assertEqual(good['leg/skin']['fraction'], .25)
+        self.assertTrue(all(entry['agrees'] for entry in good.values()))
+        self.assertFalse(proposal.check_areas(zones, weights, selected)['leg/skin']['agrees'])
+        for face in (0, 2, 3):
+            conflicting = selected.copy()
+            conflicting[face] = ~conflicting[face]
+            self.assertFalse(proposal.check_areas(
+                zones, weights, conflicting, retained=retained)['leg/skin']['agrees'])
+
     def test_badge_does_not_select_background_or_occluder(self):
         raster = np.full((100, 100), -1, np.int32)
         raster[10:90, 10:90] = 0

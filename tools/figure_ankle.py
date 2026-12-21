@@ -91,6 +91,10 @@ def ankle_constraints(v, f, parent, rows, *, shoe_positive, allow_outlier=False)
     Call only when the observed roles are shoe and its proximal leg. The original
     rows still apply to held-out checks. Geometric faces carry no camera identity.
     """
+    return _fit(v, f, parent, rows, shoe_positive, allow_outlier, guide=False)
+
+
+def _fit(v, f, parent, rows, shoe_positive, allow_outlier, *, guide):
     shoe = 'positive' if shoe_positive else 'negative'
     leg = 'negative' if shoe_positive else 'positive'
     seed = {side: list({i for row in rows for i in row[side]}) for side in (leg, shoe)}
@@ -133,6 +137,10 @@ def ankle_constraints(v, f, parent, rows, *, shoe_positive, allow_outlier=False)
     # on a shoe tongue need not truncate the search. Keep the span cap,
     # closed-ring test and two-camera checks on both sides unchanged.
     limit = np.partition(high_leg, 1)[1] if allow_outlier else high_leg.min()
+    if guide:
+        # Only frame the next cameras. Badges close to the foot can lie on
+        # its upper. Never use this expanded search to constrain a mesh.
+        limit = np.median(high_leg)
     upper = min(limit + step, lower + .25 * span)
 
     # Restrict the contour calculation to the limb and its immediate neighbors.
@@ -151,7 +159,11 @@ def ankle_constraints(v, f, parent, rows, *, shoe_positive, allow_outlier=False)
     ends = np.sort(local[:, [[0, 1], [1, 2], [2, 0]]], axis=2)
     keys = ends[:, :, 0] * len(v) + ends[:, :, 1]
     belongs = parent[region]
-    heights = np.arange(lower - .13*span, upper + .10*span + step, step)
+    # Reuse the parent's projection grid across camera subsets. Observations
+    # restrict admissible heights without shifting the section planes.
+    first = np.floor((lower - .13 * span) / step)
+    last = np.ceil((upper + .10 * span) / step)
+    heights = step * np.arange(first, last + 1)
     sections = [_section(local_tri, keys, local_coords, belongs, h, axis) for h in heights]
 
     choices = []
@@ -202,6 +214,9 @@ def ankle_constraints(v, f, parent, rows, *, shoe_positive, allow_outlier=False)
         return rows, {'reason': 'ambiguous sections'}
 
     centroid_coordinate = projection.mean(1)
+    if guide:
+        zones = _shaft_zones(len(f), ids, centroid_coordinate - h, radius)
+        return rows, dict(zones=zones, center=section.center.tolist(), radius=radius, axis=axis.tolist())
     offsets = {side: sign * (centroid_coordinate - h) for side, sign in ((leg, 1), (shoe, -1))}
     retained = [{**row, **{side: [j for j in row[side] if offsets[side][np.searchsorted(ids, j)] > -.20*radius]
                           for side in (leg, shoe)}} for row in rows]
@@ -252,3 +267,43 @@ def ankle_constraints(v, f, parent, rows, *, shoe_positive, allow_outlier=False)
         'withdrawn': {row['view']: {side: sorted(set(row[side]) - set(new[side])) for side in (leg, shoe)}
                       for row, new in zip(rows, retained)},
     }
+
+
+def _shaft_zones(count, ids, distance, radius):
+    # Use the distal flare, shaft and proximal end as separate observation
+    # regions. The top third is a question for the observer, not a knee cut.
+    length = distance.max()
+    if length < 4 * radius:
+        return None
+    zones = np.zeros(count, dtype=np.int32)
+    zones[ids[distance < -radius]] = 1
+    zones[ids[(distance > radius) & (distance < 2 * length / 3 - radius / 2)]] = 2
+    zones[ids[distance > 2 * length / 3 + radius / 2]] = 3
+    return zones if all(np.any(zones == i) for i in (1, 2, 3)) else None
+
+
+def shin_guide(v, f, parent, proposal):
+    if (proposal.alternate or not proposal.layers or proposal.layers['body'] != 'leg'
+            or {role.split('/')[0] for role in proposal.roles.values()} != {'leg', 'foot'}
+            or any(not role.startswith('leg/') for role in proposal.target)):
+        return None
+    _, guide = _fit(v, f, parent, proposal.rows, False, False, guide=True)
+    if guide.get('zones') is None:
+        return None
+    for side, sign in (('positive', 1), ('negative', -1)):
+        ids = sorted({i for row in proposal.rows for i in row[side]})
+        d = (v[f[ids]].mean(1) - guide['center']) @ guide['axis']
+        strong = abs(d) > guide['radius']
+        if (sign * d[strong] <= 0).any() or not (sign * d > 0).any():
+            return None
+        # A shallow witness can suggest which end to inspect. Keep every
+        # correctly oriented mark as a veto, even inside the transition.
+        guide[side] = np.array(ids)[sign * d > 0].tolist()
+    return guide
+
+
+def supports_shaft(guide, section, selected):
+    # The independent fit must land inside the guide's unlabelled ankle
+    # band. Original witnesses outside that band cannot switch sides.
+    return bool(np.linalg.norm(np.subtract(guide['center'], section['center'])) < guide['radius']
+                and selected[guide['positive']].all() and not selected[guide['negative']].any())
