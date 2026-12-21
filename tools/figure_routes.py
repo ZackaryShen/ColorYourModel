@@ -10,6 +10,16 @@ from figure_joints import _boundary_pairs
 ROOT_RADIUS_RATIO = .45
 
 
+def _proximal_start(local, previous, start):
+    """Both initial edges must stay on the proximal side of the seam."""
+    for _ in range(2):
+        following = previous[start]
+        if following < 0 or not ((local == start).any(1) & (local == following).any(1)).any():
+            return False
+        start = following
+    return True
+
+
 def root_paths(v, f, trunk, tips, upstream):
     """Compare both torso attachments, without walking through a highlighted hand or foot."""
     if trunk is None or not upstream:
@@ -33,7 +43,7 @@ def root_paths(v, f, trunk, tips, upstream):
     a, b = np.divmod(np.unique(lo.astype(np.int64)*len(v) + hi), len(v))
     weights = np.linalg.norm(v[a]-v[b], axis=1)
     graph = coo_matrix((weights, (a, b)), shape=(len(v), len(v))).tocsr()
-    trails = {k: {} for k in upstream}
+    fields = {}
     for kind, center in zip(('arm', 'leg'), spine):
         # Nonoverlapping shoulder and pelvic neighborhoods, leaving a gap
         # of one tenth of the spine between the two sets of source vertices.
@@ -42,28 +52,30 @@ def root_paths(v, f, trunk, tips, upstream):
             return {}
         distance, previous, _ = dijkstra(graph, directed=False, indices=sources,
                                          min_only=True, return_predecessors=True)
-        for key, ids in starts.items():
-            end = int(ids[distance[ids].argmin()])
-            if not np.isfinite(distance[end]) or distance[end] <= 0:
-                continue
-            path = [end]
-            while previous[path[-1]] >= 0:
-                path.append(int(previous[path[-1]]))
-            # A supported palm can touch a knee right at the wrist. Reject
-            # shortcuts that immediately leave the proximal side of the cut.
-            if len(path) < 3:
-                continue
-            local = f[upstream[key]]
-            if not all(((local == i).any(1) & (local == j).any(1)).any()
-                       for i, j in zip(path[:2], path[1:3])):
-                continue
-            trails[key][kind] = dict(length=float(distance[end]), path=path)
+        fields[kind] = distance, previous
     result = {}
-    for key, routes in trails.items():
-        if len(routes) != 2:
+    for key, ids in starts.items():
+        ends = {kind: int(ids[dist[ids].argmin()]) for kind, (dist, _) in fields.items()}
+        distances = {kind: float(dist[ends[kind]]) for kind, (dist, _) in fields.items()}
+        winner, other = sorted(distances, key=distances.get)
+        if not np.isfinite(distances[other]) or distances[winner] <= 0:
             continue
-        winner, other = sorted(routes, key=lambda k: routes[k]['length'])
-        margin = (routes[other]['length'] - routes[winner]['length']) / length
+        margin = (distances[other] - distances[winner]) / length
+        start = ends[winner]
+        local = f[upstream[key]]
+        previous = fields[winner][1]
+        if not _proximal_start(local, previous, start):
+            continue
+        opposed = fields[other][1]
+        if not _proximal_start(local, opposed, ends[other]):
+            # A losing shortcut at a contact can hide a valid comparison
+            # from the winning vertex. Keep the shorter distance as a
+            # conservative bound. Never rescue the winner or increase its margin.
+            if margin < 1/3 or not _proximal_start(local, opposed, start):
+                continue
+        path = [start]
+        while previous[path[-1]] >= 0:
+            path.append(int(previous[path[-1]]))
         # Small differences are unstable under coarse trunk localization.
         # This is a challenge to local naming, never a cut or a vote by itself.
         surface = v[np.unique(f[tips[key]])].astype(float)
@@ -71,8 +83,7 @@ def root_paths(v, f, trunk, tips, upstream):
         radius = np.linalg.norm(surface-mid, axis=1).max()
         result[key] = dict(center=mid.tolist(), radius=float(radius),
                            kind=winner if margin >= 1/3 else None, margin=margin,
-                           distances={k: row['length'] for k, row in routes.items()},
-                           path=routes[winner]['path'])
+                           distances=distances, path=path)
     return result
 
 

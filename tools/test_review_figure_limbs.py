@@ -207,6 +207,28 @@ class JointPassTest(unittest.TestCase):
         self.assertFalse(root_paths(v, f, trunk, {1: tip}, {1: np.arange(len(f)) == 29}))
         self.assertFalse(root_paths(v, f, None, {1: tip}, {1: upper}))
 
+    def test_only_losing_shortcut_can_be_checked_at_the_winning_seam_vertex(self):
+        # Vertices 0 and 1 share a wrist seam. The shortest opposing
+        # path at 1 immediately jumps to a different surface via 5.
+        v = np.array([[x, 0., 0.] for x in range(7)])
+        f = np.array([[0, 1, 2], [1, 0, 3], [0, 4, 3], [1, 5, 6]])
+        tip = np.array([True, False, False, False])
+        proximal = np.array([False, True, True, False])
+
+        def compare(shortcut, alternate):
+            arm = (np.array([1., 2., 0, 0, 0, 0, 0]), np.array([3, 3, -1, 4, -1, -1, -1]), None)
+            leg = (np.array([6., shortcut, 0, 0, 0, 0, 0]), np.array([alternate, 5, -1, 4, -1, 6, -1]), None)
+            with patch('figure_routes.dijkstra', side_effect=[arm, leg]):
+                return root_paths(v, f, [[0., 0, 0], [6., 0, 0]], {1: tip}, {1: proximal})
+
+        result = compare(4., 3)[1]
+        self.assertEqual(result['kind'], 'arm')
+        self.assertEqual(result['path'], [0, 3, 4])
+        self.assertEqual(result['margin'], .5)  # Do not inflate it using the longer alternate.
+        self.assertFalse(compare(.5, 3))  # The winning path itself jumps.
+        self.assertFalse(compare(4., 5))  # Both opposing paths jump.
+        self.assertFalse(compare(2., 3))  # Raw distances were ambiguous.
+
     def test_nonlimb_is_not_a_second_leg(self):
         from figure_constellation import _relation, VIEWS
         pixels = {view: {'a': 500, 'b': 500} for view in VIEWS}
