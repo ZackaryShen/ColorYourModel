@@ -124,6 +124,29 @@ class FigureGraphTest(unittest.TestCase):
         self.assertEqual(set(records), {'7'})
         self.assertEqual(len(graph.split_history(5)), 2)
 
+    def test_unsplit_parent_can_be_a_neighbor_without_own_split_history(self):
+        graph = self.open_graph()
+        graph.set_active_split(7)
+        graph.observe(5, self.selected, self.joints, self.evidence)
+        graph.save(self.path)
+
+        reopened = self.open_graph(self.path)
+        self.assertEqual(reopened.split_history(7), ())
+        self.assertEqual(reopened.unsplit_parents(), [7])
+
+    def test_unsplit_review_does_not_retry_a_withheld_historical_split(self):
+        graph = self.open_graph()
+        candidate = graph.observe(5, self.selected, self.joints, self.evidence)
+        graph.set_active_split(5, candidate, self.evidence['id'])
+        graph.withhold_support(5, candidate, self.evidence['id'], 'whole-body veto')
+        graph.set_active_split(5)
+        graph.set_active_split(7)
+        graph.save(self.path)
+
+        reopened = self.open_graph(self.path)
+        self.assertEqual(reopened.history(5, self.selected), [])
+        self.assertEqual(reopened.unsplit_parents(), [7])
+
     def test_replaying_a_deduplicated_split_selects_its_exact_observation(self):
         graph = self.open_graph()
         first = dict(id='first', expected={'joint': 'ankle'}, proposal={'body': 'foot'})

@@ -37,6 +37,14 @@ def _parent_pairs(f, parent, ids, vertex_count):
     return np.searchsorted(ids, pairs[distinct])
 
 
+def connected(f, mask, vertex_count):
+    ids = np.flatnonzero(mask)
+    if not len(ids):
+        return False
+    pairs = _parent_pairs(f, mask, ids, vertex_count)
+    return not _components(pairs, len(ids)).any()
+
+
 def _intersections(xyz, d, edge_ids=None):
     points = np.empty((len(d), 2, 3))
     keys = None if edge_ids is None else np.empty((len(d), 2), dtype=np.int64)

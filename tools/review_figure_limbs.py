@@ -11,8 +11,11 @@ additional full-model batch focused on those contacts.
 With --trace-attachments, unresolved conflicts may trigger a three-view path
 check and one isolated shape check per eligible cut.
 With --review-knees, one additional blind request per eligible measured leg
-checks the two surface cores after whole-body approval. Only kneeReview.status
-'preview' supports kneeSide and shin. additionalKnee and additionalShin
+checks the two surface cores after whole-body approval. With no previous
+cut for an attempted parent, paired thigh and shin sections can also
+trigger one blind request if the shin routes toward the pelvis. These appear
+separately under bendReviews and cannot authorize an ankle, a foot, a material
+or a paint mask. Both paths require status 'preview' for kneeSide and shin. additionalKnee and additionalShin
 are cross-label suggestions for inspection only. The leg remains intact.
 Use paintable.faces for the surface preview. selectedNode identifies the
 underlying anatomical region. The original local node stays in node.
@@ -232,13 +235,23 @@ def run(args):
     az, el = json.loads((mesh/'camera.json').read_text())
     scene = FigureGraph.open(v, f, labels, args.graph)
     tips, upstream, records = collect(scene, labels, args.control)
-    if not tips:
+    review_knees = getattr(args, 'review_knees', False)
+    unsplit = [k for k in scene.unsplit_parents() if str(k) not in tips] if review_knees else []
+    if not tips and not unsplit:
         raise ValueError('No wrist/ankle splits or controls to review')
     args.output.mkdir(parents=True, exist_ok=False)
     pose = copy(args)
     pose.replay = args.pose_replay
     angles, reply = pose_views(pose, v, f, az, el, infer, add_grid)
     skeleton = reconstruct(v, angles, reply)
+    bends = {}
+    if unsplit:
+        from figure_knee_review import review_unsplit
+        bends = review_unsplit(args, v, f, labels, az, unsplit, skeleton, infer)
+    if not tips:
+        scene.save(args.output/'reviewed-graph.json')
+        return dict(decisions={}, bendReviews=bends, trunk=skeleton['trunk'],
+                    poseInput=(args.pose_replay/'pose.sha256').read_text())
     routes = root_paths(v, f, skeleton['trunk'], tips, upstream)
     context = visual_context(v, f, labels, tips, upstream) if getattr(args, 'coverage_views', False) else upstream
     reports = review(args, v, f, az, el, tips, infer, upstream=context)
@@ -289,14 +302,15 @@ def run(args):
                   if d['selectedNode'] and d['status'] != 'review'}
     for key, surface in paintable_sets(args.output, v, f, selections).items():
         decisions[key]['paintable'] = surface
-    if getattr(args, 'review_knees', False):
+    if review_knees:
         from figure_knee_review import review_leg
         reserved = np.isin(labels, [int(k) for k in tips])
         for key in selections:
             review_leg(args, v, f, az, key, decisions[key], records[key]['observation']['evidence'],
-                       infer, reserved)
+                       infer, reserved, skeleton)
     scene.save(args.output/'reviewed-graph.json')
     return dict(decisions=decisions, origins=origins, terminalChecks=comparisons,
+                **(dict(bendReviews=bends) if unsplit else {}),
                 routes=routes, reports=original, focused=focused, trunk=skeleton['trunk'],
                 anatomicalTrunk=skeleton.get('anatomicalTrunk'),
                 poseInput=(args.pose_replay/'pose.sha256').read_text(),
@@ -317,7 +331,7 @@ if __name__ == '__main__':
     parser.add_argument('--trace-attachments', action='store_true',
                         help='Include terminal comparison and verify disputed cuts along visible surface paths.')
     parser.add_argument('--review-knees', action='store_true',
-                        help='Check separate knee and shin cores on accepted lower legs.')
+                        help='Check knee and shin cores on accepted legs or unsplit bent parents.')
     parser.add_argument('--reobserve', action='store_true')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--relay', type=Path)
@@ -325,4 +339,7 @@ if __name__ == '__main__':
     options = parser.parse_args()
     result = run(options)
     (options.output/'result.json').write_text(json.dumps(result, indent=2, ensure_ascii=False))
-    print(json.dumps(result['decisions'], indent=2))
+    summary = result['decisions']
+    if result.get('bendReviews'):
+        summary = dict(decisions=summary, bendReviews=result['bendReviews'])
+    print(json.dumps(summary, indent=2))

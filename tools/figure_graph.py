@@ -199,6 +199,13 @@ class FigureGraph:
             split = {'candidate': candidate, 'evidence_id': evidence_id}
         self._data.setdefault('active_splits', {})[str(int(parent_label))] = split
 
+    def unsplit_parents(self):
+        """Only parents attempted without a cut, never a vetoed or historical split."""
+        split_labels = {self._data['nodes'][candidate]['label']
+                        for candidate in self._data['hypotheses']}
+        return [int(key) for key, active in self._data.get('active_splits', {}).items()
+                if active is None and int(key) not in split_labels]
+
     def terminal_splits(self):
         """Expose current distal wrist/ankle cuts, or historical cuts on legacy parents."""
         active = self._data.get('active_splits', {})

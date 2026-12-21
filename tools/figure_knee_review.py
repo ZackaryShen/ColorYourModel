@@ -5,7 +5,8 @@ import subprocess
 
 import numpy as np
 
-from figure_ankle import _components, _parent_pairs
+from figure_ankle import connected
+from figure_flexion import flexion_regions
 from figure_contact import contact_angles
 from figure_knee import knee_review
 from figure_partial_knee import partial_knee_review
@@ -18,14 +19,6 @@ def leg_regions(v, f, selected, ankle):
     if primary and primary['kneeSide']:
         return primary
     return partial_knee_review(v, f, selected, ankle) or primary
-
-
-def connected(f, mask, vertex_count):
-    ids = np.flatnonzero(mask)
-    if not len(ids):
-        return False
-    pairs = _parent_pairs(f, mask, ids, vertex_count)
-    return not _components(pairs, len(ids)).any()
 
 
 PROMPT = """Identify two colored surfaces on an unpainted sculpture. Do not infer identity from color.
@@ -88,9 +81,9 @@ def check_regions(args, v, f, az, key, regions, infer):
                 views=views, visible=visible, verdict=reply)
 
 
-def review_leg(args, v, f, az, key, decision, evidence, infer, reserved):
+def review_leg(args, v, f, az, key, decision, evidence, infer, reserved, skeleton=None):
     frame = evidence.get('ankleFrame')
-    if (not frame or decision['kind'] != 'leg' or decision['status'] == 'review'
+    if (decision['kind'] != 'leg' or decision['status'] == 'review'
             or decision['selectedNode'] == decision['distal'] or decision.get('boundaryReview')
             or not decision['paintable']['faces']):
         return
@@ -98,7 +91,11 @@ def review_leg(args, v, f, az, key, decision, evidence, infer, reserved):
     selected[json.loads((args.output/decision['paintable']['faces']).read_text())] = True
     if not connected(f, selected, len(v)):
         return
-    regions = leg_regions(v, f, selected, frame)
+    regions = leg_regions(v, f, selected, frame) if frame else None
+    # A convex cap can include much of the thigh on a tightly bent leg.
+    # Prefer the intersection of two measured shafts over that one-sided cue.
+    if skeleton and (not regions or regions['status'] in ('tentative', 'truncated')):
+        regions = flexion_regions(v, f, selected, skeleton) or regions
     if not regions or not regions['kneeSide']:
         return
     # A measured loop may cross other CYM labels. Do not propose any
@@ -119,3 +116,33 @@ def review_leg(args, v, f, az, key, decision, evidence, infer, reserved):
     filename = f'joint-{key}-regions.json'
     (args.output/filename).write_text(json.dumps(regions))
     decision['kneeReview'] = dict(check, regions=filename)
+
+
+def review_unsplit(args, v, f, labels, az, parents, skeleton, infer):
+    """Check cores only. An absent terminal split cannot authorize painting."""
+    from figure_exposure import classify_exposed_faces
+    from figure_routes import root_paths
+
+    reviews = {}
+    for label in parents:
+        regions = flexion_regions(v, f, labels == label, skeleton)
+        if not regions:
+            continue
+        # A free-standing elbow or accessory can have two tubular shafts.
+        # Block the shin itself and compare mesh routes to both trunk ends.
+        tip = np.zeros(len(f), bool)
+        tip[regions['shin']] = True
+        proximal = (labels == label) & ~tip
+        route = root_paths(v, f, skeleton['trunk'], {label: tip}, {label: proximal}).get(label)
+        if not route or route['kind'] != 'leg':
+            continue
+        ids = regions['kneeSide'] + regions['shin']
+        scope = np.zeros(len(f), bool)
+        scope[ids] = True
+        if not classify_exposed_faces(v, f, selected=scope)[ids].all():
+            continue
+        check = check_regions(args, v, f, az, label, regions, infer)
+        filename = f'joint-{label}-regions.json'
+        (args.output/filename).write_text(json.dumps(regions))
+        reviews[str(label)] = dict(check, regions=filename, pelvisMargin=route['margin'])
+    return reviews
