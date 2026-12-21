@@ -7,6 +7,9 @@ from scipy.sparse.csgraph import dijkstra
 from figure_joints import _boundary_pairs
 
 
+ROOT_RADIUS_RATIO = .45
+
+
 def root_paths(v, f, trunk, tips, upstream):
     """Compare both torso attachments, without walking through a highlighted hand or foot."""
     if trunk is None or not upstream:
@@ -34,7 +37,7 @@ def root_paths(v, f, trunk, tips, upstream):
     for kind, center in zip(('arm', 'leg'), spine):
         # Nonoverlapping shoulder and pelvic neighborhoods, leaving a gap
         # of one tenth of the spine between the two sets of source vertices.
-        sources = np.flatnonzero(np.linalg.norm(v-center, axis=1) <= .45*length)
+        sources = np.flatnonzero(np.linalg.norm(v-center, axis=1) <= ROOT_RADIUS_RATIO*length)
         if not len(sources):
             return {}
         distance, previous, _ = dijkstra(graph, directed=False, indices=sources,

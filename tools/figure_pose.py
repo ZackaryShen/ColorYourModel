@@ -3,12 +3,15 @@ from itertools import combinations, product
 
 import numpy as np
 from PIL import ImageDraw, ImageFont
+from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
 from figure_competition import Candidate, branch_indices, compete
+from figure_core import torso_core
 
 SIZE = 1000
 VIEWS = 'ABCD'
+POSE_ERROR = 75
 PROMPT = """Reconstruct the pose of ONE sculpted character in four orthographic rotations A B C D.
 The images share the same physical limbs. Coordinates are pixels on a 1000 x 1000 square,
 origin upper left, x right y down. Follow the labeled 100 pixel grid carefully. Ignore
@@ -147,6 +150,61 @@ def fit(rows, camera, views, index):
     return x, float(errors.max())
 
 
+def refine_trunk(spine, trunk, kinds, observations, camera):
+    """Fit each center with redundant observations from paired limb roots."""
+    refined = spine.copy()
+    for side, kind in enumerate(('arm', 'leg')):
+        roots = [row for label, row in zip(kinds, observations) if label == kind]
+        if len(roots) != 2:
+            continue
+        mids, distinct = {}, set()
+        for view in camera:
+            a, b = (rows.get(view, [None])[0] for rows in roots)
+            if a is not None and b is not None:
+                mids[view] = [(a + b) / 2]
+                if np.linalg.norm(a-b) >= .02*SIZE:
+                    distinct.add(view)
+        # Reject duplicates and require a triangulable midpoint before it
+        # can affect the directly reported center. Side swaps cancel out.
+        hypotheses = []
+        for n in range(2, len(mids)+1):
+            for views in combinations(mids, n):
+                if len(distinct.intersection(views)) < 2:
+                    continue
+                estimate = fit(mids, camera, views, 0)
+                if estimate and estimate[1] <= POSE_ERROR:
+                    hypotheses.append((n, -estimate[1], estimate[0]))
+        if not hypotheses:
+            continue
+        _, _, midpoint = max(hypotheses, key=lambda item: item[:2])
+        matrices, targets, weights = [], [], []
+        direct = [(view, row[side]) for view, row in trunk.items() if row[side] is not None]
+        paired = [(view, row[0]) for view, row in mids.items()]
+        for points, center, weight in ((direct, spine[side], 1.), (paired, midpoint, .5)):
+            for view, point in points:
+                matrix, offset = camera[view]
+                # Ignore isolated projections a few grid cells away.
+                if np.linalg.norm(point - (matrix @ center + offset)) <= 3*POSE_ERROR:
+                    matrices.append(matrix)
+                    targets.append(point - offset)
+                    weights.append(weight)
+        matrices, targets, weights = map(np.asarray, (matrices, targets, weights))
+
+        def residual(center):
+            error = matrices @ center - targets
+            length = np.linalg.norm(error, axis=1) / POSE_ERROR
+            # Pseudo-Huber loss on the pixel vector, invariant to camera roll.
+            robust_weight = np.sqrt(2*weights / (1 + np.hypot(1, length)))
+            return (error * robust_weight[:, None]).ravel()
+
+        candidate = least_squares(residual, spine[side]).x
+        shift = candidate - spine[side]
+        if max(np.linalg.norm(matrix @ shift) for matrix, _ in camera.values()) <= POSE_ERROR:
+            refined[side] = candidate
+    # Do not let independent endpoint adjustments exchange their order.
+    return refined if (refined[0]-refined[1]) @ (spine[0]-spine[1]) > 0 else spine
+
+
 # Joint estimates are coarse (one grid cell is 10% of the frame). They
 # constrain limb identity, never the position of a cutting plane.
 def reconstruct(vertices, angles, reply):
@@ -164,7 +222,7 @@ def reconstruct(vertices, angles, reply):
             pair = [fit(trunk, camera, views, i) for i in range(2)]
             if all(pair):
                 xyz, error = map(np.array, zip(*pair))
-                if max(error) <= 75:
+                if max(error) <= POSE_ERROR:
                     trunk_fits.append(((n, -max(error)), xyz))
     if not trunk_fits:
         return result
@@ -173,16 +231,31 @@ def reconstruct(vertices, angles, reply):
     length = np.linalg.norm(spine[0]-spine[1])
     if length < .05*span or span <= 0:
         return result
-    result['trunk'] = spine.tolist()
-    tree = cKDTree(vertices)
-    candidates = []
+    # Keep visual branch competition independent of the geometry that
+    # checks attachment later. A core estimate may challenge a branch,
+    # but may not create a new matching arm or leg.
+    observed = spine
     kinds = [limb.get('kind') if isinstance(limb, dict) else None for limb in limbs]
+    limb_rows = [measurements(limb.get('views'), camera, 4) if isinstance(limb, dict) else {}
+                 for limb in limbs]
+    refined = refine_trunk(spine, trunk, kinds, limb_rows, camera)
+    refined_length = np.linalg.norm(refined[0]-refined[1])
+    if refined_length >= .05*span:
+        spine = refined
+    tree = cKDTree(vertices)
+    # A limb name without visible roots is insufficient on partial figures.
+    supported = [kind for kind, rows in zip(kinds, limb_rows)
+                 if sum(row[0] is not None for row in rows.values()) >= 2]
+    if 'arm' in supported and 'leg' in supported:
+        spine = torso_core(vertices, tree, spine)
+    result['trunk'] = spine.tolist()
+    candidates = []
     for side, kind in enumerate(('arm', 'leg')):
         source_rows = {view: [] for view in camera}
-        for idx, limb in enumerate(limbs):
+        for idx, limb in enumerate(limb_rows):
             if kinds[idx] != kind:
                 continue
-            for view, row in measurements(limb.get('views'), camera, 4).items():
+            for view, row in limb.items():
                 if all(q is not None for q in row):
                     source_rows[view].append((idx, row))
         good = [view for view, rows in source_rows.items() if rows]
@@ -195,9 +268,9 @@ def reconstruct(vertices, angles, reply):
                     if not all(points):
                         continue
                     xyz, error = map(np.array, zip(*points))
-                    if max(error) > 75 or max(error[2:]) > 55:
+                    if max(error) > POSE_ERROR or max(error[2:]) > 55:
                         continue
-                    root = np.linalg.norm(xyz[0]-spine, axis=1)
+                    root = np.linalg.norm(xyz[0]-observed, axis=1)
                     if root[side] > length or root[side] >= root[1-side]:
                         continue
                     # A correct tip cannot validate a floating chain.

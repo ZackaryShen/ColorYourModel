@@ -90,6 +90,59 @@ class PoseTest(unittest.TestCase):
         reply = dict(figure=True, trunk=trunk, limbs=[dict(kind='arm', views=views)])
         return reconstruct(v, self.angles, reply)
 
+    def test_balanced_roots_reduce_anchor_drift_without_an_upright_axis(self):
+        rotation = np.array([[0, 1, 0], [0, 0, -1], [-1, 0, 0]])
+        right = self.limb * [-1, 1, 1]
+        vertices = np.vstack((self.v, self.v * [-1, 1, 1])) @ rotation
+        expected = self.spine @ rotation
+        shifted = (self.spine + [0, .4, .2]) @ rotation
+        trunk, left_views, right_views = {}, {}, {}
+        for view, (matrix, offset) in cameras(vertices, self.angles).items():
+            trunk[view] = (shifted @ matrix.T + offset).tolist()
+            a = (self.limb @ rotation @ matrix.T + offset).tolist()
+            b = (right @ rotation @ matrix.T + offset).tolist()
+            left_views[view], right_views[view] = (b, a) if view in 'BD' else (a, b)
+        # A bad root in one view doesn't cause a large shift.
+        right_views['D'][0] = [2, 3]
+        # Elbows and tips can be hidden while proximal evidence is present.
+        right_views['A'][1:] = [None, None, None]
+        arms = [dict(kind='arm', views=row) for row in (left_views, right_views)]
+        reply = dict(figure=True, trunk=trunk, limbs=arms)
+
+        baseline = np.asarray(reconstruct(vertices, self.angles, dict(reply, limbs=arms[:1]))['trunk'])
+        refined = np.asarray(reconstruct(vertices, self.angles, reply)['trunk'])
+        self.assertLess(np.linalg.norm(refined[0] - expected[0]),
+                        .85*np.linalg.norm(baseline[0] - expected[0]))
+        np.testing.assert_allclose(refined[1], baseline[1])
+
+    def test_duplicate_roots_cannot_pull_the_center_toward_one_limb(self):
+        vertices = np.vstack((self.v, self.v * [-1, 1, 1]))
+        trunk, views = {}, {}
+        for view, (matrix, offset) in cameras(vertices, self.angles).items():
+            trunk[view] = (self.spine @ matrix.T + offset).tolist()
+            views[view] = (self.limb @ matrix.T + offset).tolist()
+        arm = dict(kind='arm', views=views)
+        reply = dict(figure=True, trunk=trunk, limbs=[arm, arm])
+        np.testing.assert_allclose(reconstruct(vertices, self.angles, reply)['trunk'],
+                                   self.spine, atol=1e-8)
+
+    def test_core_needs_visible_roots_and_cannot_reassign_a_branch(self):
+        trunk, views = {}, {}
+        for view, (matrix, offset) in cameras(self.v, self.angles).items():
+            trunk[view] = (self.spine @ matrix.T + offset).tolist()
+            views[view] = (self.limb @ matrix.T + offset).tolist()
+        leg = dict(kind='leg', views={'A': views['A']})
+        reply = dict(figure=True, trunk=trunk, limbs=[dict(kind='arm', views=views), leg])
+        with patch('figure_pose.torso_core', return_value=self.spine[::-1]) as core:
+            baseline = reconstruct(self.v, self.angles, reply)
+            core.assert_not_called()
+            leg['views']['B'] = views['B']
+            result = reconstruct(self.v, self.angles, reply)
+            core.assert_called_once()
+        self.assertTrue(baseline['branches'])
+        self.assertEqual(result['branches'], baseline['branches'])
+        np.testing.assert_allclose(result['trunk'], self.spine[::-1])
+
     def test_camera_maps_agree_with_raster(self):
         for (matrix, shift), angle in zip(cameras(self.v, self.angles).values(), self.angles):
             np.testing.assert_allclose(self.v @ matrix.T + shift, frame(self.v, *angle, 1000)[:, :2])
