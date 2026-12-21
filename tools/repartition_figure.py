@@ -752,7 +752,9 @@ def run(args):
             if result['status'] in ('preview', 'anatomy') and result.get('node'):
                 ids = args.scene.face_indices(result['node'])
             elif result['status'] == 'unsplit terminal' and not getattr(args, 'branch', None):
-                ids = np.flatnonzero(parent)
+                # Keep isolated foot guesses as hints until limb review can confirm anatomy.
+                if result['terminal']['body'] != 'foot':
+                    ids = np.flatnonzero(parent)
             if ids is not None:
                 result['paintable'] = paintable_sets(out, v, f, {'candidate': ids})['candidate']
         return result
