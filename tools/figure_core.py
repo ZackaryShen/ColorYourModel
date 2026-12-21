@@ -106,3 +106,48 @@ def torso_core(vertices, tree, spine):
     if radius > ROOT_RADIUS_RATIO*np.linalg.norm(mean[0]-mean[1]) or profile.min() < .6*radius:
         return pairs[best]
     return mean
+
+
+def anatomical_trunk(tree, core):
+    """Locate the shoulder at the start of a sustained taper above the chest."""
+    shoulder, hip = core
+    axis = shoulder - hip
+    length = np.linalg.norm(axis)
+    radius, nearest = tree.query(shoulder)
+    if not 0 < radius <= ROOT_RADIUS_RATIO*length:
+        return core
+    direction = axis / length
+    offsets = np.linspace(0, 2, 21)
+    clearance = tree.query(shoulder + (offsets*radius)[:, None]*direction)[0] / radius
+    # The chest must lead into a sustained narrowing, with room to move
+    # before the taper. The 15% drop locates the upper edge of thick support.
+    cutoff = .85
+    if clearance[-1] > .5 or clearance[4] < cutoff:
+        return core
+    first = np.flatnonzero(clearance < cutoff)[0]
+    if np.any(clearance[first:] >= cutoff):
+        return core
+    boundary = np.interp(cutoff, clearance[first-1:first+1][::-1],
+                         offsets[first-1:first+1][::-1])
+    # Keep the point near the original thick core. In particular, reject
+    # a distant second feature if the axis remains broad for a long distance.
+    if boundary > 1.2:
+        return core
+    target = shoulder + (boundary*radius)*direction
+    # A plane or a single surface can also get closer along a straight
+    # line. Require surrounding support in a transverse ring at the target.
+    lateral = tree.data[nearest] - shoulder
+    lateral -= (lateral @ direction)*direction
+    width = np.linalg.norm(lateral)
+    if width <= .1*radius:
+        return core
+    lateral /= width
+    perpendicular = np.cross(direction, lateral)
+    angles = np.arange(8)*np.pi/4
+    ring = np.cos(angles)[:, None]*lateral + np.sin(angles)[:, None]*perpendicular
+    probes = target + (1.5*cutoff*radius)*ring
+    if np.count_nonzero(tree.query(probes)[0] < cutoff*radius) < 7:
+        return core
+    result = core.copy()
+    result[0] = target
+    return result

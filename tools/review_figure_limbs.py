@@ -281,6 +281,7 @@ def run(args):
     scene.save(args.output/'reviewed-graph.json')
     return dict(decisions=decisions, origins=origins, terminalChecks=comparisons,
                 routes=routes, reports=original, focused=focused, trunk=skeleton['trunk'],
+                anatomicalTrunk=skeleton.get('anatomicalTrunk'),
                 poseInput=(args.pose_replay/'pose.sha256').read_text(),
                 reviewInput=((args.replay or args.output)/'constellation.sha256').read_text())
 

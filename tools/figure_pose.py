@@ -7,7 +7,7 @@ from scipy.optimize import least_squares
 from scipy.spatial import cKDTree
 
 from figure_competition import Candidate, branch_indices, compete
-from figure_core import torso_core
+from figure_core import anatomical_trunk, torso_core
 
 SIZE = 1000
 VIEWS = 'ABCD'
@@ -247,7 +247,12 @@ def reconstruct(vertices, angles, reply):
     supported = [kind for kind, rows in zip(kinds, limb_rows)
                  if sum(row[0] is not None for row in rows.values()) >= 2]
     if 'arm' in supported and 'leg' in supported:
-        spine = torso_core(vertices, tree, spine)
+        core = torso_core(vertices, tree, spine)
+        if core is not spine:
+            # Shoulder landmarks may lie above the chest. Keep source
+            # neighborhoods centered on the supported interior for routing.
+            result['anatomicalTrunk'] = anatomical_trunk(tree, core).tolist()
+        spine = core
     result['trunk'] = spine.tolist()
     candidates = []
     for side, kind in enumerate(('arm', 'leg')):

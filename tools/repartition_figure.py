@@ -649,8 +649,10 @@ def run(args):
             args.branch = match_branch(v, f, parent, skeleton)
             pose_dir = pose_args.replay or out
             args.pose_key = (pose_dir/'pose.sha256').read_text()
-            # Identical camera inputs can yield different model replies.
-            args.pose_fit_key = hashlib.sha256(json.dumps(skeleton, sort_keys=True).encode()).hexdigest()
+            # Branch identity depends on the fit, not the optional shoulder
+            # landmark used for display. Preserve existing graph identities.
+            fit = {key: skeleton[key] for key in ('trunk', 'branches')}
+            args.pose_fit_key = hashlib.sha256(json.dumps(fit, sort_keys=True).encode()).hexdigest()
             (out/'skeleton.json').write_text(json.dumps(skeleton, indent=2))
         result = vote_atlas(args, v, f, parent, az, el)
         if getattr(args, 'skeleton', False) and not args.prepare:

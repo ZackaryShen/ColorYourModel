@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 from scipy.spatial import cKDTree
 
-from figure_core import torso_core
+from figure_core import anatomical_trunk, torso_core
 from figure_routes import ROOT_RADIUS_RATIO
 
 
@@ -54,3 +54,32 @@ class TorsoCoreTest(unittest.TestCase):
         np.testing.assert_array_equal(torso_core(v, cKDTree(v), far), far)
         symmetric = v[:-4]
         np.testing.assert_array_equal(torso_core(symmetric, cKDTree(symmetric), self.prior), self.prior)
+
+
+class AnatomicalTrunkTest(unittest.TestCase):
+    def test_shoulder_moves_toward_sustained_taper(self):
+        core = np.array([[0., 0, 0], [0., 0, -20]])
+        z = np.linspace(-32, 24, 281)[:, None]
+        theta = np.arange(96) * (2*np.pi/96)
+        radius = np.clip(8 - .6*(z-6), 2, 8)
+
+        def tree(profile, azimuths=theta):
+            rings = np.broadcast_arrays(profile*np.cos(azimuths), profile*np.sin(azimuths), z)
+            return cKDTree(np.stack(rings, axis=-1).reshape(-1, 3))
+
+        moved = anatomical_trunk(tree(radius), core)
+        self.assertGreater(moved[0, 2], 4)
+        self.assertLess(moved[0, 2], 8)
+        np.testing.assert_array_equal(moved[1], core[1])
+        np.testing.assert_array_equal(core[0], [0, 0, 0])
+
+        broad = np.full_like(radius, 8)
+        rebounding = np.maximum(radius, np.clip(.9*(z-9), 0, 8))
+        already_at_taper = np.clip(8 - .6*z, 2, 8)
+        for profile in (broad, rebounding, already_at_taper):
+            np.testing.assert_array_equal(anatomical_trunk(tree(profile), core), core)
+
+        # The open half shell has the same axial clearance curve but
+        # provides no transverse enclosure around the inferred shoulder.
+        open_shell = tree(radius, theta[:len(theta)//2])
+        np.testing.assert_array_equal(anatomical_trunk(open_shell, core), core)
