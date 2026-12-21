@@ -12,6 +12,7 @@ class Section:
     radius: float
     perimeter: float
     parent_length: float
+    faces: np.ndarray | None = None
 
 
 def _components(edges, count):
@@ -50,7 +51,7 @@ def _intersections(xyz, d, edge_ids=None):
     return points, keys
 
 
-def _section(tri, edge_ids, coordinates, belongs, height, axis):
+def _section(tri, edge_ids, coordinates, belongs, height, axis, *, keep_faces=False):
     crosses = (coordinates.min(1) <= height) & (coordinates.max(1) > height)
     if not crosses.any():
         return None
@@ -82,7 +83,8 @@ def _section(tri, edge_ids, coordinates, belongs, height, axis):
     # Section normals and an area-length comparison reject narrow slits.
     if radius <= 0 or perimeter > 3 * np.pi * radius:
         return None
-    return Section(center, float(radius), float(perimeter), float(support[group]))
+    faces = np.flatnonzero(crosses)[on_loop] if keep_faces else None
+    return Section(center, float(radius), float(perimeter), float(support[group]), faces)
 
 
 def ankle_constraints(v, f, parent, rows, *, shoe_positive, allow_outlier=False):

@@ -517,8 +517,8 @@ def compete(args, v, f, parent, az, el, proposal, zones, *, witnesses=None):
         reconcile(args, proposal, selected, record, joints, result, areas)
         measured = summaries[winner].get('ankle')
         if measured and result['resolution'].get('joint') == 'ankle':
-            from figure_knee import knee_review
-            diagnostic = knee_review(v, f, selected, measured)
+            from figure_knee_review import leg_regions
+            diagnostic = leg_regions(v, f, selected, measured)
             if diagnostic:
                 result['kneeReview'] = 'knee-review.json'
                 (args.output/result['kneeReview']).write_text(json.dumps(diagnostic))

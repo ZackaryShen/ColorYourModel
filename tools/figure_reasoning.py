@@ -144,6 +144,9 @@ def reconcile(args, proposal, selected, record, joints, result, areas):
                     expected=expected, geometry=geometry, voters=record['vote']['voters'],
                     cameraGroups=record['vote']['cameraGroups'],
                     review={key: verdict.get(key) for key in fields})
+    ankle = meta.get('ankle')
+    if ankle and ankle.get('terminals') and proposal.layers['body'] == 'leg':
+        evidence['ankleFrame'] = {key: ankle[key] for key in ('center', 'axis', 'radius', 'terminals')}
     if record['vote'].get('shaftGuide'):
         evidence['shaftGuide'] = record['vote']['shaftGuide']
     if disputed:

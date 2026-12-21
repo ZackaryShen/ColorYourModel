@@ -10,6 +10,10 @@ With --coverage-views and --compare-terminals, unrecognized contacts may trigger
 additional full-model batch focused on those contacts.
 With --trace-attachments, unresolved conflicts may trigger a three-view path
 check and one isolated shape check per eligible cut.
+With --review-knees, one additional blind request per eligible measured leg
+checks the two surface cores after whole-body approval. Only kneeReview.status
+'preview' supports kneeSide and shin. additionalKnee and additionalShin
+are cross-label suggestions for inspection only. The leg remains intact.
 Use paintable.faces for the surface preview. selectedNode identifies the
 underlying anatomical region. The original local node stays in node.
 The wrist or ankle boundary still requires review. The result references
@@ -285,6 +289,12 @@ def run(args):
                   if d['selectedNode'] and d['status'] != 'review'}
     for key, surface in paintable_sets(args.output, v, f, selections).items():
         decisions[key]['paintable'] = surface
+    if getattr(args, 'review_knees', False):
+        from figure_knee_review import review_leg
+        reserved = np.isin(labels, [int(k) for k in tips])
+        for key in selections:
+            review_leg(args, v, f, az, key, decisions[key], records[key]['observation']['evidence'],
+                       infer, reserved)
     scene.save(args.output/'reviewed-graph.json')
     return dict(decisions=decisions, origins=origins, terminalChecks=comparisons,
                 routes=routes, reports=original, focused=focused, trunk=skeleton['trunk'],
@@ -306,6 +316,8 @@ if __name__ == '__main__':
                         help='Check traced hand/foot reversals with paired isolated and in-place views.')
     parser.add_argument('--trace-attachments', action='store_true',
                         help='Include terminal comparison and verify disputed cuts along visible surface paths.')
+    parser.add_argument('--review-knees', action='store_true',
+                        help='Check separate knee and shin cores on accepted lower legs.')
     parser.add_argument('--reobserve', action='store_true')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--relay', type=Path)

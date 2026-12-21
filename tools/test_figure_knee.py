@@ -54,23 +54,52 @@ class KneeReviewTest(unittest.TestCase):
         self.ankle = dict(axis=[0, 0, 1], center=[0, 0, 0], radius=1.4,
                           terminals={'positive': 10, 'negative': 10})
 
-    def test_a_gap_or_straight_shaft_is_not_a_bend(self):
-        for selected in (self.parent, self.open):
-            self.assertIsNone(knee_review(self.v, self.f, selected, self.ankle))
+    def test_straight_shaft_with_a_one_sided_seam_stays_truncated(self):
+        x, _, z = self.v[self.f].mean(1).T
+        tapered_gap = (z < 8) | (x > -.7 + .12 * (z - 8))
+        for selected in (self.parent, self.open, tapered_gap):
+            with self.subTest(count=selected.sum()):
+                result = knee_review(self.v, self.f, selected, self.ankle)
+                self.assertEqual(result['status'], 'truncated')
+                self.assertFalse(result['kneeSide'])
+                self.assertGreater(z[result['shin']].max(), 9)
+                self.assert_partition(result, selected)
         self.assertIsNone(knee_review(self.v, self.f, self.open, {}))
 
-    def test_bend_candidates_have_a_buffer_and_stay_in_the_selected_leg(self):
+    def test_gap_does_not_bridge_to_an_unrelated_proximal_arc(self):
+        z = self.v[self.f].mean(1)[:, 2]
+        selected = self.open & ((z < 8) | (z > 10))
         self.v[:, 0] += np.maximum(0, self.v[:, 2] - 8)
+        result = knee_review(self.v, self.f, selected, self.ankle)
+        self.assertEqual(result['status'], 'truncated')
+        self.assertFalse(result['kneeSide'])
+        self.assertTrue((z[result['unclassified']] > 7).all())
+        self.assert_partition(result, selected)
+
+    def test_gradual_shape_change_does_not_supply_a_hinge(self):
+        self.v[:, 0] += (self.v[:, 2] / 9)**2
         result = knee_review(self.v, self.f, self.open, self.ankle)
-        self.assertEqual(result['status'], 'review')
-        keys = ('shin', 'transition', 'kneeSide')
-        self.assertTrue(all(result[key] for key in keys))
-        self.assertEqual(sorted(i for key in keys for i in result[key]), np.flatnonzero(self.open).tolist())
-        moved = self.v[:, [2, 0, 1]] * 2 + 5
-        ankle = dict(self.ankle, axis=[1, 0, 0], center=[5, 5, 5], radius=2.8)
-        rotated = knee_review(moved, self.f, self.open, ankle)
-        for key in keys:
-            self.assertEqual(result[key], rotated[key])
+        self.assertEqual(result['status'], 'truncated')
+        self.assertFalse(result['kneeSide'])
+        self.assert_partition(result, self.open)
+
+    def test_same_bend_is_supported_by_closed_and_open_sections(self):
+        self.v[:, 0] += np.maximum(0, self.v[:, 2] - 8)
+        for selected in (self.parent, self.open):
+            result = knee_review(self.v, self.f, selected, self.ankle)
+            self.assertEqual(result['status'], 'review')
+            self.assertLess(max(abs(np.asarray(result['offsets']) - 8)), self.ankle['radius']/2)
+            self.assertTrue(all(result[key] for key in ('shin', 'transition', 'kneeSide')))
+            self.assert_partition(result, selected)
+            moved = self.v[:, [2, 0, 1]] * 2 + 5
+            ankle = dict(self.ankle, axis=[1, 0, 0], center=[5, 5, 5], radius=2.8)
+            rotated = knee_review(moved, self.f, selected, ankle)
+            for key in ('shin', 'transition', 'kneeSide', 'proximal', 'unclassified'):
+                self.assertEqual(result[key], rotated[key])
+
+    def assert_partition(self, result, selected):
+        keys = ('shin', 'transition', 'kneeSide', 'proximal', 'unclassified')
+        self.assertEqual(sorted(i for key in keys for i in result[key]), np.flatnonzero(selected).tolist())
 
 
 class ShaftRetryTest(unittest.TestCase):
