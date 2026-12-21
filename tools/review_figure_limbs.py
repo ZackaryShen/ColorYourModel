@@ -8,6 +8,8 @@ one optional diagnostic trace per disputed limb with --reobserve. With
 extra shape request, including when whole views only see the extremity.
 With --coverage-views and --compare-terminals, unrecognized contacts may trigger one
 additional full-model batch focused on those contacts.
+With --trace-attachments, unresolved conflicts may trigger a three-view path
+check and one isolated shape check per eligible cut.
 Use paintable.faces for the surface preview. selectedNode identifies the
 underlying anatomical region. The original local node stays in node.
 The wrist or ankle boundary still requires review. The result references
@@ -255,16 +257,21 @@ def run(args):
     decisions = choose(records, reports, routes, origins)
     focused = {}
     original = reports
-    if getattr(args, 'coverage_views', False) and getattr(args, 'compare_terminals', False):
+    compare = getattr(args, 'compare_terminals', False) or getattr(args, 'trace_attachments', False)
+    if getattr(args, 'coverage_views', False) and compare:
         keys = list(unseen_contacts(decisions, reports))
         if keys:
             focused, reports = focus_contacts(args, v, f, az, el, tips, context, keys, reports)
             decisions = choose(records, reports, routes, origins)
     comparisons = {}
-    if getattr(args, 'compare_terminals', False):
+    if compare:
         from figure_terminals import adjudicate
         comparisons = adjudicate(args, scene, v, f, tips, upstream, records, decisions,
                                  reports, routes, origins, infer)
+        if getattr(args, 'trace_attachments', False):
+            from figure_attachment import review_attachments
+            review_attachments(args, v, f, tips, records, decisions, reports, routes,
+                               origins, comparisons, infer)
     for key, entry in decisions.items():
         entry.setdefault('selectedNode', None if entry['status'] == 'review' else entry['node'])
         evidence = records[key]['observation']['evidence']
@@ -297,6 +304,8 @@ if __name__ == '__main__':
                         help='Choose four separated cameras by visibility of the least exposed regions.')
     parser.add_argument('--compare-terminals', action='store_true',
                         help='Check traced hand/foot reversals with paired isolated and in-place views.')
+    parser.add_argument('--trace-attachments', action='store_true',
+                        help='Include terminal comparison and verify disputed cuts along visible surface paths.')
     parser.add_argument('--reobserve', action='store_true')
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--relay', type=Path)
