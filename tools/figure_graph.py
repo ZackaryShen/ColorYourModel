@@ -199,6 +199,11 @@ class FigureGraph:
             split = {'candidate': candidate, 'evidence_id': evidence_id}
         self._data.setdefault('active_splits', {})[str(int(parent_label))] = split
 
+    def reserved_parents(self):
+        """An old or vetoed cut still prevents borrowing the parent's surface."""
+        return ({int(key) for key in self._data.get('active_splits', {})}
+                | {self._data['nodes'][node]['label'] for node in self._data['hypotheses']})
+
     def unsplit_parents(self):
         """Only parents attempted without a cut, never a vetoed or historical split."""
         split_labels = {self._data['nodes'][candidate]['label']

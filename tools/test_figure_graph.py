@@ -133,6 +133,7 @@ class FigureGraphTest(unittest.TestCase):
         reopened = self.open_graph(self.path)
         self.assertEqual(reopened.split_history(7), ())
         self.assertEqual(reopened.unsplit_parents(), [7])
+        self.assertEqual(reopened.reserved_parents(), {5, 7})
 
     def test_unsplit_review_does_not_retry_a_withheld_historical_split(self):
         graph = self.open_graph()
@@ -146,6 +147,7 @@ class FigureGraphTest(unittest.TestCase):
         reopened = self.open_graph(self.path)
         self.assertEqual(reopened.history(5, self.selected), [])
         self.assertEqual(reopened.unsplit_parents(), [7])
+        self.assertEqual(reopened.reserved_parents(), {5, 7})
 
     def test_replaying_a_deduplicated_split_selects_its_exact_observation(self):
         graph = self.open_graph()

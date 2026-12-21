@@ -139,7 +139,16 @@ def _core_ids(f, ids, tri, selected, vertex_count, minimum_area):
     return ids[selected][groups == areas.argmax()].tolist()
 
 
-def _fit_parent(xyz, f, parent, ids, tri, points):
+def _spans_bend(core, center, lower, upper):
+    # A cuff can sit entirely below a knee. Require at least a fifth
+    # of the actual surface area on each side of the joint bisector.
+    side = (core.mean(1) - center) @ (lower-upper)
+    a, b, c = core.transpose(1, 0, 2)
+    area = np.linalg.norm(np.cross(b-a, c-a), axis=1)
+    return min(area[side < 0].sum(), area[side > 0].sum()) >= .2*area.sum()
+
+
+def _fit_parent(xyz, f, parent, ids, tri, points, labels=None, allow_fold=False):
     # Fit through the adjacent thigh on the same shell even if the CYM
     # boundary cuts through it. Only parent faces can enter either core.
     ankle = points[2]
@@ -154,12 +163,14 @@ def _fit_parent(xyz, f, parent, ids, tri, points):
     roots = np.unique(groups[parent[subset]])
     if len(roots) != 1:
         return None
-    region = f[subset[groups == roots[0]]].astype(np.int64)
+    region_ids = subset[groups == roots[0]]
+    region = f[region_ids].astype(np.int64)
     e = np.sort(region[:, [[0, 1], [1, 2], [2, 0]]], axis=2)
     keys = e[:, :, 0] * len(xyz) + e[:, :, 1]
+    nearby = xyz[region]
+
     # Shift the sample lattice by half a step. Both fits must agree to
     # within a quarter radius, and within about eleven degrees per axis.
-    nearby = xyz[region]
     hinges = [_hinge(nearby, keys, points, phase) for phase in (0, .025)]
     if None in hinges:
         return None
@@ -167,29 +178,37 @@ def _fit_parent(xyz, f, parent, ids, tri, points):
     other, u2, w2, _, _ = hinges[1]
     if (np.linalg.norm(center-other) > .25*min(r, s) or min(u @ u2, w @ w2) < .98):
         return None
+
+    def folded():
+        if allow_fold:
+            from figure_foldfoot import fold_regions
+            return fold_regions(xyz, f, ids, tri, nearby, keys, points, hinges)
+
     stops = [_shaft_end(nearby, keys, h[0], h[1], h[3], ankle) for h in hinges]
     if None in stops:
-        return None
+        return folded()
+
+    def across_seam():
+        if labels is not None:
+            from figure_bootchain import boot_regions
+            return boot_regions(xyz, f, ids, region_ids, hinges, stops, labels)
+
     knee, shin = np.logical_and.reduce([_cores(tri, *h, end) for h, end in zip(hinges, stops)])
-    if not knee.any() or not shin.any():
-        return None
-    # Require a shaft with at least a radius of cylindrical area.
+    if not knee.any():
+        return across_seam()
     knee_ids = _core_ids(f, ids, tri, knee, len(xyz), np.pi*r*r/2)
+    if not knee_ids or not _spans_bend(xyz[f[knee_ids]], center, u, w):
+        return across_seam()
+    # Require a shaft with at least a radius of cylindrical area.
+    if not shin.any():
+        return folded()
     shin_ids = _core_ids(f, ids, tri, shin, len(xyz), 2*np.pi*r*r)
-    if not knee_ids or not shin_ids:
-        return None
-    # A boot may end below the joint. Require real knee faces
-    # on both sides of the fitted bisector, within this parent.
-    core = xyz[f[knee_ids]]
-    side = (core.mean(1) - center) @ ((u-w)/np.linalg.norm(u-w))
-    a, b, c = core.transpose(1, 0, 2)
-    area = np.linalg.norm(np.cross(b-a, c-a), axis=1)
-    if min(area[side < 0].sum(), area[side > 0].sum()) < .2*area.sum():
-        return None
+    if not shin_ids:
+        return folded()
     return dict(center=center.tolist(), kneeSide=knee_ids, shin=shin_ids, status='review')
 
 
-def flexion_regions(v, f, parent, skeleton):
+def flexion_regions(v, f, parent, skeleton, *, labels=None, allow_fold=False):
     """Require a unique leg with closed rings on both sides of its proposed knee."""
     if not skeleton.get('trunk') or not any(b['kind'] == 'arm' for b in skeleton['branches']):
         return None
@@ -214,7 +233,7 @@ def flexion_regions(v, f, parent, skeleton):
                 continue
             if np.linalg.norm(midpoints-points[1], axis=1).min() > .5*length:
                 continue
-            proposal = _fit_parent(xyz, f, parent, ids, tri, points)
+            proposal = _fit_parent(xyz, f, parent, ids, tri, points, labels, allow_fold)
             if not proposal:
                 continue
             if found is not None:

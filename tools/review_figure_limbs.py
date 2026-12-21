@@ -13,7 +13,9 @@ check and one isolated shape check per eligible cut.
 With --review-knees, one additional blind request per eligible measured leg
 checks the two surface cores after whole-body approval. With no previous
 cut for an attempted parent, paired thigh and shin sections can also
-trigger one blind request if the shin routes toward the pelvis. These appear
+trigger one blind request if the shin routes toward the pelvis. A retained
+leg without an ankle frame is also checked if its entire measured shin was
+assigned to the foot. A confirmed conflict withholds the cut. These appear
 separately under bendReviews and cannot authorize an ankle, a foot, a material
 or a paint mask. Both paths require status 'preview' for kneeSide and shin. additionalKnee and additionalShin
 are cross-label suggestions for inspection only. The leg remains intact.
@@ -227,6 +229,18 @@ def focus_contacts(args, v, f, az, el, tips, context, keys, reports):
     return extra, merged
 
 
+def withhold_ankles(scene, decisions, bends):
+    """Withhold a contradicted boundary, never promote a disputed knee."""
+    blocked = {key for key, review in bends.items() if review.get('ankleConflict')}
+    for key in blocked:
+        decisions[key].update(status='anatomy', selectedNode=None, boundaryReview=True,
+                              terminalCorroborated=False, reason='measured shin inside proposed foot')
+        scene.set_active_split(int(key))
+    for entry in decisions.values():
+        if not blocked.isdisjoint(entry.get('anchors', [])):
+            entry.update(status='review', selectedNode=None, reason='terminal anchor withheld')
+
+
 def run(args):
     mesh = args.mesh
     v = np.fromfile(mesh/'v', '<f4').reshape(-1, 3)
@@ -244,11 +258,18 @@ def run(args):
     pose.replay = args.pose_replay
     angles, reply = pose_views(pose, v, f, az, el, infer, add_grid)
     skeleton = reconstruct(v, angles, reply)
-    bends = {}
-    if unsplit:
+
+    def check_bends(cuts):
         from figure_knee_review import review_unsplit
-        bends = review_unsplit(args, v, f, labels, az, unsplit, skeleton, infer)
+        parents = unsplit + list(cuts)
+        if not parents:
+            return {}
+        protected = scene.reserved_parents() | {int(k) for k in tips}
+        return review_unsplit(args, v, f, labels, az, parents, skeleton, infer,
+                              reserved=np.isin(labels, list(protected)), cuts=cuts)
+
     if not tips:
+        bends = check_bends({})
         scene.save(args.output/'reviewed-graph.json')
         return dict(decisions={}, bendReviews=bends, trunk=skeleton['trunk'],
                     poseInput=(args.pose_replay/'pose.sha256').read_text())
@@ -289,6 +310,14 @@ def run(args):
             from figure_attachment import review_attachments
             review_attachments(args, v, f, tips, records, decisions, reports, routes,
                                origins, comparisons, infer)
+    bends = {}
+    if review_knees:
+        cuts = {int(k): tips[k] for k, d in decisions.items()
+                if d['kind'] == 'leg' and d['status'] == 'retained'
+                and not d.get('boundaryReview') and d.get('selectedNode', d['node']) != d['distal']
+                and not records[k]['observation']['evidence'].get('ankleFrame')}
+        bends = check_bends(cuts)
+        withhold_ankles(scene, decisions, bends)
     for key, entry in decisions.items():
         entry.setdefault('selectedNode', None if entry['status'] == 'review' else entry['node'])
         evidence = records[key]['observation']['evidence']
@@ -304,13 +333,15 @@ def run(args):
         decisions[key]['paintable'] = surface
     if review_knees:
         from figure_knee_review import review_leg
-        reserved = np.isin(labels, [int(k) for k in tips])
+        reserved = np.isin(labels, list(scene.reserved_parents() | {int(k) for k in tips}))
         for key in selections:
+            if key in bends:
+                continue
             review_leg(args, v, f, az, key, decisions[key], records[key]['observation']['evidence'],
                        infer, reserved, skeleton)
     scene.save(args.output/'reviewed-graph.json')
     return dict(decisions=decisions, origins=origins, terminalChecks=comparisons,
-                **(dict(bendReviews=bends) if unsplit else {}),
+                **(dict(bendReviews=bends) if unsplit or bends else {}),
                 routes=routes, reports=original, focused=focused, trunk=skeleton['trunk'],
                 anatomicalTrunk=skeleton.get('anatomicalTrunk'),
                 poseInput=(args.pose_replay/'pose.sha256').read_text(),

@@ -37,7 +37,12 @@ Shin includes the calf. Omit views where either color is hidden."""
 
 
 def corroborated(reply, visibility):
-    if reply.get('teal') != 'knee' or reply.get('orange') != 'shin':
+    return reply.get('teal') == 'knee' and located_shin(reply, visibility)
+
+
+def located_shin(reply, visibility):
+    """A located shin can contradict a foot label even when the bend is uncertain."""
+    if reply.get('orange') != 'shin':
         return False
     rows = reply.get('views')
     if not isinstance(rows, list):
@@ -95,7 +100,7 @@ def review_leg(args, v, f, az, key, decision, evidence, infer, reserved, skeleto
     # A convex cap can include much of the thigh on a tightly bent leg.
     # Prefer the intersection of two measured shafts over that one-sided cue.
     if skeleton and (not regions or regions['status'] in ('tentative', 'truncated')):
-        regions = flexion_regions(v, f, selected, skeleton) or regions
+        regions = flexion_regions(v, f, selected, skeleton, allow_fold=True) or regions
     if not regions or not regions['kneeSide']:
         return
     # A measured loop may cross other CYM labels. Do not propose any
@@ -118,31 +123,71 @@ def review_leg(args, v, f, az, key, decision, evidence, infer, reserved, skeleto
     decision['kneeReview'] = dict(check, regions=filename)
 
 
-def review_unsplit(args, v, f, labels, az, parents, skeleton, infer):
-    """Check cores only. An absent terminal split cannot authorize painting."""
+def _through_knee(f, path, regions):
+    """A contact shortcut to the pelvis must not validate a neighboring label."""
+    def on_surface(faces):
+        edges = f[faces][:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+        present = {tuple(edge) for edge in np.sort(edges, axis=1)}
+        return np.array([tuple(sorted(edge)) in present for edge in zip(path, path[1:])], bool)
+
+    near = on_surface(regions['kneeSide'])
+    far = on_surface(regions['additionalKnee'])
+    return bool((near[:-1] & far[1:]).any())
+
+
+def review_unsplit(args, v, f, labels, az, parents, skeleton, infer, *, reserved=None, cuts=None):
+    """Check whole-parent bends independently of any proposed ankle boundary."""
     from figure_exposure import classify_exposed_faces
     from figure_routes import root_paths
 
-    reviews = {}
+    cuts = cuts or {}
+    pending = {}
+    conflicts = set()
     for label in parents:
-        regions = flexion_regions(v, f, labels == label, skeleton)
+        parent = labels == label
+        regions = flexion_regions(v, f, parent, skeleton, labels=labels, allow_fold=True)
         if not regions:
             continue
+        extra = regions.get('additionalKnee', [])
+        if extra and reserved is not None and reserved[extra].any():
+            continue
+        if label in cuts:
+            # Only challenge an ankle cut if it puts the entire measured
+            # shin on the foot side and leaves knee surface on the leg.
+            foot = cuts[label]
+            if extra or not foot[regions['shin']].all() or foot[regions['kneeSide']].all():
+                continue
         # A free-standing elbow or accessory can have two tubular shafts.
         # Block the shin itself and compare mesh routes to both trunk ends.
         tip = np.zeros(len(f), bool)
         tip[regions['shin']] = True
-        proximal = (labels == label) & ~tip
+        proximal = parent & ~tip
+        proximal[extra] = True
         route = root_paths(v, f, skeleton['trunk'], {label: tip}, {label: proximal}).get(label)
         if not route or route['kind'] != 'leg':
             continue
-        ids = regions['kneeSide'] + regions['shin']
+        if extra:
+            if not _through_knee(f, route['path'], regions):
+                continue
+            regions['additionalStatus'] = 'review'
+        ids = regions['kneeSide'] + regions['shin'] + extra
         scope = np.zeros(len(f), bool)
         scope[ids] = True
         if not classify_exposed_faces(v, f, selected=scope)[ids].all():
             continue
+        for other, (candidate, _, occupied) in pending.items():
+            if candidate['branch'] == regions['branch'] or not occupied.isdisjoint(ids):
+                conflicts.update((label, other))
+        pending[label] = regions, route['margin'], set(ids)
+
+    reviews = {}
+    for label, (regions, margin, _) in pending.items():
+        if label in conflicts:
+            continue
         check = check_regions(args, v, f, az, label, regions, infer)
         filename = f'joint-{label}-regions.json'
         (args.output/filename).write_text(json.dumps(regions))
-        reviews[str(label)] = dict(check, regions=filename, pelvisMargin=route['margin'])
+        if label in cuts:
+            check['ankleConflict'] = located_shin(check.get('verdict', {}), check.get('visible', {}))
+        reviews[str(label)] = dict(check, regions=filename, pelvisMargin=margin)
     return reviews
