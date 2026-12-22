@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from figure_knee_review import _through_knee, corroborated, located_shin, review_unsplit
+from figure_knee_review import _cuts_through_knee, _through_knee, corroborated, located_shin, review_unsplit
 from review_figure_limbs import withhold_ankles
 
 
@@ -66,6 +66,24 @@ class BendReviewTest(unittest.TestCase):
             self.assertFalse(self.run_case([regions], cuts={1: mask}))
         self.check.assert_not_called()
         self.assertIn('1', self.run_case([regions], cuts={1: np.arange(len(self.f)) < 2}))
+
+    def test_geometric_objection_requires_crossing_inside_the_knee(self):
+        foot = np.arange(len(self.f)) < 2
+        knee = [1, 2, 3]
+        self.assertTrue(_cuts_through_knee(self.f, self.path, knee, foot))
+        for path in (self.path[::-1], [2, 3, 4], [1, 3, 7, 4, 5], []):
+            self.assertFalse(_cuts_through_knee(self.f, path, knee, foot))
+        self.labels[:4] = 1
+        self.check.return_value = dict(status='review', reason='joint evidence unavailable')
+        result = self.run_case([dict(branch=6, shin=[0], kneeSide=knee)], cuts={1: foot})
+        self.assertTrue(result['1']['boundaryUnresolved'])
+        self.assertFalse(result['1']['ankleConflict'])
+        scene = Mock()
+        decisions = {'1': dict(status='retained', selectedNode='leg')}
+        withhold_ankles(scene, decisions, result)
+        self.assertEqual(decisions['1']['status'], 'review')
+        self.assertIsNone(decisions['1']['selectedNode'])
+        scene.set_active_split.assert_called_once_with(1)
 
     def test_visual_shin_can_veto_a_foot_without_approving_a_knee(self):
         cells = {k: dict(teal=['B2'], orange=['A1']) for k in ['V1', 'V2']}

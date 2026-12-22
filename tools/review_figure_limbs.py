@@ -231,9 +231,11 @@ def focus_contacts(args, v, f, az, el, tips, context, keys, reports):
 
 def withhold_ankles(scene, decisions, bends):
     """Withhold a contradicted boundary, never promote a disputed knee."""
-    blocked = {key for key, review in bends.items() if review.get('ankleConflict')}
+    blocked = {key for key, review in bends.items()
+               if review.get('ankleConflict') or review.get('boundaryUnresolved')}
     for key in blocked:
-        decisions[key].update(status='anatomy', selectedNode=None, boundaryReview=True,
+        status = 'anatomy' if bends[key].get('ankleConflict') else 'review'
+        decisions[key].update(status=status, selectedNode=None, boundaryReview=True,
                               terminalCorroborated=False, reason='measured shin inside proposed foot')
         scene.set_active_split(int(key))
     for entry in decisions.values():

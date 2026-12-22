@@ -60,13 +60,38 @@ def located_shin(reply, visibility):
     return len(votes) >= 2
 
 
-def check_regions(args, v, f, az, key, regions, infer):
+def _bend_plane(skeleton, regions):
+    """Use the measured pivot and consistent multi-view endpoints for framing only."""
+    if not skeleton or 'branch' not in regions or 'center' not in regions:
+        return None
+    normals = []
+    for leg in skeleton['branches']:
+        if leg['kind'] != 'leg' or leg['index'] != regions['branch']:
+            continue
+        for fit in leg['fits']:
+            if len(fit['views']) < 3:
+                continue
+            hip, _, ankle = np.asarray(fit['points'][:3], float) - regions['center']
+            normal = np.cross(hip, ankle)
+            length = np.linalg.norm(normal)
+            # Nearly straight legs do not determine a reliable viewing plane.
+            if length > .4*np.linalg.norm(hip)*np.linalg.norm(ankle):
+                normals.append(normal / length)
+    if not normals:
+        return None
+    mean = np.mean(normals, axis=0)
+    if np.linalg.norm(mean) < .95:
+        return None
+    return mean / np.linalg.norm(mean)
+
+
+def check_regions(args, v, f, az, key, regions, infer, skeleton=None):
     zones = np.zeros(len(f), np.uint8)
     zones[regions['kneeSide'] + regions.get('additionalKnee', [])] = 1
     zones[regions['shin'] + regions.get('additionalShin', [])] = 2
     if not all(connected(f, zones == i, len(v)) for i in (1, 2)):
         return dict(status='review', reason='disconnected surface cores')
-    views = contact_angles(v, f, zones, az)
+    views = contact_angles(v, f, zones, az, plane=_bend_plane(skeleton, regions))
     paths, visible = [], {}
     for i, angle in enumerate(views, 1):
         name = f'V{i}'
@@ -101,6 +126,9 @@ def review_leg(args, v, f, az, key, decision, evidence, infer, reserved, skeleto
     # Prefer the intersection of two measured shafts over that one-sided cue.
     if skeleton and (not regions or regions['status'] in ('tentative', 'truncated')):
         regions = flexion_regions(v, f, selected, skeleton, allow_fold=True) or regions
+    if skeleton and decision['status'] == 'retained' and (not regions or not regions['kneeSide']):
+        from figure_straight_leg import straight_regions
+        regions = straight_regions(v, f, selected, skeleton)
     if not regions or not regions['kneeSide']:
         return
     # A measured loop may cross other CYM labels. Do not propose any
@@ -117,7 +145,7 @@ def review_leg(args, v, f, az, key, decision, evidence, infer, reserved, skeleto
             # The views verify the anatomy. They cannot certify every new
             # face across a label seam. Keep these outside any paint mask.
             regions['additionalStatus'] = 'review'
-    check = check_regions(args, v, f, az, key, regions, infer)
+    check = check_regions(args, v, f, az, key, regions, infer, skeleton)
     filename = f'joint-{key}-regions.json'
     (args.output/filename).write_text(json.dumps(regions))
     decision['kneeReview'] = dict(check, regions=filename)
@@ -125,14 +153,30 @@ def review_leg(args, v, f, az, key, decision, evidence, infer, reserved, skeleto
 
 def _through_knee(f, path, regions):
     """A contact shortcut to the pelvis must not validate a neighboring label."""
-    def on_surface(faces):
-        edges = f[faces][:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
-        present = {tuple(edge) for edge in np.sort(edges, axis=1)}
-        return np.array([tuple(sorted(edge)) in present for edge in zip(path, path[1:])], bool)
-
-    near = on_surface(regions['kneeSide'])
-    far = on_surface(regions['additionalKnee'])
+    near = _path_edges(f, path, regions['kneeSide'])
+    far = _path_edges(f, path, regions['additionalKnee'])
     return bool((near[:-1] & far[1:]).any())
+
+
+def _path_edges(f, path, faces):
+    edges = f[faces][:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)
+    present = {tuple(edge) for edge in np.sort(edges, axis=1)}
+    return np.array([tuple(sorted(edge)) in present for edge in zip(path, path[1:])], bool)
+
+
+def _cuts_through_knee(f, path, knee, foot):
+    """A shared seam edge alone does not prove that the route crosses the cut."""
+    ids = np.asarray(knee, dtype=int)
+    distal = _path_edges(f, path, ids[foot[ids]])
+    proximal = _path_edges(f, path, ids[~foot[ids]])
+    entered = False
+    for before, after in zip(distal, proximal):
+        if before and after:
+            continue
+        if entered and after:
+            return True
+        entered = before
+    return False
 
 
 def review_unsplit(args, v, f, labels, az, parents, skeleton, infer, *, reserved=None, cuts=None):
@@ -178,16 +222,21 @@ def review_unsplit(args, v, f, labels, az, parents, skeleton, infer, *, reserved
         for other, (candidate, _, occupied) in pending.items():
             if candidate['branch'] == regions['branch'] or not occupied.isdisjoint(ids):
                 conflicts.update((label, other))
-        pending[label] = regions, route['margin'], set(ids)
+        pending[label] = regions, route, set(ids)
 
     reviews = {}
-    for label, (regions, margin, _) in pending.items():
+    for label, (regions, route, _) in pending.items():
         if label in conflicts:
             continue
-        check = check_regions(args, v, f, az, label, regions, infer)
+        check = check_regions(args, v, f, az, label, regions, infer, skeleton)
         filename = f'joint-{label}-regions.json'
         (args.output/filename).write_text(json.dumps(regions))
         if label in cuts:
             check['ankleConflict'] = located_shin(check.get('verdict', {}), check.get('visible', {}))
-        reviews[str(label)] = dict(check, regions=filename, pelvisMargin=margin)
+            # Independent of naming, withhold a cut across the knee when
+            # the entire measured shin would be assigned to the foot.
+            if not check['ankleConflict'] and _cuts_through_knee(
+                    f, route['path'], regions['kneeSide'], cuts[label]):
+                check['boundaryUnresolved'] = True
+        reviews[str(label)] = dict(check, regions=filename, pelvisMargin=route['margin'])
     return reviews

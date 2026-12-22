@@ -8,7 +8,7 @@ from geometry_views import rasterize
 from refine_geometry import frame
 
 
-def contact_angles(v, f, zones, az, *, cores=2):
+def contact_angles(v, f, zones, az, *, cores=2, plane=None):
     """Rank views by the weaker core's visibility, with three distinct directions."""
     # Sample half steps between common front/side views. Both badges must fit
     # on the full-resolution rerender, which supplies the actual face IDs.
@@ -35,7 +35,30 @@ def contact_angles(v, f, zones, az, *, cores=2):
         clear = np.minimum(clear, scores[:, :, 1].min(axis=1))
     wide = scores[:, :, 0].max(axis=1)
     best = np.lexsort((scores.mean(axis=(1, 2)), clear, wide * clear))[-1]
+    if plane is not None and cores == 2:
+        best = _profile_views(angles, triples, quality, clear, best, plane)
     return [angles[i] for i in sorted(triples[best], key=lambda i: -quality[i, 0])]
+
+
+def _profile_views(angles, triples, quality, clear, best, plane):
+    # The dot product gives the fraction of the hip-knee-ankle triangle
+    # preserved in projection. Two end-on views can hide a bend entirely.
+    yaw, pitch = np.deg2rad(angles).T
+    camera = np.column_stack((np.sin(yaw)*np.cos(pitch), -np.cos(yaw)*np.cos(pitch), np.sin(pitch)))
+    profile = np.abs(camera @ plane)
+    pair = np.sort(profile[triples], axis=1)[:, 1]
+    if pair[best] >= .8:
+        return best
+    # Keep two profiles and a distinct oblique view. Never trade away
+    # more than half the weaker surface's visibility for a better angle.
+    rays = camera[triples]
+    separation = np.max(np.sum(rays * np.roll(rays, 1, axis=1), axis=2), axis=1)
+    usable = (clear >= .5*clear[best]) & (separation < np.cos(np.pi/4))
+    merit = pair * np.sqrt(clear * quality[triples].min(2).mean(1))
+    choices = np.flatnonzero(usable & (pair > pair[best]) & (merit > merit[best]))
+    if not len(choices):
+        return best
+    return choices[merit[choices].argmax()]
 
 
 def contact_probe(args, v, f, parent, proposal, az):
