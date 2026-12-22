@@ -207,6 +207,24 @@ class JointPassTest(unittest.TestCase):
         self.assertFalse(root_paths(v, f, trunk, {1: tip}, {1: np.arange(len(f)) == 29}))
         self.assertFalse(root_paths(v, f, None, {1: tip}, {1: upper}))
 
+    def test_missing_shoulder_can_only_challenge_a_knee_route(self):
+        v = np.array([[x, y, 0.] for x in range(18) for y in (0, .1)])
+        f = np.array([t for a in range(0, 34, 2) for t in
+                      [(a, a+2, a+1), (a+1, a+2, a+3)]])
+        tip = np.arange(len(f)) >= 30
+        upper = (np.arange(len(f)) >= 24) & ~tip
+
+        def paths(shoulder, hip, check=True):
+            return root_paths(v, f, [shoulder, hip], {1: tip}, {1: upper}, check_leg=check)
+
+        # Shoulder is 4 units off the surface, at 4/sqrt(65) of the spine.
+        shoulder, hip = [2., -4., 0.], [9., 0., 0.]
+        self.assertFalse(paths(shoulder, hip, False))
+        self.assertEqual(paths(shoulder, hip)[1]['kind'], 'leg')
+        self.assertFalse(paths([9., -4., 0.], [2., 0., 0.]))
+        self.assertFalse(paths(hip, shoulder))
+        self.assertFalse(paths([2., -5., 0.], hip))
+
     def test_only_losing_shortcut_can_be_checked_at_the_winning_seam_vertex(self):
         # Vertices 0 and 1 share a wrist seam. The shortest opposing
         # path at 1 immediately jumps to a different surface via 5.

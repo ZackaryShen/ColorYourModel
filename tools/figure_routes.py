@@ -20,7 +20,7 @@ def _proximal_start(local, previous, start):
     return True
 
 
-def root_paths(v, f, trunk, tips, upstream):
+def root_paths(v, f, trunk, tips, upstream, *, check_leg=False):
     """Compare both torso attachments, without walking through a highlighted hand or foot."""
     if trunk is None or not upstream:
         return {}
@@ -44,10 +44,18 @@ def root_paths(v, f, trunk, tips, upstream):
     weights = np.linalg.norm(v[a]-v[b], axis=1)
     graph = coo_matrix((weights, (a, b)), shape=(len(v), len(v))).tocsr()
     fields = {}
+    extended_shoulder = False
     for kind, center in zip(('arm', 'leg'), spine):
         # Nonoverlapping shoulder and pelvic neighborhoods, leaving a gap
         # of one tenth of the spine between the two sets of source vertices.
-        sources = np.flatnonzero(np.linalg.norm(v-center, axis=1) <= ROOT_RADIUS_RATIO*length)
+        radial = np.linalg.norm(v-center, axis=1)
+        sources = np.flatnonzero(radial <= ROOT_RADIUS_RATIO*length)
+        if check_leg and kind == 'arm' and not len(sources):
+            # A thick torso can enclose the shoulder search sphere. Test
+            # against every closer-than-midpoint shoulder candidate, making
+            # the leg win against a shorter competing path. Never infer an arm.
+            sources = np.flatnonzero(radial < length/2)
+            extended_shoulder = True
         if not len(sources):
             return {}
         distance, previous, _ = dijkstra(graph, directed=False, indices=sources,
@@ -58,6 +66,8 @@ def root_paths(v, f, trunk, tips, upstream):
         ends = {kind: int(ids[dist[ids].argmin()]) for kind, (dist, _) in fields.items()}
         distances = {kind: float(dist[ends[kind]]) for kind, (dist, _) in fields.items()}
         winner, other = sorted(distances, key=distances.get)
+        if extended_shoulder and winner != 'leg':
+            continue
         if not np.isfinite(distances[other]) or distances[winner] <= 0:
             continue
         margin = (distances[other] - distances[winner]) / length

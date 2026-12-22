@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -60,6 +61,27 @@ class FigureBootChainTest(unittest.TestCase):
         up = self.v[self.f].mean(1) @ self.upper
         labels[(up > self.radius) & ~self.parent] = 170
         self.assertIsNone(self.candidate(labels=labels))
+
+    def test_seam_can_join_a_fragment_but_not_two_viable_caps(self):
+        # Half-unit triangles. Two faces reach the minimum cap area pi/4.
+        v = np.array([[x, y, 0.] for x in range(14) for y in (0, 1)])
+        f = np.array([t for a in range(0, 26, 2) for t in
+                      [(a, a+2, a+1), (a+1, a+2, a+3)]])
+        index = np.arange(len(f))
+        upper = np.array([-1., 0., 0.])
+        hinge = np.array([1.5, .5, 0.]), -upper, upper, 1., 1.
+
+        def cap(n, gap=None):
+            labels = np.where((index == 2) | (index == 3), 130, 110)
+            knee = (index < n) & (index != gap) if gap is not None else index < n
+            with patch('figure_bootchain._cuff_masks', return_value=(130, knee, index >= 8, index >= n)):
+                return boot_regions(v, f, index[labels == 110], index, [hinge]*2, [9.]*2, labels)
+
+        accepted = cap(5)
+        self.assertEqual(accepted['kneeSide'], [0, 1, 4])
+        self.assertEqual(accepted['additionalKnee'], [2, 3])
+        self.assertIsNone(cap(6))
+        self.assertIsNone(cap(5, gap=3))
 
     def test_similarity_transform_preserves_mask(self):
         original = self.candidate()

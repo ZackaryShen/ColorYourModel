@@ -138,7 +138,7 @@ def _cores(tri, center, u, w, r, s, stop):
     return knee, shin
 
 
-def _core_ids(f, ids, tri, selected, vertex_count, minimum_area):
+def _core_ids(f, ids, tri, selected, vertex_count, minimum_area, *, joined_at_cuff=False):
     # Triangles straddling a boundary are excluded. A tiny isolated sliver
     # may remain after that erosion, but never choose between rival islands.
     scope = np.zeros(len(f), bool)
@@ -147,6 +147,12 @@ def _core_ids(f, ids, tri, selected, vertex_count, minimum_area):
     groups = _components(pairs, int(selected.sum()))
     a, b, c = tri[selected].transpose(1, 0, 2)
     areas = np.bincount(groups, weights=np.linalg.norm(np.cross(b-a, c-a), axis=1)/2)
+    # At a cuff the second label can join pieces of one continuous cap.
+    # Require exactly one viable core, even if all fragments are pooled.
+    # The caller must verify connectivity of the complete two-label cap.
+    if (joined_at_cuff and areas.max() >= minimum_area
+            and areas.max() < .95*areas.sum() and areas.sum()-areas.max() < minimum_area):
+        return ids[selected].tolist()
     if areas.max() < max(minimum_area, .95*areas.sum()):
         return []
     return ids[selected][groups == areas.argmax()].tolist()

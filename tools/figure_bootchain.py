@@ -73,13 +73,13 @@ def boot_regions(xyz, f, ids, region_ids, hinges, stops, labels):
         return None
 
     center, lower, upper, r, s = hinges[0]
-    # Erosion at the seam can isolate a few boundary triangles. Apply the
-    # same area dominance test as an ordinary shaft to each surface.
+    # Only the boot side can borrow connectivity through the single
+    # neighboring label. The upper cap and shin must stand on their own.
     for mask, minimum in ((knee_side, .25*np.pi*r*r), (additional, .25*np.pi*s*s),
                           (shin, 2*np.pi*r*r)):
         if not mask.any():
             return None
-        core = _core_ids(f, region_ids, tri, mask, len(xyz), minimum)
+        core = _core_ids(f, region_ids, tri, mask, len(xyz), minimum, joined_at_cuff=mask is knee_side)
         if not core:
             return None
         mask[:] = np.isin(region_ids, core)

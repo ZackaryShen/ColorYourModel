@@ -207,7 +207,8 @@ def review_unsplit(args, v, f, labels, az, parents, skeleton, infer, *, reserved
         tip[regions['shin']] = True
         proximal = parent & ~tip
         proximal[extra] = True
-        route = root_paths(v, f, skeleton['trunk'], {label: tip}, {label: proximal}).get(label)
+        route = root_paths(v, f, skeleton['trunk'], {label: tip}, {label: proximal},
+                           check_leg=True).get(label)
         if not route or route['kind'] != 'leg':
             continue
         if extra:
