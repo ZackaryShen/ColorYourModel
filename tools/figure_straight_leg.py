@@ -36,12 +36,25 @@ def _prior(branch, midpoints):
     axis /= length
     upper = points[:, 1] - points[:, 0]
     lower = points[:, 2] - points[:, 1]
-    # Hold out a view before trusting the knee depth and straightness.
+    # Keep every depth and direction check. A shallow bend can move past
+    # the angular threshold when one camera is omitted. Only a straight
+    # full fit and a strict majority of distinct fits may propose the axis.
+    straight = np.sum(upper*lower, axis=1) >= .97*np.linalg.norm(upper, axis=1)*np.linalg.norm(lower, axis=1)
     if (np.max(np.linalg.norm(points[:, :3] - [hip, knee, ankle], axis=2)) > .12*length
             or np.any(upper @ axis <= 0) or np.any(lower @ axis <= 0)
-            or np.any(np.sum(upper*lower, axis=1) < .97*np.linalg.norm(upper, axis=1)*np.linalg.norm(lower, axis=1))
             or not _near_chain(midpoints, knee, ankle, length)):
         return None
+    if not straight.all():
+        support = {views for (views, _), good in zip(fits, straight) if good}
+        if (not any(len(views) == 4 for views in support)
+                or len(support) < 3 or 2*len(support) <= len(fits)):
+            return None
+        hip, knee, ankle, toe = np.median(points[straight], axis=0)
+        axis = ankle - hip
+        length = np.linalg.norm(axis)
+        if length <= 0 or not _near_chain(midpoints, knee, ankle, length):
+            return None
+        axis /= length
     front = toe - ankle
     front -= (front @ axis)*axis
     if np.linalg.norm(front) < .05*length:
@@ -131,6 +144,46 @@ def _trace(tri, keys, origin, axis, length, ankle, phase):
     return stations[region], samples, radius
 
 
+def _measured_span(tri, keys, center, axis, radius, ankle_distance):
+    """Refit a local shaft from the measured pivot, independent of the pose grid."""
+    belongs = np.ones(len(tri), bool)
+    depth = (tri-center) @ axis
+
+    def section(h):
+        return _section(tri, keys, depth, belongs, h, axis)
+
+    pivot = section(0.)
+    if not pivot or not .8*radius <= pivot.radius <= 1.2*radius:
+        return None
+    radius = pivot.radius
+    upper, near, far = section(-2*radius), section(radius), section(2*radius)
+    if not upper or not near or not far:
+        return None
+    # The knee spans the turn. Its two end planes use the chord through
+    # both shafts, while only the distal stop follows the lower shaft.
+    chord = far.center - upper.center
+    joint = (tri-center) @ (chord/np.linalg.norm(chord))
+    direction = far.center - near.center
+    direction /= np.linalg.norm(direction)
+    if direction @ axis < .96:
+        return None
+    axis = direction
+    depth = (tri-center) @ axis
+    # A fitted ankle bounds the search, not the selected edge. Leave a
+    # radius before the first open contour, shoe flare or axis departure.
+    end = 0.
+    for step in range(8, int(8*ankle_distance/radius) + 9):
+        h = step*radius/8
+        ring = section(h)
+        if (ring is None or not .6*radius < ring.radius < 1.1*radius
+                or np.linalg.norm(ring.center-center-h*axis) > .25*radius):
+            break
+        end = h
+    if end <= 3*radius:
+        return None
+    return joint, depth, radius, min(end-radius, ankle_distance)
+
+
 def straight_regions(v, f, selected, skeleton):
     """Return two review cores within the retained selection if the evidence agrees."""
     if not skeleton.get('trunk') or not connected(f, selected, len(v)):
@@ -158,20 +211,24 @@ def straight_regions(v, f, selected, skeleton):
         if joint is None:
             return None
         height, center = joint
-        results.append((height, origin + center, radius, stations[-1]))
-    h, center, radius, end = results[0]
-    h2, center2, radius2, end2 = results[1]
+        results.append((height, origin + center, radius))
+    h, center, radius = results[0]
+    h2, center2, radius2 = results[1]
     if np.linalg.norm(center-center2) > .2*min(radius, radius2):
         return None
-    stations = (tri-origin) @ axis
-    zmin, zmax = stations.min(1), stations.max(1)
-    knee = (zmin > max(h-.9*radius, h2-.9*radius2)) & (zmax < min(h+.9*radius, h2+.9*radius2))
-    shin = (zmin > max(h+1.1*radius, h2+1.1*radius2)) & (zmax < min(end, end2, ankle) - radius)
+    center = (center+center2)/2
+    span = _measured_span(tri, keys, center, axis, (radius+radius2)/2, ankle-max(h, h2))
+    if span is None:
+        return None
+    joint, depth, radius, end = span
+    zmin, zmax = joint.min(1), joint.max(1)
+    knee = (zmin > -.9*radius) & (zmax < .9*radius)
+    shin = (zmin > 1.1*radius) & (depth.max(1) < end)
     if not knee.any() or not shin.any():
         return None
     kneecore = _core_ids(f, ids, tri, knee, len(v), np.pi*radius**2)
     shincore = _core_ids(f, ids, tri, shin, len(v), 2*np.pi*radius**2)
     if not kneecore or not shincore:
         return None
-    return dict(kneeSide=kneecore, shin=shincore, center=((center+center2)/2).tolist(),
+    return dict(kneeSide=kneecore, shin=shincore, center=center.tolist(),
                 status='review', branch=branch)

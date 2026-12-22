@@ -11,7 +11,10 @@ additional full-model batch focused on those contacts.
 With --trace-attachments, unresolved conflicts may trigger a three-view path
 check and one isolated shape check per eligible cut.
 With --review-knees, one additional blind request per eligible measured leg
-checks the two surface cores after whole-body approval. With no previous
+checks the two surface cores after whole-body approval. When the reconstructed
+chain and pelvis route agree, the visual request checks for contradictions
+instead of naming the cores. An unresolved ankle can still have a separate
+chain preview without changing the ankle decision. With no previous
 cut for an attempted parent, paired thigh and shin sections can also
 trigger one blind request if the shin routes toward the pelvis. A retained
 leg without an ankle frame is also checked if its entire measured shin was
@@ -260,15 +263,18 @@ def run(args):
     pose.replay = args.pose_replay
     angles, reply = pose_views(pose, v, f, az, el, infer, add_grid)
     skeleton = reconstruct(v, angles, reply)
+    if review_knees:
+        from figure_chain_views import chain_views
+        skeleton['validationFits'] = chain_views(v, angles, reply, skeleton)
 
-    def check_bends(cuts):
+    def check_bends(cuts, unresolved=()):
         from figure_knee_review import review_unsplit
-        parents = unsplit + list(cuts)
+        parents = unsplit + list(cuts) + list(unresolved)
         if not parents:
             return {}
         protected = scene.reserved_parents() | {int(k) for k in tips}
         return review_unsplit(args, v, f, labels, az, parents, skeleton, infer,
-                              reserved=np.isin(labels, list(protected)), cuts=cuts)
+                              reserved=np.isin(labels, list(protected)), cuts=cuts, unresolved=unresolved)
 
     if not tips:
         bends = check_bends({})
@@ -318,7 +324,12 @@ def run(args):
                 if d['kind'] == 'leg' and d['status'] == 'retained'
                 and not d.get('boundaryReview') and d.get('selectedNode', d['node']) != d['distal']
                 and not records[k]['observation']['evidence'].get('ankleFrame')}
-        bends = check_bends(cuts)
+        # A missing ankle verdict should not erase independent knee evidence.
+        # Exclude explicit objections and keep this outside ankle arbitration.
+        unresolved = [int(k) for k, d in decisions.items() if d['status'] == 'review'
+                      and d['reason'] == 'insufficient evidence' and d.get('terminalCorroborated')
+                      and records[k]['observation']['evidence']['expected']['joint'] == 'ankle']
+        bends = check_bends(cuts, unresolved)
         withhold_ankles(scene, decisions, bends)
     for key, entry in decisions.items():
         entry.setdefault('selectedNode', None if entry['status'] == 'review' else entry['node'])

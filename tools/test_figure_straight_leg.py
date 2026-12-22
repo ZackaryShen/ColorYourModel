@@ -67,6 +67,26 @@ class StraightLegTest(unittest.TestCase):
         self.assertEqual(shifted['kneeSide'], result['kneeSide'])
         self.assertEqual(shifted['shin'], result['shin'])
 
+    def test_ankle_depth_jitter_beyond_open_end_keeps_the_same_cores(self):
+        v, f, selected, skeleton = specimen('joint')
+        reference = straight_regions(v, f, selected, skeleton)
+        for row in skeleton['branches'][0]['fits']:
+            row['points'][2][2] += 3.
+        moved = straight_regions(v, f, selected, skeleton)
+        for role in ('kneeSide', 'shin'):
+            self.assertEqual(reference[role], moved[role])
+
+    def test_outlying_bend_needs_a_full_view_winner_and_distinct_majority(self):
+        v, f, selected, skeleton = specimen('joint')
+        fits = skeleton['branches'][0]['fits']
+        outlier = copy.deepcopy(fits[1])
+        outlier['views'] = 'ACD'
+        outlier['points'][1][0] = 4.
+        fits.append(outlier)
+        self.assertIsNotNone(straight_regions(v, f, selected, skeleton))
+        fits[0]['views'] = 'ABD'
+        self.assertIsNone(straight_regions(v, f, selected, skeleton))
+
     def test_cylinder_and_smooth_taper_do_not_supply_a_joint(self):
         for shape in ('cylinder', 'plain_taper'):
             with self.subTest(shape=shape):
