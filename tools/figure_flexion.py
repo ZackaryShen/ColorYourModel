@@ -26,7 +26,7 @@ def _line(centers, width, axis):
     return origin, direction
 
 
-def _shaft(tri, keys, knee, end, phase):
+def _shaft(tri, keys, knee, end, phase, *, dense=False):
     delta = end - knee
     length = np.linalg.norm(delta)
     if length <= 0:
@@ -34,7 +34,12 @@ def _shaft(tri, keys, knee, end, phase):
     axis = delta / length
     origin = knee
     midpoints = tri.mean(1)
-    # Sample the middle of the bone at 5% intervals, avoiding its joints.
+    # The dense grid reaches 90% of the proposed bone to sample the span
+    # between the bend and shoe when only a short contour run stays closed.
+    if dense:
+        heights = np.arange(.2+phase/2, .91, .025)
+    else:
+        heights = np.arange(.2+phase, .86, .05)
     # The generous first-pass corridor allows pose drift. The closed
     # contour and straightness checks reject adjacent or merged surfaces.
     for _ in range(2):
@@ -42,7 +47,7 @@ def _shaft(tri, keys, knee, end, phase):
         mid = midpoints - origin
         near = np.linalg.norm(mid - (mid @ axis)[:, None]*axis, axis=1) < .6*length
         rings = []
-        for t in np.arange(.2+phase, .86, .05):
+        for t in heights:
             ring = _section(tri, keys, z, near, t*length, axis)
             if (ring is not None and ring.parent_length > .85*ring.perimeter
                     and .06*length < ring.radius < .48*length
@@ -61,9 +66,9 @@ def _shaft(tri, keys, knee, end, phase):
     return center, axis, width
 
 
-def _hinge(tri, keys, points, phase):
+def _hinge(tri, keys, points, phase, *, dense_lower=False):
     hip, knee, ankle = points[:3]
-    lower = _shaft(tri, keys, knee, ankle, phase)
+    lower = _shaft(tri, keys, knee, ankle, phase, dense=dense_lower)
     upper = _shaft(tri, keys, knee, hip, phase)
     if not lower or not upper:
         return None
@@ -78,6 +83,14 @@ def _hinge(tri, keys, points, phase):
             or np.linalg.norm(center-knee) > 1.5*max(r, s)):
         return None
     return center, u, w, r, s
+
+
+def _stable_hinges(hinges):
+    if any(hinge is None for hinge in hinges):
+        return False
+    center, u, w, r, s = hinges[0]
+    other, u2, w2, _, _ = hinges[1]
+    return np.linalg.norm(center-other) <= .25*min(r, s) and min(u @ u2, w @ w2) >= .98
 
 
 def _shaft_end(tri, keys, center, axis, radius, ankle):
@@ -169,20 +182,20 @@ def _fit_parent(xyz, f, parent, ids, tri, points, labels=None, allow_fold=False)
     keys = e[:, :, 0] * len(xyz) + e[:, :, 1]
     nearby = xyz[region]
 
-    # Shift the sample lattice by half a step. Both fits must agree to
-    # within a quarter radius, and within about eleven degrees per axis.
-    hinges = [_hinge(nearby, keys, points, phase) for phase in (0, .025)]
-    if None in hinges:
-        return None
-    center, u, w, r, s = hinges[0]
-    other, u2, w2, _, _ = hinges[1]
-    if (np.linalg.norm(center-other) > .25*min(r, s) or min(u @ u2, w @ w2) < .98):
-        return None
-
     def folded():
         if allow_fold:
             from figure_foldfoot import fold_regions
             return fold_regions(xyz, f, ids, tri, nearby, keys, points, hinges)
+
+    # Shift the sample lattice by half a step. Both fits must agree to
+    # within a quarter radius, and within about eleven degrees per axis.
+    hinges = [_hinge(nearby, keys, points, phase) for phase in (0, .025)]
+    if not _stable_hinges(hinges):
+        if not allow_fold:
+            return None
+        hinges = [_hinge(nearby, keys, points, phase, dense_lower=True) for phase in (0, .025)]
+        return folded() if _stable_hinges(hinges) else None
+    center, u, w, r, s = hinges[0]
 
     stops = [_shaft_end(nearby, keys, h[0], h[1], h[3], ankle) for h in hinges]
     if None in stops:

@@ -1,11 +1,12 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 from figure_ankle import connected
-from figure_flexion import _hinge
+from figure_flexion import _hinge, flexion_regions
 from figure_foldfoot import fold_regions
-from test_figure_flexion import circular_tube
+from test_figure_flexion import circular_tube, skeleton_for
 
 
 PATH = np.array([[-16., 0., 0.], [0., 0., 0.], [0., 0., -11.]])
@@ -59,6 +60,31 @@ class FigureFoldfootTest(unittest.TestCase):
             with self.subTest(flare=flare):
                 vertices, faces, _ = sample_leg(flare)
                 self.assertIsNone(recover(vertices, faces, PATH, np.ones(len(faces), bool)))
+
+    def test_dense_retry_requires_both_hinges_and_asymmetric_flare(self):
+        def miss_coarse_phase(tri, keys, points, phase, *, dense_lower=False):
+            if not dense_lower and phase > 0:
+                return None
+            return _hinge(tri, keys, points, phase, dense_lower=dense_lower)
+
+        vertices, faces, shoe = sample_leg('one_side')
+        skeleton = skeleton_for(PATH)
+        parent = vertices[faces].mean(1)[:, 0] > -5
+        with patch('figure_flexion._hinge', side_effect=miss_coarse_phase):
+            self.assertIsNone(flexion_regions(vertices, faces, parent, skeleton))
+            result = flexion_regions(vertices, faces, parent, skeleton, allow_fold=True)
+            self.assertIsNotNone(result)
+            self.assertFalse(np.any(shoe[result['shin']]))
+            cuff, _, _ = sample_leg('cuff')
+            self.assertIsNone(flexion_regions(cuff, faces, parent, skeleton, allow_fold=True))
+
+        def miss_second_phase(tri, keys, points, phase, *, dense_lower=False):
+            if phase > 0:
+                return None
+            return _hinge(tri, keys, points, phase, dense_lower=dense_lower)
+
+        with patch('figure_flexion._hinge', side_effect=miss_second_phase):
+            self.assertIsNone(flexion_regions(vertices, faces, parent, skeleton, allow_fold=True))
 
     def test_boot_without_parent_knee_does_not_supply_joint_evidence(self):
         vertices, faces, _ = sample_leg('one_side')
