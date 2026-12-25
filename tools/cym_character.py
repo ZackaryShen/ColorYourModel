@@ -87,7 +87,13 @@ Use outline_detail from different angles when safer. Isolate new groups for a
 multi-angle check. Undo spills. Check final labels. Report limitations in Chinese."""
 
 _COMPARE = """Adjudicate existing paint regions against a second independently produced
-candidate. Use describe_model and inspect opposed named and solid close-ups.
+candidate. Start with describe_model and rank_disagreements. Large disagreements
+include legitimate subdivisions and are priorities for inspection, not corrections.
+For uncertain pairs call locate_disagreement(parent, peer), pass the suggested
+rotate objects to rotate_model and compare named and solid close-ups. A missing
+view means you must explore another angle. When hasRemainder is false inspect the
+peer legend without alternatives; never extract a whole existing parent.
+Recheck IDs after edits. Also check small meaningful details and opposite sides.
 Treat the peer as another hypothesis. Its label IDs have different meanings. Look
 especially for a part that is merged with another in just one preview. Use inspect_peer
 on the same views to see its legend and overlap. For a plausible child preview the

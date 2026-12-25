@@ -184,7 +184,33 @@ class InspectionTests(unittest.TestCase):
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
                 self.assertEqual('inspect_peer' in tools, peer_enabled)
                 self.assertEqual('use_intersection' in tools, peer_enabled)
+                for tool in ('rank_disagreements', 'locate_disagreement'):
+                    self.assertEqual(tool in tools, peer_enabled)
+                    if peer_enabled:
+                        self.assertTrue(tools[tool].annotations.readOnlyHint)
                 if peer_enabled:
+                    ranking = await client.call_tool('rank_disagreements', {'limit': 2})
+                    self.assertFalse(ranking.isError, ranking.content)
+                    rows = json.loads(ranking.content[0].text)
+                    self.assertEqual(rows['revision'], 0)
+                    self.assertEqual(rows['order'], 'crossing')
+                    self.assertEqual(len(rows['items']), 2)
+                    self.assertGreater(rows['disputedArea'], 0)
+                    largest = await client.call_tool('rank_disagreements', {'order': 'area', 'limit': 1})
+                    self.assertEqual(len(json.loads(largest.content[0].text)['items']), 1)
+                    invalid = await client.call_tool('rank_disagreements', {'order': 'unknown'})
+                    self.assertTrue(invalid.isError)
+                    location = await client.call_tool('locate_disagreement', {'parent': 1, 'peer': 41})
+                    self.assertFalse(location.isError, location.content)
+                    cameras = json.loads(location.content[0].text)['cameras']
+                    self.assertTrue(cameras)
+                    for item in cameras:
+                        self.assertGreater(item['visibleFaces'], 0)
+                        self.assertEqual(set(item['rotate']), {'azimuth', 'elevation', 'zoom', 'focus'})
+                    # Suggested cameras alone are not evidence of review.
+                    premature = await client.call_tool('use_intersection', {'parents': [1],
+                                                       'alternatives': [41], 'name': 'Boot'})
+                    self.assertTrue(premature.isError)
                     self.assertTrue(tools['inspect_peer'].annotations.readOnlyHint)
                     self.assertFalse(tools['use_intersection'].annotations.readOnlyHint)
                     view = await client.call_tool('rotate_model', {'azimuth': 0, 'elevation': 0})

@@ -271,6 +271,33 @@ def create_server(scene):
         from cym_peer import Inspection
         review = Inspection(scene)
 
+        @server.tool(annotations=READ)
+        def rank_disagreements(limit: Annotated[StrictInt, Field(ge=1, le=12)] = 6,
+                               order: Literal['crossing', 'area'] = 'crossing') -> dict:
+            """Find named overlaps outside a one-to-one maximum-area matching.
+            Default crossing prioritizes boundaries that cut across both groups.
+            Use area to see the largest overlaps, including whole child groups.
+            Parent is a current ID and peer belongs to the other preview. This
+            ranks geometry for review without judging the better boundary."""
+            from cym_disagreements import rank_disagreements as rank
+            result = rank(scene.regions, scene.names, scene.peer, limit=limit, order=order)
+            return dict(result, order=order, revision=scene.revision)
+
+        @server.tool(annotations=READ)
+        def locate_disagreement(parent: Index, peer: Index) -> dict:
+            """Suggest up to two depth-tested views of a named overlap.
+            Pass each rotate object to rotate_model, then use inspect_peer.
+            Counts include front-facing faces and area estimates exposed surface.
+            Suggestions do not count as evidence. If hasRemainder was false,
+            inspect the full legend without alternatives and keep the parent."""
+            from cym_disagreement_views import suggest_views
+            cameras = []
+            for item in suggest_views(scene, parent, peer):
+                rotate = {key: item[key] for key in ('azimuth', 'elevation', 'zoom', 'focus')}
+                cameras.append(dict(rotate=rotate, visibleFaces=item['visibleFaces'],
+                                    visibleArea=item['visibleArea']))
+            return dict(revision=scene.revision, parent=parent, peer=peer, cameras=cameras)
+
         @server.tool(annotations=READ, structured_output=False)
         def inspect_peer(view_id: str, parents: list[Index], alternatives: list[Index] | None = None):
             """Compare a second candidate with the CURRENT named parent IDs on the same camera.
