@@ -11,7 +11,9 @@ from cym_motorcycle import record_motorcycle_assembly, motorcycle_geometry
 from cym_scene import load_mesh
 
 
-def prepare(native, source, directory, *, plate=0, assembly=False):
+def prepare(native, source, directory, *, plate=0, assembly=False, reference_patches=False):
+    if assembly and reference_patches:
+        raise ValueError('Choose either --assembly or --reference-patches')
     source = source.resolve(strict=True)
     native = native.resolve(strict=True)
     project = source.suffix.lower() == '.3mf'
@@ -23,12 +25,16 @@ def prepare(native, source, directory, *, plate=0, assembly=False):
     with TemporaryDirectory(dir=directory) as tmp:
         root = Path(tmp)
         cases = root / 'cases.json'
-        cases.write_text(json.dumps([dict(input=str(source), plate=plate if project else None)]))
+        case = dict(input=str(source), plate=plate if project else None)
+        if reference_patches:
+            case['reference_patches'] = True
+        cases.write_text(json.dumps([case]))
         env = {k: v for k, v in os.environ.items() if not k.startswith('CYM_')}
-        env.update(CYM_FUSION_CASES=str(cases), CYM_FUSION_RESULTS=tmp,
-                   CYM_REFERENCE_SOURCE=str(source), CYM_REFERENCE_PLATE=str(plate),
-                   CYM_REFERENCE_GEOMETRY_OUTPUT=str(root/'patches.json'),
-                   CYM_REFERENCE_FIXTURE=str(root/'fixture.json'))
+        env.update(CYM_FUSION_CASES=str(cases), CYM_FUSION_RESULTS=tmp)
+        if assembly:
+            env.update(CYM_REFERENCE_SOURCE=str(source), CYM_REFERENCE_PLATE=str(plate),
+                       CYM_REFERENCE_GEOMETRY_OUTPUT=str(root/'patches.json'),
+                       CYM_REFERENCE_FIXTURE=str(root/'fixture.json'))
 
         def export(test):
             result = subprocess.run([str(native), '--exact', 'commands::'+test, '--ignored'],
@@ -38,6 +44,8 @@ def prepare(native, source, directory, *, plate=0, assembly=False):
 
         export('segment::reset_tests::record_geometry_fusion_baseline')
         mesh = json.loads((root/'0.json').read_text())
+        if reference_patches and mesh.get('partitionMode') != 'reference_partition':
+            raise RuntimeError('Native CYM did not confirm reference partitioning. Rebuild the test executable.')
         if assembly:
             # The reference workflow further subdivides geometry. Keep Q0 separate.
             export('reference::source_registration_tests::record_reference_geometry_labels')
@@ -57,6 +65,8 @@ def prepare(native, source, directory, *, plate=0, assembly=False):
             raise ValueError('Input changed during extraction')
         proof = dict(sourceSha256=source_hash, nativeSha256=digest(native), plate=plate,
                      outputs={p.name: digest(p) for p in outputs})
+        if reference_patches:
+            proof['partitionMode'] = mesh['partitionMode']
         for path in outputs:
             path.rename(directory/path.name)
         (directory/'input.json').write_text(json.dumps(proof, indent=2))
@@ -69,5 +79,8 @@ if __name__ == '__main__':
     cli.add_argument('source', type=Path)
     cli.add_argument('directory', type=Path, help='New private output directory')
     cli.add_argument('--plate', type=int, default=0, help='Zero-based 3MF plate index')
-    cli.add_argument('--assembly', action='store_true', help='Use original motorcycle placements and reference patches')
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument('--assembly', action='store_true', help='Use original motorcycle placements and reference patches')
+    mode.add_argument('--reference-patches', action='store_true',
+                      help='Use native reference patches for one 3MF plate or STL')
     print(json.dumps(prepare(**vars(cli.parse_args())), indent=2))

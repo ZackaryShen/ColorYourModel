@@ -1013,6 +1013,8 @@ mod reset_tests {
         struct Case {
             input: PathBuf,
             plate: Option<usize>,
+            #[serde(default)]
+            reference_patches: bool,
         }
 
         let manifest = std::env::var_os("CYM_FUSION_CASES").expect("set CYM_FUSION_CASES");
@@ -1071,9 +1073,39 @@ mod reset_tests {
             mesh.hidden_labels.clear();
             mesh.history = Default::default();
 
-            let (result, channels, durations) =
-                run_geometry_fusion(&mut mesh, 2, 0, 5.0, &[], progress).unwrap();
-            assert_eq!(result.segment_labels.len(), mesh.faces.len());
+            let (labels, region_count, channels, compute_ms, partition_mode, parameters) =
+                if case.reference_patches {
+                    mesh.authored_assembly = None;
+                    mesh.next_manual_label = MANUAL_SEGMENT_OFFSET;
+                    let started = std::time::Instant::now();
+                    let labels = crate::segment::geometry_fusion::reference_partition(&mut mesh)
+                        .unwrap();
+                    (
+                        labels,
+                        mesh.segments.len(),
+                        None,
+                        started.elapsed().as_millis() as u64,
+                        "reference_partition",
+                        serde_json::json!({
+                            "cutThreshold": 2, "dihedralDeg": 5, "eyeSets": 0,
+                            "mergePolicy": "reference",
+                        }),
+                    )
+                } else {
+                    let (result, channels, durations) =
+                        run_geometry_fusion(&mut mesh, 2, 0, 5.0, &[], progress).unwrap();
+                    (
+                        result.segment_labels,
+                        result.region_count,
+                        Some(channels),
+                        durations[4],
+                        "q0",
+                        serde_json::json!({
+                            "cutThreshold": 2, "minRegionFaces": 0, "dihedralDeg": 5, "eyeSets": 0,
+                        }),
+                    )
+                };
+            assert_eq!(labels.len(), mesh.faces.len());
             let dest = results.join(format!("{index}.json"));
             let tmp = dest.with_extension("tmp");
             let mut writer = BufWriter::new(fs::File::create(&tmp).unwrap());
@@ -1082,22 +1114,21 @@ mod reset_tests {
                 &serde_json::json!({
                     "source": case.input,
                     "plateIndex": case.plate,
-                    "parameters": { "cutThreshold": 2, "minRegionFaces": 0, "dihedralDeg": 5, "eyeSets": 0 },
+                    "partitionMode": partition_mode,
+                    "parameters": parameters,
                     "vertices": mesh.vertices,
                     "faces": mesh.faces,
-                    "labels": result.segment_labels,
-                    "regionCount": result.region_count,
+                    "labels": labels,
+                    "regionCount": region_count,
                     "channelCounts": channels,
-                    "computeMs": durations[4],
+                    "computeMs": compute_ms,
                 }),
             ).unwrap();
             writer.flush().unwrap();
             fs::rename(tmp, dest).unwrap();
             println!(
-                "case {index}: {} faces, {} regions, {} ms",
+                "case {index}: {} faces, {region_count} regions, {compute_ms} ms [{partition_mode}]",
                 mesh.faces.len(),
-                result.region_count,
-                durations[4]
             );
         }
     }
