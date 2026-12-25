@@ -1,0 +1,115 @@
+"""Verify exploration from MCP results without copying its images into the batch manifest."""
+
+from itertools import zip_longest
+import json
+
+import numpy as np
+
+
+def _event_calls(path):
+    with path.open(encoding='utf-8') as stream:
+        for line in stream:
+            event = json.loads(line)
+            if event.get('type') == 'item.completed' and event['item']['type'] == 'mcp_tool_call':
+                item = event['item']
+                yield {key: item.get(key) for key in ('server', 'tool', 'arguments', 'status')}, item.get('result')
+
+
+def _result(result):
+    result = result or {}
+    content = result.get('content') or []
+    if result.get('isError') or result.get('is_error'):
+        return {}, False
+    data = result.get('structured_content')
+    if data is None and content and content[0]['type'] == 'text':
+        try:
+            data = json.loads(content[0]['text'])
+        except ValueError:
+            pass
+    if not isinstance(data, dict):
+        data = {}
+    # Standalone MCP Image results can arrive wrapped as a JSON tool result.
+    if data.get('isError') or data.get('is_error'):
+        return {}, False
+    blocks = content + (data.get('content') or [])
+    image = any(block['type'] == 'image' and block.get('data') for block in blocks)
+    return data, image
+
+
+def _positive(data, key):
+    value = data.get(key)
+    return type(value) in (int, float) and value > 0
+
+
+def _peer_evidence(data, image):
+    return image and (
+        any(_positive(parent, 'faceCount') for parent in data.get('parents', []))
+        or _positive(data, 'visibleFaces')
+    )
+
+
+def _measured(tool, data):
+    if tool == 'pick_surface':
+        return any(isinstance(hit, dict) and type(hit.get('face')) is int for hit in data.get('hits', []))
+    if tool == 'inspect_regions':
+        return any(_positive(row, 'face_count') for row in data.get('regions', []))
+    if tool == 'inspect_islands':
+        return _positive(data, 'face_count') or _positive(data, 'inspected_label_count')
+    if tool == 'inspect_unassigned':
+        return _positive(data, 'total_area')
+    if tool == 'query_adjacency':
+        return type(data.get('label')) is int and isinstance(data.get('neighbors'), list)
+    if tool == 'inspect_cross_section':
+        return bool(data.get('components'))
+    if tool == 'fit_limb':
+        return any(point is not None for point in data.get('points', []))
+    if tool == 'preview_relief':
+        return _positive(data, 'selectedFaces')
+    if tool in ('preview_enclosed', 'preview_seam', 'preview_subdivision'):
+        return _positive(data, 'visibleFaces')
+    return False
+
+
+def _direction(data):
+    if not data.get('content_bounds'):
+        return None
+    vector = np.asarray(data['camera']['toward_camera'], dtype=float)
+    if vector.shape != (3,) or not np.isclose(np.linalg.norm(vector), 1):
+        raise ValueError('Invalid camera direction in CYM result')
+    return vector
+
+
+def audit_events(path, trace, preview, reference_count, *, compare=False):
+    if not path.is_file():
+        raise ValueError('Missing CYM MCP event evidence')
+    directions, seen = [], set()
+    measured = inspected = compared = submitted = False
+    for expected, event in zip_longest(trace['calls'], _event_calls(path)):
+        if event is None or event[0] != expected:
+            raise ValueError('Saved trace calls differ from raw CYM MCP events')
+        call, result = event
+        if call['status'] != 'completed':
+            continue
+        tool, args = call['tool'], call['arguments']
+        data, image = _result(result)
+        if tool == 'rotate_model' and image:
+            direction = _direction(data)
+            if direction is not None:
+                if all(direction @ prev < .99999 for prev in directions):
+                    directions.append(direction)
+                measured |= data.get('filtered') is True and any(args.get(key) for key in ('only', 'hide', 'clip'))
+                inspected |= (data.get('mode') in ('labels', 'named')
+                              and data.get('revision') == preview['revision'])
+        elif tool == 'inspect_peer' and _peer_evidence(data, image):
+            compared = measured = True
+        elif tool == 'reference_image' and image:
+            seen.add(args['index'])
+        elif tool == 'submit_preview':
+            submitted = (data.get('submitted') is True and data.get('revision') == preview['revision']
+                         and data.get('faceCount') == len(preview['labels']))
+        else:
+            measured |= _measured(tool, data)
+    if compare and not compared:
+        raise ValueError('Compare stage has no successful peer inspection evidence')
+    if len(directions) < 2 or not inspected or not measured or not submitted or seen != set(range(reference_count)):
+        raise ValueError('Missing CYM result evidence for exploration or submission')

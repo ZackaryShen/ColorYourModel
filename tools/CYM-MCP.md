@@ -101,6 +101,20 @@ npm ci
 - `--character cleanup` 复核细节内的小孔和耳部。用 `preview_enclosed` 指定原标签和可接纳的目标。黄色代表候选，蓝色为目标。只考虑单个连通目标完全包围、有一圈边界、近似圆盘拓扑的紧凑小块。保留原标签最大块、开边、第三方交界和非流形邻接。单块至多为目标面积的 0.25%，每次每侧总变更上限为 1%。这是保守的试验预算，仍需辨认镶嵌、点状花纹和有意留白。
 - `fill_enclosed` 作用于所选标签在整盘的候选，包含 `hiddenFaces` 中的不可见面。先用多角度核对 `byTarget`、可见数和全盘面数。只有至少一个候选可见时才提供令牌。若预览不可信就保留原区。令牌随本工具的新预览或任何编辑失效，可撤销。工具只改变面标签。
 
+### 逐步运行与核验
+
+`cym_character_run.py` 将明确列出的阶段按顺序执行。下例第一条使用三次独立会话，第二条再使用两次。命令不会自动重试。输出目录必须是新的，任一阶段失败停止，已完成的结果保留在各自子目录。
+
+```sh
+"$PY" tools/cym_character_run.py mesh review-a --reference "$PHOTO" --stages base surface anatomy
+"$PY" tools/cym_character_run.py mesh review-b --reference "$PHOTO" \
+  --prior review-a/03-anatomy/preview.json --stages accents cleanup
+```
+
+首阶段从已有命名预览开始时使用 `--prior`，否则从 `base` 开始。阶段不能重复。只在阶段包含 `compare` 时传入 `--peer`。照片可省略或重复传入多张。批次私有目录保存参考图副本、调用结果和输入摘要，请妥善保管。批次清单为 `batch.json`。
+
+核验读取原始事件，要求看到至少两个非空视角、实际的测量或隔离、全部参考图、最后的分区预览和唯一一次提交。比较阶段还要看到另一版的有效结果。随后在初始几何上逐步回放，核对版本、原生面标签和组名。通过表示会话和回放有效。语义与边界还需单独验收。
+
 ## 独立验收
 
 在模型进程之外运行 `python tools/score_cym_astra.py frozen.json jobs scored.json --edits verified-edits.json`。每个用例放在 `jobs/<name>`。输入沿用 `score_reference_partition.py` 的清单、参考图路径和 SHA-256。采用额外细分时，提前冻结 proposalMesh 和 proposalMeshSha256，必须和 geometry 逐顶点、逐面一致。评估始终用 geometry 计算纯几何对照。
