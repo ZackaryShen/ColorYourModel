@@ -22,6 +22,30 @@ def fixture(*, fold=False):
     return vertices, faces, skeleton, regions
 
 
+def premature_ankles(*, terminal=True):
+    angles = np.linspace(0, 2*np.pi, 20, endpoint=False)
+    ring = np.column_stack((np.cos(angles), np.sin(angles), np.zeros_like(angles)))
+    vertices, faces = [], []
+    for level, z in enumerate(np.arange(4.25, -1.26, -.125)):
+        terminal_depth = max(0., .5-z) if terminal else 0.
+        radius = .65 + .03*z + .6*terminal_depth
+        vertices.extend(radius*ring + [0, 1.2*terminal_depth, z])
+        if level:
+            prev, current = (level-1)*len(ring), level*len(ring)
+            for i in range(len(ring)):
+                j = (i+1) % len(ring)
+                faces.extend([(prev+i, prev+j, current+i), (prev+j, current+j, current+i)])
+    v, f = np.array(vertices), np.array(faces)
+    z = v[f].mean(axis=1)[:, 2]
+    fits = []
+    for views, ankle in [('ABC', 1.35), ('AB', 1.40), ('AC', 1.30)]:
+        fits.append(dict(views=views, points=[[-2, 0, 8], [0, 0, 4], [0, 0, ankle], [0, 1.6, -1.]]))
+    skeleton = dict(trunk=[[0, 0, 13], [0, 0, 8]], branches=[dict(kind='leg', index=2, fits=fits)])
+    regions = dict(branch=2, center=[0, 0, 4], kneeSide=np.flatnonzero(z > 3.5).tolist(),
+                   shin=np.flatnonzero((z >= .6) & (z < 2.7)).tolist())
+    return v, f, skeleton, regions
+
+
 class KneeChainTests(unittest.TestCase):
     def test_shin_when_foot_folds_back(self):
         for fold in (False, True):
@@ -29,6 +53,41 @@ class KneeChainTests(unittest.TestCase):
                 result = chain_evidence(*fixture(fold=fold))
                 self.assertTrue(result['strong'])
                 json.dumps(result, allow_nan=False)
+
+    def test_closed_shaft_continuing_to_a_measured_ankle_refines_the_chain(self):
+        result = chain_evidence(*premature_ankles())
+        self.assertTrue(result['strong'], result)
+        corrected = [row['refinedAnkle'] for row in result['fits'] if 'refinedAnkle' in row]
+        self.assertGreaterEqual(len(corrected), 2)
+        for ankle in corrected:
+            self.assertLess(abs(ankle[2] - .5), .30)
+
+    def test_displacement_is_bounded_relative_to_the_measured_shaft(self):
+        v, f, skeleton, proposal = premature_ankles()
+        for height, accepted in ((1.75, True), (2.3, False)):
+            for fit in skeleton['branches'][0]['fits']:
+                fit['points'][2][2] = height
+            self.assertEqual(chain_evidence(v, f, skeleton, proposal)['strong'], accepted)
+
+    def test_shaft_without_a_distal_transition_cannot_refine_the_chain(self):
+        result = chain_evidence(*premature_ankles(terminal=False))
+        self.assertFalse(result['strong'], result)
+
+    def test_disconnected_distal_sections_cannot_refine_the_chain(self):
+        v, f, skeleton, proposal = premature_ankles()
+        split = np.flatnonzero(v[:, 2] == .75)
+        distal = v[f].mean(axis=1)[:, 2] < .75
+        for offset, old in enumerate(split):
+            f[distal[:, None] & (f == old)] = len(v) + offset
+        result = chain_evidence(np.vstack([v, v[split]]), f, skeleton, proposal)
+        self.assertFalse(result['strong'], result)
+
+    def test_distal_transition_cannot_certify_foot_surface_as_shin(self):
+        v, f, skeleton, proposal = premature_ankles()
+        z = v[f].mean(axis=1)[:, 2]
+        proposal['shin'] = np.flatnonzero((z < .6) & (z > -.9)).tolist()
+        result = chain_evidence(v, f, skeleton, proposal)
+        self.assertFalse(result['strong'], result)
 
     def test_single_fit_and_repeated_views_are_weak(self):
         v, f, skeleton, proposal = fixture()

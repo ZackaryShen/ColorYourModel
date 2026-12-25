@@ -45,6 +45,19 @@ def specimen(shape):
 
 
 class StraightLegTest(unittest.TestCase):
+    def test_foreshortened_toe_requires_a_consistent_terminal_direction(self):
+        from figure_straight_leg import _prior
+
+        v, f, _, sk = specimen('joint')
+        leg = sk['branches'][0]
+        for fit in leg['fits']:
+            fit['points'][3] = [-4., 0., 83.]
+        midpoints = v[f].mean(1)
+        self.assertIsNone(_prior(leg, midpoints))
+        for point in ([-14, 0, 83], [4, 0, 73], [35, 0, 83]):
+            self.assertIsNone(_prior(leg, midpoints, np.array(point)))
+        self.assertIsNotNone(_prior(leg, midpoints, np.array([4., 0., 83.])))
+
     def test_measured_turn_and_taper_produce_disjoint_review_cores(self):
         v, f, selected, skeleton = specimen('joint')
         result = straight_regions(v, f, selected, skeleton)

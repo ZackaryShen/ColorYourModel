@@ -13,8 +13,11 @@ check and one isolated shape check per eligible cut.
 With --review-knees, one additional blind request per eligible measured leg
 checks the two surface cores after whole-body approval. When the reconstructed
 chain and pelvis route agree, the visual request checks for contradictions
-instead of naming the cores. An unresolved ankle can still have a separate
-chain preview without changing the ankle decision. With no previous
+instead of naming the cores. With --reobserve one misplaced grid cell alongside
+two located views, or a panel-qualified clear reply, can trigger one
+color-swapped check from new angles. A lone four-view leg without held-out support can request one
+extra pose sweep per model with --reobserve. An unresolved ankle can still have a separate chain preview without
+changing the ankle decision. With no previous
 cut for an attempted parent, paired thigh and shin sections can also
 trigger one blind request if the shin routes toward the pelvis. A retained
 leg without an ankle frame is also checked if its entire measured shin was
@@ -32,6 +35,7 @@ import argparse
 from copy import copy
 from itertools import combinations
 import json
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -232,6 +236,30 @@ def focus_contacts(args, v, f, az, el, tips, context, keys, reports):
     return extra, merged
 
 
+def bend_review_ankles(decisions, records, routes, origins, tips):
+    """Collect unresolved ankle parents and any corroborated foot masks to exclude."""
+    unresolved = {}
+    for key, decision in decisions.items():
+        if decision['status'] != 'review' or not decision.get('terminalCorroborated'):
+            continue
+        evidence = records[key]['observation']['evidence']
+        if evidence['expected']['joint'] != 'ankle' or evidence.get('terminalConflict'):
+            continue
+        if decision['reason'] == 'insufficient evidence':
+            unresolved[int(key)] = None
+            continue
+        # A local abstention about shape leaves room for an independent
+        # review of the leg, provided the confirmed foot stays out of it.
+        local = evidence['review']
+        origin = origins.get(key) or {}
+        if (decision['reason'] == 'shape objection' and local.get('shapeDecision') == 'review'
+                and local.get('body') == 'leg' and evidence.get('geometry')
+                and routes.get(key, {}).get('kind') == 'leg'
+                and not (origin.get('roots') == 3 and origin.get('root') == 'shoulder')):
+            unresolved[int(key)] = tips[key]
+    return unresolved
+
+
 def withhold_ankles(scene, decisions, bends):
     """Withhold a contradicted boundary, never promote a disputed knee."""
     blocked = {key for key, review in bends.items()
@@ -244,6 +272,23 @@ def withhold_ankles(scene, decisions, bends):
     for entry in decisions.values():
         if not blocked.isdisjoint(entry.get('anchors', [])):
             entry.update(status='review', selectedNode=None, reason='terminal anchor withheld')
+
+
+def _second_pose(args, v, f, az, el, skeleton):
+    from figure_chain_views import match_second_pose, needs_second_pose
+    if not needs_second_pose(skeleton):
+        return {}
+    probe = copy(args)
+    probe.output = args.output / 'chain-check'
+    if args.replay:
+        probe.replay = args.replay / 'chain-check'
+    try:
+        probe.output.mkdir()
+        # Half the separation between the front and nearest side camera.
+        angles, reply = pose_views(probe, v, f, az+30, el, infer, add_grid)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    return match_second_pose(skeleton, reconstruct(v, angles, reply))
 
 
 def run(args):
@@ -266,10 +311,12 @@ def run(args):
     if review_knees:
         from figure_chain_views import chain_views
         skeleton['validationFits'] = chain_views(v, angles, reply, skeleton)
+        if args.reobserve:
+            skeleton['validationFits'].update(_second_pose(args, v, f, az, el, skeleton))
 
-    def check_bends(cuts, unresolved=()):
+    def check_bends(cuts, unresolved=None):
         from figure_knee_review import review_unsplit
-        parents = unsplit + list(cuts) + list(unresolved)
+        parents = unsplit + list(cuts) + list(unresolved or {})
         if not parents:
             return {}
         protected = scene.reserved_parents() | {int(k) for k in tips}
@@ -324,11 +371,7 @@ def run(args):
                 if d['kind'] == 'leg' and d['status'] == 'retained'
                 and not d.get('boundaryReview') and d.get('selectedNode', d['node']) != d['distal']
                 and not records[k]['observation']['evidence'].get('ankleFrame')}
-        # A missing ankle verdict should not erase independent knee evidence.
-        # Exclude explicit objections and keep this outside ankle arbitration.
-        unresolved = [int(k) for k, d in decisions.items() if d['status'] == 'review'
-                      and d['reason'] == 'insufficient evidence' and d.get('terminalCorroborated')
-                      and records[k]['observation']['evidence']['expected']['joint'] == 'ankle']
+        unresolved = bend_review_ankles(decisions, records, routes, origins, tips)
         bends = check_bends(cuts, unresolved)
         withhold_ankles(scene, decisions, bends)
     for key, entry in decisions.items():
@@ -351,7 +394,8 @@ def run(args):
             if key in bends:
                 continue
             review_leg(args, v, f, az, key, decisions[key], records[key]['observation']['evidence'],
-                       infer, reserved, skeleton)
+                       infer, reserved, skeleton,
+                       foot=tips[key] if decisions[key].get('terminalCorroborated') else None)
     scene.save(args.output/'reviewed-graph.json')
     return dict(decisions=decisions, origins=origins, terminalChecks=comparisons,
                 **(dict(bendReviews=bends) if unsplit or bends else {}),

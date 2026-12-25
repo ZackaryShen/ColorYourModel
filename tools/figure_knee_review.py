@@ -44,8 +44,10 @@ def corroborated(reply, visibility):
 
 def located_shin(reply, visibility):
     """A located shin can contradict a foot label even when the bend is uncertain."""
-    if reply.get('orange') != 'shin':
-        return False
+    return reply.get('orange') == 'shin' and _located_views(reply, visibility)
+
+
+def _located_views(reply, visibility):
     rows = reply.get('views')
     if not isinstance(rows, list):
         return False
@@ -134,6 +136,82 @@ def _route_support(f, regions, route):
     return bool((edges[:-1] & edges[1:]).any())
 
 
+def _joint_views(args, v, f, zones, az, stage, plane=None):
+    views = contact_angles(v, f, zones, az, plane=plane)
+    paths, visible = [], {}
+    for i, angle in enumerate(views, 1):
+        name = f'V{i}'
+        panels, cells = _panels(v, f, zones > 0, zones == 1, angle, whole=True)
+        visible[name] = dict(teal=cells['C']['foreign_shape'], orange=cells['C']['target_left_behind'])
+        path = args.output/f'{stage}-{name}.jpg'
+        _graph_sheet(name, panels).save(path, quality=92)
+        paths.append(path)
+    return views, paths, visible
+
+
+def _single_grid_miss(reply, visible):
+    """Only recheck one misplaced cell alongside two fully located observations."""
+    if reply.get('teal') != 'knee' or reply.get('orange') != 'shin':
+        return False
+    rows = reply.get('views')
+    if not isinstance(rows, list) or len(rows) != 3 or len(visible) != 3:
+        return False
+    pending = set(visible)
+    misses = 0
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get('view'), str):
+            return False
+        view = row['view']
+        if view not in pending:
+            return False
+        pending.remove(view)
+        for color in ('teal', 'orange'):
+            cell = row.get(color)
+            cells = visible[view][color]
+            if (not cells or not isinstance(cell, str) or len(cell) != 2
+                    or cell[0] not in 'ABC' or cell[1] not in '123'):
+                return False
+            misses += cell not in cells
+    return misses == 1
+
+
+def _panel_suffix_only(reply, visible):
+    # A panel-qualified view is not valid C-grid evidence. Request a fresh
+    # observation only if this is the sole defect in a clear response.
+    if reply.get('status') != 'clear' or not isinstance(reply.get('views'), list):
+        return False
+    rows = []
+    for row in reply['views']:
+        if not isinstance(row, dict) or not isinstance(row.get('view'), str):
+            return False
+        name, _, panel = row['view'].partition(' / ')
+        if panel not in ('W', 'C', 'I', 'R'):
+            return False
+        rows.append(dict(row, view=name))
+    return challenge_result(dict(reply, views=rows), visible)['status'] == 'clear'
+
+
+def _reobserve_grid(args, v, f, zones, az, key, infer, *, guided=False):
+    # Shift by half the contact-camera yaw step and swap colors. Require
+    # fresh localization and the opposite color assignment.
+    stage = f'recheck-{key}'
+    inverse = np.array([0, 2, 1], dtype=zones.dtype)[zones]
+    angles, paths, visible = _joint_views(args, v, f, inverse, az+15, stage)
+    result = dict(views=angles, visible=visible, swapped=True, status='review')
+    if sum(all(row.values()) for row in visible.values()) < 2:
+        return result
+    if guided:
+        prompt = CHALLENGE_PROMPT + '\nUse exactly V1, V2 or V3 as view IDs. Read cells from C only.'
+        reply = infer(args, stage, prompt, paths, [angles, visible])
+        audit = challenge_result(reply, visible)
+        return dict(result, challenge=audit, status='preview' if audit['status'] == 'clear' else 'review')
+    reply = infer(args, stage, PROMPT, paths, [angles, visible])
+    result['verdict'] = reply
+    if reply.get('orange') == 'knee' and reply.get('teal') == 'shin' and _located_views(reply, visible):
+        result['status'] = 'preview'
+    return result
+
+
 def check_regions(args, v, f, az, key, regions, infer, skeleton=None, *,
                   parent=None, ankle=None, route=None, require_chain=False):
     zones = np.zeros(len(f), np.uint8)
@@ -163,32 +241,37 @@ def check_regions(args, v, f, az, key, regions, infer, skeleton=None, *,
     if guided:
         details.update(source='skeleton', pelvisMargin=route['margin'],
                        proposedRoles=dict(kneeSide='knee', shin='shin'))
-    views = contact_angles(v, f, zones, az, plane=_bend_plane(skeleton, regions))
-    paths, visible = [], {}
-    for i, angle in enumerate(views, 1):
-        name = f'V{i}'
-        panels, cells = _panels(v, f, zones > 0, zones == 1, angle, whole=True)
-        visible[name] = dict(teal=cells['C']['foreign_shape'], orange=cells['C']['target_left_behind'])
-        path = args.output/f'joint-{key}-{name}.jpg'
-        _graph_sheet(name, panels).save(path, quality=92)
-        paths.append(path)
+    views, paths, visible = _joint_views(args, v, f, zones, az, f'joint-{key}',
+                                         _bend_plane(skeleton, regions))
     if sum(all(row.values()) for row in visible.values()) < 2:
         return dict(status='review', reason='insufficient joint visibility', **details)
     try:
         if guided:
             reply = infer(args, f'challenge-{key}', CHALLENGE_PROMPT, paths, [views, visible])
             audit = challenge_result(reply, visible)
+            if (getattr(args, 'reobserve', False) and audit['status'] == 'unavailable'
+                    and _panel_suffix_only(reply, visible)):
+                extra = _reobserve_grid(args, v, f, zones, az, key, infer, guided=True)
+                return dict(status=extra['status'], challenge=extra.get('challenge', audit),
+                            initialChallenge=audit, recheck=extra, views=views, visible=visible, **details)
             return dict(status='preview' if audit['status'] == 'clear' else 'review',
                         challenge=audit, views=views, visible=visible, **details)
         reply = infer(args, f'joint-{key}', PROMPT, paths, [views, visible])
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         # Keep the earlier whole-body result. Never persist a provider payload.
         return dict(status='review', reason='joint evidence unavailable', error=type(exc).__name__, **details)
-    return dict(status='preview' if corroborated(reply, visible) else 'review',
-                views=views, visible=visible, verdict=reply, **details)
+    result = dict(status='preview' if corroborated(reply, visible) else 'review',
+                  views=views, visible=visible, verdict=reply, **details)
+    if getattr(args, 'reobserve', False) and _single_grid_miss(reply, visible):
+        try:
+            extra = _reobserve_grid(args, v, f, zones, az, key, infer)
+            result.update(recheck=extra, status=extra['status'])
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            result['recheck'] = dict(status='review', error=type(exc).__name__)
+    return result
 
 
-def review_leg(args, v, f, az, key, decision, evidence, infer, reserved, skeleton=None):
+def review_leg(args, v, f, az, key, decision, evidence, infer, reserved, skeleton=None, *, foot=None):
     frame = evidence.get('ankleFrame')
     if (decision['kind'] != 'leg' or decision['status'] == 'review'
             or decision['selectedNode'] == decision['distal'] or decision.get('boundaryReview')
@@ -203,9 +286,19 @@ def review_leg(args, v, f, az, key, decision, evidence, infer, reserved, skeleto
     # Prefer the intersection of two measured shafts over that one-sided cue.
     if skeleton and (not regions or regions['status'] in ('tentative', 'truncated')):
         regions = flexion_regions(v, f, selected, skeleton, allow_fold=True) or regions
+    elif (skeleton and decision['status'] == 'retained' and regions.get('offsets')
+          and not regions.get('additionalKnee') and not regions.get('additionalShin')
+          and not _measured_chain(v, f, skeleton, regions, frame)):
+        # A shank-only trace can end on the edge of a flexed knee. Prefer
+        # the two-shaft pivot only when the skeleton and pelvis path agree.
+        bend = flexion_regions(v, f, selected, skeleton, allow_fold=True)
+        if bend and _measured_chain(v, f, skeleton, bend, frame)['strong']:
+            route = _chain_route(v, f, skeleton, bend, selected)
+            if _route_support(f, bend, route):
+                regions = bend
     if skeleton and decision['status'] == 'retained' and (not regions or not regions['kneeSide']):
         from figure_straight_leg import straight_regions
-        regions = straight_regions(v, f, selected, skeleton)
+        regions = straight_regions(v, f, selected, skeleton, foot=foot)
     if not regions or not regions['kneeSide']:
         return
     # A measured loop may cross other CYM labels. Do not propose any
@@ -257,12 +350,13 @@ def _cuts_through_knee(f, path, knee, foot):
     return False
 
 
-def review_unsplit(args, v, f, labels, az, parents, skeleton, infer, *, reserved=None, cuts=None, unresolved=()):
+def review_unsplit(args, v, f, labels, az, parents, skeleton, infer, *, reserved=None, cuts=None, unresolved=None):
     """Check whole-parent bends independently of any proposed ankle boundary."""
     from figure_exposure import classify_exposed_faces
     from figure_routes import root_paths
 
     cuts = cuts or {}
+    unresolved = unresolved or {}
     pending = {}
     conflicts = set()
     for label in parents:
@@ -272,6 +366,10 @@ def review_unsplit(args, v, f, labels, az, parents, skeleton, infer, *, reserved
             continue
         extra = regions.get('additionalKnee', [])
         if extra and reserved is not None and reserved[extra].any():
+            continue
+        ids = regions['kneeSide'] + regions['shin'] + extra
+        excluded = unresolved.get(label)
+        if excluded is not None and excluded[ids].any():
             continue
         if label in cuts:
             # Only challenge an ankle cut if it puts the entire measured
@@ -293,7 +391,6 @@ def review_unsplit(args, v, f, labels, az, parents, skeleton, infer, *, reserved
             if not _through_knee(f, route['path'], regions):
                 continue
             regions['additionalStatus'] = 'review'
-        ids = regions['kneeSide'] + regions['shin'] + extra
         scope = np.zeros(len(f), bool)
         scope[ids] = True
         if not classify_exposed_faces(v, f, selected=scope)[ids].all():

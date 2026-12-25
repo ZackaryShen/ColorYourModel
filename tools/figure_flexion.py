@@ -26,7 +26,7 @@ def _line(centers, width, axis):
     return origin, direction
 
 
-def _shaft(tri, keys, knee, end, phase, *, dense=False):
+def _shaft(tri, keys, knee, end, phase, *, dense=False, corridor=.6):
     delta = end - knee
     length = np.linalg.norm(delta)
     if length <= 0:
@@ -45,7 +45,7 @@ def _shaft(tri, keys, knee, end, phase, *, dense=False):
     for _ in range(2):
         z = (tri - origin) @ axis
         mid = midpoints - origin
-        near = np.linalg.norm(mid - (mid @ axis)[:, None]*axis, axis=1) < .6*length
+        near = np.linalg.norm(mid - (mid @ axis)[:, None]*axis, axis=1) < corridor*length
         rings = []
         for t in heights:
             ring = _section(tri, keys, z, near, t*length, axis)
@@ -66,10 +66,10 @@ def _shaft(tri, keys, knee, end, phase, *, dense=False):
     return center, axis, width
 
 
-def _hinge(tri, keys, points, phase, *, dense_lower=False):
+def _hinge(tri, keys, points, phase, *, dense_lower=False, isolate_upper=False):
     hip, knee, ankle = points[:3]
     lower = _shaft(tri, keys, knee, ankle, phase, dense=dense_lower)
-    upper = _shaft(tri, keys, knee, hip, phase)
+    upper = _shaft(tri, keys, knee, hip, phase, corridor=.45 if isolate_upper else .6)
     if not lower or not upper:
         return None
     a, u, r = lower
@@ -196,6 +196,11 @@ def _fit_parent(xyz, f, parent, ids, tri, points, labels=None, allow_fold=False)
     # Shift the sample lattice by half a step. Both fits must agree to
     # within a quarter radius, and within about eleven degrees per axis.
     hinges = [_hinge(nearby, keys, points, phase) for phase in (0, .025)]
+    if allow_fold and not any(hinges):
+        # A forearm or torso near a crouched thigh can dominate the broad
+        # slice. Retry inside the existing center-distance bound only when
+        # neither original phase found a hinge. Keep the shin unchanged.
+        hinges = [_hinge(nearby, keys, points, phase, isolate_upper=True) for phase in (0, .025)]
     if not _stable_hinges(hinges):
         if not allow_fold:
             return None

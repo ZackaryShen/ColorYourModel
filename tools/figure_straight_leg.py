@@ -23,7 +23,7 @@ def _near_chain(midpoints, knee, ankle, length):
                for p in (knee, (knee+ankle)/2, ankle))
 
 
-def _prior(branch, midpoints):
+def _prior(branch, midpoints, foot_center=None):
     fits = list(_fits(branch))
     if len({views for views, _ in fits}) < 2:
         return None
@@ -58,7 +58,16 @@ def _prior(branch, midpoints):
     front = toe - ankle
     front -= (front @ axis)*axis
     if np.linalg.norm(front) < .05*length:
-        return None
+        # A foreshortened toe gives no usable bend plane. The accepted
+        # terminal can disambiguate direction, never the knee position.
+        if foot_center is None:
+            return None
+        offset = foot_center - ankle
+        measured = offset - (offset @ axis)*axis
+        if (not 0 < offset @ axis < .25*length or not .05*length <= np.linalg.norm(measured) < .25*length
+                or front @ measured <= 0):
+            return None
+        front = measured
     return knee, axis, length, (ankle-knee) @ axis, front/np.linalg.norm(front)
 
 
@@ -184,7 +193,7 @@ def _measured_span(tri, keys, center, axis, radius, ankle_distance):
     return joint, depth, radius, min(end-radius, ankle_distance)
 
 
-def straight_regions(v, f, selected, skeleton):
+def straight_regions(v, f, selected, skeleton, *, foot=None):
     """Return two review cores within the retained selection if the evidence agrees."""
     if not skeleton.get('trunk') or not connected(f, selected, len(v)):
         return None
@@ -192,7 +201,13 @@ def straight_regions(v, f, selected, skeleton):
     local = f[ids].astype(np.int64)
     tri = v[local].astype(float)
     midpoints = tri.mean(1)
-    priors = [(b['index'], _prior(b, midpoints)) for b in skeleton['branches'] if b['kind'] == 'leg']
+    foot_center = None
+    if foot is not None and foot.any() and not (foot & selected).any() and connected(f, foot, len(v)):
+        a, b, c = v[f[foot]].astype(float).transpose(1, 0, 2)
+        areas = np.linalg.norm(np.cross(b-a, c-a), axis=1)
+        if areas.sum() > 0:
+            foot_center = np.average((a+b+c)/3, weights=areas, axis=0)
+    priors = [(b['index'], _prior(b, midpoints, foot_center)) for b in skeleton['branches'] if b['kind'] == 'leg']
     matches = [(index, prior) for index, prior in priors if prior is not None]
     if len(matches) != 1:
         return None

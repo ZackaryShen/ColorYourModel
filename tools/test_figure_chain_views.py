@@ -41,3 +41,20 @@ class HeldOutChainTest(unittest.TestCase):
     def test_existing_alternatives_are_not_counted_again(self):
         self.skeleton['branches'][0]['fits'].append(dict(sources=dict(A=0, B=0, C=1)))
         self.assertFalse(self.validate())
+
+    def test_new_sweep_pairs_by_position_and_rejects_rivals_and_swapped_feet(self):
+        from figure_chain_views import match_second_pose
+
+        row = dict(views='ABCD', points=self.xyz.tolist())
+        left = dict(index=2, kind='leg', fits=[row])
+        other = dict(index=3, kind='leg', fits=[row])
+        first = dict(branches=[left])
+        alternate = dict(branches=[other])
+        self.assertEqual(match_second_pose(first, alternate)[2][0]['views'], 'EFGH')
+        for a, b in ((dict(branches=[left, other]), alternate),
+                     (first, dict(branches=[other, left])),
+                     (dict(first, validationFits={2: [row]}), alternate)):
+            self.assertEqual(match_second_pose(a, b), {})
+        wrong = copy.deepcopy(alternate)
+        wrong['branches'][0]['fits'][0]['points'][3][0] += 4.
+        self.assertEqual(match_second_pose(first, wrong), {})

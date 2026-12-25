@@ -4,7 +4,7 @@ from itertools import combinations
 
 import numpy as np
 
-from figure_ankle import _section
+from figure_ankle import _components, _section
 
 
 def _fits(branch):
@@ -112,6 +112,86 @@ def _shaft_sections(v, f, shin_ids, padding):
     return v[f], edge_keys, selected[keep]
 
 
+def _anchor_component(keys, eligible, anchor_faces):
+    """Keep the triangles reachable through shared edges inside the traced corridor."""
+    ids = np.flatnonzero(eligible)
+    unique, inverse = np.unique(keys[ids], return_inverse=True)
+    adjacency = inverse.reshape(-1, 3)[:, [[0, 1], [0, 2]]].reshape(-1, 2)
+    labels = _components(adjacency, len(unique))
+    anchored = labels[np.searchsorted(unique, keys[anchor_faces[0], 0])]
+    result = np.zeros(len(keys), bool)
+    result[ids] = labels[inverse.reshape(-1, 3)[:, 0]] == anchored
+    return result
+
+
+def _distal_ankle(mesh, center, points):
+    """Extend an early visual ankle only to a measured shaft-to-foot transition."""
+    _, _, ankle, toe = points
+    length = np.linalg.norm(ankle-center)
+    if length <= 0:
+        return None
+    axis = (ankle-center)/length
+    tri, keys, belongs = mesh
+    heights = (tri-center) @ axis
+    start, anchor = .60*length, .80*length
+    a = _section(tri, keys, heights, belongs, start, axis)
+    if not a or a.parent_length < .5*a.perimeter:
+        start, anchor = anchor, length
+        a = _section(tri, keys, heights, belongs, start, axis)
+    b = _section(tri, keys, heights, belongs, anchor, axis, keep_faces=True)
+    if (not a or not b or a.parent_length < .5*a.perimeter or b.parent_length < .5*b.perimeter
+            or not .75*a.radius <= b.radius <= 1.10*a.radius):
+        return None
+    drift = (b.center-a.center)/(anchor-start) - axis
+    if np.linalg.norm(drift) > .25 or np.linalg.norm(b.center-center-anchor*axis) > .5*b.radius:
+        return None
+
+    # Bound displacement by 40% of the shorter measured bone, not the
+    # prematurely truncated shin. Solve h - length <= .40*h for h, with
+    # half a sample of rounding room. Look past it only to verify the flare.
+    step = .25*b.radius
+    upper = np.linalg.norm(points[1]-points[0])
+    limit = min(length/(1-.40), length + .40*upper) + step/2
+    stop = min(limit + 3*step, (toe-center) @ axis)
+    if stop <= length + 2*step:
+        return None
+    midpoints = tri.mean(axis=1)
+    along = (midpoints-center) @ axis
+    expected = b.center + (along-anchor)[:, None]*(axis+drift)
+    corridor = ((np.linalg.norm(midpoints-expected, axis=1) < 2.5*b.radius)
+                & (heights.max(axis=1) > anchor) & (heights.min(axis=1) < stop))
+    corridor[b.faces] = True
+    corridor = _anchor_component(keys, corridor, b.faces)
+    taper = (b.radius-a.radius)/(anchor-start)
+    last_shaft = None
+    transition = 0
+    for height in np.arange(anchor+step, stop, step):
+        section = _section(tri, keys, heights, corridor, height, axis)
+        if not section or section.parent_length < .75*section.perimeter:
+            return None
+        expected_center = b.center + (height-anchor)*(axis+drift)
+        expected_radius = b.radius + (height-anchor)*taper
+        shift = section.center-expected_center
+        offset = np.linalg.norm(shift)
+        # A narrowing shaft may continue past the supplied landmark. To
+        # locate its end, require widening plus a shift toward the foot.
+        growth = section.radius-expected_radius
+        if offset <= .25*b.radius and abs(growth) <= .12*b.radius:
+            if transition:
+                return None
+            correction = np.linalg.norm(section.center-ankle)
+            within = height > length and correction <= .40*min(upper, height) + step/2
+            last_shaft = section.center if within else None
+        elif (last_shaft is not None and .12*b.radius < offset <= b.radius
+              and growth > .12*b.radius and shift @ (toe-expected_center) > 0):
+            transition += 1
+            if transition == 2:
+                return last_shaft
+        elif transition or offset > .5*b.radius or abs(growth) > .25*b.radius:
+            return None
+    return None
+
+
 def _ambiguous_sections(mesh, center, points):
     _, knee, ankle, _ = points
     length = np.linalg.norm(ankle-center)
@@ -182,7 +262,8 @@ def chain_evidence(v, f, skeleton, regions):
     if knee is None or shin is None or not set(knee_ids).isdisjoint(shin_ids):
         return dict(strong=False, reason='missing or overlapping surface cores')
 
-    reports, support, contradictions = [], [], {}
+    reports, checks, contradictions = [], [], {}
+    mesh = None
     trunk_length = np.linalg.norm(trunk[1]-trunk[0])
     for views, points in _fits(target[0]):
         if np.linalg.norm(points[0]-trunk[1]) > 1.5*trunk_length:
@@ -191,24 +272,42 @@ def chain_evidence(v, f, skeleton, regions):
         report, accepted = _support(center, knee, shin, points, views)
         reports.append(report)
         if report['strong']:
-            support.append(accepted)
+            checks.append((report, accepted, points))
         else:
             flipped, _ = _support(center, shin, knee, points, views)
             conflict = 'surface roles are reversed' if flipped['strong'] else report.get('contradiction')
             if conflict:
                 contradictions.setdefault(conflict, []).append(accepted)
+            elif (report.get('compactKneeArea', 0) >= .90
+                  and report['shinArea'] < .80 and report['shinLateralOffset'] <= .20):
+                if mesh is None:
+                    padding = max(np.linalg.norm(row[2]-center) for _, row in _fits(target[0]))
+                    mesh = _shaft_sections(v, f, shin_ids, padding)
+                ankle = _distal_ankle(mesh, center, points)
+                if ankle is None:
+                    continue
+                refined = points.copy()
+                refined[2] = ankle
+                updated, corrected = _support(center, knee, shin, refined, views)
+                if updated['strong']:
+                    report.update(updated, refinedAnkle=ankle.tolist(), rawShinArea=report['shinArea'])
+                    checks.append((report, corrected, points))
     result = dict(strong=False, branch=regions['branch'], fits=reports)
     for reason, contradicted in contradictions.items():
         if _consistent_support(contradicted):
             return dict(result, conflict=True, reason=reason)
+    support = [match for _, match, _ in checks]
     if not _consistent_support(support):
         return dict(result, reason='insufficient consistent multi-view chain support')
 
-    padding = max(np.linalg.norm(points[2]-center) for _, points, _ in support)
-    mesh = _shaft_sections(v, f, shin_ids, padding)
+    if mesh is None:
+        padding = max(np.linalg.norm(points[2]-center) for _, points, _ in support)
+        mesh = _shaft_sections(v, f, shin_ids, padding)
     ambiguous, aligned = [], []
-    for report, match in zip((row for row in reports if row['strong']), support):
+    for report, match, raw in checks:
         count = _ambiguous_sections(mesh, center, match[1])
+        if raw is not match[1]:
+            count = max(count, _ambiguous_sections(mesh, center, raw))
         report['ambiguousShinSections'] = count
         (ambiguous if count >= 2 else aligned).append(match)
     if _consistent_support(ambiguous):
