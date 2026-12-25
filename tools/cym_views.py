@@ -32,6 +32,25 @@ class _Frame:
     scale: float
 
 
+@dataclass(frozen=True)
+class _View:
+    azimuth: float
+    elevation: float
+    zoom: float
+    focus: np.ndarray | None
+    clip: np.ndarray | None
+    only: np.ndarray | None
+    hide: np.ndarray | None
+
+
+def _snapshot(values, dtype=None):
+    if values is None:
+        return None
+    copy = np.array(values, dtype=dtype, copy=True)
+    copy.setflags(write=False)
+    return copy
+
+
 def _camera(azimuth, elevation):
     az, el = np.deg2rad([azimuth, elevation])
     right = np.array([np.cos(az), np.sin(az), 0])
@@ -147,9 +166,12 @@ class Views:
     Camera angles are degrees. Azimuth zero looks from -Y and elevation 90 from +Z.
     Projection of a world vector p is (p - origin) @ basis.T * pixels_per_unit
     plus [width/2, height/2, 0]. The depth axis points toward the camera.
+    An optional history retains camera parameters for the latest nonempty views.
     """
 
-    def __init__(self, v, f, labels):
+    def __init__(self, v, f, labels, *, history_size: int = 0):
+        if history_size < 0:
+            raise ValueError("history_size must be nonnegative")
         vertices, f = np.asarray(v), np.asarray(f)
         if (vertices.ndim != 2 or vertices.shape[1] != 3 or not len(vertices)
                 or not np.isfinite(vertices).all()):
@@ -171,6 +193,8 @@ class Views:
             length = np.linalg.norm(normals, axis=1, keepdims=True)
             self._normals[start:stop] = normals / np.maximum(length, 1e-25)
         self._frames = OrderedDict()
+        self._history = OrderedDict()
+        self._history_size = history_size
         self._lock = Lock()
         self.set_labels(labels)
 
@@ -183,6 +207,7 @@ class Views:
         with self._lock:
             self._labels = labels
             self._frames.clear()
+            self._history.clear()
 
     def _project(self, azimuth, elevation, zoom, focus):
         if not np.isfinite([azimuth, elevation, zoom]).all() or zoom <= 0:
@@ -209,6 +234,56 @@ class Views:
             raise ValueError("camera focus exceeds the supported projection range")
         return screen, basis, origin, scale
 
+    def _raster_frame(self, view, labels):
+        screen, basis, origin, scale = self._project(
+            view.azimuth, view.elevation, view.zoom, view.focus,
+        )
+
+        face_ids = self._face_ids
+        if view.only is not None or view.hide is not None:
+            selected = np.ones(len(face_ids), dtype=bool)
+            if view.only is not None:
+                selected &= np.isin(labels, view.only)
+            if view.hide is not None:
+                selected &= ~np.isin(labels, view.hide)
+            face_ids = face_ids[selected]
+        plane = None
+        clip = view.clip
+        if clip is not None:
+            if clip.shape != (4,) or not np.isfinite(clip).all() or not np.any(clip[:3]):
+                raise ValueError("clip must be a finite [nx, ny, nz, d] with a nonzero normal")
+            clip = clip / np.abs(clip[:3]).max()
+            direction = basis @ clip[:3]
+            cutoff = scale * (clip[3] - clip[:3] @ origin) + direction[:2].sum() * SIZE / 2
+            plane = (*direction, cutoff)
+
+        ids, depth = _rasterize(screen, self._f, face_ids, plane)
+        return _Frame(ids, depth, basis, origin, scale)
+
+    def _remember_frame(self, view_id, frame):
+        self._frames[view_id] = frame
+        self._frames.move_to_end(view_id)
+        if len(self._frames) > CACHE_SIZE:
+            self._frames.popitem(last=False)
+
+    def _get_frame(self, view_id, *, touch=False):
+        with self._lock:
+            labels = self._labels
+            frame = self._frames.get(view_id)
+            if frame is not None:
+                if touch:
+                    self._frames.move_to_end(view_id)
+                return frame, labels
+            view = self._history[view_id]
+
+        frame = self._raster_frame(view, labels)
+        with self._lock:
+            # A label update or a newer render can expire the view during reconstruction.
+            if self._history.get(view_id) is not view:
+                raise KeyError(view_id)
+            self._remember_frame(view_id, frame)
+        return frame, labels
+
     def render(self, azimuth, elevation, *, only=None, hide=None, focus=None,
                zoom=1., clip=None, mode="solid", colors: dict[int, str] | None = None):
         """Return a JPEG and JSON-ready camera metadata. The clip keeps n·p <= d.
@@ -218,42 +293,27 @@ class Views:
         azimuth, elevation, zoom = float(azimuth), float(elevation), float(zoom)
         if mode not in ("solid", "labels"):
             raise ValueError("mode must be solid or labels")
+        view = _View(azimuth, elevation, zoom, _snapshot(focus, float), _snapshot(clip, float),
+                     _snapshot(only), _snapshot(hide))
         with self._lock:
             labels = self._labels
-        screen, basis, origin, scale = self._project(azimuth, elevation, zoom, focus)
-
-        face_ids = self._face_ids
-        if only is not None or hide is not None:
-            selected = np.ones(len(face_ids), dtype=bool)
-            if only is not None:
-                selected &= np.isin(labels, np.asarray(only))
-            if hide is not None:
-                selected &= ~np.isin(labels, np.asarray(hide))
-            face_ids = face_ids[selected]
-        plane = None
-        if clip is not None:
-            clip = np.asarray(clip, dtype=float)
-            if clip.shape != (4,) or not np.isfinite(clip).all() or not np.any(clip[:3]):
-                raise ValueError("clip must be a finite [nx, ny, nz, d] with a nonzero normal")
-            clip = clip / np.abs(clip[:3]).max()
-            direction = basis @ clip[:3]
-            cutoff = scale * (clip[3] - clip[:3] @ origin) + direction[:2].sum() * SIZE / 2
-            plane = (*direction, cutoff)
-
-        ids, depth = _rasterize(screen, self._f, face_ids, plane)
-        jpeg = _image(ids, depth, self._normals, basis, labels, mode, colors)
-        view_id = uuid4().hex
-        origin = origin.copy()
-        with self._lock:
-            if labels is not self._labels:
-                raise RuntimeError("region labels changed during rendering, request a fresh view")
-            self._frames[view_id] = _Frame(ids, depth, basis, origin, scale)
-            if len(self._frames) > CACHE_SIZE:
-                self._frames.popitem(last=False)
-        visible = ids >= 0
+        frame = self._raster_frame(view, labels)
+        basis = frame.basis
+        jpeg = _image(frame.ids, frame.depth, self._normals, basis, labels, mode, colors)
+        visible = frame.ids >= 0
         xs = np.flatnonzero(visible.any(axis=0))
         ys = np.flatnonzero(visible.any(axis=1))
         bounds = [int(xs[0]), int(ys[0]), int(xs[-1]), int(ys[-1])] if len(xs) else None
+        view_id = uuid4().hex
+        with self._lock:
+            if labels is not self._labels:
+                raise RuntimeError("region labels changed during rendering, request a fresh view")
+            self._remember_frame(view_id, frame)
+            if self._history_size and bounds is not None:
+                self._history[view_id] = view
+                if len(self._history) > self._history_size:
+                    expired, _ = self._history.popitem(last=False)
+                    self._frames.pop(expired, None)
         return jpeg, {
             "view_id": view_id,
             "width": SIZE,
@@ -262,11 +322,11 @@ class Views:
             "content_bounds": bounds,
             "camera": {
                 "projection": "orthographic",
-                "origin": origin.tolist(),
+                "origin": frame.origin.tolist(),
                 "right": basis[0].tolist(),
                 "down": basis[1].tolist(),
                 "toward_camera": basis[2].tolist(),
-                "pixels_per_unit": scale,
+                "pixels_per_unit": frame.scale,
                 "center_pixel": [SIZE / 2, SIZE / 2],
                 "azimuth": azimuth,
                 "elevation": elevation,
@@ -274,18 +334,14 @@ class Views:
         }
 
     def visible_faces(self, view_id):
-        """Return sorted production face IDs from the cached view's visible pixels."""
-        with self._lock:
-            frame = self._frames[view_id]
+        """Return sorted production face IDs from the view's visible pixels."""
+        frame, _ = self._get_frame(view_id)
         return _visible_face_ids(frame.ids)
 
     def label_raster(self, view_id):
         """Return a face raster copy, its row-major visible labels, and a pseudocolor JPEG."""
-        with self._lock:
-            frame = self._frames[view_id]
-            self._frames.move_to_end(view_id)
-            ids = frame.ids.copy()
-            labels = self._labels
+        frame, labels = self._get_frame(view_id, touch=True)
+        ids = frame.ids.copy()
         jpeg = _image(ids, frame.depth, self._normals, frame.basis, labels, "labels", None)
         return ids, labels[ids[ids >= 0]], jpeg
 
@@ -300,11 +356,11 @@ class Views:
         delta = points.astype(float) - points[0]
         if np.linalg.matrix_rank(delta) < 2:
             raise ValueError('Outline must enclose an area')
-        with self._lock:
-            if view_id not in self._frames:
-                raise ValueError('Render a current close-up before outlining')
-            ids = self._frames[view_id].ids
-            labels = self._labels
+        try:
+            frame, labels = self._get_frame(view_id)
+        except KeyError:
+            raise ValueError('Render a current close-up before outlining') from None
+        ids = frame.ids
         mask = Image.new('1', (SIZE, SIZE))
         ImageDraw.Draw(mask).polygon([tuple(p) for p in points.tolist()], fill=1)
         visible = ids >= 0
@@ -320,10 +376,7 @@ class Views:
 
     def pick(self, view_id, x, y):
         """Return a world point from the center of a JPEG pixel, or None on background."""
-        with self._lock:
-            frame = self._frames[view_id]
-            self._frames.move_to_end(view_id)
-            labels = self._labels
+        frame, labels = self._get_frame(view_id, touch=True)
         if (isinstance(x, (bool, np.bool_)) or isinstance(y, (bool, np.bool_))
                 or not isinstance(x, (int, np.integer)) or not isinstance(y, (int, np.integer))
                 or not (0 <= x < SIZE and 0 <= y < SIZE)):

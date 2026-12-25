@@ -178,7 +178,25 @@ class PreviewTests(unittest.TestCase):
                     self.assertTrue(bad.isError)
                 extra = await client.call_tool('propose_parts', dict(height=5))
                 self.assertTrue(extra.isError)
-                ok = await client.call_tool('submit_preview', dict(revision=0, rationale='test'))
+                islands = await client.call_tool('inspect_islands', dict(label=1))
+                self.assertEqual(json.loads(islands.content[0].text)['island_count'], 1)
+                survey = await client.call_tool('inspect_unassigned', dict(limit=1))
+                self.assertEqual(json.loads(survey.content[0].text)['regions'][0]['label'], 1)
+                bad = await client.call_tool('partition_surface',
+                    dict(parents=[1], seeds={'top': [2], 'bottom': [0]}))
+                self.assertTrue(bad.isError)
+                picked = await client.call_tool('pick_surface',
+                    dict(view_id=frame, pixels=[[145, 145], [620, 620]]))
+                a, b = [hit['face'] for hit in json.loads(picked.content[0].text)['hits']]
+                self.assertNotEqual(a, b)
+                split = await client.call_tool('partition_surface',
+                    dict(parents=[1], seeds={'top': [a], 'bottom': [b]}))
+                self.assertFalse(split.isError, split.content)
+                self.assertEqual(json.loads(split.content[0].text)['changedFaces'], 12)
+                stale = await client.call_tool('submit_preview', dict(revision=1, rationale='test'))
+                self.assertTrue(stale.isError)
+                await client.call_tool('rotate_model', dict(azimuth=120, elevation=40, mode='named'))
+                ok = await client.call_tool('submit_preview', dict(revision=1, rationale='test'))
                 self.assertFalse(ok.isError)
 
         asyncio.run(exercise())

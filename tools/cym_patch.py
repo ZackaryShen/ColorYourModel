@@ -7,6 +7,25 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
 
+def native_edge_keys(start, end):
+    return ((np.minimum(start, end).astype(np.uint64) << 32)
+            | np.maximum(start, end).astype(np.uint64))
+
+
+def native_manifold_edges(faces):
+    """Return paired flat face-edge slots with exactly two opposite incidences."""
+    edge_start = faces.ravel()
+    edge_end = faces[:, [1, 2, 0]].ravel()
+    keys = native_edge_keys(edge_start, edge_end)
+    order = np.argsort(keys, kind='stable')
+    ordered = keys[order]
+    offsets = np.r_[0, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1, len(ordered)]
+    pairs = offsets[:-1][np.diff(offsets) == 2]
+    a, b = order[pairs], order[pairs + 1]
+    paired = (a // 3 != b // 3) & (edge_start[a] == edge_end[b]) & (edge_start[a] != edge_end[a])
+    return a[paired], b[paired]
+
+
 def patch_faces(v, f, labels, seed, angle, first, end):
     """Return sorted uint32 face IDs reachable from seed inside [first, end).
 
@@ -55,17 +74,9 @@ def patch_faces(v, f, labels, seed, angle, first, end):
 
     # Count every incidence before the material and range filter. A third face
     # from outside the requested part still makes the indexed edge ambiguous.
-    edge_start = faces.ravel()
-    edge_end = faces[:, [1, 2, 0]].ravel()
-    keys = (np.minimum(edge_start, edge_end).astype(np.uint64) << 32) | np.maximum(edge_start, edge_end).astype(np.uint64)
-    order = np.argsort(keys)
-    ordered = keys[order]
-    offsets = np.r_[0, np.flatnonzero(ordered[1:] != ordered[:-1]) + 1, len(ordered)]
-    pairs = offsets[:-1][np.diff(offsets) == 2]
-    a, b = order[pairs], order[pairs + 1]
+    a, b = native_manifold_edges(faces)
     left, right = a // 3, b // 3
     allowed = ((left >= first) & (left < end) & (right >= first) & (right < end)
-               & (left != right) & (edge_start[a] == edge_end[b]) & (edge_start[a] != edge_end[a])
                & (labels[left] == labels[seed]) & (labels[right] == labels[seed]))
     left, right = left[allowed] - first, right[allowed] - first
 

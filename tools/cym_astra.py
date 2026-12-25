@@ -90,9 +90,17 @@ def main():
     parser.add_argument('--reference', type=Path, action='append', default=[])
     parser.add_argument('--assembly', type=Path)
     parser.add_argument('--prior', type=Path)
-    parser.add_argument('--task', required=True)
+    from cym_character import STAGES, character_task
+    intent = parser.add_mutually_exclusive_group(required=True)
+    intent.add_argument('--task')
+    intent.add_argument('--character', choices=STAGES, help='Run one character pass')
     opts = parser.parse_args()
-    print(json.dumps(run(opts.mesh, opts.reference, opts.directory, opts.task, assembly=opts.assembly, prior=opts.prior), indent=2))
+    try:
+        task = character_task(opts.character, opts.prior) if opts.character else opts.task
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(json.dumps(run(opts.mesh, opts.reference, opts.directory, task,
+                         assembly=opts.assembly, prior=opts.prior), indent=2))
 
 
 if __name__ == '__main__':

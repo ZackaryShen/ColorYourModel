@@ -137,3 +137,37 @@ class SemanticTests(unittest.TestCase):
             self.scene.render(0, 0, mode='named')
         with self.assertRaises(ValueError):
             self.scene.submit(0, 'no visible groups yet')
+
+    def test_surface_claim_extends_existing_name_protects_rest_and_replays(self):
+        s = self.scene
+        s.modify('claim', groups={'collar': [1000], 'jacket': [3]})
+        start = s.regions.labels.copy()
+        params = dict(parents=[3], seeds={'collar': [4], '?': [5]}, crease=8.)
+        response = s.modify('surface', **params)
+        self.assertEqual(response['changedFaces'], 1)
+        self.assertEqual(response['sizes'], {'collar': 1, '?': 1})
+        expected = start.copy()
+        expected[4] = 1000
+        np.testing.assert_array_equal(s.regions.labels, expected)
+        self.assertEqual(s.names, {1000: 'collar', 3: 'jacket'})
+        replay = Scene(s.output.parent / 'model.json')
+        for item in json.loads(json.dumps(s.steps)):
+            replay.modify(item['operation'], **item['parameters'])
+        np.testing.assert_array_equal(replay.regions.labels, expected)
+        self.assertEqual(replay.names, s.names)
+        s.modify('undo')
+        np.testing.assert_array_equal(s.regions.labels, start)
+
+    def test_surface_claim_drops_empty_parent_and_keeps_invalid_attempts_atomic(self):
+        s = self.scene
+        s.modify('claim', groups={'whole': [3]})
+        for seeds in ({'': [4], '?': [5]}, {'a': [4]}, {'a': [4], 'b': [2]},
+                      {'whole': [4], '?': [5]}, {'a': [4], 'b': [4]}):
+            with self.assertRaises(ValueError):
+                s.modify('surface', parents=[3], seeds=seeds)
+            self.assertEqual(s.revision, 1)
+            self.assertEqual(s.names, {3: 'whole'})
+            np.testing.assert_array_equal(s.regions.labels, self.original)
+        s.modify('surface', parents=[3], seeds={'a': [4], 'b': [5]})
+        self.assertEqual(s.names, {1001: 'a', 1002: 'b'})
+        self.assertNotIn(3, s.regions.labels)

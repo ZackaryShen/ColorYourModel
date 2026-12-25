@@ -84,7 +84,7 @@ class Scene:
 
         self.v, self.f, self.base = load_mesh(mesh)
         self.regions = Regions(self.v, self.f, self.base.copy())
-        self.views = Views(self.v, self.f, self.regions.labels)
+        self.views = Views(self.v, self.f, self.regions.labels, history_size=24)
         self.references, self.output = references, output
         self.assembly = assembly
         self.revision = 0
@@ -181,6 +181,10 @@ class Scene:
             elif operation == 'patch':
                 result = self.materials.apply(**params)
                 params = dict(params, seed=result['seed'], angle=result['angle'])
+            elif operation == 'surface':
+                from cym_semantics import partition
+                self.names, stats = partition(self.regions, self.names, **params)
+                result = dict(names=self.names, **stats)
             elif operation == 'outline':
                 from cym_semantics import outline
                 self.names, target = outline(self.regions, self.names, **params)

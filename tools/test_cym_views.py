@@ -155,6 +155,87 @@ class TestViews(unittest.TestCase):
         with self.assertRaises(KeyError):
             shared.pick(initial["view_id"], 383, 383)
 
+    def test_history_restores_all_view_queries_with_original_camera_and_filters(self):
+        vertices = np.vstack([self.vertices, self.vertices[3:] + [0, -1, 0],
+                              self.vertices[3:] + [0, -.5, 0]])
+        faces = np.arange(12, dtype=np.uint32).reshape(4, 3)
+        views = Views(vertices, faces, [37, 920, 51, 61], history_size=24)
+        only, hide = np.array([37, 920, 61]), [61]
+        focus, clip = [.12, -.5, .04], [2., -2., 0., 2.]
+        _, meta = views.render(12, 6, mode="labels", colors={37: "#abcdef"},
+                               focus=focus, zoom=1.25, clip=clip, only=only, hide=hide)
+        view_id = meta["view_id"]
+        ids, labels, jpeg = views.label_raster(view_id)
+        np.testing.assert_array_equal(views.visible_faces(view_id), [0, 1])
+        hits = np.argwhere(ids == 1)
+        y, x = hits[len(hits) // 2]
+        point = views.pick(view_id, x, y)
+        self.assertEqual((point["face"], point["label"]), (1, 920))
+        polygon = [[0, 0], [767, 0], [767, 767], [0, 767]]
+        only[:] = 0
+        hide[:] = [920, 37]
+        focus[:] = [10., 10., 10.]
+        clip[-1] = -100.
+
+        def evict_raster():
+            with patch("cym_views._image", return_value=b""):
+                for _ in range(CACHE_SIZE):
+                    views.render(0, 0, only=[])
+            self.assertNotIn(view_id, views._frames)
+
+        evict_raster()
+        with patch("cym_views._image") as image:
+            self.assertEqual(views.pick(view_id, x, y), point)
+            self.assertIsNone(views.pick(view_id, 0, 0))
+            image.assert_not_called()
+        evict_raster()
+        np.testing.assert_array_equal(views.visible_faces(view_id), [0, 1])
+        evict_raster()
+        self.assertEqual(views.outline_faces(view_id, polygon, [920]), [1])
+        evict_raster()
+        restored_ids, restored_labels, restored_jpeg = views.label_raster(view_id)
+        np.testing.assert_array_equal(restored_ids, ids)
+        np.testing.assert_array_equal(restored_labels, labels)
+        self.assertEqual(restored_jpeg, jpeg)
+        self.assertEqual(len(views._frames), CACHE_SIZE)
+
+    def test_history_expires_in_render_order_after_24_nonempty_views(self):
+        views = Views(self.vertices, self.faces, [37, 920], history_size=24)
+        with patch("cym_views._image", return_value=b""):
+            first = views.render(0, 0, zoom=.05)[1]["view_id"]
+            empty = views.render(0, 0, only=[])[1]["view_id"]
+            later = [views.render(az, 0, zoom=.05)[1]["view_id"] for az in range(23)]
+            self.assertEqual(views.pick(first, 383, 383)["face"], 1)
+            with self.assertRaises(KeyError):
+                views.pick(empty, 383, 383)
+            views.render(24, 0, zoom=.05)
+        with self.assertRaises(KeyError):
+            views.pick(first, 383, 383)
+        self.assertEqual(views.pick(later[0], 383, 383)["face"], 1)
+
+    def test_history_is_invalidated_during_reconstruction_if_labels_change(self):
+        views = Views(self.vertices, self.faces, [37, 920], history_size=24)
+        with patch("cym_views._image", return_value=b""):
+            first = views.render(0, 0, zoom=.05)[1]["view_id"]
+            for _ in range(CACHE_SIZE):
+                current = views.render(0, 0, zoom=.05)[1]["view_id"]
+
+        raster_frame = views._raster_frame
+
+        def rasterize_and_relabel(view, labels):
+            frame = raster_frame(view, labels)
+            views.set_labels([1, 2])
+            return frame
+
+        with patch.object(views, "_raster_frame", side_effect=rasterize_and_relabel):
+            with self.assertRaises(KeyError):
+                views.pick(first, 383, 383)
+        for view_id in (first, current):
+            with self.assertRaises(KeyError):
+                views.pick(view_id, 383, 383)
+        _, fresh = views.render(0, 0, zoom=.05)
+        self.assertEqual(views.pick(fresh["view_id"], 383, 383)["label"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

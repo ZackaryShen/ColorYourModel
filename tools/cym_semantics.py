@@ -102,3 +102,34 @@ def outline(regions, names, parents, name, faces):
     if not set(parents) <= set(np.unique(labels)):
         raise ValueError('Use whole-region grouping for a complete parent')
     return {**names, dest: name}, dest
+
+
+def partition(regions, names, parents, seeds, crease=8.0):
+    """Resolve surface competition into named labels while retaining abstentions."""
+    from cym_surface import compete
+
+    if len(seeds) < 2 or any(not key.strip() or key.strip() != key or len(key) > 96
+                             for key in seeds):
+        raise ValueError('Use at least two short competing names, including ? if uncertain')
+    assignment, stats = compete(regions, parents, seeds, crease)
+    labels = regions.labels
+    available = {name: label for label, name in names.items()}
+    next_id = int(labels.max()) + 1
+    mapping = [0]
+    for name in seeds:
+        if name == '?':
+            mapping.append(0)
+            continue
+        if name not in available:
+            if next_id >= 2**32:
+                raise ValueError('No sequential label IDs available')
+            available[name] = next_id
+            next_id += 1
+        mapping.append(available[name])
+    targets = np.asarray(mapping, dtype=np.uint32)[assignment]
+    move = (targets > 0) & (targets != labels)
+    if not move.any():
+        raise ValueError('The sampled groups already match the surface partition')
+    labels[move] = targets[move]
+    remaining = set(np.unique(labels))
+    return {k: name for name, k in available.items() if k in remaining}, stats

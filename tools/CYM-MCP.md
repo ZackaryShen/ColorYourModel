@@ -62,6 +62,23 @@ npm ci
 - 整块都有依据时，给 `reassign_patch` 传最近一次预览的标识、已有材质编号和依据。换角度复查，越界就撤销。装配空间的修改保留原盘面序。验收仍需用 `rotate_model` 查看至少两个不同方向，最后一次修改后要在原盘查看 labels。
 - `revert_preview` 可撤销最近四步或重置。提交前用 labels 模式检查当前版本。`submit_preview` 只写一次，不能覆盖原文件。
 
+### 三维表面竞争与分步检查
+
+可以用 `--character` 替代手写任务。每条命令只发起一次 Astra 会话。按需要选择复核步骤，复核可从任意同网格的命名预览开始。示例中重复使用同一张参考图。没有照片时可移除所有 `--reference`。
+
+```sh
+"$PY" tools/cym_astra.py mesh base-1 --character base --reference "$PHOTO"
+"$PY" tools/cym_astra.py mesh surface-1 --character surface --reference "$PHOTO" --prior base-1/preview.json
+"$PY" tools/cym_astra.py mesh joints-1 --character anatomy --reference "$PHOTO" --prior surface-1/preview.json
+"$PY" tools/cym_astra.py mesh details-1 --character detail --reference "$PHOTO" --prior joints-1/preview.json
+```
+
+- 首轮 `base` 先判断盘上有哪些角色部位、衣物和配件。用 `surface` 查找色块漏选、多个部位粘连和特效遮挡。用 `anatomy` 复核腕踝、头发与皮肤、成对肢体等关系。用 `detail` 检查可见的小特征。模型有权保留不确定区域。
+- `inspect_unassigned` 按未命名面积选出主要区域，将 0 号单列。返回的镜头参数可配合 `rotate_model` 隔离检查。`inspect_islands` 不传标签时汇总前 64 个命名区的连通性。次大块面积占比至少 10% 或存在不超过 3 面的小块时提示复核。传标签可查看该区各块的面积和镜头。连通块可来自成对的衣袖，也可能来自同一对象的断面，须结合上下文判断。
+- 对混合区用 `pick_surface` 在多个方向采样。当前版本保留最近 24 个非空镜头，常驻 6 张光栅。改动后重取视图，原始面编号不变。`partition_surface` 只允许本会话已拾取的原生面编号作种子。参数 `parents` 是允许修改的正标签列表，`seeds` 把各目标名称映射到面编号数组。保留名称 `?` 代表维持现状。可用原名保留一侧，另起名字分离对侧。
+- 种子仅沿所选父区内的有效原生共边竞争。排除退化面、相同方向的共边、非流形边和纯顶点接触。距离在相邻三角面展开后跨有限共边计算，乘以 `1 + crease × (1 − cos θ) / 2`，θ 为两面法向夹角。默认 `crease=8`，直角处代价是平面上的 5 倍，设为 0 可只看表面距离。每次最多 200 万父区面、64 组、4096 个种子。无种子的独立块保持不变。只有一种种子的连通块会全部被该类占据，需在交界两侧都采样，回看另一面并视情况撤销。
+- `"$PY" tools/cym_compare.py mesh run-a/preview.json run-b/preview.json` 在相同网格和初始标签指纹上按原始面面积比较两版。几何指标以最大总 IoU 一一匹配并按两版组数较大者平均。严格同名指标只统一大小写与空格，按名称并集平均。未匹配的区域记零。另列同名、异名、仅一侧命名和两边均未命名的面积占比。两次结果可能犯同一个错误，稳定性与对照标注的准确率须分别报告。
+
 ## 独立验收
 
 在模型进程之外运行 `python tools/score_cym_astra.py frozen.json jobs scored.json --edits verified-edits.json`。每个用例放在 `jobs/<name>`。输入沿用 `score_reference_partition.py` 的清单、参考图路径和 SHA-256。采用额外细分时，提前冻结 proposalMesh 和 proposalMeshSha256，必须和 geometry 逐顶点、逐面一致。评估始终用 geometry 计算纯几何对照。
