@@ -1,10 +1,10 @@
 """Reusable single-pass instructions for independent CYM character reviews."""
 
-_NAMES = """Use readable English part names with words separated by spaces.
+_NAME_STYLE = """Use readable English part names with words separated by spaces.
 Use full anatomical sides first when established (left forearm, right sleeve).
-Avoid codes, joined words and L/R suffixes. Verify the side on the subject.
-Review nameFormatHints from describe_model before renaming, they do not prove identity.
-Keep existing spelling when adding faces to an existing group."""
+Avoid codes, joined words and L/R suffixes. Verify the side on the subject."""
+_NAME_HINTS = "Review nameFormatHints from describe_model before renaming, they do not prove identity."
+_KEEP_NAMES = "Keep existing spelling when adding faces to an existing group."
 
 _BASE = """Segment the entire character plate. The pose, anatomy and visible print parts
 outrank conventional body proportions or height. The subject may be stylized, armored,
@@ -100,9 +100,11 @@ on the same views to see its legend and overlap. For a plausible child preview t
 cyan intersection via alternatives on two angles 35-65 degrees apart. Only extract it
 with use_intersection if the 3D shape agrees. Check that the remainder is coherent.
 Verify hidden surfaces from another direction. For partial coverage extend the specific
-feature with outline_detail or absorb_gaps if safe. Correct names with rename_regions.
+feature with outline_detail or absorb_gaps if safe. Preserve names on unchanged regions.
+Choose descriptive names when geometry supports a split, a new group or a merge.
 For footwear verify straps, soles and skin individually. Preserve unrelated anatomy.
-Check named and label views. Undo spills. Report limitations in Chinese."""
+Check named and label views. Undo spills. Report limitations in Chinese. In the final
+report, list name-only suggestions separately with the current name, proposed name and evidence."""
 
 _ACCENTS = """Look for missing painted accents on a character, using the white model
 and references. Start from describe_model, then inspect two whole named views and
@@ -251,4 +253,9 @@ def character_task(stage, prior=None):
     if (prior is None) != (stage == 'base'):
         raise ValueError('Use base without --prior; all review stages require --prior')
     target = '32-45' if stage in ('base', 'compare', 'trim', 'accents', 'scenery', 'cleanup', 'retrace', 'boundaries') else '25-35'
-    return _NAMES + '\n' + STAGES[stage] + f' Aim for {target} calls. Reserve the last three for inspection and submission.'
+    naming = [_NAME_STYLE]
+    if stage != 'compare':
+        naming.append(_NAME_HINTS)
+    naming.append(_KEEP_NAMES)
+    return ('\n'.join([*naming, STAGES[stage]])
+            + f' Aim for {target} calls. Reserve the last three for inspection and submission.')

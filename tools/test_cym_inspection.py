@@ -174,16 +174,27 @@ class InspectionTests(unittest.TestCase):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
-        async def connect(peer_enabled):
-            cmd = [str(Path(__file__).with_name('cym_mcp.py')), str(self.mesh), '--prior', str(self.prior)]
+        async def connect(peer_enabled, *, defer_renames=False):
+            cmd = ['-B', str(Path(__file__).with_name('cym_mcp.py')), str(self.mesh), '--prior', str(self.prior)]
             if peer_enabled:
                 cmd.extend(['--peer', str(self.peer)])
+            if defer_renames:
+                cmd.append('--defer-renames')
             server = StdioServerParameters(command=sys.executable, args=cmd)
             async with stdio_client(server) as (rx, tx), ClientSession(rx, tx) as client:
                 await client.initialize()
                 tools = {tool.name: tool for tool in (await client.list_tools()).tools}
                 self.assertEqual('inspect_peer' in tools, peer_enabled)
                 self.assertEqual('use_intersection' in tools, peer_enabled)
+                self.assertEqual('rename_regions' in tools, not defer_renames)
+                info = await client.call_tool('describe_model', {})
+                self.assertFalse(info.isError, info.content)
+                description = json.loads(info.content[0].text)
+                self.assertEqual(description['names'], {str(key): name for key, name in self.names.items()})
+                self.assertEqual('nameFormatHints' in description, not defer_renames)
+                if defer_renames:
+                    for tool in tools.values():
+                        self.assertNotIn('rename_regions', tool.description or '')
                 for tool in ('rank_disagreements', 'locate_disagreement'):
                     self.assertEqual(tool in tools, peer_enabled)
                     if peer_enabled:
@@ -223,10 +234,23 @@ class InspectionTests(unittest.TestCase):
                     result = await client.call_tool('use_intersection', {'parents': [1],
                                                                          'alternatives': [41], 'name': 'Boot'})
                     self.assertTrue(result.isError)
+                    if defer_renames:
+                        view = await client.call_tool('rotate_model', {'azimuth': 35, 'elevation': 0})
+                        view_id = json.loads(view.content[0].text)['view_id']
+                        candidate = await client.call_tool('inspect_peer', {'view_id': view_id,
+                                                                            'parents': [1], 'alternatives': [41]})
+                        self.assertTrue(json.loads(candidate.content[0].text)['ready'])
+                        result = await client.call_tool('use_intersection', {'parents': [1],
+                                                             'alternatives': [41], 'name': 'Boot'})
+                        self.assertFalse(result.isError, result.content)
+                        self.assertEqual(json.loads(result.content[0].text)['changedFaces'], 2)
+                rename = await client.call_tool('rename_regions', {'names': {'Outer Panel': 1}})
+                self.assertEqual(rename.isError, defer_renames)
 
         async def exercise():
             await connect(False)
             await connect(True)
+            await connect(True, defer_renames=True)
 
         asyncio.run(exercise())
 

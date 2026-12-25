@@ -25,7 +25,8 @@ def digest(path):
         return hashlib.file_digest(src, 'sha256').hexdigest()
 
 
-def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=None, peer=None):
+def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=None, peer=None,
+        defer_renames=False):
     if peer and not prior:
         raise ValueError('--peer requires --prior')
     mesh = mesh.resolve()
@@ -41,6 +42,8 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
         args.extend(['--prior', str(prior.resolve(strict=True))])
     if peer:
         args.extend(['--peer', str(peer.resolve(strict=True))])
+    if defer_renames:
+        args.append('--defer-renames')
     for ref in references:
         args.extend(['--reference', str(ref.resolve())])
     config = 'mcp_servers.cym.'
@@ -57,6 +60,8 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
         meta['prior'] = dict(file=str(prior.resolve()), sha256=digest(prior))
     if peer:
         meta['peer'] = dict(file=str(peer.resolve()), sha256=digest(peer))
+    if defer_renames:
+        meta['deferRenames'] = True
     (directory/'request.json').write_text(json.dumps(meta, indent=2))
     started = time.monotonic()
     timed_out = False
@@ -113,8 +118,10 @@ def main():
         task = character_task(opts.character, opts.prior) if opts.character else opts.task
     except ValueError as exc:
         parser.error(str(exc))
-    print(json.dumps(run(opts.mesh, opts.reference, opts.directory, task,
-                         assembly=opts.assembly, prior=opts.prior, peer=opts.peer), indent=2))
+    options = dict(assembly=opts.assembly, prior=opts.prior, peer=opts.peer)
+    if opts.character == 'compare':
+        options['defer_renames'] = True
+    print(json.dumps(run(opts.mesh, opts.reference, opts.directory, task, **options), indent=2))
 
 
 if __name__ == '__main__':

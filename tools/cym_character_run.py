@@ -71,11 +71,13 @@ def _snapshot_references(paths, directory):
     return snapshots, mapping
 
 
-def _audit_stage(directory, scene, trace, reference_count, inputs):
+def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare):
     request = _read(directory / 'request.json')
     for field in ('inputs', 'prior', 'peer'):
         if request.get(field) != inputs.get(field):
             raise ValueError(f'Request input mismatch: {field}')
+    if request.get('deferRenames', False) is not compare:
+        raise ValueError('Request mode mismatch: deferRenames')
     if _read(directory / 'trace.json') != trace:
         raise ValueError('Returned trace differs from the saved trace')
 
@@ -89,11 +91,13 @@ def _audit_stage(directory, scene, trace, reference_count, inputs):
     if trace.get('timedOut'):
         raise ValueError('Stage timed out')
     audit_trace(trace, preview, reference_count)
-    audit_events(directory / 'events.jsonl', trace, preview, reference_count, compare='peer' in inputs)
+    audit_events(directory / 'events.jsonl', trace, preview, reference_count, compare=compare)
 
     labels, names, output_digest = read_preview(output, scene)
     if output_digest != output_snapshot['sha256']:
         raise ValueError('Preview changed during local verification')
+    if compare and any(step['operation'] == 'rename' for step in preview['steps']):
+        raise ValueError('Compare stage must defer standalone rename steps')
     for step in preview['steps']:
         scene.modify(step['operation'], **step['parameters'])
     if (scene.revision != preview['revision'] or not np.array_equal(scene.regions.labels, labels)
@@ -136,7 +140,8 @@ def run_batch(mesh, directory, stages, *, references=(), prior=None, peer=None, 
     for row in rows:
         stage = row['stage']
         folder = Path(row['directory'])
-        stage_peer = peer if stage == 'compare' else None
+        compare = stage == 'compare'
+        stage_peer = peer if compare else None
         inputs = {'inputs': fixed_inputs}
         if prior_input:
             inputs['prior'] = prior_input
@@ -153,9 +158,12 @@ def run_batch(mesh, directory, stages, *, references=(), prior=None, peer=None, 
             task = character_task(stage, prior)
             row['requests'] = 1
             _write_manifest(directory, manifest)
-            trace = runner(mesh, references, folder, task, prior=prior, peer=stage_peer)
+            options = dict(prior=prior, peer=stage_peer)
+            if compare:
+                options['defer_renames'] = True
+            trace = runner(mesh, references, folder, task, **options)
             _check_files(watched)
-            output = _audit_stage(folder, scene, trace, len(references), inputs)
+            output = _audit_stage(folder, scene, trace, len(references), inputs, compare=compare)
             _check_files(watched)
             row['output'] = output
         except Exception as error:

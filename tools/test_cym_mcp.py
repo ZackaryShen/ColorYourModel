@@ -153,6 +153,26 @@ class PreviewTests(unittest.TestCase):
         self.assertTrue(trace['timedOut'])
         self.assertNotEqual(trace['returncode'], 0)
 
+    def test_astra_defers_renames_only_when_requested(self):
+        prior = self.root / 'prior.json'
+        peer = self.root / 'peer.json'
+        prior.write_text('{}')
+        peer.write_text('{}')
+        for defer_renames in (False, True):
+            with self.subTest(defer_renames=defer_renames):
+                job = self.root / f'job-{defer_renames}'
+                kwargs = {'defer_renames': True} if defer_renames else {}
+                with patch('cym_astra.subprocess.run', side_effect=subprocess.TimeoutExpired('codex', 1)) as run_process:
+                    with self.assertRaisesRegex(RuntimeError, 'No completed preview'):
+                        run(self.mesh, [], job, 'inspect', prior=prior, peer=peer, **kwargs)
+                cmd, = run_process.call_args.args
+                server_args = json.loads(next(item.split('=', 1)[1] for item in cmd
+                                              if item.startswith('mcp_servers.cym.args=')))
+                self.assertEqual('--defer-renames' in server_args, defer_renames)
+                request = json.loads((job / 'request.json').read_text())
+                self.assertIs(request.get('deferRenames'), True if defer_renames else None)
+                self.assertEqual(request['peer']['file'], str(peer.resolve()))
+
     @unittest.skipUnless(importlib.util.find_spec('mcp'), 'Install requirements-cym-mcp.txt')
     def test_stdio(self):
         from mcp import ClientSession, StdioServerParameters

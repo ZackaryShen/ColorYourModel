@@ -48,8 +48,9 @@ class CharacterBatchTests(unittest.TestCase):
     def events(folder):
         return [json.loads(line) for line in (folder / 'events.jsonl').read_text().splitlines()]
 
-    def fake_runner(self, mesh, references, folder, task, *, prior, peer, edit=True, inspect_peer=True):
-        self.calls.append((folder, prior, peer, task))
+    def fake_runner(self, mesh, references, folder, task, *, prior, peer, edit=True, inspect_peer=True,
+                    defer_renames=False, rename_peer=False):
+        self.calls.append((folder, prior, peer, task, defer_renames))
         folder.mkdir()
         output = folder / 'preview.json'
         scene = Scene(mesh, references=references, output=output, prior=prior, peer=peer)
@@ -58,6 +59,8 @@ class CharacterBatchTests(unittest.TestCase):
         for field, path in (('prior', prior), ('peer', peer)):
             if path:
                 meta[field] = dict(file=str(path), sha256=digest(path))
+        if defer_renames:
+            meta['deferRenames'] = True
         self.write(folder / 'request.json', meta)
 
         calls, events = [], []
@@ -85,11 +88,11 @@ class CharacterBatchTests(unittest.TestCase):
                 params = dict(parents=[1], alternatives=[42], name='Boot')
                 result = scene.modify('intersection', **params)
                 record('use_intersection', result, **params)
-        elif prior:
+        if (prior and not peer) or rename_peer:
             params = dict(names={'Checked Body': 1})
             result = scene.modify('rename', **params)
             record('rename_regions', result, **params)
-        else:
+        elif not prior:
             params = dict(groups={'Body': [1]})
             result = scene.modify('group', **params)
             record('assign_materials', result, **params)
@@ -127,7 +130,12 @@ class CharacterBatchTests(unittest.TestCase):
             self.assertEqual(row['output']['sha256'], digest(Path(row['output']['file'])))
             self.assertEqual(call[3], character_task(stage, prior=call[1]))
         self.assertEqual(compare['inputs']['peer']['sha256'], digest(self.peer))
+        self.assertEqual([call[-1] for call in self.calls], [False, False, True])
+        for row in (base, anatomy):
+            self.assertNotIn('deferRenames', json.loads((Path(row['directory']) / 'request.json').read_text()))
+        self.assertIs(json.loads((Path(compare['directory']) / 'request.json').read_text())['deferRenames'], True)
         final = json.loads(Path(compare['output']['file']).read_text())
+        self.assertNotIn('deferRenames', final)
         self.assertEqual(final['labels'], [2] + [1] * 11)
         self.assertEqual(final['names'], {'1': 'Checked Body', '2': 'Boot'})
 
@@ -264,6 +272,30 @@ class CharacterBatchTests(unittest.TestCase):
         self.assertEqual(result['stages'][0]['output']['sha256'], digest(self.directory / '01-compare' / 'preview.json'))
         preview = json.loads((self.directory / '01-compare' / 'preview.json').read_text())
         self.assertEqual(preview['revision'], 0)
+
+    def test_compare_rejects_explicit_rename_without_rewriting_candidate(self):
+        runner = partial(self.fake_runner, edit=False, rename_peer=True)
+        with self.assertRaisesRegex(RuntimeError, 'Compare stage.*rename'):
+            self.run_batch(['compare'], prior=self.prior, peer=self.peer, runner=runner)
+        result = self.manifest()
+        self.assertEqual(result['failedStage'], 'compare')
+        row, = result['stages']
+        preview = json.loads(Path(row['output']['file']).read_text())
+        self.assertEqual(preview['steps'], [dict(operation='rename', parameters=dict(names={'Checked Body': 1}))])
+        self.assertEqual(preview['names'], {'1': 'Checked Body'})
+        self.assertEqual(preview['labels'], [1] * 12)
+
+    def test_compare_requires_the_request_flag(self):
+        def runner(mesh, refs, folder, task, **kwargs):
+            trace = self.fake_runner(mesh, refs, folder, task, **kwargs)
+            path = folder / 'request.json'
+            meta = json.loads(path.read_text())
+            meta.pop('deferRenames', None)
+            self.write(path, meta)
+            return trace
+
+        with self.assertRaisesRegex(RuntimeError, 'Request.*deferRenames'):
+            self.run_batch(['compare'], prior=self.prior, peer=self.peer, runner=runner)
 
     def test_audit_requires_real_exploration_evidence(self):
         def runner(mesh, refs, folder, task, **kwargs):

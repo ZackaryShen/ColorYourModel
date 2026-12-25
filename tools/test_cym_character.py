@@ -38,4 +38,23 @@ class CharacterTests(unittest.TestCase):
                 cym_astra.main()
             run.assert_called_once_with(Path('mesh'), [], Path('output'),
                                         character_task('compare', Path('first')),
+                                        assembly=None, prior=Path('first'), peer=Path('second'), defer_renames=True)
+
+
+    def test_custom_peer_task_keeps_default_rename_behavior(self):
+        args = ['cym_astra', 'mesh', 'output', '--task', 'Check the names',
+                '--prior', 'first', '--peer', 'second']
+        with patch.object(cym_astra, 'run', return_value={}) as run, patch('builtins.print'):
+            with patch.object(sys, 'argv', args):
+                cym_astra.main()
+            run.assert_called_once_with(Path('mesh'), [], Path('output'), 'Check the names',
                                         assembly=None, prior=Path('first'), peer=Path('second'))
+
+    def test_compare_reports_name_suggestions_separately(self):
+        prior = Path('preview.json')
+        task = character_task('compare', prior)
+        self.assertNotIn('rename_regions', task)
+        self.assertNotIn('nameFormatHints', task)
+        self.assertIn('Chinese', task)
+        self.assertIn('separately', task)
+        self.assertIn('nameFormatHints', character_task('anatomy', prior))
