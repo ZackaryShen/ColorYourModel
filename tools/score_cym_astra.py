@@ -10,7 +10,7 @@ from cym_scene import Scene, load_mesh
 from cym_views import _camera
 from score_reference_partition import read_json, score
 
-MEASURE = {'inspect_folds', 'preview_wrap', 'preview_subdivision', 'preview_retrace', 'preview_seam',
+MEASURE = {'inspect_folds', 'preview_groove', 'preview_wrap', 'preview_subdivision', 'preview_retrace', 'preview_seam',
            'preview_enclosed', 'preview_relief', 'inspect_peer', 'inspect_islands', 'inspect_unassigned', 'inspect_regions', 'pick_surface',
            'query_adjacency', 'inspect_cross_section',
            'fit_limb', 'inspect_assembly', 'preview_patch'}

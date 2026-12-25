@@ -191,9 +191,52 @@ fasteners against their own vest or coat donor separately. Keep unrelated labels
 intact, skip uncertain areas and flat printed marks. Review final named views,
 submit once and explain any limits in Chinese."""
 
+_GROOVES = """Check fine sculpted lines that are missing between existing painted details.
+Orient to the head using pick_surface and close-ups. Compare solid, named, and
+inspect_folds at the SAME camera. Look above each upper lash row toward the brow
+for a second distinct sculpted eyelid crease. This is a narrow arc, separate from
+the hair texture and the eyelash itself. Skip smooth surfaces. If a continuous
+groove is visible, inspect each side independently at zoom where the line spans
+roughly half the image. Compare it from a second angle about 30 degrees away.
+Use preview_groove with two unfiltered views, the skin parent, a path along the
+blue valley on the first view, and a pixel toward its steep bank (usually brow
+side for an eyelid crease). Trace only the arc, stopping before it joins other
+creases. Name the feature, e.g. left eyelid crease. Check both cyan views for
+spill. Use apply_boundary only if supported. For a failed fit adjust the view
+or shorten the path, then skip if still uncertain. Recheck in profile. Do not
+invent eyes or mark every wrinkle. Preserve existing names, lips and lashes.
+Check final named and label views. Submit once and report in Chinese."""
+
+_TAILORING = """Review outerwear as separate layers. Compare solid and named close-ups of
+the chest from front, profile and above. Inspect folds to identify a real folded
+lapel between a neckline and an outer coat. Check the tip and the return to the
+collar. Some smooth coats have no sculpted lapels. Do not mark an imaginary seam.
+If a physical lapel exists, outline its visible extent from the clearest angle
+inside the coat only. Use the same name around the edge, protecting buttons,
+neckwear and the shirt. Inspect the back and side of the garment for missed
+matching fasteners. On clear raised fasteners use preview_relief on the garment
+and extend the exact existing label with apply_relief. Check for spill with a
+side and isolated view. Keep unresolved folds and accessories as they were.
+Finish with named and labels views and report limitations in Chinese."""
+
+_JOINTS = """Check ankle-to-heel boundaries from both sides, especially where the foot
+bends relative to the shin. Do not infer upright posture or assign by height.
+Isolate each foot and its own lower leg with the shoe separately visible. Turn
+to the rear, both profiles and the underside. Find the rear edge of the heel,
+arch, toes and ankle connection by picking native faces. Check folds for real
+sole or strap edges. Only edit if a foot includes an obvious leg fragment or
+the shin includes the heel. Give the rounded heel to the foot, respecting
+ankle motion. Preserve existing straps, soles and other labels. For a small
+visible error use outline_detail on a close-up with the sole wrong parent and
+the exact existing target name. Inspect the change from another direction.
+For a large curved error use partition_surface only if the two adjacent regions
+have clear boundaries and several anchors each. Avoid changes to other feet.
+Undo spill, inspect final labels, submit once and report uncertainty in Chinese."""
+
 STAGES = {'base': _BASE, 'surface': _SURFACE, 'anatomy': _ANATOMY, 'detail': _DETAIL,
           'trim': _TRIM, 'compare': _COMPARE, 'accents': _ACCENTS, 'scenery': _SCENERY,
-          'cleanup': _CLEANUP, 'retrace': _RETRACE, 'boundaries': _BOUNDARIES, 'wrap': _WRAP}
+          'cleanup': _CLEANUP, 'retrace': _RETRACE, 'boundaries': _BOUNDARIES, 'wrap': _WRAP,
+          'grooves': _GROOVES, 'tailoring': _TAILORING, 'joints': _JOINTS}
 
 
 def character_task(stage, prior=None):

@@ -160,6 +160,17 @@ def create_server(scene):
         return [json.dumps(info), *[Image(data=jpeg, format='jpeg') for jpeg in images]]
 
     @server.tool(annotations=READ, structured_output=False)
+    def preview_groove(view_ids: list[str], parent: Index, path: list[tuple[Index, Index]],
+                       side: tuple[Index, Index], name: str):
+        """Preview one steep wall of a sculpted groove. Provide 2-4 unfiltered
+        close-ups 20-160 degrees apart. First view should face the surrounding surface.
+        Trace 2-32 [x,y] points along the blue valley in inspect_folds on that FIRST
+        view, in order. Set side to one pixel clearly toward the desired bank off the
+        middle of that line. Give a new name or reuse an exact existing name. Cyan
+        marks the proposed destination. Check both images before apply_boundary."""
+        return boundary_images(boundary.groove(view_ids, parent, path, side, name))
+
+    @server.tool(annotations=READ, structured_output=False)
     def preview_wrap(view_ids: list[str], donor: Index, targets: list[Index]):
         """Follow existing raised details over their sidewalls to the concave root.
         Use one named donor and 1-12 existing detail IDs with 2-4 current unfiltered
@@ -201,7 +212,7 @@ def create_server(scene):
 
     @server.tool(annotations=EDIT)
     def apply_boundary(preview: str) -> dict:
-        """Use the latest supported preview_wrap, preview_subdivision, preview_retrace or preview_seam
+        """Apply the most recent groove, wrap, subdivision, retrace or seam preview
         at this revision. Includes reported hidden faces. Review other angles after editing."""
         return boundary.apply(preview)
 

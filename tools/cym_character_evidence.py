@@ -65,7 +65,7 @@ def _measured(tool, data):
         return any(point is not None for point in data.get('points', []))
     if tool == 'preview_relief':
         return _positive(data, 'selectedFaces')
-    if tool in ('preview_enclosed', 'preview_retrace', 'preview_seam', 'preview_subdivision', 'preview_wrap'):
+    if tool in ('preview_enclosed', 'preview_retrace', 'preview_seam', 'preview_subdivision', 'preview_groove', 'preview_wrap'):
         return _positive(data, 'visibleFaces')
     return False
 

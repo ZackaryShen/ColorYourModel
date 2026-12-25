@@ -11,6 +11,7 @@ from cym_boundary_preview import BoundaryPreview
 from cym_scene import Scene
 from cym_views import SIZE
 import test_cym_detail_repair as detail_cases
+import test_cym_groove as groove_cases
 import test_cym_snap as seam_cases
 import test_cym_wrap as wrap_cases
 from test_cym_subdivision import patch_mesh
@@ -201,6 +202,46 @@ class BoundaryMCPTests(BoundaryFixture):
         self.replay(scene, 'outline')
         self.call('revert_preview', action='undo')
         np.testing.assert_array_equal(scene.regions.labels, scene.base)
+
+    def groove_inputs(self):
+        mesh, across, along = groove_cases._mesh(angle=15.)
+        scene = self.mesh_scene(mesh.v, mesh.f, mesh.regions.labels, mesh.names)
+        self.use_server(scene)
+        first, other = (self.call('rotate_model', azimuth=0, elevation=el)[0] for el in (90, 55))
+        trace = [groove_cases._pixel(first, 0., t, across, along) for t in (-.9, 0., .9)]
+        return scene, dict(view_ids=[first['view_id'], other['view_id']],
+                           path=trace, side=groove_cases._pixel(first, .08, 0., across, along),
+                           parent=groove_cases._PARENT, name='pocket welt')
+
+    def test_mcp_groove_requires_two_views_and_replays_the_authorized_side(self):
+        scene, args = self.groove_inputs()
+        proposal, images = self.call('preview_groove', **args)
+        self.assertEqual(len(images), 2)
+        self.assertGreater(proposal['selectedFaces'], 0)
+        self.assertEqual(proposal['hiddenFaces'], 0)
+        self.assertIsInstance(proposal['preview'], str)
+        self.assertNotIn(args['name'], scene.names.values())
+        np.testing.assert_array_equal(scene.regions.labels, scene.base)
+        row, _ = self.call('apply_boundary', preview=proposal['preview'])
+        self.assertEqual(row['changedFaces'], proposal['selectedFaces'])
+        self.assertEqual(scene.names[row['label']], args['name'])
+        self.replay(scene, 'outline')
+        self.call('revert_preview', action='undo')
+        np.testing.assert_array_equal(scene.regions.labels, scene.base)
+        self.assertNotIn(args['name'], scene.names.values())
+
+    def test_mcp_groove_blocks_unsupported_and_conflicting_proposals(self):
+        scene, args = self.groove_inputs()
+        valid, _ = self.call('preview_groove', **args)
+        for override in (dict(view_ids=args['view_ids'][:1]), dict(name='?'),
+                         dict(name=scene.names[args['parent']])):
+            with self.assertRaises(self.tool_error):
+                self.call('preview_groove', **{**args, **override})
+        with self.assertRaises(self.tool_error):
+            self.call('apply_boundary', preview=valid['preview'])
+        flat, _ = self.call('preview_groove', **{**args, 'path': [[15, 130], [100, 130]]})
+        self.assertIsNone(flat['preview'])
+        self.assertEqual(flat['selectedFaces'], 0)
 
     def wrap_views(self, azimuths=(0, 180), **options):
         return [self.call('rotate_model', azimuth=azimuth, elevation=50,

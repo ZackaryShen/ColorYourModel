@@ -24,7 +24,7 @@ class BoundaryPreview:
         self.scene = scene
         self.pending = None
 
-    def _show(self, view_ids, selection, stats, op, params, components=None):
+    def _show(self, view_ids, selection, stats, op, params, components=None, new_name=None):
         scene = self.scene
         directions = _directions(scene, view_ids)
         labels = scene.regions.labels
@@ -33,7 +33,12 @@ class BoundaryPreview:
         for target, faces in selection.items():
             proposed[faces] = target
             changed[faces] = True
-        colors = named_colors(labels, scene.names)
+        names = scene.names
+        if new_name:
+            names = {**names, **new_name}
+        colors = named_colors(labels, names)
+        if new_name:
+            colors.update(dict.fromkeys(new_name, '#00dcf0'))
         views, pictures, valid = [], [], []
         observed = np.zeros_like(changed)
         for view_id, direction in zip(view_ids, directions):
@@ -66,10 +71,29 @@ class BoundaryPreview:
             token = uuid4().hex
             self.pending = (token, scene.revision, op, params)
         total, visible = int(changed.sum()), int((observed & changed).sum())
-        legend = {t: [scene.names[t], colors[t]] for t in selection}
+        legend = {t: [names[t], colors[t]] for t in selection}
         return dict(stats, preview=token, revision=scene.revision, selectedFaces=total,
                     visibleFaces=visible, hiddenFaces=total-visible, cameras=views,
                     updatedLegend=legend), pictures
+
+    def groove(self, view_ids, parent, path, side, name):
+        from cym_groove import propose_groove
+        from cym_preview import name_key
+        self.pending = None
+        if len(view_ids) < 2:
+            raise ValueError('Inspect the wall from two or more directions')
+        _directions(self.scene, view_ids)
+        names = self.scene.names
+        target = next((i for i, n in names.items() if name_key(n) == name_key(name)),
+                      int(self.scene.regions.labels.max()) + 1)
+        if (not name or name.strip() != name or name == '?' or len(name) > 96
+                or target == parent or target >= 2**32 or names.get(target, name) != name):
+            raise ValueError('Use a distinct new name or the exact name of another group')
+        faces, stats = propose_groove(self.scene, view_ids[0], parent, path, side,
+                                      corroborating=view_ids[1:])
+        params = dict(parents=[parent], name=name, faces=faces)
+        return self._show(view_ids, {target: faces}, stats, 'outline', params,
+                          new_name={target: name})
 
     def wrap(self, view_ids, donor, targets):
         self.pending = None
