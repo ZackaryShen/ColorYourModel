@@ -12,7 +12,7 @@ class CharacterTests(unittest.TestCase):
         prior = Path('preview.json')
         for stage in STAGES:
             expected = None if stage == 'base' else prior
-            self.assertEqual(character_task(stage, expected), STAGES[stage])
+            self.assertIn(STAGES[stage], character_task(stage, expected))
             with self.assertRaises(ValueError):
                 character_task(stage, prior if stage == 'base' else None)
         with self.assertRaises(ValueError):
@@ -25,5 +25,17 @@ class CharacterTests(unittest.TestCase):
             with patch.object(sys, 'argv', args):
                 cym_astra.main()
             run.assert_called_once_with(Path('mesh'), [Path('front'), Path('side')],
-                                        Path('output'), STAGES['anatomy'],
-                                        assembly=None, prior=Path('first'))
+                                        Path('output'), character_task('anatomy', Path('first')),
+                                        assembly=None, prior=Path('first'), peer=None)
+
+    def test_compare_requires_a_peer_and_passes_both_snapshots(self):
+        args = ['cym_astra', 'mesh', 'output', '--character', 'compare', '--prior', 'first']
+        with patch.object(cym_astra, 'run', return_value={}) as run, patch('builtins.print'):
+            with patch.object(sys, 'argv', args), patch('sys.stderr'), self.assertRaises(SystemExit):
+                cym_astra.main()
+            run.assert_not_called()
+            with patch.object(sys, 'argv', args + ['--peer', 'second']):
+                cym_astra.main()
+            run.assert_called_once_with(Path('mesh'), [], Path('output'),
+                                        character_task('compare', Path('first')),
+                                        assembly=None, prior=Path('first'), peer=Path('second'))

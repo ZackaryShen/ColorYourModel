@@ -69,14 +69,15 @@ def create_server(scene):
         return Image(data=buf.getvalue(), format='png')
 
     @server.tool(annotations=READ, structured_output=False)
-    def rotate_model(azimuth: float, elevation: float, mode: Literal['solid', 'labels', 'named'] = 'solid',
+    def rotate_model(azimuth: float, elevation: float, mode: Literal['solid', 'labels', 'named', 'gaps'] = 'solid',
                      only: list[Index] | None = None, hide: list[Index] | None = None,
                      focus: Point | None = None, zoom: float = 1, clip: Plane | None = None):
         """Render a NEW orthographic JPEG plus camera. 0° looks from -Y, 90° from +X.
         Elevation 90° is top. Isolate labels with only or remove occluders with hide.
         Zoom about world XYZ focus. Clip [nx,ny,nz,d] keeps n dot XYZ <= d.
         Labels are pseudocolors. Use region_atlas for IDs. Mode named shows only
-        assigned semantic groups in color, all unknown regions in gray."""
+        assigned semantic groups in color, all unknown regions in gray. Gaps mode
+        marks unnamed positive IDs pink, assigned gray and label zero dark gray."""
         if not .05 <= zoom <= 50:
             raise ValueError('Zoom must be in [0.05, 50]')
         jpeg, meta = scene.render(azimuth, elevation, mode=mode, only=only, hide=hide,
@@ -104,9 +105,27 @@ def create_server(scene):
     @server.tool(annotations=EDIT)
     def refine_region(parent: Index, planes: list[Plane], inside: str, outside: str) -> dict:
         """Split one named label by world planes [nx, ny, nz, d]. Centroids satisfying
-        n dot XYZ <= d for ALL planes go inside. Rest go outside. Give both names.
+        n dot XYZ <= d for ALL planes go inside. Rest go outside. Use 1-12 planes. Give both names.
         Reusing a name joins that group. Check with rotate_model mode named."""
         return scene.modify('refine', parent=parent, planes=planes, inside=inside, outside=outside)
+
+    @server.tool(annotations=EDIT)
+    def rename_regions(names: dict[str, Index]) -> dict:
+        """Correct names alone with {new name: current named label ID}. Does not merge,
+        split, move or color faces. Use each ID once. Swapping names is supported."""
+        return scene.modify('rename', names=names)
+
+    @server.tool(annotations=EDIT)
+    def absorb_gaps(view_id: str, target: Index, polygon: list[tuple[Index, Index]]) -> dict:
+        """Gather visible pink fragments into one EXISTING named label. Use an unfiltered
+        gaps close-up, 3-64 ordered pixel [x,y] pairs. Only unnamed positive faces with
+        majority visible pixels in the polygon move. Named and occluded faces stay put.
+        Confirm the target from context. Repeat from another angle only if needed."""
+        from cym_fragments import visible_unassigned
+        frame = scene.frames.get(view_id)
+        if not frame or frame['mode'] != 'gaps' or frame['filtered']:
+            raise ValueError('Render a current gaps view without only, hide or clip')
+        return scene.modify('absorb', faces=visible_unassigned(scene, view_id, polygon), target=target)
 
     @server.tool(annotations=EDIT)
     def outline_detail(view_id: str, parents: list[Index], name: str,
@@ -125,6 +144,27 @@ def create_server(scene):
         least two angles per joint. Missing evidence stays null. Last 24 current views."""
         from cym_landmarks import fit_chain
         return fit_chain(scene.v, scene.frames, observations)
+
+    if scene.peer is not None:
+        from cym_peer import Inspection
+        review = Inspection(scene)
+
+        @server.tool(annotations=READ, structured_output=False)
+        def inspect_peer(view_id: str, parents: list[Index], alternatives: list[Index] | None = None):
+            """Compare a second candidate with the CURRENT named parent IDs on the same camera.
+            Omit alternatives for a peer legend and overlap table. Peer IDs have separate meanings.
+            Supply peer alternative IDs to preview ONLY the intersection in cyan on gray.
+            Before use_intersection, see each contributing pair on two views 20-160 degrees
+            apart at this revision. Pick tools always read CURRENT labels, not the peer."""
+            meta, jpeg = review.inspect(view_id, parents, alternatives)
+            return [json.dumps(meta), Image(data=jpeg, format='jpeg')]
+
+        @server.tool(annotations=EDIT)
+        def use_intersection(parents: list[Index], alternatives: list[Index], name: str) -> dict:
+            """Extract the exact cyan intersection seen with inspect_peer in two directions.
+            Each current parent must retain a remainder. New name or an existing non-parent
+            group. Verify residuals and use rename_regions for name-only corrections."""
+            return review.apply(parents, alternatives, name)
 
     if scene.assembly:
         @server.tool(annotations=READ, structured_output=False)
@@ -179,7 +219,7 @@ def create_server(scene):
     def pick_surface(view_id: str, pixels: list[tuple[Index, Index]]) -> dict:
         """Pick up to 32 [x,y] pixel centers from one of the last 24 nonempty current views. Background is null."""
         if not 1 <= len(pixels) <= 32 or view_id not in scene.frames:
-            raise ValueError('Need 1-32 pixels and a current view')
+            raise ValueError('Use 1-32 pixels on a new view. All edits invalidate prior views.')
         try:
             hits = [scene.views.pick(view_id, x, y) for x, y in pixels]
             sampled.update(hit['face'] for hit in hits if hit is not None)
@@ -206,16 +246,19 @@ def create_server(scene):
 
     @server.tool(annotations=EDIT)
     def partition_surface(parents: list[Index], seeds: dict[str, list[Index]],
-                          crease: float = 8.0) -> dict:
+                          crease: float = 8.0, smooth: bool = False) -> dict:
         """Separate fused parts on the 3D surface inside explicit labels only.
         Supply two or more competing names with FACE IDs from pick_surface, e.g.
         {"jacket":[75,23],"smoke":[41,51],"?":[85]}. Sample both sides of seams and
         distant lobes from multiple angles. '?' protects uncertain areas. Exact names join
         existing groups. Unseeded components stay unchanged. A lone class on a connected
-        component takes it all. Higher crease penalizes folds. Inspect and undo spill."""
+        component takes it all. Higher crease penalizes folds. On dense meshes smooth=true
+        trims single-face spikes while preserving seeds and creases. Inspect and undo spill."""
         if any(face not in sampled for faces in seeds.values() for face in faces):
             raise ValueError('Use native face IDs returned by pick_surface on this mesh')
-        return scene.modify('surface', parents=parents, seeds=seeds, crease=crease)
+        # The same triangle can be picked again from another camera.
+        seeds = {name: list(dict.fromkeys(ids)) for name, ids in seeds.items()}
+        return scene.modify('surface', parents=parents, seeds=seeds, crease=crease, smooth=smooth)
 
     @server.tool(annotations=READ)
     def inspect_regions(ids: list[Index] | None = None, limit: int = 20) -> dict:
@@ -283,11 +326,15 @@ def main():
     cli.add_argument('--reference', action='append', type=Path, default=[])
     cli.add_argument('--assembly', type=Path, help='Geometry-only original assembly placements')
     cli.add_argument('--prior', type=Path, help='Start a separate review from a named preview')
+    cli.add_argument('--peer', type=Path, help='Compare another named preview on the same native mesh')
     cli.add_argument('--output', type=Path, help='Allow one new preview JSON at this path')
     args = cli.parse_args()
     if args.output and args.output.exists():
         cli.error('Refusing to replace an existing preview')
-    create_server(Scene(args.mesh, args.reference, args.output, args.assembly, args.prior)).run(transport='stdio')
+    if args.peer and not args.prior:
+        cli.error('--peer requires --prior')
+    scene = Scene(args.mesh, args.reference, args.output, args.assembly, args.prior, args.peer)
+    create_server(scene).run(transport='stdio')
 
 
 if __name__ == '__main__':

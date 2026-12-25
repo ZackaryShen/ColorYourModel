@@ -10,10 +10,11 @@ from cym_scene import Scene, load_mesh
 from cym_views import _camera
 from score_reference_partition import read_json, score
 
-MEASURE = {'inspect_islands', 'inspect_unassigned', 'inspect_regions', 'pick_surface',
+MEASURE = {'inspect_peer', 'inspect_islands', 'inspect_unassigned', 'inspect_regions', 'pick_surface',
            'query_adjacency', 'inspect_cross_section',
            'fit_limb', 'inspect_assembly', 'preview_patch'}
-CHANGES = {'partition_surface', 'outline_detail', 'refine_region', 'claim_regions', 'propose_parts',
+CHANGES = {'use_intersection', 'absorb_gaps', 'rename_regions', 'partition_surface', 'outline_detail',
+           'refine_region', 'claim_regions', 'propose_parts',
            'propose_rim_band', 'propose_motorcycle', 'propose_split',
            'merge_adjacent', 'assign_materials', 'revert_preview', 'reassign_patch'}
 
@@ -78,7 +79,7 @@ def audit_case(case, root, jobs):
         ref['path'] = str(path)
         files.append(path)
     request = read_json(job / 'request.json')
-    if 'prior' in request:
+    if 'prior' in request or 'peer' in request:
         raise ValueError('Cannot score a subsequent review as a first preview')
     if request['model'] != 'gpt-6.3-astra':
         raise ValueError('Unexpected model')
@@ -95,7 +96,7 @@ def audit_case(case, root, jobs):
     if request['inputs'] != [dict(file=str(path), sha256=digest(path)) for path in files]:
         raise ValueError('Input mismatch')
     preview = read_json(job / 'preview.json')
-    if 'priorSha256' in preview:
+    if 'priorSha256' in preview or 'peerSha256' in preview:
         raise ValueError('Cannot score a subsequent review as a first preview')
     if preview['meshSha256'] != scene.fingerprint:
         raise ValueError('Preview is from another mesh or baseline')

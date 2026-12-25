@@ -1,6 +1,7 @@
 """Partial semantic proposals over CYM labels. Keep unknown faces editable."""
 import numpy as np
 
+from cym_preview import name_key
 from cym_regions import _label, _plane, _unit_plane
 
 
@@ -104,14 +105,14 @@ def outline(regions, names, parents, name, faces):
     return {**names, dest: name}, dest
 
 
-def partition(regions, names, parents, seeds, crease=8.0):
+def partition(regions, names, parents, seeds, crease=8.0, smooth=False):
     """Resolve surface competition into named labels while retaining abstentions."""
     from cym_surface import compete
 
     if len(seeds) < 2 or any(not key.strip() or key.strip() != key or len(key) > 96
                              for key in seeds):
         raise ValueError('Use at least two short competing names, including ? if uncertain')
-    assignment, stats = compete(regions, parents, seeds, crease)
+    assignment, stats = compete(regions, parents, seeds, crease, smooth=smooth)
     labels = regions.labels
     available = {name: label for label, name in names.items()}
     next_id = int(labels.max()) + 1
@@ -133,3 +134,19 @@ def partition(regions, names, parents, seeds, crease=8.0):
     labels[move] = targets[move]
     remaining = set(np.unique(labels))
     return {k: name for name, k in available.items() if k in remaining}, stats
+
+
+def rename(current, names):
+    """Apply a simultaneous name-only update to existing semantic groups."""
+    if not names or any(not isinstance(name, str) or not name.strip() or name.strip() != name
+                        or name == '?' or len(name) > 96 for name in names):
+        raise ValueError('Expected nonempty, trimmed names of at most 96 characters')
+    updates = {_label(key): name for name, key in names.items()}
+    if len(updates) != len(names) or not updates.keys() <= current.keys():
+        raise ValueError('Each existing named ID can be changed once')
+    result = {**current, **updates}
+    if len({name_key(n) for n in result.values()}) != len(result):
+        raise ValueError('The updated names must be distinct')
+    if current == result:
+        raise ValueError('All of these names are already current')
+    return result

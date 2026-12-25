@@ -25,7 +25,9 @@ def digest(path):
         return hashlib.file_digest(src, 'sha256').hexdigest()
 
 
-def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=None):
+def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=None, peer=None):
+    if peer and not prior:
+        raise ValueError('--peer requires --prior')
     mesh = mesh.resolve()
     directory = directory.resolve()
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -37,6 +39,8 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
         args.extend(['--assembly', str(assembly.resolve())])
     if prior:
         args.extend(['--prior', str(prior.resolve(strict=True))])
+    if peer:
+        args.extend(['--peer', str(peer.resolve(strict=True))])
     for ref in references:
         args.extend(['--reference', str(ref.resolve())])
     config = 'mcp_servers.cym.'
@@ -51,6 +55,8 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
                 inputs=[dict(file=str(p), sha256=digest(p)) for p in inputs])
     if prior:
         meta['prior'] = dict(file=str(prior.resolve()), sha256=digest(prior))
+    if peer:
+        meta['peer'] = dict(file=str(peer.resolve()), sha256=digest(peer))
     (directory/'request.json').write_text(json.dumps(meta, indent=2))
     started = time.monotonic()
     timed_out = False
@@ -78,6 +84,9 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
     if code or len(submissions) != 1 or not (directory/'preview.json').exists():
         raise RuntimeError(f'No completed preview, see {directory}')
     preview = json.loads((directory/'preview.json').read_text())
+    for key in ('prior', 'peer'):
+        if preview.get(key + 'Sha256') != meta.get(key, {}).get('sha256'):
+            raise RuntimeError(f'Changed {key} preview, see {directory}')
     if preview['revision'] != submissions[0]['arguments']['revision'] or not preview['labels']:
         raise RuntimeError(f'Inconsistent preview, see {directory}')
     return result
@@ -90,17 +99,22 @@ def main():
     parser.add_argument('--reference', type=Path, action='append', default=[])
     parser.add_argument('--assembly', type=Path)
     parser.add_argument('--prior', type=Path)
+    parser.add_argument('--peer', type=Path)
     from cym_character import STAGES, character_task
     intent = parser.add_mutually_exclusive_group(required=True)
     intent.add_argument('--task')
     intent.add_argument('--character', choices=STAGES, help='Run one character pass')
     opts = parser.parse_args()
+    if opts.character == 'compare' and not opts.peer:
+        parser.error('--character compare requires --peer')
+    if opts.peer and not opts.prior:
+        parser.error('--peer requires --prior')
     try:
         task = character_task(opts.character, opts.prior) if opts.character else opts.task
     except ValueError as exc:
         parser.error(str(exc))
     print(json.dumps(run(opts.mesh, opts.reference, opts.directory, task,
-                         assembly=opts.assembly, prior=opts.prior), indent=2))
+                         assembly=opts.assembly, prior=opts.prior, peer=opts.peer), indent=2))
 
 
 if __name__ == '__main__':

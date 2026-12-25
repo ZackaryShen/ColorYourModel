@@ -13,6 +13,8 @@ from PIL import Image, ImageOps
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from cym_preview import name_key, read_preview
+
 
 def load_mesh(path):
     if path.is_dir():
@@ -78,7 +80,7 @@ def reference_band(v, f, labels, references):
 
 
 class Scene:
-    def __init__(self, mesh, references=(), output=None, assembly=None, prior=None):
+    def __init__(self, mesh, references=(), output=None, assembly=None, prior=None, peer=None):
         from cym_regions import Regions
         from cym_views import Views
 
@@ -96,22 +98,20 @@ class Scene:
         self.names = {}
         self.prior_digest = None
         if prior is not None:
-            raw = prior.read_bytes()
-            doc = json.loads(raw)
-            labels = np.asarray(doc['labels'])
-            if (doc['meshSha256'] != self.fingerprint or labels.shape != self.base.shape
-                    or labels.dtype.kind not in 'iu' or labels.min() < 0 or labels.max() >= 2**32):
-                raise ValueError('Prior preview does not match the source mesh')
-            names = {int(k): v for k, v in doc['names'].items()}
-            if (len(names) != len(doc['names']) or not names or 0 in names
-                    or not set(names) <= set(np.unique(labels))
-                    or not all(isinstance(n, str) and n.strip() for n in names.values())
-                    or len(set(names.values())) != len(names)):
-                raise ValueError('Invalid prior semantic labels')
-            self.prior_digest = hashlib.sha256(raw).hexdigest()
-            self.names = names
+            labels, names, self.prior_digest = read_preview(prior, self)
+            if not names:
+                raise ValueError('Prior preview must contain at least one named region')
+            self.names = {k: row['name'] for k, row in names.items()}
             self.regions.labels[:] = labels
             self.views.set_labels(labels)
+        self.peer = None
+        if peer is not None:
+            from cym_peer import Peer
+            if not self.prior_digest:
+                raise ValueError('Comparing alternatives requires a prior preview')
+            self.peer = Peer(self, peer)
+            if self.peer.digest == self.prior_digest:
+                raise ValueError('Use a different peer preview')
 
     @cached_property
     def materials(self):
@@ -132,6 +132,14 @@ class Scene:
 
     def render(self, azimuth, elevation, **params):
         named = params.get('mode') == 'named'
+        gaps = params.get('mode') == 'gaps'
+        if gaps:
+            if not self.names:
+                raise ValueError('Name at least one group before inspecting gaps')
+            params.update(mode='labels', colors={
+                key: '#c7cfd9' if key in self.names else '#485360' if key == 0 else '#f02c95'
+                for key in np.unique(self.regions.labels).tolist()
+            })
         if named:
             if not self.names:
                 raise ValueError('No named groups yet. Inspect labels or claim regions first.')
@@ -141,7 +149,10 @@ class Scene:
         if named:
             params['mode'] = 'named'
             meta['legend'] = {label: [name, params['colors'][label]] for label, name in self.names.items()}
-        meta.update(revision=self.revision, mode=params.get('mode', 'solid'))
+        if gaps:
+            params['mode'] = 'gaps'
+        meta.update(revision=self.revision, mode=params.get('mode', 'solid'),
+                    filtered=any(params.get(k) is not None for k in ('only', 'hide', 'clip')))
         if meta['content_bounds'] is not None:
             self.frames[meta['view_id']] = meta
             if len(self.frames) > 24:
@@ -181,10 +192,25 @@ class Scene:
             elif operation == 'patch':
                 result = self.materials.apply(**params)
                 params = dict(params, seed=result['seed'], angle=result['angle'])
+            elif operation == 'absorb':
+                from cym_fragments import absorb
+                result = absorb(self.regions, self.names, **params)
+            elif operation == 'rename':
+                from cym_semantics import rename
+                self.names = rename(self.names, **params)
+                result = dict(names=self.names)
             elif operation == 'surface':
                 from cym_semantics import partition
                 self.names, stats = partition(self.regions, self.names, **params)
                 result = dict(names=self.names, **stats)
+            elif operation == 'intersection':
+                from cym_semantics import outline
+                if self.peer is None:
+                    raise ValueError('No peer preview supplied')
+                faces = self.peer.selection(self.regions, self.names, params['parents'], params['alternatives'])
+                self.names, target = outline(self.regions, self.names, params['parents'],
+                                             params['name'], faces.tolist())
+                result = dict(label=target, selectedFaces=len(faces))
             elif operation == 'outline':
                 from cym_semantics import outline
                 self.names, target = outline(self.regions, self.names, **params)
@@ -223,12 +249,14 @@ class Scene:
                 self.names = {k: n for k, n in self.names.items() if np.any(labels == k)}
             else:
                 raise ValueError('Unknown preview operation')
+            if len({name_key(n) for n in self.names.values()}) != len(self.names):
+                raise ValueError('Names must be distinct ignoring case and whitespace')
         except Exception:
             labels[:] = prev
             self.names, self.colors = names, colors
             raise
         if operation != 'undo':
-            if operation not in ('patch', 'motorcycle'):
+            if operation not in ('patch', 'motorcycle', 'rename'):
                 self.colors = {}
             self.history.append((prev, names, colors))
             self.history = self.history[-4:]
@@ -251,6 +279,8 @@ class Scene:
                       names=self.names, rationale=rationale, labels=self.regions.labels.tolist())
         if self.prior_digest:
             report['priorSha256'] = self.prior_digest
+        if self.peer is not None:
+            report['peerSha256'] = self.peer.digest
         # Same filesystem, atomic publication, no replacement even on a race.
         with TemporaryDirectory(dir=self.output.parent) as tmp:
             path = Path(tmp) / 'preview'

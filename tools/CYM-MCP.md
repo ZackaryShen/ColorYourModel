@@ -79,6 +79,21 @@ npm ci
 - 种子仅沿所选父区内的有效原生共边竞争。排除退化面、相同方向的共边、非流形边和纯顶点接触。距离在相邻三角面展开后跨有限共边计算，乘以 `1 + crease × (1 − cos θ) / 2`，θ 为两面法向夹角。默认 `crease=8`，直角处代价是平面上的 5 倍，设为 0 可只看表面距离。每次最多 200 万父区面、64 组、4096 个种子。无种子的独立块保持不变。只有一种种子的连通块会全部被该类占据，需在交界两侧都采样，回看另一面并视情况撤销。
 - `"$PY" tools/cym_compare.py mesh run-a/preview.json run-b/preview.json` 在相同网格和初始标签指纹上按原始面面积比较两版。几何指标以最大总 IoU 一一匹配并按两版组数较大者平均。严格同名指标只统一大小写与空格，按名称并集平均。未匹配的区域记零。另列同名、异名、仅一侧命名和两边均未命名的面积占比。两次结果可能犯同一个错误，稳定性与对照标注的准确率须分别报告。
 
+### 对照两份候选和局部修边
+
+`--character trim` 复核衣物边饰、鞋底、装配面等窄区域。若有两次独立探索的结果，可加入 `--peer`，由 Astra 比对局部分歧。下例用第一份作可撤销的工作副本，第二份只读。
+
+```sh
+"$PY" tools/cym_astra.py mesh compare-1 --character compare --reference "$PHOTO" \
+  --prior details-1/preview.json --peer details-2/preview.json
+"$PY" tools/cym_astra.py mesh trim-1 --character trim --prior compare-1/preview.json
+```
+
+- 两份预览必须匹配相同的原始几何、面序及初始标签。两边编号相同也可以指代不同部位。`inspect_peer` 用当前镜头的深度和遮挡显示另一版，并列出父区与对照分区的面积交集。指定 `alternatives` 时，青色代表实际交集。拾取仍读工作副本。
+- `use_intersection` 只取本次预览选过的原生面交集。每一对有交集的分区都要从夹角 20° 至 160° 的两个方向看见，沿用关节定位的观察基线。看到部分面不能保证整块正确。每个父区必须保留余量，改动后需重新观察。两份输入都记录摘要，复核结果不能作为首轮评分。
+- 仅需纠正归属名时，`rename_regions` 支持互换名称并保留原编号。名称忽略大小写及空白差异后须唯一。局部漏区使用无过滤的 `gaps` 镜头，粉色代表未命名正标签。`absorb_gaps` 只向已有组补入可见像素过半位于圈选内的碎面，不处理标签 0。
+- 表面竞争可选 `smooth=true` 清除锯齿尖角。仅在原父区内部，顶点邻域闭合、两侧连通、相邻折角小于 35° 且普通与折角加权边长均缩短时调整单面。该保守阈值用于保护硬边，原生种子、未决区和边缘不动。默认关闭。粗网格仍会有台阶。
+
 ## 独立验收
 
 在模型进程之外运行 `python tools/score_cym_astra.py frozen.json jobs scored.json --edits verified-edits.json`。每个用例放在 `jobs/<name>`。输入沿用 `score_reference_partition.py` 的清单、参考图路径和 SHA-256。采用额外细分时，提前冻结 proposalMesh 和 proposalMeshSha256，必须和 geometry 逐顶点、逐面一致。评估始终用 geometry 计算纯几何对照。

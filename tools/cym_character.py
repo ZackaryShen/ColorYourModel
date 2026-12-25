@@ -48,12 +48,47 @@ close-ups and two oblique views in context. Check visible clothing details (coll
 tie, buttons, trim), face (eyebrows, eyes, mouth, ears), hair, glove or shoe details.
 Confirm each exists on the mesh. Printed texture in a reference alone does not license
 inventing geometry. Do not manufacture symmetry. Keep actual holes and sockets distinct.
-Choose only a few unambiguous features. Use outline_detail on a fresh close-up and inspect
+Prioritize two things. First, check footwear if present. Use gaps mode (pink unassigned
+on gray) on unfiltered close-ups. For clearly visible missing edges of straps or soles,
+use absorb_gaps with an existing matching label, never capture neighboring skin or a base.
+Second, inspect the face. Resolve distinct eyes or brows if visibly sculpted. Keep left
+and right features distinct if practical. Choose a few unambiguous features.
+Use outline_detail on a fresh close-up and inspect
 the new named view. For multiple angles extend the same exact name; do not move an
 entire large parent. Preserve existing anatomy. Undo leaks and report any unresolved
 details. Submit the inspected preview once, with a short explanation in Chinese."""
 
-STAGES = {'base': _BASE, 'surface': _SURFACE, 'anatomy': _ANATOMY, 'detail': _DETAIL}
+_TRIM = """Inspect narrow structural borders on this character and separate the paintable
+bands the broad anatomy pass can miss. Use named and solid close-ups from the front and
+back. Do not replace sound edits. Follow the physical seam around the part.
+For shoes with a solid upper, separate the sole from the upper including the hidden heel
+when there is a measured rim. Preserve already separated footwear. Look for bare skin
+above sandals and below the ankle joint. Check contrasting shirt cuffs at the wrist.
+If there are shorts or trousers with a raised or fluffy hem, examine the lower edges
+of BOTH legs. Keep distinct trim out of the leg, smoke and sleeve. For two hems
+reuse one short, clear group name where appropriate. Inspect rear joins too.
+On a partial body or a kit instead inspect mounting faces, planar cuts, sockets and
+pegs. Keep real skin, attachment holes, and any separate hands distinct. Never name
+missing parts. If possible distinguish a separate raised plaque from its stand.
+Use many pick_surface measurements, then refine_region for a planar division or
+partition_surface with smooth=true and opposing samples all around a curved join.
+Use outline_detail from different angles when safer. Isolate new groups for a
+multi-angle check. Undo spills. Check final labels. Report limitations in Chinese."""
+
+_COMPARE = """Adjudicate existing paint regions against a second independently produced
+candidate. Use describe_model and inspect opposed named and solid close-ups.
+Treat the peer as another hypothesis. Its label IDs have different meanings. Look
+especially for a part that is merged with another in just one preview. Use inspect_peer
+on the same views to see its legend and overlap. For a plausible child preview the
+cyan intersection via alternatives on two angles 35-65 degrees apart. Only extract it
+with use_intersection if the 3D shape agrees. Check that the remainder is coherent.
+Verify hidden surfaces from another direction. For partial coverage extend the specific
+feature with outline_detail or absorb_gaps if safe. Correct names with rename_regions.
+For footwear verify straps, soles and skin individually. Preserve unrelated anatomy.
+Check named and label views. Undo spills. Report limitations in Chinese."""
+
+STAGES = {'base': _BASE, 'surface': _SURFACE, 'anatomy': _ANATOMY, 'detail': _DETAIL,
+          'trim': _TRIM, 'compare': _COMPARE}
 
 
 def character_task(stage, prior=None):
@@ -61,4 +96,5 @@ def character_task(stage, prior=None):
         raise ValueError('Unknown character stage')
     if (prior is None) != (stage == 'base'):
         raise ValueError('Use base without --prior; all review stages require --prior')
-    return STAGES[stage]
+    target = '32-45' if stage in ('compare', 'trim') else '25-35'
+    return STAGES[stage] + f' Aim for {target} calls. Reserve the last three for inspection and submission.'

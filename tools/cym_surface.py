@@ -134,11 +134,12 @@ def _surface_graph(vertices, native_faces, faces, parent_mask, normals, area2, c
     first = np.empty(len(order), dtype=bool)
     first[:1] = True
     first[1:] = (low[1:] != low[:-1]) | (high[1:] != high[:-1])
-    return coo_matrix((weights[order[first]], (low[first], high[first])),
-                      shape=(len(area2), len(area2))).tocsr()
+    graph = coo_matrix((weights[order[first]], (low[first], high[first])),
+                       shape=(len(area2), len(area2))).tocsr()
+    return graph, a, b
 
 
-def compete(regions, parents, seeds, crease=8.0):
+def compete(regions, parents, seeds, crease=8.0, smooth=False):
     """Return int32 owners in native face order and JSON-ready partition stats.
 
     Owners are 1-based in seed-group order, including '?' for explicit keep
@@ -148,9 +149,12 @@ def compete(regions, parents, seeds, crease=8.0):
 
     At a 180° fold the weight is (1 + crease) times the surface distance.
     A crease of zero uses distance alone. SciPy resolves exact path cost ties.
+    With smooth=True, trim single-face protrusions and report smoothedFaces.
     """
     if not isinstance(regions, Regions):
         raise ValueError('Expected a Regions mesh')
+    if not isinstance(smooth, (bool, np.bool_)):
+        raise ValueError('Smooth must be a boolean')
     face_count = len(regions._faces)
     parents = [_label(value) for value in _bounded_sequence(parents, face_count, 'parent labels')]
     parent_labels = set(parents)
@@ -183,7 +187,7 @@ def compete(regions, parents, seeds, crease=8.0):
     if np.any(area2[selected_seeds] <= 0):
         raise ValueError('Seed faces must not be degenerate')
 
-    graph = _surface_graph(vertices, faces, selected_faces, parent_mask, normals, area2, crease)
+    graph, a, b = _surface_graph(vertices, faces, selected_faces, parent_mask, normals, area2, crease)
     _, _, source = dijkstra(graph, directed=False, indices=selected_seeds,
                             return_predecessors=True, min_only=True)
     by_source = np.zeros(len(parent_faces), dtype=np.int32)
@@ -191,6 +195,14 @@ def compete(regions, parents, seeds, crease=8.0):
     reached = source >= 0
     by_parent = np.zeros_like(by_source)
     by_parent[reached] = by_source[source[reached]]
+
+    if smooth:
+        from cym_seam import smooth_assignment
+
+        by_parent, changed = smooth_assignment(
+            vertices, faces, selected_faces, regions.labels[parent_faces], a, b,
+            normals, by_parent, selected_seeds, list(seeds).index('?') + 1 if '?' in seeds else 0,
+        )
 
     assignment = np.zeros(face_count, dtype=np.int32)
     assignment[parent_faces] = by_parent
@@ -200,4 +212,6 @@ def compete(regions, parents, seeds, crease=8.0):
         raise ValueError('Partition area is outside the supported numerical range')
     stats = {'sizes': dict(zip(seeds, sizes[1:])), 'areas': dict(zip(seeds, areas.tolist())),
              'untouched': sizes[0]}
+    if smooth:
+        stats['smoothedFaces'] = changed
     return assignment, stats

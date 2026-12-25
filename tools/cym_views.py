@@ -338,6 +338,14 @@ class Views:
         frame, _ = self._get_frame(view_id)
         return _visible_face_ids(frame.ids)
 
+    def render_variant(self, view_id, labels, colors):
+        """Recolor the identical depth-tested surface without disturbing picks or history."""
+        frame, original = self._get_frame(view_id, touch=True)
+        if labels.shape != original.shape:
+            raise ValueError("Variant must have one label per face")
+        return (_image(frame.ids, frame.depth, self._normals, frame.basis, labels, "labels", colors),
+                _visible_face_ids(frame.ids))
+
     def label_raster(self, view_id):
         """Return a face raster copy, its row-major visible labels, and a pseudocolor JPEG."""
         frame, labels = self._get_frame(view_id, touch=True)
@@ -345,8 +353,8 @@ class Views:
         jpeg = _image(ids, frame.depth, self._normals, frame.basis, labels, "labels", None)
         return ids, labels[ids[ids >= 0]], jpeg
 
-    def outline_faces(self, view_id, polygon, parents):
-        """Select only frontmost faces with a majority of visible pixels in the polygon."""
+    def outline_faces(self, view_id, polygon, parents=None):
+        """Select frontmost faces by pixel majority, optionally restricted to parent labels."""
         from PIL import ImageDraw
 
         points = np.asarray(polygon)
@@ -366,7 +374,10 @@ class Views:
         visible = ids >= 0
         keys, inverse, counts = np.unique(ids[visible], return_inverse=True, return_counts=True)
         votes = np.bincount(inverse, weights=np.asarray(mask)[visible], minlength=len(keys))
-        return keys[(2 * votes > counts) & np.isin(labels[keys], parents)].tolist()
+        selected = 2 * votes > counts
+        if parents is not None:
+            selected &= np.isin(labels[keys], parents)
+        return keys[selected].tolist()
 
     def visible_from(self, azimuth, elevation):
         """Return sorted visible production face IDs in an unfiltered overview."""
