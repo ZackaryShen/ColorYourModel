@@ -91,6 +91,10 @@ def _rasterize(screen, faces, face_ids, clip):
     return ids.reshape(SIZE, SIZE), depth.reshape(SIZE, SIZE)
 
 
+def _visible_face_ids(ids):
+    return np.unique(ids[ids >= 0])
+
+
 def _label_colors(labels, colors):
     # Map the visible label set, so sparse or very large IDs cost no extra space.
     unique, inverse = np.unique(labels, return_inverse=True) if colors else (labels, None)
@@ -180,19 +184,9 @@ class Views:
             self._labels = labels
             self._frames.clear()
 
-    def render(self, azimuth, elevation, *, only=None, hide=None, focus=None,
-               zoom=1., clip=None, mode="solid", colors: dict[int, str] | None = None):
-        """Return a JPEG and JSON-ready camera metadata. The clip keeps n·p <= d.
-
-        In labels mode, colors may override pseudocolors with material RGB base colors.
-        """
-        azimuth, elevation, zoom = float(azimuth), float(elevation), float(zoom)
+    def _project(self, azimuth, elevation, zoom, focus):
         if not np.isfinite([azimuth, elevation, zoom]).all() or zoom <= 0:
             raise ValueError("camera angles must be finite and zoom must be finite and positive")
-        if mode not in ("solid", "labels"):
-            raise ValueError("mode must be solid or labels")
-        with self._lock:
-            labels = self._labels
         basis = _camera(azimuth % 360, elevation % 360)
         screen = self._v @ basis.astype(np.float32).T
         lo, hi = screen.min(axis=0), screen.max(axis=0)
@@ -213,6 +207,20 @@ class Views:
         screen[:, :2] += SIZE / 2
         if not np.isfinite(screen).all():
             raise ValueError("camera focus exceeds the supported projection range")
+        return screen, basis, origin, scale
+
+    def render(self, azimuth, elevation, *, only=None, hide=None, focus=None,
+               zoom=1., clip=None, mode="solid", colors: dict[int, str] | None = None):
+        """Return a JPEG and JSON-ready camera metadata. The clip keeps n·p <= d.
+
+        In labels mode, colors may override pseudocolors with material RGB base colors.
+        """
+        azimuth, elevation, zoom = float(azimuth), float(elevation), float(zoom)
+        if mode not in ("solid", "labels"):
+            raise ValueError("mode must be solid or labels")
+        with self._lock:
+            labels = self._labels
+        screen, basis, origin, scale = self._project(azimuth, elevation, zoom, focus)
 
         face_ids = self._face_ids
         if only is not None or hide is not None:
@@ -264,6 +272,18 @@ class Views:
                 "elevation": elevation,
             },
         }
+
+    def visible_faces(self, view_id):
+        """Return sorted production face IDs from the cached view's visible pixels."""
+        with self._lock:
+            frame = self._frames[view_id]
+        return _visible_face_ids(frame.ids)
+
+    def visible_from(self, azimuth, elevation):
+        """Return sorted visible production face IDs in an unfiltered overview."""
+        screen, _, _, _ = self._project(float(azimuth), float(elevation), 1., None)
+        ids, _ = _rasterize(screen, self._f, self._face_ids, None)
+        return _visible_face_ids(ids)
 
     def pick(self, view_id, x, y):
         """Return a world point from the center of a JPEG pixel, or None on background."""

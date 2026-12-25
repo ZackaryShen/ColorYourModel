@@ -1,5 +1,6 @@
 import io
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -75,6 +76,35 @@ class TestViews(unittest.TestCase):
         _, emptied = self.views.render(0, 0, only=[])
         self.assertIsNone(emptied["content_bounds"])
         self.assertIsNone(self.views.pick(emptied["view_id"], 383, 383))
+        np.testing.assert_array_equal(self.views.visible_faces(emptied["view_id"]), [])
+
+    def test_visibility_uses_frontmost_production_face_ids(self):
+        for azimuth, elevation, expected in ((0, 0, [1]), (180, 0, [0]), (33, 36, [0, 1])):
+            with self.subTest(azimuth=azimuth, elevation=elevation):
+                _, meta = self.views.render(azimuth, elevation)
+                cached = self.views.visible_faces(meta["view_id"])
+                overview = self.views.visible_from(azimuth, elevation)
+                self.assertEqual(cached.dtype, np.dtype(np.int32))
+                self.assertEqual(overview.dtype, np.dtype(np.int32))
+                np.testing.assert_array_equal(cached, expected)
+                np.testing.assert_array_equal(overview, cached)
+
+    def test_overview_visibility_does_not_create_images_or_change_cache(self):
+        _, first = self.views.render(0, 0)
+        for azimuth in range(CACHE_SIZE - 1):
+            self.views.render(azimuth, 0, only=[])
+        with patch("cym_views._image") as image:
+            np.testing.assert_array_equal(self.views.visible_from(180, 0), [0])
+            image.assert_not_called()
+        np.testing.assert_array_equal(self.views.visible_faces(first["view_id"]), [1])
+        self.views.render(0, 0, only=[])
+        with self.assertRaises(KeyError):
+            self.views.visible_faces(first["view_id"])
+
+    def test_overview_visibility_rejects_nonfinite_angles(self):
+        for azimuth, elevation in ((np.nan, 0), (0, np.inf)):
+            with self.subTest(azimuth=azimuth, elevation=elevation), self.assertRaises(ValueError):
+                self.views.visible_from(azimuth, elevation)
 
     def test_clip_partial_triangles_and_show_surface_behind(self):
         # X-Y <= 1 crosses the nearer triangle and retains the entire farther triangle.
@@ -85,6 +115,7 @@ class TestViews(unittest.TestCase):
         right = self.views.pick(meta["view_id"], 480, 383)
         self.assertEqual(left["face"], 1)
         self.assertEqual(right["face"], 0)
+        np.testing.assert_array_equal(self.views.visible_faces(meta["view_id"]), [0, 1])
         self.assertLessEqual(np.dot(plane[:3], left["point"]), plane[3])
         self.assertLessEqual(np.dot(plane[:3], right["point"]), plane[3])
 

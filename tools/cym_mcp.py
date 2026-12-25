@@ -109,8 +109,17 @@ def create_server(scene):
         def review_materials(azimuth: float, elevation: float, focus: Point | None = None,
                              zoom: float = 1):
             """Render current material colors on the assembled motorcycle for comparison
-            with photographs. Focus is assembly XYZ. Use preview_patch on this image only."""
+            with photographs. Focus is assembly XYZ. Use preview_patch on the returned view.
+            Area counts whole faces with at least one pixel in material views across revisions."""
             image, meta = scene.materials.render(azimuth, elevation, focus, zoom)
+            return [json.dumps(meta), Image(data=image, format='jpeg')]
+
+        @server.tool(annotations=READ, structured_output=False)
+        def explore_unseen_materials():
+            """After review_materials, show the direction exposing most unseen surface out
+            of 26 cameras. Counts whole faces with a visible pixel across material revisions.
+            Pick on this new view with preview_patch. Visibility does not establish color."""
+            image, meta = scene.materials.explore()
             return [json.dumps(meta), Image(data=image, format='jpeg')]
 
         @server.tool(annotations=READ, structured_output=False)

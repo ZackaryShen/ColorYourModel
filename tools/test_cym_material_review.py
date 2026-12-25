@@ -30,6 +30,24 @@ class ReviewTests(unittest.TestCase):
         with patch('cym_motorcycle.motorcycle', return_value=(self.initial, info)):
             self.scene.modify('motorcycle')
 
+    def test_explore_orders_by_unseen_area_without_using_color(self):
+        review = self.scene.materials
+        with self.assertRaisesRegex(ValueError, 'first'):
+            review.explore()
+        # Hide three quads behind the first by stacking them on the camera axis.
+        review.v[:, 1] += (review.v[:, 0] // 2) * 2
+        review.v[:, 0] %= 2
+        first = review.render(0, 0)[1]
+        self.assertAlmostEqual(first['newVisibleArea'], 1)
+        self.assertEqual(review.render(0, 0)[1]['newVisibleArea'], 0)
+        best = review.explore()[1]
+        self.assertEqual(best['sampledDirections'], 26)
+        self.assertAlmostEqual(best['newVisibleArea'], 3)
+        self.assertAlmostEqual(best['seenArea'], best['totalArea'])
+        self.assertIsNotNone(review.views.pick(first['view_id'], 384, 384))
+        with self.assertRaisesRegex(ValueError, 'No additional'):
+            review.explore()
+
     def test_inspect_reassign_and_undo(self):
         s = self.scene
         before, meta = s.materials.render(0, 0)
@@ -52,7 +70,9 @@ class ReviewTests(unittest.TestCase):
             s.materials.preview(view, 285, 384, 12)
         s.modify('undo')
         np.testing.assert_array_equal(s.regions.labels, self.initial)
-        self.assertEqual(before, s.materials.render(0, 0)[0])
+        restored, metadata = s.materials.render(0, 0)
+        self.assertEqual(before, restored)
+        self.assertEqual(metadata['newVisibleArea'], 0)
         with self.assertRaises(ValueError):
             s.modify('patch', patch=info['patch'], target=2, rationale='expired')
 
