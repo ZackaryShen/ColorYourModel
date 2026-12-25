@@ -87,7 +87,13 @@ class CharacterBatchTests(unittest.TestCase):
             views = [meta['view_id'], other['view_id']]
             cameras = [dict(viewId=view, visibleSeamEdges=edges, visibleFaces=1)
                        for view, edges in zip(views, rim['edges'])]
-            if rim.get('refit'):
+            if rim.get('scan'):
+                seen = [dict(viewId=views[0], areaFraction=.8),
+                        dict(viewId=views[1], missingComponentFaces=rim['extra'])]
+                record('preview_detail_scan', dict(cameras=cameras, observations=seen,
+                       visibleFaces=2, preview=rim['token']), donor=1, target=2,
+                       method='wrap', has_image=rim['image'])
+            elif rim.get('refit'):
                 cameras = [dict(viewId=v, visibleFaces=n) for v, n in zip(views, rim['edges'])]
                 record('preview_relief_refit', dict(cameras=cameras, visibleFaces=2, preview=rim['token']),
                        view_ids=views, donor=1, target=2, has_image=rim['image'])
@@ -274,6 +280,14 @@ class CharacterBatchTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, 'Missing CYM result evidence'):
             self.run_batch(['base'], runner=runner)
+
+    def test_detail_scan_audits_the_replacement_camera(self):
+        evidence = dict(edges=[1, 1], token='preview', image=True, scan=True, extra=1)
+        result = self.run_batch(['detail'], prior=self.prior, runner=partial(self.fake_runner, rim=evidence))
+        self.assertEqual(result['status'], 'passed')
+        self.directory = self.root / 'incomplete-scan'
+        with self.assertRaisesRegex(RuntimeError, 'Missing CYM result evidence'):
+            self.run_batch(['detail'], prior=self.prior, runner=partial(self.fake_runner, rim=evidence | dict(extra=0)))
 
     def test_refit_requires_an_image_token_and_two_visible_camera_results(self):
         evidence = dict(edges=[1, 2], token='preview', image=True, refit=True)

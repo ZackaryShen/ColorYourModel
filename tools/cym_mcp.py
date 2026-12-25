@@ -197,6 +197,18 @@ def create_server(scene, *, defer_renames=False):
         return boundary_images(boundary.subdivision(view_ids, targets))
 
     @server.tool(annotations=READ, structured_output=False)
+    def preview_detail_scan(donor: Index, target: Index, method: Literal['refit', 'wrap']):
+        """Aim five full-mesh cameras at an existing raised detail. For hidden
+        wrap components one additional view may replace an initial camera.
+        Each image shows white mesh, current labels, proposed labels left to right.
+        Use refit for a patchy ridge, wrap for a sidewall. Inspect the whole outline,
+        gaps and hiddenFaces. Issue apply_boundary only for a clear improvement with
+        a preview token. On insufficient evidence move the camera manually. For wrap
+        retry with preview_wrap including any suggestedViews after rotate_model."""
+        from cym_detail_scan import scan
+        return boundary_images(scan(boundary, donor, target, method))
+
+    @server.tool(annotations=READ, structured_output=False)
     def preview_relief_refit(view_ids: list[str], donor: Index, target: Index):
         """Extend a partially named raised motif using depth from its donor and target.
         Supply 2-4 current unfiltered close-ups 20-160 degrees apart with smooth

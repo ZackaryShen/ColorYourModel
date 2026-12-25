@@ -114,6 +114,11 @@ def audit_events(path, trace, preview, reference_count, *, compare=False):
             measured |= _positive(data, 'convexEdges') or _positive(data, 'concaveEdges')
         elif tool == 'inspect_peer' and _peer_evidence(data, image):
             compared = measured = True
+        elif tool == 'preview_detail_scan':
+            views = [row['viewId'] for row in data.get('observations', [])
+                     if row.get('viewId') and not row.get('skip')
+                     and (_positive(row, 'areaFraction') or _positive(row, 'missingComponentFaces'))]
+            measured |= _multiview_evidence(data, image, views, seam=False)
         elif tool in ('preview_footwear_rim', 'preview_relief_refit'):
             measured |= _multiview_evidence(data, image, args.get('view_ids', []),
                                             seam=tool == 'preview_footwear_rim')

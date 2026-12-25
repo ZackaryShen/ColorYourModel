@@ -11,7 +11,7 @@ from cym_views import _camera
 from score_reference_partition import read_json, score
 
 MEASURE = {'inspect_folds', 'preview_groove', 'preview_wrap', 'preview_subdivision', 'preview_retrace', 'preview_seam',
-           'preview_relief_refit', 'preview_footwear_rim', 'preview_enclosed', 'preview_relief', 'inspect_peer', 'inspect_islands',
+           'preview_detail_scan', 'preview_relief_refit', 'preview_footwear_rim', 'preview_enclosed', 'preview_relief', 'inspect_peer', 'inspect_islands',
            'inspect_unassigned', 'inspect_regions', 'pick_surface', 'query_adjacency', 'inspect_cross_section',
            'fit_limb', 'inspect_assembly', 'preview_patch'}
 CHANGES = {'apply_boundary', 'fill_enclosed', 'apply_relief', 'use_intersection', 'absorb_gaps', 'rename_regions', 'partition_surface', 'outline_detail',
