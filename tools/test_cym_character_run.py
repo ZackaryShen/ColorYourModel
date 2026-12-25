@@ -49,7 +49,7 @@ class CharacterBatchTests(unittest.TestCase):
         return [json.loads(line) for line in (folder / 'events.jsonl').read_text().splitlines()]
 
     def fake_runner(self, mesh, references, folder, task, *, prior, peer, edit=True, inspect_peer=True,
-                    defer_renames=False, rename_peer=False):
+                    defer_renames=False, rename_peer=False, rim=None):
         self.calls.append((folder, prior, peer, task, defer_renames))
         folder.mkdir()
         output = folder / 'preview.json'
@@ -79,7 +79,16 @@ class CharacterBatchTests(unittest.TestCase):
             record('reference_image', dict(content=[image], isError=False), index=i)
         _, meta = scene.render(0, 0)
         record('rotate_model', meta, azimuth=0, elevation=0, has_image=True)
-        record('inspect_regions', scene.regions.describe())
+        if rim is None:
+            record('inspect_regions', scene.regions.describe())
+        else:
+            _, other = scene.render(60, 0)
+            record('rotate_model', other, azimuth=60, elevation=0, has_image=True)
+            views = [meta['view_id'], other['view_id']]
+            cameras = [dict(viewId=view, visibleSeamEdges=edges, visibleFaces=1)
+                       for view, edges in zip(views, rim['edges'])]
+            record('preview_footwear_rim', dict(cameras=cameras, visibleFaces=2, preview=rim['token']),
+                   view_ids=views, footwear=1, has_image=rim['image'])
         if peer:
             if inspect_peer:
                 overlap = scene.peer.overlap(scene.regions, scene.names, [1])
@@ -260,6 +269,19 @@ class CharacterBatchTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, 'Missing CYM result evidence'):
             self.run_batch(['base'], runner=runner)
+
+    def test_footwear_rim_counts_as_a_measurement_with_two_visible_seams(self):
+        rim = dict(edges=[3, 1], token='valid', image=True)
+        result = self.run_batch(['detail'], prior=self.prior, runner=partial(self.fake_runner, rim=rim))
+        self.assertEqual(result['status'], 'passed')
+
+    def test_footwear_rim_rejects_incomplete_measurement_evidence(self):
+        for i, override in enumerate([dict(edges=[2, 0]), dict(token=None), dict(image=False)]):
+            with self.subTest(override=override):
+                self.directory = self.root / f'incomplete-{i}'
+                rim = dict(edges=[2, 3], token='valid', image=True) | override
+                with self.assertRaisesRegex(RuntimeError, 'Missing CYM result evidence'):
+                    self.run_batch(['detail'], prior=self.prior, runner=partial(self.fake_runner, rim=rim))
 
     def test_compare_requires_peer_evidence_but_no_edit(self):
         runner = partial(self.fake_runner, edit=False)

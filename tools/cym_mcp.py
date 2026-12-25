@@ -215,10 +215,22 @@ def create_server(scene, *, defer_renames=False):
             raise ValueError('Pick the seam anchors on this model first')
         return boundary_images(boundary.seam(view_id, left, right, box, a, b, allow_unassigned))
 
+    @server.tool(annotations=READ, structured_output=False)
+    def preview_footwear_rim(view_ids: list[str], footwear: Index, foot: Index | None = None,
+                             strap: Index | None = None, name: str | None = None):
+        """Preview a physical shoe sole rim in 2-4 current unfiltered close-ups.
+        Use cameras 20-160 degrees apart, each showing both sides of the proposed seam.
+        Check visibleSeamEdges for each camera.
+        For a whole closed shoe, omit foot to split off a new sole; name is optional.
+        For a sandal or sole, supply its same-side foot to add only supported foot faces;
+        optionally supply its strap ID and omit name. Inspect the named result and
+        hiddenFaces before apply_boundary. Weak or ambiguous rims cannot be applied."""
+        return boundary_images(boundary.footwear(view_ids, footwear, foot, strap, name))
+
     @server.tool(annotations=EDIT)
     def apply_boundary(preview: str) -> dict:
-        """Apply the most recent groove, wrap, subdivision, retrace or seam preview
-        at this revision. Includes reported hidden faces. Review other angles after editing."""
+        """Apply the most recent boundary preview at this revision.
+        Includes reported hidden faces. Review other angles after editing."""
         return boundary.apply(preview)
 
     from cym_enclosed_preview import EnclosedPreview

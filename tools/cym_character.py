@@ -59,9 +59,13 @@ close-ups and two oblique views in context. Check visible clothing details (coll
 tie, buttons, trim), face (eyebrows, eyes, mouth, ears), hair, glove or shoe details.
 Confirm each exists on the mesh. Printed texture in a reference alone does not license
 inventing geometry. Do not manufacture symmetry. Keep actual holes and sockets distinct.
-Prioritize two things. First, check footwear if present. Use gaps mode (pink unassigned
-on gray) on unfiltered close-ups. For clearly visible missing edges of straps or soles,
-use absorb_gaps with an existing matching label, never capture neighboring skin or a base.
+Prioritize two things. First, check footwear if present. Use preview_footwear_rim on
+a physical shoe edge from two unfiltered oblique close-ups that show both sides of
+the proposed seam. A whole closed shoe can yield a new sole. For a sandal or existing
+sole, identify the same-side foot and protect the strap. Check the proposed rim
+and hidden faces, then apply_boundary only if supported. Report possible name-only
+corrections separately. For unnamed gaps,
+use gaps mode and absorb_gaps with the matching label, protecting skin and the base.
 Second, inspect the face. Resolve distinct eyes or brows if visibly sculpted. Keep left
 and right features distinct if practical. Choose a few unambiguous features.
 Use outline_detail on a fresh close-up and inspect

@@ -1,10 +1,94 @@
 """Inspect and authorize one local boundary or subdivided strip repair at a time."""
 from itertools import combinations
+import re
 from uuid import uuid4
 
 import numpy as np
 
+from cym_preview import name_key
 from cym_semantics import named_colors
+
+
+_SIDE = r'(?:(left|right) )?'
+_FOOTWEAR = r'(shoe|boot|sandal|sneaker|loafer|slipper)'
+_SHOE = re.compile(_SIDE + r'(?:[a-z]+ )*?' + _FOOTWEAR)
+_SOLE = re.compile(_SIDE + r'(?:[a-z]+ )*?(?:' + _FOOTWEAR + r' )?(?:sole|outsole)')
+_FOOT = re.compile(_SIDE + r'(?:bare )?foot(?: skin)?')
+_STRAP = re.compile(_SIDE + r'(?:' + _FOOTWEAR + r' )?strap')
+_SIDE_WORDS = {'left': 'left', 'l': 'left', 'lhs': 'left',
+               'right': 'right', 'r': 'right', 'rhs': 'right'}
+_SOLE_WORDS = {'sole', 'soles', 'outsole', 'outsoles'}
+
+
+def _part_words(name):
+    separated = re.sub(r'(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])', ' ', name)
+    return re.findall(r'[^\W_]+', separated.casefold())
+
+
+def _part_key(name):
+    words = _part_words(name)
+    if any(word in _SIDE_WORDS and (i or word != _SIDE_WORDS[word])
+           for i, word in enumerate(words)):
+        raise ValueError('Use one full anatomical side at the beginning of each part name')
+    return ' '.join(words)
+
+
+def _matching_sides(first, second):
+    return first is None or second is None or first == second
+
+
+def _has_existing_sole(names, footwear, side):
+    for label, name in names.items():
+        words = set(_part_words(name))
+        if label == footwear or not words & _SOLE_WORDS:
+            continue
+        sides = {_SIDE_WORDS[word] for word in words & _SIDE_WORDS.keys()}
+        if side is None or not sides or side in sides:
+            return True
+    return False
+
+
+def _footwear_seam(vertices, faces, donor, changed_faces):
+    from cym_patch import native_edge_keys, native_manifold_edges
+
+    a, b = native_manifold_edges(faces)
+    left, right = a // 3, b // 3
+    changed = np.zeros(len(faces), dtype=bool)
+    changed[changed_faces] = True
+    seam = donor[left] & donor[right] & (changed[left] != changed[right])
+    keys = native_edge_keys(left[seam], right[seam])
+    order = np.argsort(keys)
+    edge = a[seam][order, None]
+    endpoints = faces[edge // 3, (edge + np.arange(2)) % 3]
+    return keys[order], vertices[endpoints]
+
+
+def _visible_seam_edges(frame, seam):
+    from cym_patch import native_edge_keys
+
+    keys, points = seam
+    if not len(keys):
+        return 0
+    ids = frame.ids
+    screen = ((points - frame.origin) @ frame.basis[:2].T) * frame.scale
+    screen += np.array(ids.shape[::-1]) / 2
+    hits = []
+    for a, b, offset in ((ids[:-1], ids[1:], (.5, 1.)), (ids[:, :-1], ids[:, 1:], (1., .5))):
+        y, x = np.where((a >= 0) & (b >= 0) & (a != b))
+        pairs = native_edge_keys(a[y, x], b[y, x])
+        indices = np.minimum(np.searchsorted(keys, pairs), len(keys) - 1)
+        found = keys[indices] == pairs
+        edge = indices[found]
+        start, end = screen[edge].transpose(1, 0, 2)
+        delta = end - start
+        crossing = np.column_stack((x[found], y[found])) + offset
+        advance = np.einsum('ij,ij->i', crossing - start, delta)
+        length_squared = np.einsum('ij,ij->i', delta, delta)
+        t = np.divide(advance, length_squared, out=np.zeros_like(advance), where=length_squared > 0)
+        nearest = start + np.clip(t[:, None], 0., 1.) * delta
+        # Allow one pixel of raster rounding at the native edge, excluding distant silhouettes.
+        hits.append(edge[np.linalg.norm(crossing - nearest, axis=1) <= 1.])
+    return len(np.unique(np.concatenate(hits)))
 
 
 def _directions(scene, view_ids):
@@ -24,7 +108,8 @@ class BoundaryPreview:
         self.scene = scene
         self.pending = None
 
-    def _show(self, view_ids, selection, stats, op, params, components=None, new_name=None):
+    def _show(self, view_ids, selection, stats, op, params, components=None,
+              new_name=None, *, seam_edges=None):
         scene = self.scene
         directions = _directions(scene, view_ids)
         labels = scene.regions.labels
@@ -45,9 +130,13 @@ class BoundaryPreview:
             jpeg, visible = scene.views.render_variant(view_id, proposed, colors)
             shown = int(changed[visible].sum())
             observed[visible] = True
-            if shown:
+            camera = dict(viewId=view_id, visibleFaces=shown)
+            if seam_edges is not None:
+                frame, _ = scene.views._get_frame(view_id)
+                camera['visibleSeamEdges'] = _visible_seam_edges(frame, seam_edges) if shown else 0
+            if shown and camera.get('visibleSeamEdges', True):
                 valid.append(direction)
-            views.append(dict(viewId=view_id, visibleFaces=shown))
+            views.append(camera)
             pictures.append(jpeg)
         separated = any(abs(a @ b) <= np.cos(np.deg2rad(20)) + 1e-12
                         for a, b in combinations(valid, 2))
@@ -78,7 +167,6 @@ class BoundaryPreview:
 
     def groove(self, view_ids, parent, path, side, name):
         from cym_groove import propose_groove
-        from cym_preview import name_key
         self.pending = None
         if len(view_ids) < 2:
             raise ValueError('Inspect the wall from two or more directions')
@@ -120,6 +208,66 @@ class BoundaryPreview:
         faces, stats = propose_detail(self.scene, donor, target, outlines)
         params = dict(parents=[donor], name=self.scene.names[target], faces=faces)
         return self._show(list(outlines), {target: faces}, stats, 'outline', params)
+
+    def footwear(self, view_ids, footwear, foot=None, strap=None, name=None):
+        self.pending = None
+        if len(view_ids) < 2:
+            raise ValueError('Inspect the footwear from two or more directions')
+        _directions(self.scene, view_ids)
+        scene = self.scene
+        labels, names = scene.regions.labels, scene.names
+        ids = [label for label in (footwear, foot, strap) if label is not None]
+        if (len(set(ids)) != len(ids)
+                or any(label == 0 or label not in names or not np.any(labels == label) for label in ids)):
+            raise ValueError('Use distinct current named footwear, foot and strap IDs')
+        footwear_name = names[footwear]
+        key = _part_key(footwear_name)
+        sole = _SOLE.fullmatch(key)
+        shoe = _SHOE.fullmatch(key) or sole
+        if not shoe or (foot is None and sole):
+            raise ValueError('Choose a whole named shoe for a split, or a named sandal or sole for repair')
+        side, kind = shoe.groups()
+        if not sole and _has_existing_sole(names, footwear, side):
+            raise ValueError('An existing sole already covers this footwear')
+        if strap is not None:
+            strap_match = _STRAP.fullmatch(_part_key(names[strap]))
+            if (not strap_match or not _matching_sides(side, strap_match[1])
+                    or (kind is not None and strap_match[2] not in (None, kind))):
+                raise ValueError('Choose the strap of this footwear')
+        if foot is None:
+            if kind == 'sandal':
+                raise ValueError('Choose a solid shoe for splitting or supply the sandal’s foot ID')
+            dest = int(labels.max()) + 1
+            name = footwear_name + ' sole' if name is None else name
+            new_key = name_key(name)
+            match = _SOLE.fullmatch(_part_key(name))
+            if (len(name) > 96 or not re.fullmatch(r'[A-Za-z]+(?: [A-Za-z]+)*', name)
+                    or not match or match[1] != side or match[2] not in (None, kind)
+                    or dest >= 2**32 or any(name_key(n) == new_key for n in names.values())):
+                raise ValueError('Use a distinct new sole name matching this footwear side')
+        else:
+            if name is not None:
+                raise ValueError('Omit name when repairing an existing footwear label')
+            donor_match = _FOOT.fullmatch(_part_key(names[foot]))
+            if (not (sole or kind == 'sandal') or not donor_match
+                    or not _matching_sides(side, donor_match[1])
+                    or (strap is not None and not _matching_sides(strap_match[1], donor_match[1]))):
+                raise ValueError('Choose the named same-side foot and its sandal or sole')
+            dest, name = footwear, footwear_name
+        from cym_footwear import propose_footwear
+
+        faces, stats = propose_footwear(scene, footwear, foot, strap)
+        parent = footwear if foot is None else foot
+        donor = labels == parent
+        if (faces.ndim != 1 or faces.dtype.kind not in 'iu' or not faces.size
+                or faces.min() < 0 or faces.max() >= len(labels)
+                or len(np.unique(faces)) != len(faces) or not np.all(donor[faces])
+                or faces.size == np.count_nonzero(donor)):
+            raise ValueError('A supported sole rim must transfer part of the selected donor only')
+        params = dict(parents=[parent], name=name, faces=faces.tolist())
+        return self._show(view_ids, {dest: faces}, stats, 'outline', params,
+                          new_name={dest: name} if foot is None else None,
+                          seam_edges=_footwear_seam(scene.v, scene.f, donor, faces))
 
     def seam(self, view_id, left, right, box, seeds_left, seeds_right, allow_unassigned):
         self.pending = None
