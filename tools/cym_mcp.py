@@ -50,10 +50,14 @@ def create_server(scene):
 
     @server.tool(annotations=READ)
     def describe_model() -> dict:
-        """Mesh bounds, current preview revision, available refs and counts. Z is up."""
+        """Mesh bounds, preview revision, references and counts. Z is up.
+        Optional nameFormatHints are spelling suggestions only. Check anatomical
+        sides and meaning before passing any suggestions to rename_regions."""
+        from cym_name_format import format_hints
         return dict(vertices=len(scene.v), faces=len(scene.f), bounds=[
             scene.v.min(0).tolist(), scene.v.max(0).tolist()], revision=scene.revision,
             regions=len(np.unique(scene.regions.labels)), names=scene.names,
+            nameFormatHints=format_hints(scene.names),
             references=len(scene.references), can_submit=scene.output is not None)
 
     @server.tool(annotations=READ, structured_output=False)
@@ -83,6 +87,17 @@ def create_server(scene):
         jpeg, meta = scene.render(azimuth, elevation, mode=mode, only=only, hide=hide,
                                   focus=focus, zoom=zoom, clip=clip)
         return [json.dumps(meta), Image(data=jpeg, format='jpeg')]
+
+    @server.tool(annotations=READ, structured_output=False)
+    def inspect_folds(view_id: str):
+        """Overlay physical folds on a current view. Orange convex ridges, blue
+        concave valleys. All pixels and picks match the same view_id. Inspect
+        from another angle to distinguish a hard seam from a silhouette."""
+        from cym_folds import render_folds
+        if view_id not in scene.frames:
+            raise ValueError('Render a current view first')
+        jpeg, info = render_folds(scene, view_id)
+        return [json.dumps(info), Image(data=jpeg, format='jpeg')]
 
     @server.tool(annotations=READ, structured_output=False)
     def region_atlas(view_id: str, limit: int = 20):

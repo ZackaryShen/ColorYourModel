@@ -100,6 +100,8 @@ def audit_events(path, trace, preview, reference_count, *, compare=False):
                 measured |= data.get('filtered') is True and any(args.get(key) for key in ('only', 'hide', 'clip'))
                 inspected |= (data.get('mode') in ('labels', 'named')
                               and data.get('revision') == preview['revision'])
+        elif tool == 'inspect_folds' and image:
+            measured |= _positive(data, 'convexEdges') or _positive(data, 'concaveEdges')
         elif tool == 'inspect_peer' and _peer_evidence(data, image):
             compared = measured = True
         elif tool == 'reference_image' and image:

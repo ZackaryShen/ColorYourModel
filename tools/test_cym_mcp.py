@@ -170,6 +170,9 @@ class PreviewTests(unittest.TestCase):
                 view = await client.call_tool('rotate_model', dict(azimuth=0, elevation=0, mode='labels'))
                 self.assertEqual(view.content[1].mimeType, 'image/jpeg')
                 frame = json.loads(view.content[0].text)['view_id']
+                overlay = await client.call_tool('inspect_folds', dict(view_id=frame))
+                self.assertEqual(overlay.content[1].mimeType, 'image/jpeg')
+                self.assertEqual(json.loads(overlay.content[0].text)['view_id'], frame)
                 hit = await client.call_tool('pick_surface', dict(view_id=frame, pixels=[['370', '330']]))
                 self.assertFalse(hit.isError, hit.content)
                 self.assertEqual(json.loads(hit.content[0].text)['hits'][0]['label'], 1)
@@ -190,9 +193,15 @@ class PreviewTests(unittest.TestCase):
                 a, b = [hit['face'] for hit in json.loads(picked.content[0].text)['hits']]
                 self.assertNotEqual(a, b)
                 split = await client.call_tool('partition_surface',
-                    dict(parents=[1], seeds={'top': [a], 'bottom': [b]}))
+                    dict(parents=[1], seeds={'top': [a], 'LowerPart': [b]}))
                 self.assertFalse(split.isError, split.content)
                 self.assertEqual(json.loads(split.content[0].text)['changedFaces'], 12)
+                old = await client.call_tool('inspect_folds', dict(view_id=frame))
+                self.assertTrue(old.isError)
+                info = json.loads((await client.call_tool('describe_model', {})).content[0].text)
+                label = info['nameFormatHints']['lower part']
+                self.assertEqual(info['names'][str(label)], 'LowerPart')
+                self.assertEqual(info['revision'], 1)
                 stale = await client.call_tool('submit_preview', dict(revision=1, rationale='test'))
                 self.assertTrue(stale.isError)
                 await client.call_tool('rotate_model', dict(azimuth=120, elevation=40, mode='named'))

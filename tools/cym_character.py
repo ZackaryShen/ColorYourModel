@@ -1,5 +1,11 @@
 """Reusable single-pass instructions for independent CYM character reviews."""
 
+_NAMES = """Use readable English part names with words separated by spaces.
+Use full anatomical sides first when established (left forearm, right sleeve).
+Avoid codes, joined words and L/R suffixes. Verify the side on the subject.
+Review nameFormatHints from describe_model before renaming, they do not prove identity.
+Keep existing spelling when adding faces to an existing group."""
+
 _BASE = """Segment the entire character plate. The pose, anatomy and visible print parts
 outrank conventional body proportions or height. The subject may be stylized, armored,
 seated, leaning on its hands, a bust, or several detached pieces. Inspect opposed solid
@@ -9,7 +15,12 @@ measured planes or use partition_surface from opposing samples. Use short Englis
 Keep brushable groups distinct: hair, face, neck, clothing layers, accessories, skin, armor,
 hands, footwear, base, effects and assembly hardware when present. A limb is defined by
 its joint connections, not its height. Avoid a single label joining hand and forearm,
-both feet or both sleeves. Leave unsupported areas unnamed. Verify named views on two
+both feet or both sleeves. Trace each limb through its joints to the extremity.
+Check close-ups on the actual face normal (including raised brows, lashes and ears)
+and any layered cloth or footwear. Use inspect_folds for uncertain relief. Name the
+visible garment instead of the hidden limb it covers. If a small relief has a clear
+boundary, outline_detail or preview_relief can separate it. Leave unsupported areas
+unnamed. Verify named views on two
 sides and the final label view. Submit once. Explain uncertainty in Chinese."""
 
 _SURFACE = """Review existing character labels. Read describe_model and inspect_unassigned.
@@ -190,5 +201,5 @@ def character_task(stage, prior=None):
         raise ValueError('Unknown character stage')
     if (prior is None) != (stage == 'base'):
         raise ValueError('Use base without --prior; all review stages require --prior')
-    target = '32-45' if stage in ('compare', 'trim', 'accents', 'scenery', 'cleanup', 'retrace', 'boundaries') else '25-35'
-    return STAGES[stage] + f' Aim for {target} calls. Reserve the last three for inspection and submission.'
+    target = '32-45' if stage in ('base', 'compare', 'trim', 'accents', 'scenery', 'cleanup', 'retrace', 'boundaries') else '25-35'
+    return _NAMES + '\n' + STAGES[stage] + f' Aim for {target} calls. Reserve the last three for inspection and submission.'
