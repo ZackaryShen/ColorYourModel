@@ -10,10 +10,11 @@ from cym_scene import Scene, load_mesh
 from cym_views import _camera
 from score_reference_partition import read_json, score
 
-MEASURE = {'preview_enclosed', 'preview_relief', 'inspect_peer', 'inspect_islands', 'inspect_unassigned', 'inspect_regions', 'pick_surface',
+MEASURE = {'preview_subdivision', 'preview_retrace', 'preview_seam',
+           'preview_enclosed', 'preview_relief', 'inspect_peer', 'inspect_islands', 'inspect_unassigned', 'inspect_regions', 'pick_surface',
            'query_adjacency', 'inspect_cross_section',
            'fit_limb', 'inspect_assembly', 'preview_patch'}
-CHANGES = {'fill_enclosed', 'apply_relief', 'use_intersection', 'absorb_gaps', 'rename_regions', 'partition_surface', 'outline_detail',
+CHANGES = {'apply_boundary', 'fill_enclosed', 'apply_relief', 'use_intersection', 'absorb_gaps', 'rename_regions', 'partition_surface', 'outline_detail',
            'refine_region', 'claim_regions', 'propose_parts',
            'propose_rim_band', 'propose_motorcycle', 'propose_split',
            'merge_adjacent', 'assign_materials', 'revert_preview', 'reassign_patch'}

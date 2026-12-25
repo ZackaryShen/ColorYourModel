@@ -159,6 +159,20 @@ class Scene:
                 del self.frames[next(iter(self.frames))]
         return jpeg, meta
 
+    @cached_property
+    def subdivision_links(self):
+        from cym_subdivision_links import subdivision_links
+        return subdivision_links(self.v, self.f)
+
+    def propose_boundary(self, operation, **params):
+        if operation == 'subdivision':
+            from cym_subdivision import subdivision_fill
+            return subdivision_fill(self.regions, self.names, self.subdivision_links, **params)
+        if operation == 'seam':
+            from cym_snap import snap_seam
+            return snap_seam(self.regions, self.names, subdivision=self.subdivision_links, **params)
+        raise ValueError('Unknown boundary operation')
+
     def modify(self, operation, **params):
         if self.exported:
             raise ValueError('Preview already submitted')
@@ -195,6 +209,12 @@ class Scene:
             elif operation == 'absorb':
                 from cym_fragments import absorb
                 result = absorb(self.regions, self.names, **params)
+            elif operation in ('subdivision', 'seam'):
+                selection, result = self.propose_boundary(operation, **params)
+                if not selection:
+                    raise ValueError('No supported boundary change')
+                for target, faces in selection.items():
+                    labels[faces] = target
             elif operation == 'enclosed':
                 from cym_enclosed import enclosed
                 donor = params['donor']
@@ -267,7 +287,7 @@ class Scene:
             self.names, self.colors = names, colors
             raise
         if operation != 'undo':
-            if operation not in ('patch', 'motorcycle', 'rename', 'enclosed'):
+            if operation not in ('patch', 'motorcycle', 'rename', 'enclosed', 'seam', 'subdivision'):
                 self.colors = {}
             self.history.append((prev, names, colors))
             self.history = self.history[-4:]

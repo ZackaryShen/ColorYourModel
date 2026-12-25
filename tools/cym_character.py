@@ -140,9 +140,36 @@ adjacent hair, cheeks and neck intact. Do not invent absent jewelry or printed m
 Inspect any change in context and in isolation. Undo poor edits and preserve the
 others. Submit the best supported result once, reporting limitations in Chinese."""
 
+_RETRACE = """Review small existing facial features at high magnification. Find their
+centers with pick_surface. Choose only regions with unmistakable speckled holes or
+broken inner coverage. For each, render two unfiltered named close-ups 25-40 degrees
+apart with zoom up to 12, keeping the entire feature in both images. Compare solid.
+Use preview_retrace with the named skin donor and existing feature ID as target.
+Draw the same precise external boundary on both views in their own pixel coordinates.
+Preserve the mouth opening and objects in front, and negative space around strands.
+Inspect both proposed images and use apply_boundary only if the detail is cleaner.
+Verify visually in another view. For an ambiguous outline skip the edit. Do not
+add geometry or guess texture from a photo. Inspect final labels, submit once
+and mention remaining limitations in Chinese."""
+
+_BOUNDARIES = """Check thin gaps and misplaced transitions in a posed character.
+Inspect named views and gaps from several directions. If there are many tiny
+unnamed fragments on a subdivided plate, compare preview_subdivision from 2-4
+unfiltered angles about 50-110 degrees apart. Check the proposed native labels,
+including hidden counts. If appropriate use apply_boundary once for the whole plate.
+Then compare named and solid from the exact same CLOSE camera. Check the hairline,
+temples and any garment-to-skin transitions for jagged overreach and opposite-color
+islands. Use actual 3D surface normals, including tilted heads. If an existing name
+crosses the true silhouette, use outline_detail from a clear close-up with only the
+wrong donor in parents and the EXACT existing destination name. Trace the misplaced
+strip at the sculpted edge on each side. Never include brows, accessories or important
+hair curls. A real hard fold may also support preview_seam and apply_boundary.
+Keep continuous skin intact and retain uncertain joins. Inspect the changed boundaries
+from new directions, undo poor edits, verify final labels, submit once and report in Chinese."""
+
 STAGES = {'base': _BASE, 'surface': _SURFACE, 'anatomy': _ANATOMY, 'detail': _DETAIL,
           'trim': _TRIM, 'compare': _COMPARE, 'accents': _ACCENTS, 'scenery': _SCENERY,
-          'cleanup': _CLEANUP}
+          'cleanup': _CLEANUP, 'retrace': _RETRACE, 'boundaries': _BOUNDARIES}
 
 
 def character_task(stage, prior=None):
@@ -150,5 +177,5 @@ def character_task(stage, prior=None):
         raise ValueError('Unknown character stage')
     if (prior is None) != (stage == 'base'):
         raise ValueError('Use base without --prior; all review stages require --prior')
-    target = '32-45' if stage in ('compare', 'trim', 'accents', 'scenery', 'cleanup') else '25-35'
+    target = '32-45' if stage in ('compare', 'trim', 'accents', 'scenery', 'cleanup', 'retrace', 'boundaries') else '25-35'
     return STAGES[stage] + f' Aim for {target} calls. Reserve the last three for inspection and submission.'

@@ -137,6 +137,50 @@ def create_server(scene):
         faces = scene.views.outline_faces(view_id, polygon, parents)
         return scene.modify('outline', parents=parents, name=name, faces=faces)
 
+    from cym_boundary_preview import BoundaryPreview
+    boundary = BoundaryPreview(scene)
+
+    def boundary_images(proposal):
+        info, images = proposal
+        return [json.dumps(info), *[Image(data=jpeg, format='jpeg') for jpeg in images]]
+
+    @server.tool(annotations=READ, structured_output=False)
+    def preview_subdivision(view_ids: list[str], targets: list[Index] | None = None):
+        """Restore thin unnamed strips along exact T-junctions on a subdivided 3MF.
+        Provide 2-4 current unfiltered camera IDs, 20-160 degrees apart. All adjacent
+        names compete. Optional targets limit the result. Proposed named views show
+        the result. Check hiddenFaces as the change includes the full plate.
+        Blank, ambiguous, open and unsupported regions stay untouched. Use apply_boundary."""
+        return boundary_images(boundary.subdivision(view_ids, targets))
+
+    @server.tool(annotations=READ, structured_output=False)
+    def preview_retrace(donor: Index, target: Index, outlines: dict[str, list[tuple[Index, Index]]]):
+        """Fix sampling holes inside an existing small named detail. Draw the same
+        full feature accurately on 2-4 close-ups, 20-160 degrees apart. Keys are fresh
+        unfiltered view IDs, values 3-64 ordered [x,y] pixel pairs. Only connected
+        donor faces supported from two angles can join target. Other names protected.
+        Verify the returned named views before apply_boundary."""
+        return boundary_images(boundary.retrace(donor, target, outlines))
+
+    @server.tool(annotations=READ, structured_output=False)
+    def preview_seam(view_id: str, left: Index, right: Index,
+                     box: tuple[Index, Index, Index, Index], seeds_left: list[Index] | None = None,
+                     seeds_right: list[Index] | None = None, allow_unassigned: bool = False):
+        """Snap two named labels toward a sharp physical fold in a fresh unfiltered
+        close-up. Use [xmin,ymin,xmax,ymax] in pixels. Optional anchors must be native
+        face IDs from pick_surface. Allow unnamed positive gaps only with two-sided
+        support. No edit on an unclear fold. Check the named result before apply_boundary."""
+        a, b = seeds_left or [], seeds_right or []
+        if not sampled.issuperset(a + b):
+            raise ValueError('Pick the seam anchors on this model first')
+        return boundary_images(boundary.seam(view_id, left, right, box, a, b, allow_unassigned))
+
+    @server.tool(annotations=EDIT)
+    def apply_boundary(preview: str) -> dict:
+        """Use the latest supported preview_subdivision, preview_retrace or preview_seam
+        at this revision. Includes reported hidden faces. Review other angles after editing."""
+        return boundary.apply(preview)
+
     from cym_enclosed_preview import EnclosedPreview
     pinholes = EnclosedPreview(scene)
 
