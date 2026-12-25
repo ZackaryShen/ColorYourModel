@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -185,6 +186,47 @@ class BoundaryMCPTests(BoundaryFixture):
         self.assertEqual((result['changedFaces'], result['revision']), (24, 1))
         np.testing.assert_array_equal(np.flatnonzero(scene.regions.labels != scene.base), fixture.strip(fixture.crease))
         self.replay(scene, 'seam')
+
+    def test_mcp_refit_preserves_named_anchor_and_replays_only_visible_extensions(self):
+        fixture = detail_cases.DetailRepairTests()
+        fixture.mesh = self.mesh
+        scene = fixture.plate(extra=(.05, .1, .05, .1, 3))
+        self.use_server(scene)
+        views = fixture.refit_views(scene, zoom=.55)
+        frames = fixture.refit_frames(scene, views)
+        self.enterContext(patch.object(scene.views, '_get_frame', side_effect=lambda view, **_: frames[view]))
+        self.enterContext(patch('cym_detail_repair.relief_mask', side_effect=fixture.positive_depth_fit))
+        args = dict(donor=1, target=2, view_ids=views)
+        first, _ = self.call('preview_relief_refit', **args)
+        with self.assertRaises(self.tool_error):
+            self.call('preview_relief_refit', **dict(args, view_ids=views[:1]))
+        with self.assertRaisesRegex(self.tool_error, 'fresh nonempty'):
+            self.call('apply_boundary', preview=first['preview'])
+        proposal, images = self.call('preview_relief_refit', **args)
+        self.assertEqual(len(images), 2)
+        self.assertTrue(all(v['depthEvidence']['status'] == 'ok' for v in proposal['views']))
+        self.assertGreater(proposal['visibleFaces'], 0)
+        self.assertEqual(proposal['hiddenFaces'], 0)
+        np.testing.assert_array_equal(scene.regions.labels, scene.base)
+        result, _ = self.call('apply_boundary', preview=proposal['preview'])
+        self.assertEqual((result['changedFaces'], result['label']), (proposal['visibleFaces'], 2))
+        self.assertTrue(np.all(scene.base[scene.steps[0]['parameters']['faces']] == 1))
+        with self.assertRaises(self.tool_error):
+            self.call('preview_relief_refit', **args)
+        self.replay(scene, 'outline')
+        self.call('revert_preview', action='undo')
+        np.testing.assert_array_equal(scene.regions.labels, scene.base)
+
+    def test_mcp_refit_on_flat_surface_cannot_authorize_an_edit(self):
+        fixture = detail_cases.DetailRepairTests()
+        fixture.mesh = self.mesh
+        scene = fixture.plate()
+        self.use_server(scene)
+        views = fixture.refit_views(scene, zoom=.55)
+        proposal, _ = self.call('preview_relief_refit', donor=1, target=2, view_ids=views)
+        self.assertIsNone(proposal['preview'])
+        self.assertEqual(proposal['selectedFaces'], 0)
+        np.testing.assert_array_equal(scene.regions.labels, scene.base)
 
     def test_mcp_retrace_requires_evidence_and_replays_exact_outline_faces(self):
         fixture = detail_cases.DetailRepairTests()

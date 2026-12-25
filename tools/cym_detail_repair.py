@@ -1,6 +1,6 @@
-"""Propose native donor faces supported by independent redraws of a named detail."""
+"""Propose native donor faces supported by multiview outlines or raised-depth fits."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from itertools import combinations
 
 import numpy as np
@@ -10,6 +10,7 @@ from scipy.sparse.csgraph import connected_components
 
 from cym_patch import native_edge_keys, native_manifold_edges
 from cym_regions import _label
+from cym_relief import relief_mask
 from cym_surface import _block_outside_edges, _face_geometry
 from cym_views import SIZE, _majority
 
@@ -20,6 +21,8 @@ _MIN_PARALLAX_COSINE = np.cos(np.deg2rad(20))
 _MIN_ANCHOR_PIXELS = 64
 _MIN_ANCHOR_FRACTION = .25
 _MAX_OUTLINE_TO_ANCHOR = 4
+# Reserve surrounding surface on each side for the local depth fit.
+_REFIT_BOX_MARGIN = .24
 
 
 def _polygon_mask(polygon):
@@ -34,7 +37,18 @@ def _polygon_mask(polygon):
     return np.asarray(mask)
 
 
-def _view_evidence(scene, view_id, polygon, donor, target_faces, target_normals):
+def _refit_mask(frame, target_pixels, valid):
+    y, x = np.nonzero(target_pixels)
+    lo = np.array((x.min(), y.min()))
+    hi = np.array((x.max(), y.max()))
+    margin = np.ceil(_REFIT_BOX_MARGIN * (hi - lo + 1)).astype(int)
+    if np.any(lo - margin < 0) or np.any(hi + margin >= frame.ids.shape[::-1]):
+        raise ValueError('Leave visible surrounding surface around the target. The close-up truncates the refit box')
+    box = np.r_[lo - margin, hi + margin].tolist()
+    return relief_mask(frame.depth, valid, box, polarity='raised', method='local')
+
+
+def _view_evidence(scene, view_id, polygon, donor, target_faces, target_normals, *, refit):
     meta = scene.frames.get(view_id)
     if not meta or meta['revision'] != scene.revision or meta['filtered']:
         raise ValueError('Use current unfiltered close-ups without only, hide or clip')
@@ -43,15 +57,26 @@ def _view_evidence(scene, view_id, polygon, donor, target_faces, target_normals)
     except KeyError:
         raise ValueError('Use current unfiltered close-ups') from None
     ids = frame.ids
-    mask = _polygon_mask(polygon)
     direction = frame.basis[2]
     visible = ids >= 0
     donor_pixels = visible & (labels[ids] == donor)
     front_targets = target_faces[target_normals @ direction > 0]
     target_pixels = visible & np.isin(ids, front_targets)
+    all_target_pixels = visible & np.isin(ids, target_faces)
+    depth_evidence = None
+    if refit:
+        if target_pixels.sum() < _MIN_ANCHOR_PIXELS:
+            raise ValueError('Each close-up must visibly cover a front-facing part of the current target')
+        mask, depth_evidence = _refit_mask(frame, all_target_pixels, donor_pixels | all_target_pixels)
+    else:
+        mask = _polygon_mask(polygon)
     anchor = int(np.count_nonzero(target_pixels & mask))
     target_pixel_count = int(np.count_nonzero(target_pixels))
-    if anchor < max(_MIN_ANCHOR_PIXELS, _MIN_ANCHOR_FRACTION * target_pixel_count):
+    # An empty depth fit supplies no votes. If a fit selects pixels, it must
+    # still cover the same minimum anchor as a manual outline.
+    if (not refit or mask.any()) and anchor < max(_MIN_ANCHOR_PIXELS, _MIN_ANCHOR_FRACTION * target_pixel_count):
+        if refit:
+            raise ValueError('The detected ridge overlaps too little of the target. Try a clearer angle or retrace it')
         raise ValueError('Each outline must visibly cover part of the current target in a close-up')
     outline_pixel_count = int(np.count_nonzero(mask))
     if outline_pixel_count > _MAX_OUTLINE_TO_ANCHOR * anchor:
@@ -59,10 +84,12 @@ def _view_evidence(scene, view_id, polygon, donor, target_faces, target_normals)
     donor_ids = np.where(donor_pixels, ids, -1)
     shown = np.unique(ids[donor_pixels])
     approved = _majority(donor_ids, mask)
-    third_party = visible & ~donor_pixels & ~np.isin(ids, target_faces)
+    third_party = visible & ~donor_pixels & ~all_target_pixels
     stats = dict(viewId=view_id, targetPixels=target_pixel_count, enclosedTargetPixels=anchor,
                  outlinePixels=outline_pixel_count, thirdPartyPixels=int(np.count_nonzero(third_party & mask)),
                  majorityDonorFaces=len(approved))
+    if refit:
+        stats['depthEvidence'] = depth_evidence
     return direction, shown, approved, np.unique(ids[target_pixels]), stats
 
 
@@ -86,11 +113,24 @@ def _adjacent_candidates(faces, target_ids, candidates):
 
 def propose_detail(scene, donor, target, outlines) -> tuple[list[int], dict]:
     """Return donor faces drawn in at least two separated views, without editing the scene."""
+    if not isinstance(outlines, Mapping) or not 2 <= len(outlines) <= 4:
+        raise ValueError('Supply outlines on 2-4 distinct close-up views')
+    return _propose_detail(scene, donor, target, outlines.items(), refit=False)
+
+
+def propose_relief_refit(scene, donor, target, view_ids) -> tuple[list[int], dict]:
+    """Return visible donor extensions and per-view fit evidence without editing the scene."""
+    if (not isinstance(view_ids, Sequence) or isinstance(view_ids, (str, bytes))
+            or not 2 <= len(view_ids) <= 4 or any(not isinstance(view, str) for view in view_ids)
+            or len(set(view_ids)) != len(view_ids)):
+        raise ValueError('Supply 2-4 distinct close-up view IDs')
+    return _propose_detail(scene, donor, target, ((view, None) for view in view_ids), refit=True)
+
+
+def _propose_detail(scene, donor, target, outlines, *, refit):
     donor, target = _label(donor), _label(target)
     if donor == target or any(not label or not scene.names.get(label) for label in (donor, target)):
         raise ValueError('Use distinct positive named donor and target labels')
-    if not isinstance(outlines, Mapping) or not 2 <= len(outlines) <= 4:
-        raise ValueError('Supply outlines on 2-4 distinct close-up views')
 
     revision = scene.revision
     labels = scene.regions.labels
@@ -101,9 +141,9 @@ def propose_detail(scene, donor, target, outlines) -> tuple[list[int], dict]:
     visible = np.zeros(len(labels), dtype=np.uint8)
     approved = np.zeros_like(visible)
     directions, target_sightings, reports = [], [], []
-    for i, (view, polygon) in enumerate(outlines.items()):
+    for i, (view, polygon) in enumerate(outlines):
         direction, shown, selected, anchored, stats = _view_evidence(
-            scene, view, polygon, donor, target_faces, target_normals)
+            scene, view, polygon, donor, target_faces, target_normals, refit=refit)
         directions.append(direction)
         target_sightings.append(anchored)
         reports.append(stats)

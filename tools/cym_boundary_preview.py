@@ -143,19 +143,29 @@ class BoundaryPreview:
         token = None
         unseen = []
         if op == 'wrap':
+            hidden = {}
             for target in params['targets']:
                 row = stats['byTarget'][target]
                 row.update(visibleFaces=0, changedComponents=0, unseenComponents=0)
                 if target in components:
                     faces, parts = components[target]
                     seen = observed[faces]
+                    seen_parts = np.unique(parts[seen])
                     count = len(np.unique(parts))
-                    missing = count - len(np.unique(parts[seen]))
+                    missing = count - len(seen_parts)
                     row.update(visibleFaces=int(seen.sum()), changedComponents=count,
                                unseenComponents=missing)
                     if missing:
                         unseen.append(target)
+                        keep = ~np.isin(parts, seen_parts)
+                        hidden[target] = faces[keep], parts[keep]
             stats['unseenTargets'] = unseen
+            if hidden:
+                from cym_disagreement_views import suggest_wrap_views
+
+                suggestions = suggest_wrap_views(scene, hidden, valid)
+                if suggestions:
+                    stats['suggestedViews'] = suggestions
         if valid and not unseen and (len(view_ids) == 1 or separated):
             token = uuid4().hex
             self.pending = (token, scene.revision, op, params)
@@ -201,6 +211,13 @@ class BoundaryPreview:
         params = dict(targets=list(targets) if targets is not None else None)
         selection, stats = self.scene.propose_boundary('subdivision', **params)
         return self._show(view_ids, selection, stats, 'subdivision', params)
+
+    def relief_refit(self, view_ids, donor, target):
+        from cym_detail_repair import propose_relief_refit
+        self.pending = None
+        faces, stats = propose_relief_refit(self.scene, donor, target, view_ids)
+        params = dict(parents=[donor], name=self.scene.names[target], faces=faces)
+        return self._show(view_ids, {target: faces}, stats, 'outline', params)
 
     def retrace(self, donor, target, outlines):
         from cym_detail_repair import propose_detail

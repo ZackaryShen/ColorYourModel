@@ -48,13 +48,13 @@ def _peer_evidence(data, image):
     )
 
 
-def _rim_evidence(data, image, view_ids):
-    # The server issues a preview only for sufficiently separated views of the seam.
+def _multiview_evidence(data, image, view_ids, *, seam):
+    # A preview token requires sufficiently separated views of the proposed change.
     if not (image and data.get('preview') and _positive(data, 'visibleFaces')):
         return False
     observed = {row['viewId'] for row in data.get('cameras', [])
                 if row.get('viewId') in view_ids and _positive(row, 'visibleFaces')
-                and _positive(row, 'visibleSeamEdges')}
+                and (not seam or _positive(row, 'visibleSeamEdges'))}
     return len(observed) >= 2
 
 
@@ -114,8 +114,9 @@ def audit_events(path, trace, preview, reference_count, *, compare=False):
             measured |= _positive(data, 'convexEdges') or _positive(data, 'concaveEdges')
         elif tool == 'inspect_peer' and _peer_evidence(data, image):
             compared = measured = True
-        elif tool == 'preview_footwear_rim':
-            measured |= _rim_evidence(data, image, args.get('view_ids', []))
+        elif tool in ('preview_footwear_rim', 'preview_relief_refit'):
+            measured |= _multiview_evidence(data, image, args.get('view_ids', []),
+                                            seam=tool == 'preview_footwear_rim')
         elif tool == 'reference_image' and image:
             seen.add(args['index'])
         elif tool == 'submit_preview':

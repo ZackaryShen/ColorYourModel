@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from cym_detail_repair import propose_detail
+from cym_detail_repair import propose_detail, propose_relief_refit
 from cym_scene import Scene
 from cym_views import SIZE
 
@@ -85,7 +85,7 @@ class DetailRepairTests(unittest.TestCase):
             ids = np.full((SIZE, SIZE), -1, dtype=np.int32)
             ids[100:108, 100:116] = 0
             ids[105, [118, 119, 122, 123]] = 5
-            frames[view] = replace(frame, ids=ids), labels
+            frames[view] = replace(frame, ids=ids, depth=np.where(ids >= 0, 0., -np.inf)), labels
             views[view] = target_outline
         with patch.object(scene.views, '_get_frame', side_effect=lambda view, **_: frames[view]):
             self.assertEqual(propose_detail(scene, 1, 2, views)[0], [])
@@ -158,6 +158,104 @@ class DetailRepairTests(unittest.TestCase):
         scene.modify('rename', names={'Smile': 2})
         with self.assertRaisesRegex(ValueError, 'current unfiltered'):
             propose_detail(scene, 1, 2, stale)
+
+
+    @staticmethod
+    def refit_frames(scene, views):
+        frames = {}
+        for view in views:
+            frame, labels = scene.views._get_frame(view)
+            ids = np.full(frame.ids.shape, -1, dtype=np.int32)
+            ids[75:190, 75:210] = 6
+            ids[110:136, 120:156] = 0
+            ids[110:136, 156:164] = 5
+            ids[110:136, 165:168] = 8
+            frames[view] = replace(frame, ids=ids, depth=np.where(ids >= 0, 0., -np.inf)), labels
+        return frames
+
+    def positive_depth_fit(self, depth, allowed, box, **options):
+        self.assertEqual(options, dict(polarity='raised', method='local'))
+        self.assertEqual(box, [111, 103, 164, 142])
+        self.assertTrue(allowed[125, 130])  # Existing detail.
+        self.assertTrue(allowed[125, 158])  # Parent adjoining the detail.
+        self.assertFalse(allowed[125, 166])  # Foreign material.
+        mask = np.zeros_like(allowed)
+        mask[110:136, 120:164] = True
+        return mask, dict(status='ok', method='local', polarity='raised')
+
+    @staticmethod
+    def refit_views(scene, angles=((0, 75), (180, 75)), **kwargs):
+        return [scene.render(az, el, **kwargs)[1]['view_id'] for az, el in angles]
+
+    def test_relief_refit_uses_complete_geometry_and_is_nonmutating(self):
+        scene = self.plate(extra=(.05, .1, .05, .1, 3))
+        view_ids = self.refit_views(scene, zoom=.55)
+        frames = self.refit_frames(scene, view_ids)
+        prior = scene.regions.labels.copy()
+        with (patch.object(scene.views, '_get_frame', side_effect=lambda view, **_: frames[view]),
+              patch('cym_detail_repair.relief_mask', side_effect=self.positive_depth_fit)):
+            selected, stats = propose_relief_refit(scene, 1, 2, view_ids)
+            self.assertEqual(propose_relief_refit(scene, 1, 2, list(reversed(view_ids)))[0], selected)
+        self.assertEqual(selected, [5])
+        self.assertLessEqual(stats['selectedArea'], stats['visibleTargetArea'])
+        self.assertEqual(scene.revision, 0)
+        np.testing.assert_array_equal(prior, scene.regions.labels)
+        self.assertTrue(np.all(prior[selected] == 1))
+        for report in stats['views']:
+            self.assertEqual(report['depthEvidence']['status'], 'ok')
+            self.assertEqual(report['depthEvidence']['method'], 'local')
+            self.assertEqual(report['depthEvidence']['polarity'], 'raised')
+            self.assertGreater(report['enclosedTargetPixels'], 64)
+        json.dumps(stats, allow_nan=False)
+
+    def test_relief_refit_returns_empty_depth_evidence_on_flat_geometry(self):
+        scene = self.plate()
+        views = self.refit_views(scene, zoom=.55)
+        selected, stats = propose_relief_refit(scene, 1, 2, views)
+        self.assertEqual(selected, [])
+        self.assertTrue(all(v['depthEvidence']['status'] == 'empty' for v in stats['views']))
+        self.assertTrue(all(v['depthEvidence']['reason'] for v in stats['views']))
+
+    def test_relief_refit_rejects_duplicate_same_direction_and_cropped_views(self):
+        scene = self.plate()
+        views = self.refit_views(scene, zoom=.55)
+        with self.assertRaisesRegex(ValueError, 'distinct'):
+            propose_relief_refit(scene, 1, 2, [views[0], views[0]])
+        same_angle = self.refit_views(scene, ((0, 75), (1, 75)), zoom=.55)
+        with self.assertRaisesRegex(ValueError, '20-160'):
+            propose_relief_refit(scene, 1, 2, same_angle)
+        cropped = self.refit_views(scene)
+        with self.assertRaisesRegex(ValueError, 'truncates the refit box'):
+            propose_relief_refit(scene, 1, 2, cropped)
+
+    def test_relief_refit_rejects_filtered_or_stale_views(self):
+        scene = self.plate()
+        views = self.refit_views(scene, zoom=.55)
+        filtered = self.refit_views(scene, only=[1, 2], zoom=.55)
+        with self.assertRaisesRegex(ValueError, 'current unfiltered'):
+            propose_relief_refit(scene, 1, 2, [views[0], filtered[1]])
+        scene.modify('rename', names={'New Detail': 2})
+        with self.assertRaisesRegex(ValueError, 'current unfiltered'):
+            propose_relief_refit(scene, 1, 2, views)
+
+    def test_relief_refit_vetoes_faces_seen_without_depth_support(self):
+        scene = self.plate(extra=(.05, .1, .05, .1, 3))
+        views = self.refit_views(scene, ((0, 75), (180, 75), (90, 65)), zoom=.55)
+        frames = self.refit_frames(scene, views)
+        calls = []
+
+        def empty_third(depth, allowed, box, **kwargs):
+            calls.append(box)
+            if len(calls) == 3:
+                return np.zeros_like(allowed), dict(status='empty', reason='no_relief')
+            return self.positive_depth_fit(depth, allowed, box, **kwargs)
+
+        with (patch.object(scene.views, '_get_frame', side_effect=lambda view, **_: frames[view]),
+              patch('cym_detail_repair.relief_mask', side_effect=empty_third)):
+            selected, stats = propose_relief_refit(scene, 1, 2, views)
+        self.assertEqual(stats['views'][2]['depthEvidence']['status'], 'empty')
+        self.assertEqual(selected, [])
+        self.assertEqual(stats['consensusFaces'], 0)
 
 
 if __name__ == '__main__':

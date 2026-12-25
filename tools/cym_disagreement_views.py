@@ -16,6 +16,9 @@ _FACE_BLOCK = 65_536
 _MAX_PIXEL_TESTS = 8_000_000
 _TILT = np.deg2rad(40)
 _MIN_FACING = np.cos(np.deg2rad(85))
+_WRAP_TARGET_LIMIT = 2
+_WRAP_CAMERA_LIMIT = 6
+_WRAP_SEPARATION = np.cos(np.deg2rad(20)) + 1e-12
 
 
 def _components(faces, areas):
@@ -179,3 +182,65 @@ def suggest_views(scene, parent, peer_label):
             if result is not None:
                 observed.append(result)
     return _pick_views(observed)
+
+
+def _wrap_observation(views, camera, faces, components):
+    zoom = camera['zoom']
+    for scale in dict.fromkeys((zoom, min(zoom, 8.))):
+        camera = dict(camera, zoom=scale)
+        screen, basis, _, _ = views._project(**camera)
+        if _raster_faces(screen, views._f, views._face_ids) is not None:
+            break
+    else:
+        return None
+    # The budget check does not restrict the verification raster or its occluders.
+    ids, _ = _rasterize(screen, views._f, views._face_ids, None)
+    seen = np.isin(faces, np.unique(ids))
+    if not seen.any():
+        return None
+    return camera, basis[2], int(seen.sum()), len(np.unique(components[seen]))
+
+
+def suggest_wrap_views(scene, unseen, valid_directions):
+    """Find unfiltered cameras for changed components missing from the wrap preview."""
+    if not unseen:
+        return []
+    vertices, views = scene.v, scene.views
+    span = np.ptp(vertices, axis=0)
+    selected = list(unseen.items())[:_WRAP_TARGET_LIMIT]
+    budget = _WRAP_CAMERA_LIMIT // len(selected)
+    needs_pair = len(selected) == 1 and not valid_directions
+    suggestions = []
+    for label, (faces, components) in selected:
+        triangles = scene.f[faces]
+        normals, doubled = _face_geometry(vertices, triangles)
+        areas = doubled / 2
+        groups, slots = np.unique(components, return_inverse=True)
+        totals = np.bincount(slots, weights=areas)
+        if not totals.any():
+            continue
+        major = components == groups[np.argmax(totals)]
+        target = _camera_target(vertices, triangles[major], areas[major], normals[major], views._center)
+        cameras = list(_cameras(target, span, primary=True, has_second=False))
+        # Try the normal and both cross-tangent obliques before the along-tangent pair.
+        cameras = cameras[:1] + cameras[3:5] + cameras[1:3] + cameras[5:]
+        best = None
+        for camera in cameras[:budget]:
+            probe = _wrap_observation(views, camera, faces, components)
+            if probe is None:
+                continue
+            camera, direction, visible, represented = probe
+            separated = any(abs(direction @ other) <= _WRAP_SEPARATION for other in valid_directions)
+            hint = dict(target=int(label), camera=camera, visibleFaces=visible,
+                        visibleComponents=represented)
+            if needs_pair and best and abs(direction @ best[2]) <= _WRAP_SEPARATION:
+                return [best[1], hint]
+            score = represented, separated, visible
+            if best is None or score > best[0]:
+                best = score, hint, direction
+            if separated and represented == len(groups):
+                break
+        if best is not None:
+            suggestions.append(best[1])
+            valid_directions = [*valid_directions, best[2]]
+    return suggestions

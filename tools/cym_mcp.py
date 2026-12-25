@@ -180,8 +180,11 @@ def create_server(scene, *, defer_renames=False):
         """Follow existing raised details over their sidewalls to the concave root.
         Use one named donor and 1-12 existing detail IDs with 2-4 current unfiltered
         close-ups 20-160 degrees apart. Includes hidden sidewalls. Inspect byTarget
-        and both named images before apply_boundary. For unseenTargets add a view
-        or retry with fewer details. Flat marks and competing claims may be skipped."""
+        and the named images before apply_boundary. When suggestedViews is present,
+        pass its camera parameters to rotate_model and retry with 2-4 view IDs
+        including the new ones. Each hint exposes a missing component in the full
+        depth render. For remaining unseenTargets, use other unfiltered views or
+        fewer details. Flat marks and competing claims may be skipped."""
         return boundary_images(boundary.wrap(view_ids, donor, targets))
 
     @server.tool(annotations=READ, structured_output=False)
@@ -192,6 +195,15 @@ def create_server(scene, *, defer_renames=False):
         the result. Check hiddenFaces as the change includes the full plate.
         Blank, ambiguous, open and unsupported regions stay untouched. Use apply_boundary."""
         return boundary_images(boundary.subdivision(view_ids, targets))
+
+    @server.tool(annotations=READ, structured_output=False)
+    def preview_relief_refit(view_ids: list[str], donor: Index, target: Index):
+        """Extend a partially named raised motif using depth from its donor and target.
+        Supply 2-4 current unfiltered close-ups 20-160 degrees apart with smooth
+        surface around the whole motif. Only adjacent donor faces supported by two
+        angles can join this existing target. Check the named images and depthEvidence
+        before apply_boundary. Use preview_wrap on new views for remaining sidewalls."""
+        return boundary_images(boundary.relief_refit(view_ids, donor, target))
 
     @server.tool(annotations=READ, structured_output=False)
     def preview_retrace(donor: Index, target: Index, outlines: dict[str, list[tuple[Index, Index]]]):

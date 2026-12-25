@@ -87,8 +87,13 @@ class CharacterBatchTests(unittest.TestCase):
             views = [meta['view_id'], other['view_id']]
             cameras = [dict(viewId=view, visibleSeamEdges=edges, visibleFaces=1)
                        for view, edges in zip(views, rim['edges'])]
-            record('preview_footwear_rim', dict(cameras=cameras, visibleFaces=2, preview=rim['token']),
-                   view_ids=views, footwear=1, has_image=rim['image'])
+            if rim.get('refit'):
+                cameras = [dict(viewId=v, visibleFaces=n) for v, n in zip(views, rim['edges'])]
+                record('preview_relief_refit', dict(cameras=cameras, visibleFaces=2, preview=rim['token']),
+                       view_ids=views, donor=1, target=2, has_image=rim['image'])
+            else:
+                record('preview_footwear_rim', dict(cameras=cameras, visibleFaces=2, preview=rim['token']),
+                       view_ids=views, footwear=1, has_image=rim['image'])
         if peer:
             if inspect_peer:
                 overlap = scene.peer.overlap(scene.regions, scene.names, [1])
@@ -269,6 +274,15 @@ class CharacterBatchTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, 'Missing CYM result evidence'):
             self.run_batch(['base'], runner=runner)
+
+    def test_refit_requires_an_image_token_and_two_visible_camera_results(self):
+        evidence = dict(edges=[1, 2], token='preview', image=True, refit=True)
+        result = self.run_batch(['detail'], prior=self.prior, runner=partial(self.fake_runner, rim=evidence))
+        self.assertEqual(result['status'], 'passed')
+        for i, override in enumerate([dict(edges=[1, 0]), dict(token=None), dict(image=False)]):
+            self.directory = self.root / f'incomplete-refit-{i}'
+            with self.subTest(override=override), self.assertRaisesRegex(RuntimeError, 'Missing CYM result evidence'):
+                self.run_batch(['detail'], prior=self.prior, runner=partial(self.fake_runner, rim=evidence | override))
 
     def test_footwear_rim_counts_as_a_measurement_with_two_visible_seams(self):
         rim = dict(edges=[3, 1], token='valid', image=True)

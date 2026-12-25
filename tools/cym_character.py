@@ -117,7 +117,10 @@ the most important details not independently paintable yet.
 For sculpted faces, inspect an unobstructed frontal close-up even if the orientation is
 upside down. For a fine branching motif on skin use preview_relief with method=local
 and enough room all around the ornament, then check the cyan result. A sparse result
-or a missing lobe calls for a better angle. Separate real forehead or ear ornaments, eyelash ridges,
+or a missing lobe calls for a better angle. For an already named partial motif,
+use preview_relief_refit with 2-4 fresh close-ups showing the surrounding surface.
+Inspect all proposed extensions before applying. Check sidewalls with preview_wrap.
+Separate real forehead or ear ornaments, eyelash ridges,
 and lips from skin. Keep the negative space between strands. Preserve existing eyes.
 For layered clothing, check the shirt visible inside the jacket, lapels, buttons,
 fasteners and shoe laces. Inspect from a view normal to the feature. Use preview_relief
