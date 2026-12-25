@@ -35,6 +35,15 @@ def load_mesh(path):
     return v.astype('<f4', copy=False), f.astype('<u4', copy=False), labels.astype('<u4', copy=False)
 
 
+def mesh_fingerprint(vertices, faces, base_labels):
+    """Hash native mesh shapes and C-order bytes, including the input labels."""
+    h = hashlib.sha256()
+    for array in (vertices, faces, base_labels):
+        h.update(str(array.shape).encode())
+        h.update(memoryview(np.ascontiguousarray(array)).cast('B'))
+    return h.hexdigest()
+
+
 def shell_ids(v, f):
     # Preserve indexed seams. Two coincident but separate objects can touch.
     edges = coo_matrix((np.ones(f.size, np.uint8), (f.ravel(), np.roll(f, 1, 1).ravel())),
@@ -124,11 +133,7 @@ class Scene:
 
     @cached_property
     def fingerprint(self):
-        h = hashlib.sha256()
-        for array in (self.v, self.f, self.base):
-            h.update(str(array.shape).encode())
-            h.update(array.tobytes())
-        return h.hexdigest()
+        return mesh_fingerprint(self.v, self.f, self.base)
 
     def render(self, azimuth, elevation, **params):
         named = params.get('mode') == 'named'

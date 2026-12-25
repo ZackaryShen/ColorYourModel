@@ -58,18 +58,22 @@ def _camera(azimuth, elevation):
     return np.stack([right, -up, np.cross(right, up)])
 
 
-def _rasterize(screen, faces, face_ids, clip):
-    """Keep the frontmost surface that passes the world-space clipping test."""
-    depth = np.full(SIZE * SIZE, -np.inf, dtype=np.float32)
-    ids = np.full(SIZE * SIZE, len(faces), dtype=np.int32)
+def _rasterize(screen, faces, face_ids, clip, *, viewport=None):
+    """Keep the frontmost surface in a (width, height) pixel viewport."""
+    width, height = (SIZE, SIZE) if viewport is None else viewport
+    if type(width) is not int or type(height) is not int or min(width, height) < 1:
+        raise ValueError("Raster viewport must have positive integer dimensions")
+    limits = (width, height)
+    depth = np.full(width * height, -np.inf, dtype=np.float32)
+    ids = np.full(width * height, len(faces), dtype=np.int32)
     for start in range(0, len(face_ids), 65536):
         index = face_ids[start:start+65536]
         triangles = screen[faces[index]]
         a, b, c = triangles[:, :, :2].transpose(1, 0, 2)
         low = np.minimum(np.minimum(a, b), c)
         high = np.maximum(np.maximum(a, b), c)
-        lower = np.clip(np.ceil(low - .5), 0, SIZE).astype(np.int32)
-        upper = np.clip(np.floor(high - .5) + 1, 0, SIZE).astype(np.int32)
+        lower = np.clip(np.ceil(low - .5), 0, limits).astype(np.int32)
+        upper = np.clip(np.floor(high - .5) + 1, 0, limits).astype(np.int32)
         widths, heights = np.maximum(0, upper - lower).T
         counts = widths * heights
         candidates = counts > 0
@@ -100,14 +104,14 @@ def _rasterize(screen, faces, face_ids, clip):
                 nx, ny, nz, cutoff = clip
                 kept = nx * (x + .5) + ny * (y + .5) + nz * z <= cutoff
                 x, y, tri, z = x[kept], y[kept], tri[kept], z[kept]
-            pixels = y * SIZE + x
+            pixels = y * width + x
             better = z > depth[pixels]
             ids[pixels[better]] = len(faces)
             np.maximum.at(depth, pixels, z)
             front = z == depth[pixels]
             np.minimum.at(ids, pixels[front], index[tri[front]])
     ids[ids == len(faces)] = -1
-    return ids.reshape(SIZE, SIZE), depth.reshape(SIZE, SIZE)
+    return ids.reshape(height, width), depth.reshape(height, width)
 
 
 def _visible_face_ids(ids):
