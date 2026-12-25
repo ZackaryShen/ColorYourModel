@@ -87,8 +87,62 @@ feature with outline_detail or absorb_gaps if safe. Correct names with rename_re
 For footwear verify straps, soles and skin individually. Preserve unrelated anatomy.
 Check named and label views. Undo spills. Report limitations in Chinese."""
 
+_ACCENTS = """Look for missing painted accents on a character, using the white model
+and references. Start from describe_model, then inspect two whole named views and
+the actual close-up surface. Do not assume all paint marks have geometry. Identify
+the most important details not independently paintable yet.
+For sculpted faces, inspect an unobstructed frontal close-up even if the orientation is
+upside down. For a fine branching motif on skin use preview_relief with method=local
+and enough room all around the ornament, then check the cyan result. A sparse result
+or a missing lobe calls for a better angle. Separate real forehead or ear ornaments, eyelash ridges,
+and lips from skin. Keep the negative space between strands. Preserve existing eyes.
+For layered clothing, check the shirt visible inside the jacket, lapels, buttons,
+fasteners and shoe laces. Inspect from a view normal to the feature. Use preview_relief
+for buttons or small relief on a smooth background, multiple boxes for repeated
+features. Leave a margin of smooth background. Apply only what looks correct in cyan.
+When relief misses a feature, try a different angle or use outline_detail on the actual
+boundary. Check the backs of ornaments. For plainly sculpted skin don't invent facial
+details. Focus then on actual clothing seams and correct mixed labels or ambiguous names.
+Use rename_regions to specify which garment a trim belongs to, and distinguish
+anatomical sides when proved. Prefer familiar, short English names identifying the
+physical part. Check named and label images after editing, undo leaks, submit the best
+defensible result once and report limitations in Chinese."""
+
+_SCENERY = """Audit the boundary between a character, their gear, and large effects.
+Look at references and the entire plate from several angles. Isolate each large
+effect with only. Confirm what it represents in the geometry. A broad effect can
+contain a distinct creature or sculpture (face, mane, horns, wings), or it can be
+one continuous swirl. Do not invent anatomy. Where modeled, separate the recognizable
+form as one brushable group from surrounding free strands, preserving real gaps.
+Trace the join on the front, rear and side before deciding. Use several pick_surface
+samples on each side of curved seams, protecting distant lobes of the original group.
+Use partition_surface with smooth=true for this shape, then check the whole new group
+in isolation and against the original skin and clothing. Do not force symmetry.
+Also inspect any uncertain intersections with arms, legs, shoulder accessories, coat
+tails and the stand. If two parts share a color they may still be distinct. Preserve
+verified anatomy. Correct names only when the evidence supports it. Use familiar
+short English part names, undo spill, check final labels, submit the best defensible
+preview once and explain uncertain transitions in Chinese."""
+
+_CLEANUP = """Audit fine paint boundaries on this character plate. Review the named
+groups against solid views. Find the face even when it is tilted, inverted or separate
+from the hands. Inspect fine raised features up close from their actual normal.
+Look for small skin-colored holes inside sculpted brows, eyelashes, eyes, lips or
+ornaments. Use inspect_islands and preview_enclosed on the skin donor and the relevant
+named details together. Use unfiltered close-ups from at least two directions.
+Check byTarget and hiddenFaces. The repair follows the native mesh, not a bounding box.
+If yellow marks internal sampling holes and not intentional inlays, use fill_enclosed
+once for those groups. Recheck from other angles. Preserve space between real strands,
+the mouth opening, tear ducts, incisions and jewelry. Never repeat to bypass the area cap.
+Then inspect the profile of each ear. If there is a distinct modeled ridge around
+the ear and a clear attachment, separate it as an independently paintable ear, keeping
+adjacent hair, cheeks and neck intact. Do not invent absent jewelry or printed marks.
+Inspect any change in context and in isolation. Undo poor edits and preserve the
+others. Submit the best supported result once, reporting limitations in Chinese."""
+
 STAGES = {'base': _BASE, 'surface': _SURFACE, 'anatomy': _ANATOMY, 'detail': _DETAIL,
-          'trim': _TRIM, 'compare': _COMPARE}
+          'trim': _TRIM, 'compare': _COMPARE, 'accents': _ACCENTS, 'scenery': _SCENERY,
+          'cleanup': _CLEANUP}
 
 
 def character_task(stage, prior=None):
@@ -96,5 +150,5 @@ def character_task(stage, prior=None):
         raise ValueError('Unknown character stage')
     if (prior is None) != (stage == 'base'):
         raise ValueError('Use base without --prior; all review stages require --prior')
-    target = '32-45' if stage in ('compare', 'trim') else '25-35'
+    target = '32-45' if stage in ('compare', 'trim', 'accents', 'scenery', 'cleanup') else '25-35'
     return STAGES[stage] + f' Aim for {target} calls. Reserve the last three for inspection and submission.'

@@ -114,6 +114,13 @@ def _visible_face_ids(ids):
     return np.unique(ids[ids >= 0])
 
 
+def _majority(ids, mask):
+    visible = ids >= 0
+    keys, inverse, counts = np.unique(ids[visible], return_inverse=True, return_counts=True)
+    votes = np.bincount(inverse, weights=mask[visible], minlength=len(keys))
+    return keys[2 * votes > counts]
+
+
 def _label_colors(labels, colors):
     # Map the visible label set, so sparse or very large IDs cost no extra space.
     unique, inverse = np.unique(labels, return_inverse=True) if colors else (labels, None)
@@ -371,13 +378,23 @@ class Views:
         ids = frame.ids
         mask = Image.new('1', (SIZE, SIZE))
         ImageDraw.Draw(mask).polygon([tuple(p) for p in points.tolist()], fill=1)
-        visible = ids >= 0
-        keys, inverse, counts = np.unique(ids[visible], return_inverse=True, return_counts=True)
-        votes = np.bincount(inverse, weights=np.asarray(mask)[visible], minlength=len(keys))
-        selected = 2 * votes > counts
+        keys = _majority(ids, np.asarray(mask))
         if parents is not None:
-            selected &= np.isin(labels[keys], parents)
-        return keys[selected].tolist()
+            keys = keys[np.isin(labels[keys], parents)]
+        return keys.tolist()
+
+    def relief_faces(self, view_id, parent, boxes, polarity, method="surface"):
+        """Fit each box to its visible parent surface and return only whole native faces."""
+        from cym_relief import relief_mask
+        frame, labels = self._get_frame(view_id, touch=True)
+        valid = (frame.ids >= 0) & (labels[frame.ids] == parent)
+        selected = np.zeros_like(valid)
+        reports = []
+        for box in boxes:
+            mask, stats = relief_mask(frame.depth, valid, box, polarity, method)
+            reports.append(stats)
+            selected |= mask
+        return _majority(frame.ids, selected), reports
 
     def visible_from(self, azimuth, elevation):
         """Return sorted visible production face IDs in an unfiltered overview."""

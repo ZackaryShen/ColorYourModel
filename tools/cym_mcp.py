@@ -137,6 +137,49 @@ def create_server(scene):
         faces = scene.views.outline_faces(view_id, polygon, parents)
         return scene.modify('outline', parents=parents, name=name, faces=faces)
 
+    from cym_enclosed_preview import EnclosedPreview
+    pinholes = EnclosedPreview(scene)
+
+    @server.tool(annotations=READ, structured_output=False)
+    def preview_enclosed(view_id: str, donor: Index, targets: list[Index], max_faces: Index = 24):
+        """Check tiny misplaced islands of a named donor (e.g. skin) completely
+        enclosed by one named target (e.g. brow). Use a fresh unfiltered close-up.
+        Yellow marks candidates, blue targets, gray donor. Selection is mesh-wide,
+        including hiddenFaces. Check other views before applying. Avoid intentional
+        dots or inlays. At most 1% of each label's area per pass. max_faces 1-64."""
+        meta, jpeg = pinholes.preview(view_id, donor, targets, max_faces)
+        return [json.dumps(meta), Image(data=jpeg, format='jpeg')]
+
+    @server.tool(annotations=EDIT)
+    def fill_enclosed(preview: str) -> dict:
+        """Apply the latest yellow proposal across the specified regions, including
+        hidden candidates counted by preview_enclosed. Check the named result."""
+        return pinholes.apply(preview)
+
+    from cym_relief_preview import ReliefPreview
+    relief = ReliefPreview(scene)
+
+    @server.tool(annotations=READ, structured_output=False)
+    def preview_relief(view_id: str, parent: Index, boxes: list[tuple[Index, Index, Index, Index]],
+                       polarity: Literal['raised', 'recessed'] = 'raised',
+                       method: Literal['surface', 'local'] = 'surface'):
+        """Fit protruding or recessed details such as buttons or emblems against a curved
+        surface. Use a fresh unfiltered close-up. Supply one named parent and 1-8 boxes
+        [xmin,ymin,xmax,ymax] in pixels for the SAME feature type. Leave 15-25% clear
+        margin of parent on all sides. Use method=local for narrow, branching decorations
+        on curved skin in close-up. Surface fits a smooth background for round buttons.
+        Cyan shows the exact proposed visible faces.
+        Check for leaks and missing pieces before apply_relief. Empty means inconclusive.
+        Each new preview replaces the previous one. For open edges use outline_detail."""
+        meta, jpeg = relief.preview(view_id, parent, boxes, polarity, method)
+        return [json.dumps(meta), Image(data=jpeg, format='jpeg')]
+
+    @server.tool(annotations=EDIT)
+    def apply_relief(preview: str, name: str) -> dict:
+        """Extract only the latest cyan relief into a new or existing named group.
+        Requires the current preview_relief token. Recheck from another angle."""
+        return relief.apply(preview, name)
+
     @server.tool(annotations=READ)
     def fit_limb(observations: dict[str, list[tuple[float, float] | None]]) -> dict:
         """Triangulate 2-4 ordered joints from distinct rotate_model views. Use view_id keys,

@@ -195,6 +195,17 @@ class Scene:
             elif operation == 'absorb':
                 from cym_fragments import absorb
                 result = absorb(self.regions, self.names, **params)
+            elif operation == 'enclosed':
+                from cym_enclosed import enclosed
+                donor = params['donor']
+                targets = tuple(params['targets'])
+                max_faces = params.get('max_faces', 24)
+                selection, result = enclosed(self.regions, self.names, donor, targets, max_faces)
+                if not selection:
+                    raise ValueError('No enclosed islands to apply')
+                for target, faces in selection.items():
+                    labels[faces] = target
+                params = dict(donor=int(donor), targets=list(map(int, targets)), max_faces=int(max_faces))
             elif operation == 'rename':
                 from cym_semantics import rename
                 self.names = rename(self.names, **params)
@@ -256,7 +267,7 @@ class Scene:
             self.names, self.colors = names, colors
             raise
         if operation != 'undo':
-            if operation not in ('patch', 'motorcycle', 'rename'):
+            if operation not in ('patch', 'motorcycle', 'rename', 'enclosed'):
                 self.colors = {}
             self.history.append((prev, names, colors))
             self.history = self.history[-4:]

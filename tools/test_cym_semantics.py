@@ -20,6 +20,15 @@ class SemanticTests(unittest.TestCase):
         mesh.write_text(json.dumps(dict(vertices=v.tolist(), faces=f.tolist(), labels=self.original)))
         self.scene = Scene(mesh, output=root / 'preview.json')
 
+    def test_character_details_do_not_repeat_the_first_palette(self):
+        from cym_semantics import named_colors
+        names = {i: f'part {i}' for i in range(1, 97)}
+        colors = named_colors(np.arange(99), names)
+        self.assertEqual(len(set(colors[i] for i in names)), 96)
+        self.assertEqual(colors[0], colors[98])
+        self.assertNotIn(colors[0], [colors[i] for i in names])
+        self.assertEqual(colors[1], '#d89320')
+
     def test_incremental_merge_preserves_unassigned_and_unknown_labels(self):
         s = self.scene
         s.modify('claim', groups={'hair': [1000, 3], 'shirt': [5]})

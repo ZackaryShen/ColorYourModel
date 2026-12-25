@@ -1,4 +1,6 @@
 """Partial semantic proposals over CYM labels. Keep unknown faces editable."""
+from colorsys import hsv_to_rgb
+
 import numpy as np
 
 from cym_preview import name_key
@@ -11,9 +13,18 @@ _PALETTE = ('#d89320', '#2479d3', '#da526b', '#1ca48b', '#9666db', '#e97131',
             '#5a89a8', '#415631', '#b32d2d', '#424b69', '#ff9484', '#2f444e')
 
 
+def _group_color(index):
+    if index < len(_PALETTE):
+        return _PALETTE[index]
+    # Preserve familiar colors for the first 24. Spread further hues by the golden angle.
+    hue = (index * .61803398875) % 1
+    saturation, value = ((.65, .96), (.88, .68), (.45, .86))[index % 3]
+    return '#%02x%02x%02x' % tuple(round(255 * x) for x in hsv_to_rgb(hue, saturation, value))
+
+
 def named_colors(labels, names):
     colors = dict.fromkeys(np.unique(labels).tolist(), '#bec6cf')
-    colors.update({k: _PALETTE[i % len(_PALETTE)] for i, k in enumerate(names)})
+    colors.update({k: _group_color(i) for i, k in enumerate(names)})
     return colors
 
 
