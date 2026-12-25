@@ -78,7 +78,7 @@ def reference_band(v, f, labels, references):
 
 
 class Scene:
-    def __init__(self, mesh, references=(), output=None, assembly=None):
+    def __init__(self, mesh, references=(), output=None, assembly=None, prior=None):
         from cym_regions import Regions
         from cym_views import Views
 
@@ -94,6 +94,24 @@ class Scene:
         self.steps = []
         self.colors = {}
         self.names = {}
+        self.prior_digest = None
+        if prior is not None:
+            raw = prior.read_bytes()
+            doc = json.loads(raw)
+            labels = np.asarray(doc['labels'])
+            if (doc['meshSha256'] != self.fingerprint or labels.shape != self.base.shape
+                    or labels.dtype.kind not in 'iu' or labels.min() < 0 or labels.max() >= 2**32):
+                raise ValueError('Prior preview does not match the source mesh')
+            names = {int(k): v for k, v in doc['names'].items()}
+            if (len(names) != len(doc['names']) or not names or 0 in names
+                    or not set(names) <= set(np.unique(labels))
+                    or not all(isinstance(n, str) and n.strip() for n in names.values())
+                    or len(set(names.values())) != len(names)):
+                raise ValueError('Invalid prior semantic labels')
+            self.prior_digest = hashlib.sha256(raw).hexdigest()
+            self.names = names
+            self.regions.labels[:] = labels
+            self.views.set_labels(labels)
 
     @cached_property
     def materials(self):
@@ -113,7 +131,16 @@ class Scene:
         return h.hexdigest()
 
     def render(self, azimuth, elevation, **params):
+        named = params.get('mode') == 'named'
+        if named:
+            if not self.names:
+                raise ValueError('No named groups yet. Inspect labels or claim regions first.')
+            from cym_semantics import named_colors
+            params.update(mode='labels', colors=named_colors(self.regions.labels, self.names))
         jpeg, meta = self.views.render(azimuth, elevation, **params)
+        if named:
+            params['mode'] = 'named'
+            meta['legend'] = {label: [name, params['colors'][label]] for label, name in self.names.items()}
         meta.update(revision=self.revision, mode=params.get('mode', 'solid'))
         if meta['content_bounds'] is not None:
             self.frames[meta['view_id']] = meta
@@ -154,6 +181,18 @@ class Scene:
             elif operation == 'patch':
                 result = self.materials.apply(**params)
                 params = dict(params, seed=result['seed'], angle=result['angle'])
+            elif operation == 'outline':
+                from cym_semantics import outline
+                self.names, target = outline(self.regions, self.names, **params)
+                result = dict(label=target, selectedFaces=len(params['faces']))
+            elif operation == 'refine':
+                from cym_semantics import refine
+                self.names, count = refine(self.regions, self.names, **params)
+                result = dict(names=self.names, insideFaces=count)
+            elif operation == 'claim':
+                from cym_semantics import claim
+                self.names, count = claim(self.regions, self.names, **params)
+                result = dict(names=self.names, selectedFaces=count)
             elif operation == 'group':
                 groups = params['groups']
                 remap, names_by_id = {}, {}
@@ -202,10 +241,12 @@ class Scene:
             raise ValueError('No output authorized at startup')
         if self.exported or revision != self.revision or not rationale.strip():
             raise ValueError('Need the current revision, an explanation, and an unused output')
-        if not any(frame['mode'] == 'labels' for frame in self.frames.values()):
+        if not any(frame['mode'] in ('labels', 'named') for frame in self.frames.values()):
             raise ValueError('Inspect the current preview before submitting')
         report = dict(meshSha256=self.fingerprint, revision=revision, steps=self.steps,
                       names=self.names, rationale=rationale, labels=self.regions.labels.tolist())
+        if self.prior_digest:
+            report['priorSha256'] = self.prior_digest
         # Same filesystem, atomic publication, no replacement even on a race.
         with TemporaryDirectory(dir=self.output.parent) as tmp:
             path = Path(tmp) / 'preview'

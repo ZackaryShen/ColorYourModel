@@ -279,6 +279,39 @@ class Views:
             frame = self._frames[view_id]
         return _visible_face_ids(frame.ids)
 
+    def label_raster(self, view_id):
+        """Return a face raster copy, its row-major visible labels, and a pseudocolor JPEG."""
+        with self._lock:
+            frame = self._frames[view_id]
+            self._frames.move_to_end(view_id)
+            ids = frame.ids.copy()
+            labels = self._labels
+        jpeg = _image(ids, frame.depth, self._normals, frame.basis, labels, "labels", None)
+        return ids, labels[ids[ids >= 0]], jpeg
+
+    def outline_faces(self, view_id, polygon, parents):
+        """Select only frontmost faces with a majority of visible pixels in the polygon."""
+        from PIL import ImageDraw
+
+        points = np.asarray(polygon)
+        if (points.ndim != 2 or points.shape[1] != 2 or not 3 <= len(points) <= 64
+                or points.dtype.kind not in 'iu' or points.min() < 0 or points.max() >= SIZE):
+            raise ValueError('Use 3-64 in-frame integer pixel pairs')
+        delta = points.astype(float) - points[0]
+        if np.linalg.matrix_rank(delta) < 2:
+            raise ValueError('Outline must enclose an area')
+        with self._lock:
+            if view_id not in self._frames:
+                raise ValueError('Render a current close-up before outlining')
+            ids = self._frames[view_id].ids
+            labels = self._labels
+        mask = Image.new('1', (SIZE, SIZE))
+        ImageDraw.Draw(mask).polygon([tuple(p) for p in points.tolist()], fill=1)
+        visible = ids >= 0
+        keys, inverse, counts = np.unique(ids[visible], return_inverse=True, return_counts=True)
+        votes = np.bincount(inverse, weights=np.asarray(mask)[visible], minlength=len(keys))
+        return keys[(2 * votes > counts) & np.isin(labels[keys], parents)].tolist()
+
     def visible_from(self, azimuth, elevation):
         """Return sorted visible production face IDs in an unfiltered overview."""
         screen, _, _, _ = self._project(float(azimuth), float(elevation), 1., None)

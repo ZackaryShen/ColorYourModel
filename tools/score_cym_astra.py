@@ -12,7 +12,8 @@ from score_reference_partition import read_json, score
 
 MEASURE = {'inspect_regions', 'pick_surface', 'query_adjacency', 'inspect_cross_section',
            'fit_limb', 'inspect_assembly', 'preview_patch'}
-CHANGES = {'propose_parts', 'propose_rim_band', 'propose_motorcycle', 'propose_split',
+CHANGES = {'outline_detail', 'refine_region', 'claim_regions', 'propose_parts',
+           'propose_rim_band', 'propose_motorcycle', 'propose_split',
            'merge_adjacent', 'assign_materials', 'revert_preview', 'reassign_patch'}
 
 
@@ -40,7 +41,7 @@ def audit_trace(trace, preview, reference_count):
             if all(direction @ prev < .99999 for prev in directions):
                 directions.append(direction)
             measured |= bool(args.get('only') or args.get('hide') or args.get('clip'))
-            inspected |= args.get('mode') == 'labels'
+            inspected |= args.get('mode') in ('labels', 'named')
         if tool == 'submit_preview':
             if (args['revision'] != revision or revision != preview['revision']
                     or args['rationale'] != preview['rationale'] or len(preview['steps']) != revision):
@@ -76,6 +77,8 @@ def audit_case(case, root, jobs):
         ref['path'] = str(path)
         files.append(path)
     request = read_json(job / 'request.json')
+    if 'prior' in request:
+        raise ValueError('Cannot score a subsequent review as a first preview')
     if request['model'] != 'gpt-6.3-astra':
         raise ValueError('Unexpected model')
     scene = Scene(files[0])
@@ -91,6 +94,8 @@ def audit_case(case, root, jobs):
     if request['inputs'] != [dict(file=str(path), sha256=digest(path)) for path in files]:
         raise ValueError('Input mismatch')
     preview = read_json(job / 'preview.json')
+    if 'priorSha256' in preview:
+        raise ValueError('Cannot score a subsequent review as a first preview')
     if preview['meshSha256'] != scene.fingerprint:
         raise ValueError('Preview is from another mesh or baseline')
     trace = read_json(job / 'trace.json')

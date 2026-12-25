@@ -29,6 +29,24 @@ npm ci
 
 导出会先核验网格与初始标签指纹，再用 CYM 回读面序、顶点和分区。新工程仅保留当前盘的几何和候选分区，采用中性色。原工程的多盘布局、耗材和切片参数不随预览导出。
 
+## 人物分区与复核
+
+首轮只将有依据的区域命名，拆件盘按实际存在的部位处理。原始网格既可使用准备工具输出的 JSON，也可使用包含 v、f、labels 的 CYM 二进制目录。参考图可以省略。
+
+```sh
+"$PY" tools/cym_astra.py input/mesh.json character-01 --reference "$PHOTO" \
+  --task '多角度用 region_atlas 辨认角色、服装和特效。通过 claim_regions 给有依据的区域分组。保留不确定的原分区。用 named 模式检查正反面。'
+"$PY" tools/cym_astra.py input/mesh.json character-02 --prior character-01/preview.json \
+  --reference "$PHOTO" --task '放大检查接触部位，测量腕口，用 refine_region 拆开前臂和手。用不同方向复核后提交。'
+"$PY" tools/cym_export.py "$NATIVE" input/mesh.json character-02/preview.json character-review.3mf
+```
+
+- `region_atlas` 在近期原盘视图上标号。使用表格里的 label 操作，图中序号只在当张图有效。细碎区域可放大或直接拾取。
+- `claim_regions` 按名称合并未命名区，可用一组世界坐标平面限制选区。`refine_region` 把已命名区分成两组，复用已有名称会并入该组。两者按三角面重心取所有半空间的交集，保留原面序。
+- `outline_detail` 用局部视图的像素多边形圈定小细节。仅在指定父区内选取可见像素超过一半落入轮廓的面。遮住的面需换角度检查。切换视角可沿用同名扩展。修改后重取视图，避免使用过期坐标。
+- `rotate_model` 的 named 模式将未命名面显示为灰色。图例按组分色，面积覆盖率不能代表识别准确率。原生工程使用中性底色，若命名标签稀疏，导出副本会一一重编号并保留未命名分区。
+- `--prior` 只接受与原网格和初始标签指纹匹配的命名预览。复核轮另存来源摘要、操作和结果，撤销不会修改首轮，重置回原始几何分区。独立首轮评分拒绝复核结果。
+
 ## 连接其他 MCP 客户端
 
 将命令设为上述 Python 的绝对路径。参数依次为 `-B`、`tools/cym_mcp.py` 的绝对路径、网格路径，再按需追加参考图、装配文件与 `--output /path/to/new-preview.json`。不传输出路径时不暴露提交工具。网格可使用 CYM 原生基线 JSON，也可使用包含小端 float32 顶点 v、uint32 三角面 f 和逐面 uint32 标签 labels 的目录。

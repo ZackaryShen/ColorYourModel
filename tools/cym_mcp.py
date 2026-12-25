@@ -66,18 +66,54 @@ def create_server(scene):
         return Image(data=buf.getvalue(), format='png')
 
     @server.tool(annotations=READ, structured_output=False)
-    def rotate_model(azimuth: float, elevation: float, mode: Literal['solid', 'labels'] = 'solid',
+    def rotate_model(azimuth: float, elevation: float, mode: Literal['solid', 'labels', 'named'] = 'solid',
                      only: list[Index] | None = None, hide: list[Index] | None = None,
                      focus: Point | None = None, zoom: float = 1, clip: Plane | None = None):
         """Render a NEW orthographic JPEG plus camera. 0° looks from -Y, 90° from +X.
         Elevation 90° is top. Isolate labels with only or remove occluders with hide.
         Zoom about world XYZ focus. Clip [nx,ny,nz,d] keeps n dot XYZ <= d.
-        Labels are pseudocolors, not materials. Use pick_surface to identify them."""
+        Labels are pseudocolors. Use region_atlas for IDs. Mode named shows only
+        assigned semantic groups in color, all unknown regions in gray."""
         if not .05 <= zoom <= 50:
             raise ValueError('Zoom must be in [0.05, 50]')
         jpeg, meta = scene.render(azimuth, elevation, mode=mode, only=only, hide=hide,
                                   focus=focus, zoom=zoom, clip=clip)
         return [json.dumps(meta), Image(data=jpeg, format='jpeg')]
+
+    @server.tool(annotations=READ, structured_output=False)
+    def region_atlas(view_id: str, limit: int = 20):
+        """Number visible regions in a recent rotate_model image. Match each short
+        index to its actual label in the table. Small regions may need pick_surface."""
+        from cym_atlas import atlas
+        if view_id not in scene.frames:
+            raise ValueError('Render a current model view first')
+        image, rows = atlas(scene.views, view_id, limit)
+        return [json.dumps(rows), Image(data=image, format='jpeg')]
+
+    @server.tool(annotations=EDIT)
+    def claim_regions(groups: dict[str, list[Index]], planes: list[Plane] | None = None) -> dict:
+        """Name and merge selected unnamed label IDs only. Others stay editable. Use
+        actual label IDs, not atlas indices. Add to a group by reusing its name.
+        Optional world planes [nx,ny,nz,d] restrict ALL groups to centroids with
+        n dot XYZ <= d for every plane. Inspect with rotate_model mode named."""
+        return scene.modify('claim', groups=groups, planes=planes or [])
+
+    @server.tool(annotations=EDIT)
+    def refine_region(parent: Index, planes: list[Plane], inside: str, outside: str) -> dict:
+        """Split one named label by world planes [nx, ny, nz, d]. Centroids satisfying
+        n dot XYZ <= d for ALL planes go inside. Rest go outside. Give both names.
+        Reusing a name joins that group. Check with rotate_model mode named."""
+        return scene.modify('refine', parent=parent, planes=planes, inside=inside, outside=outside)
+
+    @server.tool(annotations=EDIT)
+    def outline_detail(view_id: str, parents: list[Index], name: str,
+                       polygon: list[tuple[Index, Index]]) -> dict:
+        """Extract a small detail from named or unnamed labels in a fresh close-up.
+        Trace 3-64 sequential pixel [x,y] pairs. Only frontmost faces in parents with
+        most visible pixels inside move. Leave part of each parent. Use the same name
+        on a second view to extend around a curve. Inspect for spill from another angle."""
+        faces = scene.views.outline_faces(view_id, polygon, parents)
+        return scene.modify('outline', parents=parents, name=name, faces=faces)
 
     @server.tool(annotations=READ)
     def fit_limb(observations: dict[str, list[tuple[float, float] | None]]) -> dict:
@@ -211,11 +247,12 @@ def main():
     cli.add_argument('mesh', type=Path, help='Native baseline JSON or v/f/labels directory')
     cli.add_argument('--reference', action='append', type=Path, default=[])
     cli.add_argument('--assembly', type=Path, help='Geometry-only original assembly placements')
+    cli.add_argument('--prior', type=Path, help='Start a separate review from a named preview')
     cli.add_argument('--output', type=Path, help='Allow one new preview JSON at this path')
     args = cli.parse_args()
     if args.output and args.output.exists():
         cli.error('Refusing to replace an existing preview')
-    create_server(Scene(args.mesh, args.reference, args.output, args.assembly)).run(transport='stdio')
+    create_server(Scene(args.mesh, args.reference, args.output, args.assembly, args.prior)).run(transport='stdio')
 
 
 if __name__ == '__main__':
