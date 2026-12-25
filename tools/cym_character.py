@@ -167,9 +167,22 @@ hair curls. A real hard fold may also support preview_seam and apply_boundary.
 Keep continuous skin intact and retain uncertain joins. Inspect the changed boundaries
 from new directions, undo poor edits, verify final labels, submit once and report in Chinese."""
 
+_WRAP = """Audit raised details including their 3D sidewalls. Inspect named vs
+solid views, use pick_surface for physical centers. Find the face, which may be
+tilted or upside down. Render 2-4 unfiltered named close-ups 30-50 degrees apart
+near its actual normal, showing the whole face. Use preview_wrap on the head or
+skin donor and its existing eyebrows, upper and lower lashes, eye shapes, forehead
+decorations and lips together (up to 12). It follows sidewalls to a concave root.
+Check byTarget, hidden counts and all proposed images. For unseenTargets add a
+camera or retry with a smaller set. Only apply_boundary for improved boundaries.
+Inspect isolated results and other angles, undo spill. Check small sculpted garment
+fasteners against their own vest or coat donor separately. Keep unrelated labels
+intact, skip uncertain areas and flat printed marks. Review final named views,
+submit once and explain any limits in Chinese."""
+
 STAGES = {'base': _BASE, 'surface': _SURFACE, 'anatomy': _ANATOMY, 'detail': _DETAIL,
           'trim': _TRIM, 'compare': _COMPARE, 'accents': _ACCENTS, 'scenery': _SCENERY,
-          'cleanup': _CLEANUP, 'retrace': _RETRACE, 'boundaries': _BOUNDARIES}
+          'cleanup': _CLEANUP, 'retrace': _RETRACE, 'boundaries': _BOUNDARIES, 'wrap': _WRAP}
 
 
 def character_task(stage, prior=None):

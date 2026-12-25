@@ -12,6 +12,7 @@ from cym_scene import Scene
 from cym_views import SIZE
 import test_cym_detail_repair as detail_cases
 import test_cym_snap as seam_cases
+import test_cym_wrap as wrap_cases
 from test_cym_subdivision import patch_mesh
 
 
@@ -199,6 +200,85 @@ class BoundaryMCPTests(BoundaryFixture):
         self.assertEqual(scene.steps[0]['parameters']['faces'], [4, 5])
         self.replay(scene, 'outline')
         self.call('revert_preview', action='undo')
+        np.testing.assert_array_equal(scene.regions.labels, scene.base)
+
+    def wrap_views(self, azimuths=(0, 180), **options):
+        return [self.call('rotate_model', azimuth=azimuth, elevation=50,
+                          focus=[0., 0., .1], zoom=2., **options)[0]['view_id']
+                for azimuth in azimuths]
+
+    def test_mcp_wrap_two_views_apply_replay_and_undo_exact_wall_faces(self):
+        mesh, groups = wrap_cases._plate()
+        scene = self.mesh_scene(mesh._vertices, mesh._faces, mesh.labels, wrap_cases._NAMES)
+        self.use_server(scene)
+        donor, detail = wrap_cases._DONOR, wrap_cases._TARGET
+        views = self.wrap_views(azimuths=(0, 45))
+        proposal, images = self.call('preview_wrap', view_ids=views, donor=donor, targets=[detail])
+        wall = np.r_[groups['upper wall'], groups['lower wall']]
+        self.assertEqual(proposal['selectedFaces'], len(wall))
+        self.assertEqual([image.mimeType for image in images], ['image/jpeg', 'image/jpeg'])
+        self.assertTrue(all(row['visibleFaces'] > 0 for row in proposal['cameras']))
+        self.assertGreater(proposal['hiddenFaces'], 0)
+        self.assertIsInstance(proposal['preview'], str)
+        np.testing.assert_array_equal(scene.regions.labels, scene.base)
+
+        result, _ = self.call('apply_boundary', preview=proposal['preview'])
+        self.assertEqual((result['revision'], result['changedFaces']), (1, len(wall)))
+        np.testing.assert_array_equal(np.flatnonzero(scene.regions.labels != scene.base), wall)
+        np.testing.assert_array_equal(scene.regions.labels[wall], np.full(len(wall), detail))
+        self.replay(scene, 'wrap')
+        self.call('revert_preview', action='undo')
+        np.testing.assert_array_equal(scene.regions.labels, scene.base)
+        with self.assertRaisesRegex(self.tool_error, 'fresh nonempty'):
+            self.call('apply_boundary', preview=proposal['preview'])
+
+    def test_mcp_wrap_refuses_to_authorize_an_unseen_independent_detail(self):
+        for hidden_target in (wrap_cases._TARGET, wrap_cases._THIRD):
+            with self.subTest(hidden_target=hidden_target):
+                first, _ = wrap_cases._plate()
+                hidden, _ = wrap_cases._plate()
+                detail, donor = wrap_cases._TARGET, wrap_cases._DONOR
+                hidden.labels[hidden.labels == detail] = hidden_target
+                labels = np.r_[first.labels, hidden.labels]
+                vertices = np.vstack((first._vertices, hidden._vertices + [12., 0., 0.]))
+                faces = np.vstack((first._faces, hidden._faces + len(first._vertices)))
+                scene = self.mesh_scene(vertices, faces, labels, wrap_cases._NAMES)
+                self.use_server(scene)
+                targets = sorted({detail, hidden_target})
+                candidates, _ = scene.propose_boundary('wrap', donor=donor, targets=targets)
+                self.assertTrue(any(face >= len(first.labels) for face in candidates[hidden_target]))
+                views = self.wrap_views()
+                for view in views:
+                    self.assertTrue((scene.views.visible_faces(view) < len(first.labels)).all())
+
+                proposal, _ = self.call('preview_wrap', view_ids=views, donor=donor, targets=targets)
+                self.assertGreater(proposal['visibleFaces'], 0)
+                self.assertIsNone(proposal['preview'])
+                with self.assertRaisesRegex(self.tool_error, 'fresh nonempty'):
+                    self.call('apply_boundary', preview='unapproved-wrap')
+                self.assertEqual((scene.revision, scene.steps), (0, []))
+                np.testing.assert_array_equal(scene.regions.labels, labels)
+
+    def test_mcp_wrap_rejects_single_filtered_and_expired_camera_evidence(self):
+        mesh, _ = wrap_cases._plate()
+        scene = self.mesh_scene(mesh._vertices, mesh._faces, mesh.labels, wrap_cases._NAMES)
+        self.use_server(scene)
+        args = dict(donor=wrap_cases._DONOR, targets=[wrap_cases._TARGET])
+        views = self.wrap_views()
+        with self.assertRaisesRegex(self.tool_error, 'at least two directions'):
+            self.call('preview_wrap', view_ids=views[:1], **args)
+        nearby, _ = self.call('preview_wrap', view_ids=self.wrap_views(azimuths=(0, 5)), **args)
+        self.assertIsNone(nearby['preview'])
+        with self.assertRaisesRegex(self.tool_error, 'unfiltered'):
+            self.call('preview_wrap', view_ids=self.wrap_views(hide=[]), **args)
+        proposal, _ = self.call('preview_wrap', view_ids=views, **args)
+        self.assertIsInstance(proposal['preview'], str)
+        self.call('rename_regions', names={'etched mark': wrap_cases._TARGET})
+        with self.assertRaisesRegex(self.tool_error, 'fresh nonempty'):
+            self.call('apply_boundary', preview=proposal['preview'])
+        with self.assertRaisesRegex(self.tool_error, 'current unfiltered'):
+            self.call('preview_wrap', view_ids=views, **args)
+        self.assertEqual(scene.revision, 1)
         np.testing.assert_array_equal(scene.regions.labels, scene.base)
 
 

@@ -165,6 +165,9 @@ class Scene:
         return subdivision_links(self.v, self.f)
 
     def propose_boundary(self, operation, **params):
+        if operation == 'wrap':
+            from cym_wrap import wrap_relief
+            return wrap_relief(self.regions, self.names, subdivision=self.subdivision_links, **params)
         if operation == 'subdivision':
             from cym_subdivision import subdivision_fill
             return subdivision_fill(self.regions, self.names, self.subdivision_links, **params)
@@ -209,7 +212,7 @@ class Scene:
             elif operation == 'absorb':
                 from cym_fragments import absorb
                 result = absorb(self.regions, self.names, **params)
-            elif operation in ('subdivision', 'seam'):
+            elif operation in ('subdivision', 'seam', 'wrap'):
                 selection, result = self.propose_boundary(operation, **params)
                 if not selection:
                     raise ValueError('No supported boundary change')
@@ -287,7 +290,7 @@ class Scene:
             self.names, self.colors = names, colors
             raise
         if operation != 'undo':
-            if operation not in ('patch', 'motorcycle', 'rename', 'enclosed', 'seam', 'subdivision'):
+            if operation not in ('patch', 'motorcycle', 'rename', 'enclosed', 'seam', 'subdivision', 'wrap'):
                 self.colors = {}
             self.history.append((prev, names, colors))
             self.history = self.history[-4:]

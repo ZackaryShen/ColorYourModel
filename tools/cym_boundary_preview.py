@@ -24,7 +24,7 @@ class BoundaryPreview:
         self.scene = scene
         self.pending = None
 
-    def _show(self, view_ids, selection, stats, op, params):
+    def _show(self, view_ids, selection, stats, op, params, components=None):
         scene = self.scene
         directions = _directions(scene, view_ids)
         labels = scene.regions.labels
@@ -47,7 +47,22 @@ class BoundaryPreview:
         separated = any(abs(a @ b) <= np.cos(np.deg2rad(20)) + 1e-12
                         for a, b in combinations(valid, 2))
         token = None
-        if valid and (len(view_ids) == 1 or separated):
+        unseen = []
+        if op == 'wrap':
+            for target in params['targets']:
+                row = stats['byTarget'][target]
+                row.update(visibleFaces=0, changedComponents=0, unseenComponents=0)
+                if target in components:
+                    faces, parts = components[target]
+                    seen = observed[faces]
+                    count = len(np.unique(parts))
+                    missing = count - len(np.unique(parts[seen]))
+                    row.update(visibleFaces=int(seen.sum()), changedComponents=count,
+                               unseenComponents=missing)
+                    if missing:
+                        unseen.append(target)
+            stats['unseenTargets'] = unseen
+        if valid and not unseen and (len(view_ids) == 1 or separated):
             token = uuid4().hex
             self.pending = (token, scene.revision, op, params)
         total, visible = int(changed.sum()), int((observed & changed).sum())
@@ -55,6 +70,16 @@ class BoundaryPreview:
         return dict(stats, preview=token, revision=scene.revision, selectedFaces=total,
                     visibleFaces=visible, hiddenFaces=total-visible, cameras=views,
                     updatedLegend=legend), pictures
+
+    def wrap(self, view_ids, donor, targets):
+        self.pending = None
+        if len(view_ids) < 2:
+            raise ValueError('Inspect relief from at least two directions')
+        _directions(self.scene, view_ids)
+        params = dict(donor=donor, targets=list(targets))
+        components = {}
+        selection, stats = self.scene.propose_boundary('wrap', components=components, **params)
+        return self._show(view_ids, selection, stats, 'wrap', params, components)
 
     def subdivision(self, view_ids, targets=None):
         self.pending = None

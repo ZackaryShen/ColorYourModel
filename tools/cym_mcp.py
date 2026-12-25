@@ -145,6 +145,15 @@ def create_server(scene):
         return [json.dumps(info), *[Image(data=jpeg, format='jpeg') for jpeg in images]]
 
     @server.tool(annotations=READ, structured_output=False)
+    def preview_wrap(view_ids: list[str], donor: Index, targets: list[Index]):
+        """Follow existing raised details over their sidewalls to the concave root.
+        Use one named donor and 1-12 existing detail IDs with 2-4 current unfiltered
+        close-ups 20-160 degrees apart. Includes hidden sidewalls. Inspect byTarget
+        and both named images before apply_boundary. For unseenTargets add a view
+        or retry with fewer details. Flat marks and competing claims may be skipped."""
+        return boundary_images(boundary.wrap(view_ids, donor, targets))
+
+    @server.tool(annotations=READ, structured_output=False)
     def preview_subdivision(view_ids: list[str], targets: list[Index] | None = None):
         """Restore thin unnamed strips along exact T-junctions on a subdivided 3MF.
         Provide 2-4 current unfiltered camera IDs, 20-160 degrees apart. All adjacent
@@ -177,7 +186,7 @@ def create_server(scene):
 
     @server.tool(annotations=EDIT)
     def apply_boundary(preview: str) -> dict:
-        """Use the latest supported preview_subdivision, preview_retrace or preview_seam
+        """Use the latest supported preview_wrap, preview_subdivision, preview_retrace or preview_seam
         at this revision. Includes reported hidden faces. Review other angles after editing."""
         return boundary.apply(preview)
 
