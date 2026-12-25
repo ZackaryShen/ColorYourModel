@@ -101,8 +101,31 @@ def create_server(scene):
                                wheel_parts: tuple[Index, Index]) -> dict:
             """For a motorcycle only, replace preview by CYM materials with OpenSCAD wheel checks.
             Classify every reference in input order (side means strict profile). Give both
-            whole-wheel numbers from inspect_assembly. Output stays in print-plate face order."""
+            whole-wheel numbers from inspect_assembly. Check the fitted result with
+            review_materials. Output stays in print-plate face order."""
             return scene.modify('motorcycle', view_types=view_types, wheel_parts=wheel_parts)
+
+        @server.tool(annotations=READ, structured_output=False)
+        def review_materials(azimuth: float, elevation: float, focus: Point | None = None,
+                             zoom: float = 1):
+            """Render current material colors on the assembled motorcycle for comparison
+            with photographs. Focus is assembly XYZ. Use preview_patch on this image only."""
+            image, meta = scene.materials.render(azimuth, elevation, focus, zoom)
+            return [json.dumps(meta), Image(data=image, format='jpeg')]
+
+        @server.tool(annotations=READ, structured_output=False)
+        def preview_patch(view_id: str, x: Index, y: Index, angle: float = 12):
+            """Pick a pixel on a review_materials image. Cyan shows the connected same-color
+            patch up to the given adjacent normal angle in degrees within one physical part.
+            Inspect size and boundaries before acting. Only the latest preview is assignable."""
+            image, info = scene.materials.preview(view_id, x, y, angle)
+            return [json.dumps(info), Image(data=image, format='jpeg')]
+
+        @server.tool(annotations=EDIT)
+        def reassign_patch(patch: str, target: Index, rationale: str) -> dict:
+            """Move the latest cyan patch to an existing material ID when the photo supports
+            the entire change. Check the result from another angle and undo any spill."""
+            return scene.modify('patch', patch=patch, target=target, rationale=rationale)
 
     @server.tool(annotations=READ)
     def pick_surface(view_id: str, pixels: list[tuple[Index, Index]]) -> dict:

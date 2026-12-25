@@ -10,7 +10,7 @@ from threading import Lock
 from uuid import uuid4
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageColor
 
 
 SIZE = 768
@@ -91,7 +91,20 @@ def _rasterize(screen, faces, face_ids, clip):
     return ids.reshape(SIZE, SIZE), depth.reshape(SIZE, SIZE)
 
 
-def _image(ids, depth, normals, basis, labels, mode):
+def _label_colors(labels, colors):
+    # Map the visible label set, so sparse or very large IDs cost no extra space.
+    unique, inverse = np.unique(labels, return_inverse=True) if colors else (labels, None)
+    rgb = _PALETTE[(unique.astype(np.uint64) * 2654435761 >> 24) % len(_PALETTE)]
+    if inverse is None:
+        return rgb
+    for index, label in enumerate(unique):
+        override = colors.get(int(label))
+        if override is not None:
+            rgb[index] = ImageColor.getcolor(override, "RGB")
+    return rgb[inverse]
+
+
+def _image(ids, depth, normals, basis, labels, mode, colors):
     yy, xx = np.mgrid[:SIZE, :SIZE]
     vignette = np.clip(((xx - SIZE / 2)**2 + (yy - SIZE * .42)**2) / SIZE**2, 0, 1)
     paper = np.array([247, 249, 252], dtype=np.float32) - (24 * vignette)[..., None]
@@ -114,7 +127,7 @@ def _image(ids, depth, normals, basis, labels, mode):
         light *= 1 - .11 * relief[visible]
 
         if mode == "labels":
-            color = _PALETTE[(labels[shown].astype(np.uint64) * 2654435761 >> 24) % len(_PALETTE)]
+            color = _label_colors(labels[shown], colors)
         else:
             color = np.array([231, 225, 214], dtype=np.float32)
         paper[visible] = np.clip(color * light[:, None], 0, 255)
@@ -168,8 +181,11 @@ class Views:
             self._frames.clear()
 
     def render(self, azimuth, elevation, *, only=None, hide=None, focus=None,
-               zoom=1., clip=None, mode="solid"):
-        """Return a JPEG and JSON-ready camera metadata. The clip keeps n·p <= d."""
+               zoom=1., clip=None, mode="solid", colors: dict[int, str] | None = None):
+        """Return a JPEG and JSON-ready camera metadata. The clip keeps n·p <= d.
+
+        In labels mode, colors may override pseudocolors with material RGB base colors.
+        """
         azimuth, elevation, zoom = float(azimuth), float(elevation), float(zoom)
         if not np.isfinite([azimuth, elevation, zoom]).all() or zoom <= 0:
             raise ValueError("camera angles must be finite and zoom must be finite and positive")
@@ -217,7 +233,7 @@ class Views:
             plane = (*direction, cutoff)
 
         ids, depth = _rasterize(screen, self._f, face_ids, plane)
-        jpeg = _image(ids, depth, self._normals, basis, labels, mode)
+        jpeg = _image(ids, depth, self._normals, basis, labels, mode, colors)
         view_id = uuid4().hex
         origin = origin.copy()
         with self._lock:

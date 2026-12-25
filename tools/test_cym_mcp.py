@@ -110,6 +110,24 @@ class PreviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit_trace(trace, dict(preview, revision=1, steps=[{}]), 1)
 
+    def test_patch_requires_final_plate_inspection_from_audited_directions(self):
+        def call(tool, **arguments):
+            return dict(server='cym', status='completed', tool=tool, arguments=arguments)
+        calls = [call('rotate_model', azimuth=0, elevation=0, mode='labels'),
+                 call('propose_motorcycle'), call('review_materials', azimuth=90, elevation=0),
+                 call('preview_patch'), call('reassign_patch'),
+                 call('rotate_model', azimuth=0, elevation=0, mode='labels'),
+                 call('submit_preview', revision=2, rationale='checked')]
+        trace = dict(returncode=0, calls=calls, elapsed=12)
+        preview = dict(revision=2, steps=[{}, {}], rationale='checked')
+        with self.assertRaises(ValueError):
+            audit_trace(trace, preview, 0)
+        calls[-2]['arguments']['azimuth'] = 90
+        self.assertEqual(audit_trace(trace, preview, 0)['directions'], 2)
+        calls[-2], calls[-3] = calls[-3], calls[-2]
+        with self.assertRaises(ValueError):
+            audit_trace(trace, preview, 0)
+
     def test_export_refuses_changed_baseline_or_overwrite(self):
         from cym_export import export_preview
 

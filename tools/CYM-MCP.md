@@ -39,6 +39,8 @@ npm ci
 - `fit_limb` 接受多视图中同一条肢体的有序像素点。看不到的点填 null。回投误差和几何邻近支持局部骨段，无法单独判定左右腿或解剖身份。
 - `propose_parts` 按共用顶点索引提取连通体。接触、未焊接或三角汤网格需要额外核查。`propose_split` 用三角形重心判侧，保留原网格。`merge_adjacent` 检查共边。跨零件同材质用 `assign_materials`。
 - `inspect_assembly` 展示原装配编号。`propose_motorcycle` 要求逐图视角和两个整轮编号，交给 CYM 的机车模板和 OpenSCAD 验证。仅适用于符合模板的车型。`propose_rim_band` 从图片拟合圆杯外壁色带。
+- 机车拟合后可用 `review_materials` 在装配坐标系下查看材质预览，结合参考图找出疑点。用该视图的像素调用 `preview_patch`，青色高亮显示同一零件内沿共边、同材质且满足相邻面夹角的连通区域。夹角只限制相邻两面，光滑曲面仍可能绕到背面。
+- 整块都有依据时，给 `reassign_patch` 传最近一次预览的标识、已有材质编号和依据。换角度复查，越界就撤销。装配空间的修改保留原盘面序。验收仍需用 `rotate_model` 查看至少两个不同方向，最后一次修改后要在原盘查看 labels。
 - `revert_preview` 可撤销最近四步或重置。提交前用 labels 模式检查当前版本。`submit_preview` 只写一次，不能覆盖原文件。
 
 ## 独立验收

@@ -41,6 +41,33 @@ class TestViews(unittest.TestCase):
         _, rear = self.views.render(180, 0)
         self.assertEqual(self.views.pick(rear["view_id"], 383, 383)["face"], 0)
 
+    def test_material_colors_override_sparse_labels_without_changing_picks(self):
+        sparse = 2**32 - 3
+        self.views.set_labels(np.array([37, sparse], dtype=np.uint32))
+
+        pseudo, old = self.views.render(0, 0, mode="labels")
+        actual, new = self.views.render(0, 0, mode="labels", colors={sparse: "#abcdef"})
+        white, _ = self.views.render(0, 0, mode="labels", colors={sparse: "#ffffff"})
+
+        self.assertNotEqual(pseudo, actual)
+        with Image.open(io.BytesIO(actual)) as image, Image.open(io.BytesIO(white)) as control:
+            measured = image.getpixel((383, 383))
+            expected = np.array(control.getpixel((383, 383))) * np.array([171, 205, 239]) / 255
+            np.testing.assert_allclose(measured, expected, atol=3)
+        before = self.views.pick(old["view_id"], 383, 383)
+        self.assertEqual(before, self.views.pick(new["view_id"], 383, 383))
+        self.assertEqual((before["face"], before["label"]), (1, sparse))
+
+    def test_material_colors_leave_unmapped_labels_and_solid_unchanged(self):
+        colors = {37: "#abcdef", 2**32 - 3: "#ffffff"}
+        pseudo, _ = self.views.render(0, 0, mode="labels")
+        fallback, _ = self.views.render(0, 0, mode="labels", colors=colors)
+        self.assertEqual(pseudo, fallback)
+
+        solid, _ = self.views.render(180, 0)
+        with_colors, _ = self.views.render(180, 0, colors=colors)
+        self.assertEqual(solid, with_colors)
+
     def test_only_hide_and_empty_selection(self):
         for options in ({"only": [37]}, {"hide": [920]}, {"only": [37, 920], "hide": [920]}):
             _, meta = self.views.render(0, 0, **options)

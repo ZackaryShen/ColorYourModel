@@ -92,7 +92,13 @@ class Scene:
         self.exported = False
         self.frames = {}
         self.steps = []
+        self.colors = {}
         self.names = {}
+
+    @cached_property
+    def materials(self):
+        from cym_material_review import MaterialReview
+        return MaterialReview(self)
 
     @cached_property
     def shells(self):
@@ -119,12 +125,12 @@ class Scene:
         if self.exported:
             raise ValueError('Preview already submitted')
         labels = self.regions.labels
-        prev, names = labels.copy(), self.names.copy()
+        prev, names, colors = labels.copy(), self.names.copy(), self.colors.copy()
         try:
             if operation == 'undo':
                 if not self.history:
                     raise ValueError('Nothing to undo')
-                labels[:], self.names = self.history.pop()
+                labels[:], self.names, self.colors = self.history.pop()
                 result = {}
             elif operation == 'shells':
                 labels[:] = self.shells
@@ -144,6 +150,10 @@ class Scene:
                     raise ValueError(result['reason'])
                 labels[:] = updated
                 self.names = {region['label']: region['name'] for region in result['regions']}
+                self.colors = {region['label']: region['color'] for region in result['regions']}
+            elif operation == 'patch':
+                result = self.materials.apply(**params)
+                params = dict(params, seed=result['seed'], angle=result['angle'])
             elif operation == 'group':
                 groups = params['groups']
                 remap, names_by_id = {}, {}
@@ -172,12 +182,16 @@ class Scene:
                 raise ValueError('Unknown preview operation')
         except Exception:
             labels[:] = prev
-            self.names = names
+            self.names, self.colors = names, colors
             raise
         if operation != 'undo':
-            self.history.append((prev, names))
+            if operation not in ('patch', 'motorcycle'):
+                self.colors = {}
+            self.history.append((prev, names, colors))
             self.history = self.history[-4:]
         self.views.set_labels(labels)
+        if 'materials' in self.__dict__:
+            self.materials.invalidate()
         self.frames.clear()
         self.revision += 1
         self.steps.append({'operation': operation, 'parameters': params})

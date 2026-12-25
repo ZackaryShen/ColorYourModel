@@ -1,0 +1,73 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from cym_motorcycle import mesh_digest
+from cym_scene import Scene
+
+
+class ReviewTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        v = [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]]
+        f = [[0, 1, 2], [0, 2, 3]] * 4
+        self.file = root / 'plate.json'
+        self.file.write_text(json.dumps(dict(vertices=v, faces=f, labels=[100] * len(f))))
+        assembly = root / 'assembly.json'
+        placements = [dict(firstFace=2*i, endFace=2*i+2,
+                           transform=[1, 0, 0, 0, 1, 0, 0, 0, 1, i*2, 0, 0]) for i in range(4)]
+        assembly.write_text(json.dumps(dict(meshSha256=mesh_digest(v, f), placements=placements)))
+        self.scene = Scene(self.file, assembly=assembly, output=root / 'result.json')
+        self.initial = np.array([1, 1, 1, 1, 2, 2, 3, 3], dtype=np.uint32)
+        info = dict(status='preview', regions=[dict(label=i, name=str(i), color=c)
+                                              for i, c in enumerate(['#111111', '#cc0011', '#fefefe'], 1)])
+        with patch('cym_motorcycle.motorcycle', return_value=(self.initial, info)):
+            self.scene.modify('motorcycle')
+
+    def test_inspect_reassign_and_undo(self):
+        s = self.scene
+        before, meta = s.materials.render(0, 0)
+        view = meta['view_id']
+        self.assertEqual(meta['space'], 'assembly')
+        self.assertNotIn(view, s.frames)
+        overlay, info = s.materials.preview(view, 285, 384, 12)
+        self.assertNotEqual(before, overlay)
+        self.assertEqual((info['label'], info['part'], info['faces']), (1, 2, 2))
+        np.testing.assert_array_equal(s.regions.labels, self.initial)
+        with self.assertRaises(ValueError):
+            s.submit(1, 'no plate inspection')
+        s.render(0, 0, mode='labels')
+        result = s.modify('patch', patch=info['patch'], target=2, rationale='same panel')
+        self.assertEqual(result['changedFaces'], 2)
+        np.testing.assert_array_equal(s.regions.labels, [1, 1, 2, 2, 2, 2, 3, 3])
+        with self.assertRaises(ValueError):
+            s.submit(2, 'no inspection after change')
+        with self.assertRaises(ValueError):
+            s.materials.preview(view, 285, 384, 12)
+        s.modify('undo')
+        np.testing.assert_array_equal(s.regions.labels, self.initial)
+        self.assertEqual(before, s.materials.render(0, 0)[0])
+        with self.assertRaises(ValueError):
+            s.modify('patch', patch=info['patch'], target=2, rationale='expired')
+
+    def test_reject_old_preview_unknown_target_and_removal(self):
+        s = self.scene
+        _, meta = s.materials.render(0, 0)
+        first = s.materials.preview(meta['view_id'], 285, 384, 10)[1]
+        last = s.materials.preview(meta['view_id'], 490, 384, 10)[1]
+        for token, target in [(first['patch'], 2), (last['patch'], 0), (last['patch'], 1)]:
+            with self.assertRaises(ValueError):
+                s.modify('patch', patch=token, target=target, rationale='test')
+        self.assertEqual(s.revision, 1)
+        np.testing.assert_array_equal(s.regions.labels, self.initial)
+        s.modify('reset')
+        with self.assertRaises(ValueError):
+            s.materials.render(0, 0)
+        s.modify('undo')
+        self.assertIn(2, s.colors)

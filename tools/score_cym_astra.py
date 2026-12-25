@@ -11,9 +11,9 @@ from cym_views import _camera
 from score_reference_partition import read_json, score
 
 MEASURE = {'inspect_regions', 'pick_surface', 'query_adjacency', 'inspect_cross_section',
-           'fit_limb', 'inspect_assembly'}
+           'fit_limb', 'inspect_assembly', 'preview_patch'}
 CHANGES = {'propose_parts', 'propose_rim_band', 'propose_motorcycle', 'propose_split',
-           'merge_adjacent', 'assign_materials', 'revert_preview'}
+           'merge_adjacent', 'assign_materials', 'revert_preview', 'reassign_patch'}
 
 
 def audit_trace(trace, preview, reference_count):
