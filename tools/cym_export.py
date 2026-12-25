@@ -8,40 +8,69 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from cym_preview import name_key, read_preview
 from cym_scene import Scene
 
 
-def project_labels(labels, names):
+def project_labels(labels, names, *, group_unassigned=False):
     """The native writer assigns names to consecutive IDs starting at one."""
-    if not names:
+    if not names and not group_unassigned:
         return labels, []
+    if group_unassigned:
+        labels = np.asarray(labels)
+        if (labels.ndim != 1 or labels.dtype.kind not in 'iu'
+                or (labels.size and (labels.min() < 0 or labels.max() >= 2**32))):
+            raise ValueError('Invalid preview labels')
     keys = [int(k) for k in names]
     present, inverse = np.unique(labels, return_inverse=True)
     if (len(set(keys)) != len(keys) or 0 in keys or not set(keys) <= set(present)
             or not all(isinstance(name, str) and name.strip() for name in names.values())):
         raise ValueError('Invalid named regions')
-    if set(keys) == set(range(1, len(keys) + 1)):
-        by_id = dict(zip(keys, names.values()))
-        return labels, [by_id[i] for i in range(1, len(keys) + 1)]
+    consecutive = set(keys) == set(range(1, len(keys) + 1))
+    by_id = dict(zip(keys, names.values()))
+    named_ids = sorted(keys) if consecutive else keys
+    ordered_names = [by_id[key] for key in named_ids]
+    unassigned_ids = set(present) - set(keys) - {0}
+    if group_unassigned:
+        used = {name_key(name) for name in ordered_names}
+        if len(used) != len(ordered_names):
+            raise ValueError('Conflicting names in preview')
+        if unassigned_ids:
+            name, suffix = '待确认', 2
+            while name_key(name) in used:
+                name = f'待确认 ({suffix})'
+                suffix += 1
+            group = len(named_ids) + 1
+            mapping = {key: i for i, key in enumerate(named_ids, 1)}
+            translated = np.array([mapping.get(key, group) if key else 0 for key in present],
+                                  dtype=np.uint32)[inverse]
+            return translated, [*ordered_names, name]
+    if consecutive:
+        return labels, ordered_names
     # Remap bijectively only in the exported copy, preserving every unknown region.
-    ordered = list(keys) + sorted(set(present) - set(keys) - {0})
+    ordered = named_ids + sorted(unassigned_ids)
     mapping = {key: i for i, key in enumerate(ordered, 1)}
     translated = np.array([mapping.get(k, 0) for k in present], np.uint32)[inverse]
-    return translated, list(names.values())
+    return translated, ordered_names
 
 
-def export_preview(native, mesh, preview, output):
+def export_preview(native, mesh, preview, output, *, group_unassigned=False):
     if output.suffix.lower() != '.3mf' or output.exists():
         raise ValueError('Choose a new 3MF path')
-    candidate = json.loads(preview.read_text(encoding='utf-8'))
     scene = Scene(mesh)
-    if scene.fingerprint != candidate['meshSha256']:
-        raise ValueError('Submission is from a different mesh or baseline')
-    labels = np.asarray(candidate['labels'])
-    if (labels.dtype.kind not in 'iu' or labels.shape != scene.base.shape
-            or labels.min() < 0 or labels.max() >= 2**32):
-        raise ValueError('Invalid preview labels')
-    labels, ordered = project_labels(labels, candidate['names'])
+    if group_unassigned:
+        labels, named, _ = read_preview(preview, scene)
+        names = {key: region['name'] for key, region in named.items()}
+    else:
+        candidate = json.loads(preview.read_text(encoding='utf-8'))
+        if scene.fingerprint != candidate['meshSha256']:
+            raise ValueError('Submission is from a different mesh or baseline')
+        labels = np.asarray(candidate['labels'])
+        if (labels.dtype.kind not in 'iu' or labels.shape != scene.base.shape
+                or labels.min() < 0 or labels.max() >= 2**32):
+            raise ValueError('Invalid preview labels')
+        names = candidate['names']
+    labels, ordered = project_labels(labels, names, group_unassigned=group_unassigned)
     with TemporaryDirectory(dir=output.parent.resolve()) as folder:
         root = Path(folder)
         geometry = mesh.resolve()
@@ -67,4 +96,6 @@ if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     for argument in ('native', 'mesh', 'preview', 'output'):
         cli.add_argument(argument, type=Path)
+    cli.add_argument('--group-unassigned', action='store_true',
+                     help='Group positive unnamed faces under 待确认 in the exported copy')
     export_preview(**vars(cli.parse_args()))
