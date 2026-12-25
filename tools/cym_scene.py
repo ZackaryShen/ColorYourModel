@@ -1,0 +1,202 @@
+"""In-memory CYM preview transaction. No file names come from the model."""
+from functools import cached_property
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from PIL import Image, ImageOps
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+
+
+def load_mesh(path):
+    if path.is_dir():
+        v, f, labels = (np.fromfile(path/key, dtype) for key, dtype in
+                        [('v', '<f4'), ('f', '<u4'), ('labels', '<u4')])
+        v, f = v.reshape(-1, 3), f.reshape(-1, 3)
+    else:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        v, f, labels = (np.asarray(data[k]) for k in ('vertices', 'faces', 'labels'))
+    if (v.ndim != 2 or v.shape[1] != 3 or f.ndim != 2 or f.shape[1] != 3
+            or not len(f) or not len(v) or labels.shape != (len(f),)
+            or f.dtype.kind not in 'iu' or labels.dtype.kind not in 'iu'
+            or v.dtype.kind not in 'fiu' or not np.isfinite(v).all()
+            or abs(v.astype(float)).max() > np.finfo(np.float32).max
+            or f.min() < 0 or f.max() >= len(v) or labels.min() < 0
+            or labels.max() >= 2**32-1):
+        raise ValueError('Invalid native triangle mesh or label count')
+    return v.astype('<f4', copy=False), f.astype('<u4', copy=False), labels.astype('<u4', copy=False)
+
+
+def shell_ids(v, f):
+    # Preserve indexed seams. Two coincident but separate objects can touch.
+    edges = coo_matrix((np.ones(f.size, np.uint8), (f.ravel(), np.roll(f, 1, 1).ravel())),
+                       shape=(len(v), len(v)))
+    _, ids = connected_components(edges, directed=False)
+    return (np.unique(ids[f[:, 0]], return_inverse=True)[1] + 1).astype(np.uint32)
+
+
+def reference_band(v, f, labels, references):
+    if not references:
+        raise ValueError('Rim fitting requires at least one reference')
+    script = Path(__file__).resolve().with_name('cym_reference_band.ts')
+    repo = script.parents[1]
+    vite = repo/'node_modules/vite-node/vite-node.mjs'
+    node = shutil.which('node')
+    if not node or not vite.exists():
+        raise RuntimeError('Install Node and run npm ci for OpenSCAD fitting')
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        for key, values in [('v', v), ('f', f), ('labels', labels)]:
+            values.tofile(root/key)
+        sizes = []
+        for i, file in enumerate(references):
+            with Image.open(file) as original:
+                image = ImageOps.exif_transpose(original)
+                image.thumbnail((1600, 1600))
+                sizes.append(image.size)
+                (root/f'{i}.rgba').write_bytes(image.convert('RGBA').tobytes())
+        (root/'sizes.json').write_text(json.dumps(sizes))
+        subprocess.run([node, str(vite), str(script), directory], cwd=repo,
+                       capture_output=True, check=True, timeout=90)
+        match = json.loads((root/'result.json').read_text())
+    if not match or not match['band'] or not match['body']:
+        raise ValueError('No consistent circular rim and photo band')
+    next_labels = np.zeros(len(f), np.uint32)
+    for i, key in enumerate(('body', 'band'), 1):
+        indices = np.asarray(match[key])
+        if (indices.dtype.kind not in 'iu' or indices.min() < 0 or indices.max() >= len(f)
+                or np.any(next_labels[indices])):
+            raise ValueError('Invalid rim selection')
+        next_labels[indices] = i
+    return next_labels, match['depth']
+
+
+class Scene:
+    def __init__(self, mesh, references=(), output=None, assembly=None):
+        from cym_regions import Regions
+        from cym_views import Views
+
+        self.v, self.f, self.base = load_mesh(mesh)
+        self.regions = Regions(self.v, self.f, self.base.copy())
+        self.views = Views(self.v, self.f, self.regions.labels)
+        self.references, self.output = references, output
+        self.assembly = assembly
+        self.revision = 0
+        self.history = []
+        self.exported = False
+        self.frames = {}
+        self.steps = []
+        self.names = {}
+
+    @cached_property
+    def shells(self):
+        return shell_ids(self.v, self.f)
+
+    @cached_property
+    def fingerprint(self):
+        h = hashlib.sha256()
+        for array in (self.v, self.f, self.base):
+            h.update(str(array.shape).encode())
+            h.update(array.tobytes())
+        return h.hexdigest()
+
+    def render(self, azimuth, elevation, **params):
+        jpeg, meta = self.views.render(azimuth, elevation, **params)
+        meta.update(revision=self.revision, mode=params.get('mode', 'solid'))
+        if meta['content_bounds'] is not None:
+            self.frames[meta['view_id']] = meta
+            if len(self.frames) > 24:
+                del self.frames[next(iter(self.frames))]
+        return jpeg, meta
+
+    def modify(self, operation, **params):
+        if self.exported:
+            raise ValueError('Preview already submitted')
+        labels = self.regions.labels
+        prev, names = labels.copy(), self.names.copy()
+        try:
+            if operation == 'undo':
+                if not self.history:
+                    raise ValueError('Nothing to undo')
+                labels[:], self.names = self.history.pop()
+                result = {}
+            elif operation == 'shells':
+                labels[:] = self.shells
+                self.names = {}
+                result = {'parts': int(labels.max())}
+            elif operation == 'rim':
+                updated, depth = reference_band(self.v, self.f, self.base, self.references)
+                labels[:] = updated
+                self.names = {1: 'body', 2: 'rim band'}
+                result = {'depth': depth, 'bandFaces': int(np.count_nonzero(labels == 2))}
+            elif operation == 'motorcycle':
+                from cym_motorcycle import motorcycle
+
+                updated, result = motorcycle(self.v, self.f, self.base, self.references,
+                                             assembly=self.assembly, **params)
+                if result['status'] != 'preview':
+                    raise ValueError(result['reason'])
+                labels[:] = updated
+                self.names = {region['label']: region['name'] for region in result['regions']}
+            elif operation == 'group':
+                groups = params['groups']
+                remap, names_by_id = {}, {}
+                for i, (name, members) in enumerate(groups.items(), 1):
+                    if not name.strip() or not members:
+                        raise ValueError('Expected nonempty material/part names and members')
+                    for member in members:
+                        if member in remap:
+                            raise ValueError('Duplicate assignment')
+                        remap[member] = i
+                    names_by_id[i] = name
+                ids, index = np.unique(labels, return_inverse=True)
+                if set(remap) != set(ids) - {0}:
+                    raise ValueError('Assign each positive label exactly once')
+                labels[:] = np.array([remap.get(k, 0) for k in ids], np.uint32)[index]
+                self.names = names_by_id
+                result = {'groups': self.names}
+            elif operation == 'reset':
+                labels[:] = self.base
+                self.names = {}
+                result = {}
+            elif operation in ('split', 'merge'):
+                result = getattr(self.regions, operation)(**params)
+                self.names = {k: n for k, n in self.names.items() if np.any(labels == k)}
+            else:
+                raise ValueError('Unknown preview operation')
+        except Exception:
+            labels[:] = prev
+            self.names = names
+            raise
+        if operation != 'undo':
+            self.history.append((prev, names))
+            self.history = self.history[-4:]
+        self.views.set_labels(labels)
+        self.frames.clear()
+        self.revision += 1
+        self.steps.append({'operation': operation, 'parameters': params})
+        return dict(result, revision=self.revision, changedFaces=int(np.count_nonzero(prev != labels)))
+
+    def submit(self, revision, rationale):
+        if self.output is None:
+            raise ValueError('No output authorized at startup')
+        if self.exported or revision != self.revision or not rationale.strip():
+            raise ValueError('Need the current revision, an explanation, and an unused output')
+        if not any(frame['mode'] == 'labels' for frame in self.frames.values()):
+            raise ValueError('Inspect the current preview before submitting')
+        report = dict(meshSha256=self.fingerprint, revision=revision, steps=self.steps,
+                      names=self.names, rationale=rationale, labels=self.regions.labels.tolist())
+        # Same filesystem, atomic publication, no replacement even on a race.
+        with TemporaryDirectory(dir=self.output.parent) as tmp:
+            path = Path(tmp) / 'preview'
+            with path.open('x', encoding='utf-8') as file:
+                json.dump(report, file, ensure_ascii=False, allow_nan=False)
+            os.link(path, self.output)
+        self.exported = True
+        return {'submitted': True, 'revision': revision, 'faceCount': len(self.f)}

@@ -1,0 +1,4 @@
+mcp>=1.30,<2
+numpy>=2,<3
+Pillow>=10.1
+scipy>=1.13
