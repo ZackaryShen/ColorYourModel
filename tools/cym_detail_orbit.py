@@ -37,7 +37,26 @@ def _patch(scene, faces, visible, direction, radii, points, span_world):
     support[0] = 0
     if not support.any():
         raise ValueError("No visible patch near the center")
-    return groups == np.argmax(support)
+    active = groups == np.argmax(support)
+    # On a shallow view, the seed normals can bias the first depth band.
+    # Refit only on a contiguous surface retaining most of the same samples.
+    for _ in range(2):
+        delta = points - points[active].mean(axis=0)
+        samples = delta[active]
+        normal = np.linalg.eigh(samples.T @ samples)[1][:, 0]
+        distance = abs(delta @ normal)
+        band = max(0.025 * min(span_world), 1.25 * np.quantile(distance[active], 0.98))
+        smooth[visible] = (abs(normals @ normal) >= np.cos(np.deg2rad(15))) & (distance < band)
+        groups = ndimage.label(smooth)[0][visible]
+        overlap = np.bincount(groups[active])
+        overlap[0] = 0
+        if overlap.max() <= 0.7 * active.sum():
+            break
+        updated = groups == np.argmax(overlap)
+        if np.array_equal(active, updated):
+            break
+        active = updated
+    return active
 
 
 def _surface(scene, parent, labels, camera, frame, box):
