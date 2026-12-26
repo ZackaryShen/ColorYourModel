@@ -8,6 +8,7 @@ from hashlib import sha256
 
 import numpy as np
 from cym_circular_pieces import propose_circular_pieces
+from cym_control_bank import CONTROL_BANK, propose_control_bank
 from cym_interlock import (
     could_be_closed_ring,
     propose_interlock_evidence,
@@ -35,7 +36,7 @@ from cym_staggered_pieces import propose_staggered_pieces
 from cym_views import SIZE, _image
 
 _OPERATION = "piece_row_split"
-_ROW_ID = re.compile(r"(?:row|circle)-[0-9a-f]{20}")
+_ROW_ID = re.compile(r"(?:row|circle|bank)-[0-9a-f]{20}")
 _RING_ID = re.compile(r"ring-[0-9a-f]{20}")
 _CIRCUMFERENTIAL = "circumferential"
 _CIRCULAR_PIECES = "circular_pieces"
@@ -53,8 +54,11 @@ def _row_id(value, arrangement=None):
 
 
 def _reported_arrangement(row_id, arrangement):
-    if isinstance(row_id, str) and row_id.startswith("circle-"):
-        return _CIRCULAR_PIECES
+    if isinstance(row_id, str):
+        if row_id.startswith("circle-"):
+            return _CIRCULAR_PIECES
+        if row_id.startswith("bank-"):
+            return CONTROL_BANK
     return arrangement
 
 
@@ -136,6 +140,35 @@ def _add_periodic_rows(previous, periodic):
     return result
 
 
+def _add_control_rows(previous, controls):
+    """Present the small attached groups before the array supplying their evidence."""
+    if not controls:
+        return previous
+    existing = {(row["parent"], frozenset(item["pieceId"] for _, item in row["members"])) for row in previous}
+    banks = {}
+    for group in controls:
+        membership = group["parent"], frozenset(item["pieceId"] for _, item in group["members"])
+        if membership in existing:
+            continue
+        existing.add(membership)
+        facts = {
+            k: group[k]
+            for k in ("bankId", "bankParent", "anchorLanes", "anchorPieces", "pitchWorld", "sideAmbiguous")
+        }
+        facts["maxLinksToAnchor"] = max(item["linksToAnchor"] for _, item in group["members"])
+        banks.setdefault(group["bankId"], []).append({**group, "controlBankEvidence": facts})
+    result, shown = [], set()
+    for row in previous:
+        key = row.get("arrayId")
+        if key in banks:
+            if key not in shown:
+                result.extend(banks[key])
+                shown.add(key)
+            row = {**row, "dependentControlRows": [group["rowId"] for group in banks[key]]}
+        result.append(row)
+    return result + [row for key, groups in banks.items() if key not in shown for row in groups]
+
+
 def _interlock_cache(scene, revision):
     entry = getattr(scene, "_piece_interlocks", None)
     if entry is not None and entry[0] == revision:
@@ -170,7 +203,7 @@ def _interlock_catalog(scene, parent, labels, revision, rows):
     targets = {parent} if parent is not None else set()
     for row in rows if parent is None else ():
         label = row["parent"]
-        if label in targets or label not in scene.names:
+        if row["arrangement"] == CONTROL_BANK or label in targets or label not in scene.names:
             continue
         if any(could_be_closed_ring(scene.f, native) for native, _ in row["members"]):
             targets.add(label)
@@ -217,12 +250,24 @@ def _summary(scene, parent, labels, arrangement, revision):
         circular, circular_diagnostics = propose_circular_pieces(scene.v, scene.f, labels, parent=parent)
         arrays, array_diagnostics = propose_staggered_pieces(scene.v, scene.f, labels, parent=parent)
         periodic, periodic_diagnostics = propose_irregular_controls(scene.v, scene.f, labels, parent=parent)
-        rows = _add_periodic_rows(_add_array_rows(linear + circular, arrays), periodic)
+        controls, control_diagnostics = propose_control_bank(
+            scene.v,
+            scene.f,
+            labels,
+            parent=parent,
+            named=scene.names,
+            anchor_rows=arrays if parent is None else None,
+            camera_hints=True,
+        )
+        rows = _add_control_rows(
+            _add_periodic_rows(_add_array_rows(linear + circular, arrays), periodic), controls
+        )
         diagnostics = dict(
             diagnostics,
             circularPieces=circular_diagnostics,
             staggeredPieces=array_diagnostics,
             periodicPieces=periodic_diagnostics,
+            controlBank=control_diagnostics,
         )
     interlocks = {} if arrangement else _interlock_catalog(scene, parent, labels, revision, rows)
     counts = {int(label): int(count) for label, count in zip(*np.unique(labels, return_counts=True))}
@@ -244,6 +289,8 @@ def _summary(scene, parent, labels, arrangement, revision):
                     "arrangement",
                     "spacing",
                     "periodicEvidence",
+                    "controlBankEvidence",
+                    "dependentControlRows",
                     "arrayArrangement",
                     *_ARRAY_FIELDS,
                 )
@@ -310,16 +357,21 @@ def _summary(scene, parent, labels, arrangement, revision):
 
 
 def _native_row(scene, parent, row_id, old_labels):
-    detectors = (
-        (propose_circular_pieces,)
-        if row_id.startswith("circle-")
-        else (propose_piece_rows, propose_staggered_pieces, propose_irregular_controls)
-    )
-    for detect in detectors:
-        rows, _ = detect(scene.v, scene.f, old_labels, parent=parent, camera_hints=False)
+    mode = _reported_arrangement(row_id, None)
+    if mode == CONTROL_BANK:
+        rows, _ = propose_control_bank(scene.v, scene.f, old_labels, parent=parent, named=scene.names)
         matches = [row for row in rows if row["rowId"] == row_id]
-        if matches:
-            break
+    else:
+        detectors = (
+            (propose_circular_pieces,)
+            if mode == _CIRCULAR_PIECES
+            else (propose_piece_rows, propose_staggered_pieces, propose_irregular_controls)
+        )
+        for detect in detectors:
+            rows, _ = detect(scene.v, scene.f, old_labels, parent=parent, camera_hints=False)
+            matches = [row for row in rows if row["rowId"] == row_id]
+            if matches:
+                break
     if len(matches) != 1:
         raise ValueError("Unknown or stale native piece row")
     row = matches[0]
@@ -327,7 +379,7 @@ def _native_row(scene, parent, row_id, old_labels):
     if reason is not None:
         raise ValueError(f"Cannot review native row: {reason}")
     total = len(row["members"])
-    if not 3 <= total <= _MAX_PIECES:
+    if not (2 if mode == CONTROL_BANK else 3) <= total <= _MAX_PIECES:
         raise ValueError("Invalid row geometry")
     mapping = np.zeros(len(table) + 1, dtype=np.uint8)
     mapping[1:] = total + 1
@@ -737,7 +789,7 @@ def verify_review(views, args, data, result, *, camera_arguments=None):
             for k, direction in zip(ids, directions, strict=True)
         )
         or not isinstance(pieces, list)
-        or not 3 <= len(pieces) <= _MAX_PIECES
+        or not (2 if reported == CONTROL_BANK else 3) <= len(pieces) <= _MAX_PIECES
         or any(not isinstance(piece, dict) for piece in pieces)
         or not _pixels(remain, len(ids))
         or type(data.get("hasRemainder")) is not bool

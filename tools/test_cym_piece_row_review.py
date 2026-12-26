@@ -28,6 +28,7 @@ from cym_receipts import VERSION
 from cym_row_context import row_context
 from cym_scene import Scene, mesh_fingerprint
 from test_cym_circular_pieces import _combine, _orbit
+from test_cym_control_bank import _scene as _control_bank_scene
 from test_cym_interlock import _torus
 from test_cym_irregular_controls import _CADENCE
 from test_cym_irregular_controls import _row as _periodic_row
@@ -272,6 +273,107 @@ class PieceRowReviewTests(unittest.TestCase):
         self.assertEqual(replay.names, scene.names)
         np.testing.assert_array_equal(replay.regions.labels, scene.regions.labels)
         np.testing.assert_array_equal(scene.regions.labels[old_labels != 9], old_labels[old_labels != 9])
+
+    def _control_bank_fixture(self):
+        vertices, faces, labels = _control_bank_scene()
+        mesh = self.directory / "control-bank.json"
+        mesh.write_text(
+            json.dumps({"vertices": vertices.tolist(), "faces": faces.tolist(), "labels": labels.tolist()})
+        )
+
+        def fresh():
+            scene = Scene(mesh)
+            scene.names = {int(i): f"Part {i}" for i in np.unique(labels)}
+            return scene
+
+        return fresh, labels
+
+    def _check_row(self, scene, row):
+        cameras = {scene.render(**camera)[1]["view_id"]: camera for camera in row["cameras"]}
+        args = {"label": row["parent"], "row": row["rowId"], "view_ids": list(cameras)}
+        report, images = inspect_piece_rows(scene, **args)
+        self.assertTrue(report["ready"], report["pieces"])
+        raw = {"content": [{"type": "image", "data": b64encode(body).decode()} for body in images]}
+        observed = {
+            key: (scene.revision, np.array(scene.frames[key]["camera"]["toward_camera"])) for key in cameras
+        }
+        return verify_review(observed, args, report, raw, camera_arguments=cameras)
+
+    def test_two_control_caps_review_before_array_and_both_edits_replay(self):
+        fresh, labels = self._control_bank_fixture()
+        scene = fresh()
+        menu, _ = inspect_piece_rows(scene)
+        groups = [row for row in menu["rows"] if row["arrangement"] == "control_bank"]
+        lanes = [row for row in menu["rows"] if row.get("arrayArrangement") == "staggered_array"]
+        self.assertEqual({row["parent"] for row in groups}, {3, 4})
+        self.assertEqual([row["arrangement"] for row in menu["rows"] if row["parent"] == 2], ["line"])
+        self.assertEqual(len(lanes), 4)
+        first_lane = menu["rows"].index(lanes[0])
+        self.assertTrue(all(menu["rows"].index(row) < first_lane for row in groups))
+        self.assertEqual(set(lanes[0]["dependentControlRows"]), {row["rowId"] for row in groups})
+        shift = next(row for row in groups if row["parent"] == 3)
+        self.assertEqual(len(shift["pieces"]), 2)
+        self.assertEqual(shift["controlBankEvidence"]["bankParent"], 1)
+        scoped, _ = inspect_piece_rows(scene, 3)
+        self.assertEqual(scoped["rows"][0]["rowId"], shift["rowId"])
+        self.assertEqual(menu["diagnostics"]["controlBank"]["groups"], 3)
+        receipt = self._check_row(scene, shift)
+        self.assertEqual(receipt["arrangement"], "control_bank")
+        split = {"proposal": receipt["proposal"], "prefix": "Wide control"}
+        answer = accept_piece_row(scene, **split)
+        self.assertEqual(answer["changedFaces"], 12)
+        step = verify_edit(receipt, split, answer)
+        self.assertEqual(step, scene.steps[0])
+        self.assertNotIn("arrangement", step["parameters"])
+        after, _ = inspect_piece_rows(scene)
+        arrows = next(row for row in groups if row["parent"] == 4)
+        self.assertTrue(any(item["rowId"] == arrows["rowId"] for item in after["rows"]))
+        lane = next(row for row in after["rows"] if row["rowId"] == lanes[0]["rowId"])
+        lane_receipt = self._check_row(scene, lane)
+        accept_piece_row(scene, lane_receipt["proposal"], "Lane")
+        replay = fresh()
+        for item in scene.steps:
+            replay.modify(item["operation"], **item["parameters"])
+        np.testing.assert_array_equal(replay.regions.labels, scene.regions.labels)
+        untouched = ~np.isin(labels, [1, 3])
+        np.testing.assert_array_equal(replay.regions.labels[untouched], labels[untouched])
+        self.assertEqual(scene.names, replay.names)
+
+    def test_array_first_discards_old_bank_ids_and_undo_restores_fresh_review(self):
+        fresh, original = self._control_bank_fixture()
+        scene = fresh()
+        start, _ = inspect_piece_rows(scene)
+        shift = next(
+            row for row in start["rows"] if row["arrangement"] == "control_bank" and row["parent"] == 3
+        )
+        original_receipt = self._check_row(scene, shift)
+        lanes = [row for row in start["rows"] if row.get("arrayArrangement") == "staggered_array"]
+        for i, original_lane in enumerate(lanes[:2], 1):
+            menu, _ = inspect_piece_rows(scene)
+            lane = next(row for row in menu["rows"] if row["rowId"] == original_lane["rowId"])
+            receipt = self._check_row(scene, lane)
+            accept_piece_row(scene, receipt["proposal"], f"Lane {i}")
+            fresh_ids = [scene.render(**camera)[1]["view_id"] for camera in shift["cameras"]]
+            with self.assertRaisesRegex(ValueError, "stale"):
+                inspect_piece_rows(scene, 3, shift["rowId"], fresh_ids)
+            expired, _ = inspect_piece_rows(scene)
+            self.assertFalse(any(row["rowId"] == shift["rowId"] for row in expired["rows"]))
+        self.assertFalse(any(row["arrangement"] == "control_bank" for row in expired["rows"]))
+        scene.modify("undo")
+        scene.modify("undo")
+        np.testing.assert_array_equal(scene.regions.labels, original)
+        restored, _ = inspect_piece_rows(scene)
+        shift = next(row for row in restored["rows"] if row["rowId"] == shift["rowId"])
+        new_receipt = self._check_row(scene, shift)
+        self.assertNotEqual(new_receipt["proposal"], original_receipt["proposal"])
+        with self.assertRaises(ValueError):
+            accept_piece_row(scene, original_receipt["proposal"], "Expired control")
+        accept_piece_row(scene, new_receipt["proposal"], "Restored control")
+        replay = fresh()
+        for step in scene.steps:
+            replay.modify(step["operation"], **step["parameters"])
+        np.testing.assert_array_equal(replay.regions.labels, scene.regions.labels)
+        self.assertEqual(replay.names, scene.names)
 
     def test_staggered_menu_numbering_switches_to_linear_and_replays_same_row_ids(self):
         centers = [[x + 0.25 * y, y, 0] for y in range(3) for x in range(6)]
