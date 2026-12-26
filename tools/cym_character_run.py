@@ -13,7 +13,7 @@ from cym_astra import digest, run
 from cym_character import STAGES, character_task
 from cym_character_evidence import audit_events
 from cym_peer import Peer
-from cym_preview import unique_fields, read_preview
+from cym_preview import unique_fields, read_layers
 from cym_scene import Scene
 from score_cym_astra import audit_trace
 
@@ -91,9 +91,13 @@ def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare):
     if trace.get('timedOut'):
         raise ValueError('Stage timed out')
     audit_trace(trace, preview, reference_count)
-    audit_events(directory / 'events.jsonl', trace, preview, reference_count, compare=compare)
+    organizing = inputs.get('organizeOnly', False)
+    if request.get('organizeOnly', False) is not organizing:
+        raise ValueError('Request mode mismatch: organizeOnly')
+    audit_events(directory / 'events.jsonl', trace, preview, reference_count, compare=compare,
+                 organize_only=organizing)
 
-    labels, names, output_digest = read_preview(output, scene)
+    labels, names, groups, output_digest = read_layers(output, scene)
     if output_digest != output_snapshot['sha256']:
         raise ValueError('Preview changed during local verification')
     if compare and any(step['operation'] == 'rename' for step in preview['steps']):
@@ -101,8 +105,8 @@ def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare):
     for step in preview['steps']:
         scene.modify(step['operation'], **step['parameters'])
     if (scene.revision != preview['revision'] or not np.array_equal(scene.regions.labels, labels)
-            or scene.names != {key: item['name'] for key, item in names.items()}):
-        raise ValueError('Replayed preview differs in revision, native-face labels or names')
+            or scene.paint_groups != groups or scene.names != {key: item['name'] for key, item in names.items()}):
+        raise ValueError('Replayed preview differs in revision, native-face labels, paint groups or names')
     if not names:
         raise ValueError('Character stage did not produce any named regions')
     return output_snapshot

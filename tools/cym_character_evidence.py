@@ -89,10 +89,11 @@ def _direction(data):
     return vector
 
 
-def audit_events(path, trace, preview, reference_count, *, compare=False):
+def audit_events(path, trace, preview, reference_count, *, compare=False, organize_only=False):
     if not path.is_file():
         raise ValueError('Missing CYM MCP event evidence')
     directions, seen = [], set()
+    group_views, edits = [], []
     measured = inspected = compared = submitted = False
     for expected, event in zip_longest(trace['calls'], _event_calls(path)):
         if event is None or event[0] != expected:
@@ -102,14 +103,19 @@ def audit_events(path, trace, preview, reference_count, *, compare=False):
             continue
         tool, args = call['tool'], call['arguments']
         data, image = _result(result)
+        if organize_only and tool in ('set_paint_groups', 'revert_preview'):
+            from cym_paint_groups import verify_group_edit
+            edits.append(verify_group_edit(tool, args, data, len(edits) + 1))
         if tool == 'rotate_model' and image:
             direction = _direction(data)
             if direction is not None:
                 if all(direction @ prev < .99999 for prev in directions):
                     directions.append(direction)
                 measured |= data.get('filtered') is True and any(args.get(key) for key in ('only', 'hide', 'clip'))
-                inspected |= (data.get('mode') in ('labels', 'named')
-                              and data.get('revision') == preview['revision'])
+                if data.get('revision') == preview['revision']:
+                    if data.get('mode') == 'grouped' and args.get('mode') == 'grouped':
+                        group_views.append(data)
+                    inspected |= data.get('mode') in ('labels', 'named')
         elif tool == 'inspect_assembly' and image:
             measured |= any(_positive(part, 'number') and type(part.get('firstFace')) is int
                             and type(part.get('endFace')) is int
@@ -136,6 +142,12 @@ def audit_events(path, trace, preview, reference_count, *, compare=False):
                          and data.get('faceCount') == len(preview['labels']))
         else:
             measured |= _measured(tool, data)
+    if organize_only and edits != preview['steps']:
+        raise ValueError('Recorded paint group commands differ from replay steps')
+    if organize_only or preview.get('paintGroups'):
+        from cym_paint_groups import verify_group_views
+        verify_group_views(group_views, preview.get('paintGroups', []), organize_only)
+        inspected = True
     if compare and not compared:
         raise ValueError('Compare stage has no successful peer inspection evidence')
     if len(directions) < 2 or not inspected or not measured or not submitted or seen != set(range(reference_count)):

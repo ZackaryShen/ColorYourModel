@@ -15,7 +15,7 @@ MEASURE = {'inspect_folds', 'preview_groove', 'preview_wrap', 'preview_subdivisi
            'preview_detail_scan', 'preview_relief_refit', 'preview_footwear_rim', 'preview_enclosed', 'preview_relief', 'inspect_peer', 'inspect_islands',
            'inspect_unassigned', 'inspect_regions', 'pick_surface', 'query_adjacency', 'inspect_cross_section',
            'fit_limb', 'inspect_assembly', 'preview_patch'}
-CHANGES = {'split_silhouettes', 'split_contact', 'split_profile',
+CHANGES = {'set_paint_groups', 'split_silhouettes', 'split_contact', 'split_profile',
            'apply_boundary', 'fill_enclosed', 'apply_relief', 'use_intersection', 'absorb_gaps', 'rename_regions', 'partition_surface', 'outline_detail',
            'refine_region', 'claim_regions', 'propose_parts',
            'propose_rim_band', 'propose_motorcycle', 'propose_split',
@@ -46,7 +46,7 @@ def audit_trace(trace, preview, reference_count):
             if all(direction @ prev < .99999 for prev in directions):
                 directions.append(direction)
             measured |= bool(args.get('only') or args.get('hide') or args.get('clip'))
-            inspected |= args.get('mode') in ('labels', 'named')
+            inspected |= args.get('mode') in ('labels', 'named', 'grouped')
         if tool == 'submit_preview':
             if (args['revision'] != revision or revision != preview['revision']
                     or args['rationale'] != preview['rationale'] or len(preview['steps']) != revision):

@@ -17,11 +17,18 @@ def unique_fields(pairs):
 
 
 def read_preview(path, scene):
+    labels, names, _, digest = read_layers(path, scene)
+    return labels, names, digest
+
+
+def read_layers(path, scene):
+    from cym_paint_groups import validate_groups
+
     raw = path.read_bytes()
     doc = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
     digest = hashlib.sha256(raw).hexdigest()
     if not isinstance(doc, dict) or doc.get("meshSha256") != scene.fingerprint:
-        raise ValueError(f"{path}: meshSha256 does not match the supplied native mesh")
+        raise ValueError(f"{path}: meshSha256 does not match the supplied native mesh or baseline")
 
     values = doc.get("labels")
     if (not isinstance(values, list) or len(values) != len(scene.f)
@@ -47,7 +54,8 @@ def read_preview(path, scene):
 
     if not names.keys() <= set(np.unique(labels).tolist()):
         raise ValueError(f"{path}: names contains labels with no faces")
-    return labels, names, digest
+    groups = validate_groups(doc.get('paintGroups', []), names)
+    return labels, names, groups, digest
 
 
 def load_named_preview(path, scene):

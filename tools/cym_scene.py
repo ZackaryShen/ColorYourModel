@@ -2,6 +2,7 @@
 from functools import cached_property
 import hashlib
 import json
+from copy import deepcopy
 import os
 from pathlib import Path
 import shutil
@@ -13,7 +14,7 @@ from PIL import Image, ImageOps
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from cym_preview import name_key, read_preview
+from cym_preview import name_key, read_layers
 
 
 def load_mesh(path):
@@ -105,9 +106,10 @@ class Scene:
         self.steps = []
         self.colors = {}
         self.names = {}
+        self.paint_groups = []
         self.prior_digest = None
         if prior is not None:
-            labels, names, self.prior_digest = read_preview(prior, self)
+            labels, names, self.paint_groups, self.prior_digest = read_layers(prior, self)
             if not names:
                 raise ValueError('Prior preview must contain at least one named region')
             self.names = {k: row['name'] for k, row in names.items()}
@@ -138,6 +140,13 @@ class Scene:
     def render(self, azimuth, elevation, **params):
         named = params.get('mode') == 'named'
         gaps = params.get('mode') == 'gaps'
+        grouped = params.get('mode') == 'grouped'
+        if grouped:
+            if not self.names:
+                raise ValueError('Name at least one leaf before inspecting paint groups')
+            from cym_paint_groups import grouped_colors
+            colors, legend = grouped_colors(self.regions.labels, self.names, self.paint_groups)
+            params.update(mode='labels', colors=colors)
         if gaps:
             if not self.names:
                 raise ValueError('Name at least one group before inspecting gaps')
@@ -151,6 +160,9 @@ class Scene:
             from cym_semantics import named_colors
             params.update(mode='labels', colors=named_colors(self.regions.labels, self.names))
         jpeg, meta = self.views.render(azimuth, elevation, **params)
+        if grouped:
+            params['mode'] = 'grouped'
+            meta.update(legend=legend, paintGroups=deepcopy(self.paint_groups))
         if named:
             params['mode'] = 'named'
             meta['legend'] = {label: [name, params['colors'][label]] for label, name in self.names.items()}
@@ -186,11 +198,12 @@ class Scene:
             raise ValueError('Preview already submitted')
         labels = self.regions.labels
         prev, names, colors = labels.copy(), self.names.copy(), self.colors.copy()
+        old_groups = self.paint_groups
         try:
             if operation == 'undo':
                 if not self.history:
                     raise ValueError('Nothing to undo')
-                labels[:], self.names, self.colors = self.history.pop()
+                labels[:], self.names, self.colors, self.paint_groups = self.history.pop()
                 result = {}
             elif operation == 'shells':
                 labels[:] = self.shells
@@ -234,6 +247,11 @@ class Scene:
                 for target, faces in selection.items():
                     labels[faces] = target
                 params = dict(donor=int(donor), targets=list(map(int, targets)), max_faces=int(max_faces))
+            elif operation == 'paint_groups':
+                from cym_paint_groups import validate_groups
+                self.paint_groups = validate_groups(params['groups'], self.names)
+                params = deepcopy(params)
+                result = dict(paintGroups=deepcopy(self.paint_groups))
             elif operation == 'rename':
                 from cym_semantics import rename
                 self.names = rename(self.names, **params)
@@ -299,12 +317,16 @@ class Scene:
                 raise ValueError('Names must be distinct ignoring case and whitespace')
         except Exception:
             labels[:] = prev
-            self.names, self.colors = names, colors
+            self.names, self.colors, self.paint_groups = names, colors, old_groups
             raise
         if operation != 'undo':
-            if operation not in ('patch', 'motorcycle', 'rename', 'enclosed', 'seam', 'subdivision', 'wrap'):
+            if old_groups and operation not in ('rename', 'paint_groups'):
+                # Label IDs can be reused by a subsequent cut. Undo restores both layers.
+                self.paint_groups = []
+                result['paintGroupsCleared'] = True
+            if operation not in ('patch', 'motorcycle', 'rename', 'paint_groups', 'enclosed', 'seam', 'subdivision', 'wrap'):
                 self.colors = {}
-            self.history.append((prev, names, colors))
+            self.history.append((prev, names, colors, old_groups))
             self.history = self.history[-4:]
         self.views.set_labels(labels)
         if 'materials' in self.__dict__:
@@ -314,15 +336,20 @@ class Scene:
         self.steps.append({'operation': operation, 'parameters': params})
         return dict(result, revision=self.revision, changedFaces=int(np.count_nonzero(prev != labels)))
 
-    def submit(self, revision, rationale):
+    def submit(self, revision, rationale, *, organize_only=False):
         if self.output is None:
             raise ValueError('No output authorized at startup')
         if self.exported or revision != self.revision or not rationale.strip():
             raise ValueError('Need the current revision, an explanation, and an unused output')
-        if not any(frame['mode'] in ('labels', 'named') for frame in self.frames.values()):
+        if self.paint_groups or organize_only:
+            from cym_paint_groups import verify_group_views
+            verify_group_views(self.frames.values(), self.paint_groups, organize_only)
+        elif not any(frame['mode'] in ('labels', 'named') for frame in self.frames.values()):
             raise ValueError('Inspect the current preview before submitting')
         report = dict(meshSha256=self.fingerprint, revision=revision, steps=self.steps,
                       names=self.names, rationale=rationale, labels=self.regions.labels.tolist())
+        if self.paint_groups:
+            report['paintGroups'] = self.paint_groups
         if self.prior_digest:
             report['priorSha256'] = self.prior_digest
         if self.peer is not None:

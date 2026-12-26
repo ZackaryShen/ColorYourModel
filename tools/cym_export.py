@@ -8,7 +8,8 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
-from cym_preview import name_key, read_preview
+from cym_preview import name_key, read_layers, unique_fields
+from cym_paint_groups import validate_groups
 from cym_scene import Scene
 
 
@@ -54,23 +55,53 @@ def project_labels(labels, names, *, group_unassigned=False):
     return translated, ordered_names
 
 
+def project_layers(labels, names, groups, *, group_unassigned=False):
+    """Translate group membership through the exact same sparse-to-native leaf map."""
+    if not groups:
+        return (*project_labels(labels, names, group_unassigned=group_unassigned), [])
+
+    projected, ordered = project_labels(labels, names)
+    by_name = {name: i for i, name in enumerate(ordered, 1)}
+    if len(by_name) != len(names):
+        raise ValueError('Conflicting named leaves')
+    mapped = [dict(name=row['name'], members=sorted(by_name[names[k]] for k in row['members']))
+              for row in validate_groups(groups, names)]
+    if group_unassigned:
+        # Preserve every unknown leaf too. Only the old flat format coalesces labels.
+        unknown = [int(k) for k in np.unique(projected) if k > len(ordered)]
+        if unknown:
+            used = {name_key(n) for n in ordered} | {name_key(row['name']) for row in mapped}
+            title, suffix = '待确认', 2
+            while name_key(title) in used:
+                title = f'待确认 ({suffix})'
+                suffix += 1
+            if len(unknown) > 1:
+                mapped.append(dict(name=title, members=unknown))
+            else:
+                ordered.append(title)
+    return projected, ordered, validate_groups(mapped, set(np.unique(projected)))
+
+
+def _check_readback(path, groups, labels):
+    if not path.is_file():
+        raise RuntimeError('Missing paint group readback. Rebuild the native CYM writer.')
+    observed = validate_groups(json.loads(path.read_bytes(), object_pairs_hook=unique_fields),
+                               set(np.unique(labels)))
+
+    def canonical(rows):
+        return {row['name']: sorted(row['members']) for row in rows}
+
+    if canonical(observed) != canonical(groups):
+        raise RuntimeError('Native paint group readback differs from the exported selections')
+
+
 def export_preview(native, mesh, preview, output, *, group_unassigned=False):
     if output.suffix.lower() != '.3mf' or output.exists():
         raise ValueError('Choose a new 3MF path')
     scene = Scene(mesh)
-    if group_unassigned:
-        labels, named, _ = read_preview(preview, scene)
-        names = {key: region['name'] for key, region in named.items()}
-    else:
-        candidate = json.loads(preview.read_text(encoding='utf-8'))
-        if scene.fingerprint != candidate['meshSha256']:
-            raise ValueError('Submission is from a different mesh or baseline')
-        labels = np.asarray(candidate['labels'])
-        if (labels.dtype.kind not in 'iu' or labels.shape != scene.base.shape
-                or labels.min() < 0 or labels.max() >= 2**32):
-            raise ValueError('Invalid preview labels')
-        names = candidate['names']
-    labels, ordered = project_labels(labels, names, group_unassigned=group_unassigned)
+    labels, named, groups, _ = read_layers(preview, scene)
+    names = {key: region['name'] for key, region in named.items()}
+    labels, ordered, groups = project_layers(labels, names, groups, group_unassigned=group_unassigned)
     with TemporaryDirectory(dir=output.parent.resolve()) as folder:
         root = Path(folder)
         geometry = mesh.resolve()
@@ -80,8 +111,11 @@ def export_preview(native, mesh, preview, output, *, group_unassigned=False):
         label_path, project = root/'labels.json', root/'preview.3mf'
         label_path.write_text(json.dumps(labels.tolist()))
         request = root/'export.json'
-        request.write_text(json.dumps([dict(geometry=str(geometry), labels=str(label_path),
-                                            names=ordered, project=str(project))]))
+        trial = dict(geometry=str(geometry), labels=str(label_path), names=ordered, project=str(project))
+        readback = root/'paint-groups.json'
+        if groups:
+            trial.update(paintGroups=groups, paintGroupsReadback=str(readback))
+        request.write_text(json.dumps([trial]))
         env = dict(os.environ, CYM_OPERATOR_TRIALS=str(request))
         result = subprocess.run([str(native.resolve(strict=True)), '--exact',
                                  'commands::segment::reset_tests::operator_reference_projects',
@@ -89,6 +123,8 @@ def export_preview(native, mesh, preview, output, *, group_unassigned=False):
                                 timeout=300, text=True)
         if result.returncode or '1 passed; 0 failed' not in result.stdout:
             raise RuntimeError(f'CYM native export or readback failed: {result.stdout[-600:]}')
+        if groups:
+            _check_readback(readback, groups, labels)
         os.link(project, output)
 
 
