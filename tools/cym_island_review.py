@@ -3,60 +3,30 @@
 from base64 import urlsafe_b64decode, urlsafe_b64encode
 from hashlib import sha256
 from io import BytesIO
-from itertools import combinations
 import json
 import re
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from cym_disagreement_views import _raster_faces
 from cym_islands import _islands
 from cym_preview import name_key
 from cym_semantics import _group_color
-from cym_views import SIZE, _camera, _image, _rasterize
+from cym_review_views import (_MIN_PIXELS, _camera_values, _check_current, _replay_raster,
+                              _separated, _snapshot_views, _view_ids)
+from cym_views import SIZE, _image
 
 
 _MAX_MESH_FACES = 3_000_000
 _MAX_PARENT_FACES = 250_000
 _MAX_PIECES = 64
 _MAX_GROUPS = 8
-_MIN_PIXELS = 9
-_SEPARATION = np.cos(np.deg2rad(30)) + 1e-9
 _PROPOSAL = re.compile(r'i1\.([A-Za-z0-9_-]{1,1800})\.([0-9a-f]{64})')
 _DIGEST = re.compile(r'[0-9a-f]{64}')
 
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'), sort_keys=True).encode()
-
-
-def _separated(directions):
-    return any(a @ b <= _SEPARATION for a, b in combinations(directions, 2))
-
-
-def _view_ids(ids):
-    if (not isinstance(ids, (tuple, list)) or not 2 <= len(ids) <= 4
-            or any(not isinstance(v, str) or not 1 <= len(v) <= 96 for v in ids)
-            or len(set(ids)) != len(ids)):
-        raise ValueError('Choose two to four distinct current views')
-    return list(ids)
-
-
-def _camera_values(camera):
-    if not isinstance(camera, list) or len(camera) != 4:
-        raise ValueError('Invalid island review camera')
-    azimuth, elevation, zoom, focus = camera
-    values = [azimuth, elevation, zoom]
-    if focus is not None:
-        if not isinstance(focus, list) or len(focus) != 3:
-            raise ValueError('Expected a world-space camera focus')
-        values.extend(focus)
-    if (any(type(x) not in (float, int) or abs(x) > np.finfo(np.float32).max for x in values)
-            or not np.isfinite(values).all() or not 0 < zoom <= 50
-            or not 0 <= azimuth < 360 or not 0 <= elevation < 360):
-        raise ValueError('Unsupported island review camera or zoom')
-    return _camera(azimuth, elevation)[2]
 
 
 def _counts_and_centers(vertices, faces, parts, sizes, area):
@@ -104,39 +74,6 @@ def _pieces(scene, parent):
                  displayColor=_group_color(i - 1), visiblePixels=[], ready=False)
             for i, k in enumerate(order, 1)]
     return overlay, rows, None, count
-
-
-def _snapshot_views(scene, ids):
-    renderer = scene.views
-    with renderer._lock:
-        revision = scene.revision
-        frames = [renderer._frames.get(key) for key in ids]
-        history = [renderer._history.get(key) for key in ids]
-        metadata = [scene.frames.get(key) for key in ids]
-        originals = renderer._labels
-    cameras = []
-    for view, meta in zip(history, metadata):
-        if (view is None or meta is None or meta['revision'] != revision or meta['filtered']
-                or any(getattr(view, k) is not None for k in ('only', 'hide', 'clip'))):
-            raise ValueError('Choose current views without filters, clips or isolation')
-        cameras.append([view.azimuth % 360, view.elevation % 360, view.zoom,
-                        None if view.focus is None else view.focus.tolist()])
-    directions = [_camera_values(camera) for camera in cameras]
-    if not _separated(directions):
-        raise ValueError('Use directions at least 30 degrees apart')
-    return revision, originals, history, metadata, frames, cameras, directions
-
-
-def _replay_raster(scene, camera, cached=None):
-    renderer = scene.views
-    screen, basis, _, _ = renderer._project(*camera)
-    offered = _raster_faces(screen, renderer._f, renderer._face_ids)
-    if offered is None:
-        raise ValueError('Island review camera exceeds the raster budget. Use a wider view.')
-    if cached is not None:
-        return cached.ids, cached.depth, cached.basis
-    ids, depth = _rasterize(screen, renderer._f, offered, None)
-    return ids, depth, basis
 
 
 def _shown(ids, overlay, count):
@@ -263,11 +200,7 @@ def inspect_named_pieces(scene, label, view_ids):
             row['visiblePixels'].append(count)
         pictures.append(_mark(_image(raster, depth, scene.views._normals, basis, overlay, 'labels', colors),
                               shown, rows))
-    with scene.views._lock:
-        if (scene.revision != revision or scene.views._labels is not originals
-                or any(scene.views._history.get(key) is not view or scene.frames.get(key) is not meta
-                       for key, view, meta in zip(ids, history, metadata))):
-            raise ValueError('The scene or views changed. Render fresh views and inspect again.')
+    _check_current(scene, ids, revision, originals, history, metadata)
     _ready(rows, directions)
     if any(row['ready'] for row in rows):
         proposal = _proposal(scene, label, overlay, cameras, _table_digest(scene.names[label], next_label, rows))

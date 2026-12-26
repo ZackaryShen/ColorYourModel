@@ -201,7 +201,7 @@ class IslandReviewTests(unittest.TestCase):
                 self.assertEqual(data['reason'], reason)
                 self.assertIsNone(data['proposal'])
                 self.assertFalse(images)
-        with patch('cym_island_review._raster_faces', return_value=None), self.assertRaisesRegex(ValueError, 'raster budget'):
+        with patch('cym_review_views._raster_faces', return_value=None), self.assertRaisesRegex(ValueError, 'raster budget'):
             inspect_named_pieces(scene, 1, ids)
         with self.assertRaisesRegex(ValueError, 'before splitting'):
             accept_named_pieces(scene, 'i1.abc', [dict(name='New feature', pieces=[1])])
