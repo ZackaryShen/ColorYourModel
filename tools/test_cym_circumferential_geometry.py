@@ -216,6 +216,10 @@ class CircumferentialMCPTests(unittest.TestCase):
         self.assertTrue(all(piece["ready"] for piece in reviewed["pieces"]))
         self.assertEqual(len(reviewed["views"]), 8)
         receipt = verify_review(views, review_args, reviewed, raw, camera_arguments=camera_args)
+        packed = deepcopy(camera_args)
+        for camera in packed.values():
+            camera["focus"] = [str(x) for x in camera["focus"]]
+        self.assertEqual(verify_review(views, review_args, reviewed, raw, camera_arguments=packed), receipt)
         for forged in ({"zoom": 2}, {"focus": [3, 4, 5]}):
             other = deepcopy(camera_args)
             other[reviewed["views"][0]].update(forged)

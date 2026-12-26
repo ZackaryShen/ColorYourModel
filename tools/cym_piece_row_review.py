@@ -478,17 +478,23 @@ def verify_review(views, args, data, result, *, camera_arguments=None):
     ids = _review_ids(args.get("view_ids"), arrangement)
     directions = _directions(data.get("cameras"), arrangement)
     if arrangement == _CIRCUMFERENTIAL:
+        from cym_mcp import Point
+        from pydantic import TypeAdapter
+
         if camera_arguments is None or any(key not in camera_arguments for key in ids):
             raise ValueError("Missing exact circumferential orbit cameras")
+        # MCP accepts numeric strings inside Point. Compare the parsed values exactly.
+        point = TypeAdapter(Point)
         expected = []
         for key in ids:
             observed = camera_arguments[key]
+            focus = observed.get("focus")
             expected.append(
                 [
                     float(observed["azimuth"]) % 360,
                     float(observed["elevation"]) % 360,
                     float(observed.get("zoom", 1)),
-                    observed.get("focus"),
+                    list(point.validate_python(focus)) if focus is not None else None,
                 ]
             )
         if expected != data["cameras"]:
