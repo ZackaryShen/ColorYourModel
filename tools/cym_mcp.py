@@ -112,6 +112,17 @@ def create_server(scene, *, defer_renames=False):
         image, rows = atlas(scene.views, view_id, limit)
         return [json.dumps(rows), Image(data=image, format='jpeg')]
 
+    @server.tool(annotations=READ, structured_output=False)
+    def component_sheet(view_ids: list[str], offset: Index = 0):
+        """Compare visible unnamed labels across 2-4 distinct current rotate_model views.
+        Each tile highlights one actual label ID in orange, in its two clearest views.
+        View numbers start at 1 in input order. One image means only one view saw it.
+        Use nextOffset for more. Hidden labels are counted but never guessed.
+        The overview is not pickable. Use original rotate_model pixels for cuts."""
+        from cym_component_sheet import component_sheet as sheet
+        image, info = sheet(scene, view_ids, offset)
+        return [json.dumps(info), Image(data=image, format='jpeg')]
+
     @server.tool(annotations=EDIT)
     def claim_regions(groups: dict[str, list[Index]], planes: list[Plane] | None = None) -> dict:
         """Name and merge selected unnamed label IDs only. Others stay editable. Use

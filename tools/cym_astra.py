@@ -32,6 +32,32 @@ Use only split_silhouettes and revert_preview for changes. Preserve uncertain
 residuals and report them. Check the final named and label views."""
 
 
+ADAPTIVE = """Partition this unknown white model into useful paintable parts. Explore the actual
+object before choosing its hierarchy. No assumptions of human pose or print orientation.
+Start with propose_parts once to find physical shells, then rotate_model from several
+directions. Measure with inspect_unassigned and check actual IDs with component_sheet
+on 2-4 complementary views. Shells can be accessories, fragments or entire fused objects.
+Use claim_regions to name whole coherent parts in batches. Group pieces of the same object
+by function, keep independent parts distinct. Never give a whole assembly one generic name.
+When a shell contains several parts, leave it unnamed until you split it. Use
+split_silhouettes on that parent with two nearly perpendicular views, interior picks
+and outlines including occluded areas. Undo spills. Re-render after changes.
+Inspect gaps and inspect_unassigned again. Recheck the largest remaining visible pieces
+from a new direction, finish clear omissions including the residual body if coherent,
+and leave ambiguous fragments unnamed. Inspect the final named and labels views.
+Use only propose_parts, claim_regions without planes, split_silhouettes and revert_preview
+for edits. Prefer short, specific part names. Do not infer colors without evidence."""
+
+
+PAINT_GROUPS = """Use a first-pass painting hierarchy throughout this task. Before naming, decide
+which large functional units a person would select to paint. Group repeated fittings, trim
+and fasteners with their host unless a clear boundary makes a separate paint accent useful.
+Combine the pieces of each coherent unit under one descriptive name, including disconnected
+fragments. Preserve independent moving parts, distinct surface inserts and structural seams.
+Do not enumerate every shell, merge unrelated objects by resemblance, or guess hidden roles.
+Check the final result at whole-object scale for excessive fragmentation and accidental joins."""
+
+
 def digest(path):
     with path.open('rb') as src:
         return hashlib.file_digest(src, 'sha256').hexdigest()
@@ -122,12 +148,25 @@ def main():
     intent.add_argument('--task')
     intent.add_argument('--silhouettes', action='store_true',
                         help='Explore the white mesh and export fitted OpenSCAD search volumes')
+    intent.add_argument('--adaptive', action='store_true',
+                        help='Group whole components and fit OpenSCAD cuts on fused white parts')
     intent.add_argument('--character', choices=STAGES, help='Run one character pass')
+    parser.add_argument('--paint-groups', action='store_true',
+                        help='Ask --adaptive to prioritize broad functional paint groups')
     opts = parser.parse_args()
+    if opts.paint_groups and not opts.adaptive:
+        parser.error('--paint-groups requires --adaptive')
     if opts.character == 'compare' and not opts.peer:
         parser.error('--character compare requires --peer')
     if opts.peer and not opts.prior:
         parser.error('--peer requires --prior')
+    if opts.adaptive:
+        if opts.prior or opts.peer or opts.assembly:
+            parser.error('--adaptive starts on a single white mesh without prior groups')
+        from cym_scene import load_mesh
+        labels = load_mesh(opts.mesh)[2]
+        if labels.min() != labels.max():
+            parser.error('--adaptive requires an unpartitioned white mesh')
     if opts.silhouettes and (opts.prior or opts.peer):
         parser.error('--silhouettes starts from the original mesh')
     try:
@@ -137,12 +176,19 @@ def main():
     options = dict(assembly=opts.assembly, prior=opts.prior, peer=opts.peer)
     if opts.character == 'compare':
         options['defer_renames'] = True
-    if opts.silhouettes:
-        task = SILHOUETTES
+    if opts.silhouettes or opts.adaptive:
+        # Fail before starting a paid session if the local renderer is unavailable.
+        from cym_solid import solid_profile
+        solid_profile([[0, 0], [1, 0], [0, 1]], 0, 1)
+        task = ADAPTIVE if opts.adaptive else SILHOUETTES
+        if opts.paint_groups:
+            task += '\n' + PAINT_GROUPS
     result = run(opts.mesh, opts.reference, opts.directory, task, **options)
-    if opts.silhouettes:
+    if opts.silhouettes or opts.adaptive:
         from cym_export_constraints import scad
         preview = json.loads((opts.directory/'preview.json').read_bytes())
+        if not preview.get('names'):
+            raise RuntimeError(f'No named regions in the submitted preview, see {opts.directory}')
         source = scad(preview['steps'], allow_empty=True)
         result['constraintsExported'] = source is not None
         if source:
