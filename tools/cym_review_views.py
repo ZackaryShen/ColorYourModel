@@ -41,6 +41,27 @@ def _camera_values(camera):
     return _camera(azimuth, elevation)[2]
 
 
+def _verify_recorded_cameras(ids, cameras, camera_arguments):
+    """Compare the exact orbit and zoom to MCP inputs, including numeric strings in Point."""
+    from cym_mcp import Point
+    from pydantic import TypeAdapter
+
+    if camera_arguments is None or any(key not in camera_arguments for key in ids):
+        raise ValueError('Missing exact review cameras')
+    point = TypeAdapter(Point)
+    expected = []
+    for key in ids:
+        observed = camera_arguments[key]
+        focus = observed.get('focus')
+        expected.append([
+            float(observed['azimuth']) % 360, float(observed['elevation']) % 360,
+            float(observed.get('zoom', 1)),
+            list(point.validate_python(focus)) if focus is not None else None,
+        ])
+    if expected != cameras:
+        raise ValueError('Review used different camera settings')
+
+
 def _snapshot_views(scene, ids):
     renderer = scene.views
     with renderer._lock:

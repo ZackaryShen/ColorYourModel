@@ -1,0 +1,123 @@
+"""Fittings and relief must remain parent-scoped, reviewable and replayable."""
+
+import json
+import unittest
+from base64 import b64encode
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+import numpy as np
+from cym_panel_review import accept_panels, inspect_panels, verify_review
+from cym_scene import Scene
+from test_cym_fit_geometry import _fixture
+from test_cym_relief_geometry import _surface
+from test_cym_socket_geometry import _RECTANGLE, _recess
+
+
+class LocalSurfaceTests(unittest.TestCase):
+    def scene(self, v, f):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "mesh.json"
+        path.write_text(json.dumps({"vertices": v.tolist(), "faces": f.tolist(), "labels": [1] * len(f)}))
+        scene = Scene(path)
+        scene.names = {1: "Body"}
+        return scene
+
+    def test_positive_fit_requires_solid_and_fails_without_partial_labels(self):
+        vertices, faces, role = _fixture("tenon")
+        scene = self.scene(vertices, faces)
+        options, _ = inspect_panels(scene, label=1, feature="fittings")
+        row = next(r for r in options["parents"][0]["candidates"] if r["method"] == "protruding_tenon")
+        views = [scene.render(**view)[1]["view_id"] for view in row["suggestedViews"]]
+        report, _ = inspect_panels(scene, 1, views, [row["id"]], feature="fittings")
+        self.assertTrue(report["candidates"][0]["ready"])
+        with patch("cym_fit_geometry.validate_fit_constraint", return_value=False) as reject:
+            with self.assertRaisesRegex(ValueError, "constraint"):
+                accept_panels(scene, report["proposal"], {"Joint": row["id"]})
+            reject.assert_called_once()
+        self.assertFalse(scene.steps)
+        self.assertEqual(scene.names, {1: "Body"})
+        np.testing.assert_array_equal(scene.regions.labels, 1)
+        report, _ = inspect_panels(scene, 1, views, [row["id"]], feature="fittings")
+        accept_panels(scene, report["proposal"], {"Joint": row["id"]})
+        np.testing.assert_array_equal(scene.regions.labels == 2, np.isin(role, [-2, 2]))
+
+    def test_socket_and_remainder_are_independently_visible_and_replayable(self):
+        v, f, _, inside = _recess(_RECTANGLE)
+        scene = self.scene(v, f)
+        options, _ = inspect_panels(scene, label=1, feature="fittings")
+        row = next(r for r in options["parents"][0]["candidates"] if r["family"] == "socket")
+        self.assertTrue(row["suggestedViews"])
+        views = [scene.render(0, el)[1]["view_id"] for el in (90, 50)]
+        report, images = inspect_panels(scene, 1, views, [row["id"]], feature="fittings")
+        self.assertTrue(report["candidates"][0]["ready"])
+        self.assertEqual(len(images), 2)
+        accept_panels(scene, report["proposal"], {"Port": row["id"]})
+        np.testing.assert_array_equal(scene.regions.labels == 2, inside)
+        params = scene.steps[-1]["parameters"]
+        second = self.scene(v, f)
+        second.modify("panel_cuts", **params)
+        np.testing.assert_array_equal(second.regions.labels, scene.regions.labels)
+        scene.modify("undo")
+        np.testing.assert_array_equal(scene.regions.labels, 1)
+        with self.assertRaises(ValueError):
+            self.scene(v, f).modify("panel_cuts", **{**params, "feature": None})
+
+    def test_relief_boxes_are_evidence_and_never_define_the_mask_themselves(self):
+        v, f, signal = _surface("branch")
+        scene = self.scene(v, f)
+        cameras = [{"azimuth": az, "elevation": 4} for az in (-18, 18)]
+        meta = [scene.render(**camera)[1] for camera in cameras]
+        ids = [m["view_id"] for m in meta]
+        boxes = [[136, 136, 631, 631]] * 2
+        args = {"label": 1, "view_ids": ids, "feature": "relief", "boxes": boxes}
+        report, images = inspect_panels(scene, **args)
+        self.assertTrue(report["candidates"][0]["ready"])
+        receipt = {"content": [{"type": "image", "data": b64encode(photo).decode()} for photo in images]}
+        views = {m["view_id"]: (scene.revision, np.array(m["camera"]["toward_camera"])) for m in meta}
+        observed = dict(zip(ids, cameras, strict=True))
+        verify_review(views, args, report, receipt, camera_arguments=observed)
+        with self.assertRaises(ValueError):
+            verify_review(
+                views,
+                {**args, "boxes": [[150, 120, 601, 630]] * 2},
+                report,
+                receipt,
+                camera_arguments=observed,
+            )
+        altered = deepcopy(observed)
+        altered[ids[0]]["zoom"] = 3
+        with self.assertRaises(ValueError):
+            verify_review(views, args, report, receipt, camera_arguments=altered)
+        accept_panels(scene, report["proposal"], {"Emblem": 1})
+        mask = scene.regions.labels == 2
+        self.assertGreater(np.mean(mask[signal > 0.02]), 0.70)
+        self.assertLess(np.mean(mask[signal == 0]), 0.005)
+        params = scene.steps[-1]["parameters"]
+        with self.assertRaises(ValueError):
+            self.scene(v, f).modify("panel_cuts", **{**params, "boxes": [[135, 136, 631, 631]] * 2})
+
+    def test_reject_unscoped_invalid_or_unobservable_requests(self):
+        v, f, _, _ = _recess(_RECTANGLE)
+        scene = self.scene(v, f)
+        ids = [scene.render(0, el)[1]["view_id"] for el in (90, 50)]
+        bad = [
+            {"feature": "relief", "label": 1},
+            {"feature": "fittings"},
+            {"feature": "arbitrary", "label": 1},
+            {"feature": "relief", "label": 1, "view_ids": ids, "boxes": [[8, 0, 799, 450]] * 2},
+            {"feature": "relief", "label": 1, "view_ids": ids, "boxes": [[10, 0, 5, 450]] * 2},
+            {"feature": "relief", "label": 1, "view_ids": ids, "boxes": [[10, 0, 65, 450]]},
+            {"feature": "fittings", "label": 1, "boxes": [[10, 0, 65, 450]] * 2},
+            {"label": 1, "view_ids": ids, "boxes": [[10, 0, 65, 450]] * 2},
+        ]
+        for request in bad:
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                inspect_panels(scene, **request)
+        with patch("cym_socket_geometry.propose_socket_candidates") as discovery:
+            inspect_panels(scene, label=1)
+            discovery.assert_not_called()
+        self.assertFalse(scene.steps)

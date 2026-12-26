@@ -5,6 +5,12 @@ from base64 import b64decode
 from hashlib import sha256
 
 import numpy as np
+from cym_local_surfaces import (
+    fitting_options,
+    local_request,
+    relief_options,
+    verify_fits,
+)
 from cym_preview import name_key
 from cym_review_views import (
     _MIN_PIXELS,
@@ -13,6 +19,7 @@ from cym_review_views import (
     _replay_raster,
     _separated,
     _snapshot_views,
+    _verify_recorded_cameras,
     _view_ids,
 )
 from cym_semantics import _group_color
@@ -28,14 +35,18 @@ def _generate(v, f, labels, *, parent, named):
     return propose_panel_candidates(v, f, labels, parent=parent, named=named)
 
 
-def _options(scene, parent):
+def _options(scene, parent, feature=None):
     if parent is not None and (type(parent) is not int or parent not in scene.names):
         raise ValueError("Choose an existing named part")
     # Keep just one leaf cached. Replaying in a fresh scene regenerates every mask.
-    key = scene.revision, parent
+    key = scene.revision, parent, feature
     previous = getattr(scene, "_last_panels", None)
     if previous is not None and previous[0] == key:
         return previous[1]
+    if feature == "fittings":
+        result = fitting_options(scene, parent)
+        scene._last_panels = key, result
+        return result
     options, stats = _generate(
         scene.v, scene.f, scene.regions.labels, parent=parent, named=scene.names
     )
@@ -98,8 +109,9 @@ def _options(scene, parent):
     return result
 
 
-def panel_summary(scene, parent=None):
-    groups, stats = _options(scene, parent)
+def panel_summary(scene, parent=None, *, feature=None):
+    query = local_request(feature, None, parent, None)
+    groups, stats = _options(scene, parent, feature)
 
     def summary(row):
         if parent is not None:
@@ -120,11 +132,10 @@ def panel_summary(scene, parent=None):
         }
         for k, group in groups.items()
     ]
-    return {"revision": scene.revision, "parents": parents, "diagnostics": stats}
+    return {"revision": scene.revision, "parents": parents, "diagnostics": stats, **query}
 
 
-def _overlay(scene, parent, candidates):
-    rows = _options(scene, parent)[0].get(parent, [])
+def _overlay(scene, parent, candidates, rows):
     if candidates is not None and (
         not isinstance(candidates, list)
         or not 1 <= len(candidates) <= _MAX_SHOWN
@@ -164,7 +175,7 @@ def _camera_directions(cameras):
     return directions
 
 
-def _proof(scene, parent, overlay, cameras, rows):
+def _proof(scene, parent, overlay, cameras, rows, query):
     keys = [(r["id"], r["faceCount"], r["visiblePixels"]) for r in rows]
     fields = [
         scene.fingerprint,
@@ -174,6 +185,8 @@ def _proof(scene, parent, overlay, cameras, rows):
         cameras,
         keys,
     ]
+    if query:
+        fields.append(query)
     h = sha256(
         json.dumps(
             fields, ensure_ascii=False, allow_nan=False, separators=(",", ":")
@@ -193,9 +206,16 @@ def _supported(samples, directions):
     return _separated(views)
 
 
-def _sample(scene, parent, candidates, cameras, frames=None):
+def _sample(scene, parent, candidates, cameras, frames=None, *, query):
     directions = _camera_directions(cameras)
-    overlay, rows = _overlay(scene, parent, candidates)
+    if parent not in scene.names:
+        raise ValueError("Choose an existing named part")
+    rasters = None
+    if query.get("feature") == "relief":
+        options, rasters = relief_options(scene, parent, cameras, query["boxes"], frames)
+    else:
+        options = _options(scene, parent, query.get("feature"))[0].get(parent, [])
+    overlay, rows = _overlay(scene, parent, candidates, options)
     colors = {
         0: "#c3cbd2",
         1: "#485c70",
@@ -203,7 +223,7 @@ def _sample(scene, parent, candidates, cameras, frames=None):
     }
     images = []
     for i, camera in enumerate(cameras):
-        ids, depth, basis = _replay_raster(
+        ids, depth, basis = rasters[i] if rasters is not None else _replay_raster(
             scene, camera, None if frames is None else frames[i]
         )
         counts = np.bincount(overlay[ids[ids >= 0]], minlength=len(colors))
@@ -217,20 +237,21 @@ def _sample(scene, parent, candidates, cameras, frames=None):
             )
     for row in rows:
         row["ready"] = _supported(row["visiblePixels"], directions)
-    return _proof(scene, parent, overlay, cameras, rows), overlay, rows, images
+    return _proof(scene, parent, overlay, cameras, rows, query), overlay, rows, images
 
 
-def inspect_panels(scene, label=None, view_ids=None, candidates=None):
+def inspect_panels(scene, label=None, view_ids=None, candidates=None, *, feature=None, boxes=None):
     scene._panel_review = None
+    query = local_request(feature, boxes, label, view_ids)
     if view_ids is None:
         if candidates is not None:
             raise ValueError("Render two or more views to preview candidates")
-        return panel_summary(scene, label), []
+        return panel_summary(scene, label, feature=feature), []
     if label is None:
         raise ValueError("Specify the parent of the panel candidates")
     ids = _view_ids(view_ids)
     rev, labels, history, meta, frames, cameras, _ = _snapshot_views(scene, ids)
-    token, _, rows, images = _sample(scene, label, candidates, cameras, frames)
+    token, _, rows, images = _sample(scene, label, candidates, cameras, frames, query=query)
     _check_current(scene, ids, rev, labels, history, meta)
     report = {
         "parent": label,
@@ -241,6 +262,7 @@ def inspect_panels(scene, label=None, view_ids=None, candidates=None):
         "proposal": token,
         "candidates": rows,
         "images": [sha256(i).hexdigest() for i in images],
+        **query,
     }
     scene._panel_review = report
     return report, images
@@ -276,6 +298,7 @@ def _params(receipt, proposal, names):
         "proposal": proposal,
         "candidates": [r["id"] for r in rows],
         "names": names,
+        **local_request(receipt.get("feature"), receipt.get("boxes"), receipt["parent"], receipt["views"]),
     }
 
 
@@ -284,9 +307,10 @@ def accept_panels(scene, proposal, names):
     return scene.modify("panel_cuts", **params)
 
 
-def partition_panels(scene, *, parent, candidates, cameras, proposal, names):
+def partition_panels(scene, *, parent, candidates, cameras, proposal, names, feature=None, boxes=None):
     """Recompute occlusion and geometry even when replay has no frame history."""
-    digest, overlay, rows, _ = _sample(scene, parent, candidates, cameras)
+    query = local_request(feature, boxes, parent, cameras)
+    digest, overlay, rows, _ = _sample(scene, parent, candidates, cameras, query=query)
     if digest != proposal:
         raise ValueError("Stale or tampered panel proposal")
     chosen = _names(names, {r["id"] for r in rows if r["ready"]})
@@ -296,6 +320,8 @@ def partition_panels(scene, *, parent, candidates, cameras, proposal, names):
         name_key(n) for n in scene.names.values()
     }:
         raise ValueError("Panel labels or names conflict with existing parts")
+    if feature == "fittings":
+        verify_fits(scene, parent, rows, overlay, chosen)
     splits = []
     for key, row in enumerate(rows, 2):
         i = row["id"]
@@ -314,11 +340,19 @@ def partition_panels(scene, *, parent, candidates, cameras, proposal, names):
     return {"parent": parent, "proposal": proposal, "splits": splits}
 
 
-def verify_review(views, args, data, result):
+def verify_review(views, args, data, result, *, camera_arguments=None):
     from cym_mcp import parse_index
 
     ids = _view_ids(args.get("view_ids"))
     directions = _camera_directions(data.get("cameras"))
+    boxes = args.get("boxes")
+    if boxes is not None:
+        boxes = [[parse_index(x) for x in b] for b in boxes]
+    requested = local_request(args.get("feature"), boxes, parse_index(args.get("label")), ids)
+    if requested != local_request(data.get("feature"), data.get("boxes"), data.get("parent"), ids):
+        raise ValueError("Panel request differs from the reviewed feature")
+    if requested:
+        _verify_recorded_cameras(ids, data["cameras"], camera_arguments)
     images = [
         sha256(b64decode(b["data"], validate=True)).hexdigest()
         for b in result.get("content", ())

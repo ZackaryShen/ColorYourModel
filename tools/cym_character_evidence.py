@@ -143,7 +143,8 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             panel_receipt = None
             if data.get('proposal') and image:
                 from cym_panel_review import verify_review
-                panel_receipt = verify_review(current_views, args, data, result)
+                panel_receipt = verify_review(current_views, args, data, result,
+                                              camera_arguments=row_camera_args)
                 measured = True
         elif tool == 'split_panel_cuts':
             from cym_panel_review import verify_edit

@@ -76,15 +76,15 @@ def _cameras(target, model_span, *, primary, has_second):
         yield dict(azimuth=azimuth, elevation=elevation, zoom=zoom, focus=focus.tolist())
 
 
-def _raster_faces(screen, faces, face_ids):
+def _raster_faces(screen, faces, face_ids, *, viewport=SIZE):
     """Keep in-frame triangles and cap the rasterizer's bounding-box work."""
     offered = []
     tests = 0
     for start in range(0, len(faces), _FACE_BLOCK):
         block = slice(start, start + _FACE_BLOCK)
         xy = screen[faces[block], :2]
-        lo = np.clip(np.ceil(xy.min(axis=1) - .5), 0, SIZE).astype(np.int32)
-        hi = np.clip(np.floor(xy.max(axis=1) - .5) + 1, 0, SIZE).astype(np.int32)
+        lo = np.clip(np.ceil(xy.min(axis=1) - .5), 0, viewport).astype(np.int32)
+        hi = np.clip(np.floor(xy.max(axis=1) - .5) + 1, 0, viewport).astype(np.int32)
         width, height = np.maximum(0, hi - lo).T
         counts = width * height
         tests += int(counts.sum(dtype=np.int64))

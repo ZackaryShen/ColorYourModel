@@ -1,0 +1,124 @@
+"""Parent-scoped geometry for optional fittings and observed relief."""
+
+import numpy as np
+from cym_disagreement_views import _raster_faces
+from cym_review_views import _replay_raster
+from cym_views import SIZE, _rasterize
+
+
+def local_request(feature, boxes, parent, views):
+    """Canonicalize the evidence query before it is bound to the proof."""
+    if feature is None and boxes is None:
+        return {}
+    if type(parent) is not int or parent <= 0:
+        raise ValueError("Choose one named parent for a local review")
+    if feature == "fittings" and boxes is None:
+        return {"feature": feature}
+    if feature != "relief" or not isinstance(boxes, list) or not views or len(boxes) != len(views):
+        raise ValueError("Only relief needs a pixel box in each current view")
+    for box in boxes:
+        if (
+            not isinstance(box, (tuple, list))
+            or len(box) != 4
+            or any(type(x) is not int or x < 0 or x >= SIZE for x in box)
+            or box[0] >= box[2]
+            or box[1] >= box[3]
+        ):
+            raise ValueError("Use inclusive [left, top, right, bottom] pixel coordinates")
+    return {"feature": feature, "boxes": [list(box) for box in boxes]}
+
+
+def _suggested_views(scene, facts):
+    views = []
+    center = facts["centerWorld"]
+    for item in facts["cameras"]:
+        if isinstance(item, dict):
+            width = facts["evidence"]["apertureWidthWorld"]
+            span = float(np.ptp(scene.v, axis=0).max())
+            zoom = float(np.clip(0.34 * span / width, 1.0, 4.0))
+            views.append({**item, "zoom": zoom, "focus": center})
+        else:
+            az, el, zoom, focus = item
+            views.append({"azimuth": az, "elevation": el, "zoom": zoom, "focus": focus})
+    return views
+
+
+def fitting_options(scene, parent):
+    from cym_fit_geometry import propose_fit_candidates
+    from cym_socket_geometry import propose_socket_candidates
+
+    args = (scene.v, scene.f, scene.regions.labels)
+    caps, raised = propose_fit_candidates(*args, parent=parent)
+    holes, recessed = propose_socket_candidates(*args, parent=parent)
+    rows = []
+    for ids, facts in caps + holes:
+        row = {k: v for k, v in facts.items() if k not in ("cameras", "constraint", "nativeDigest")}
+        row.setdefault("family", "fit")
+        row.update(id=len(rows) + 1, faceCount=len(ids), suggestedViews=_suggested_views(scene, facts))
+        rows.append((ids, row))
+    return {parent: rows} if rows else {}, {"positive": raised, "negative": recessed}
+
+
+def verify_fits(scene, parent, rows, overlay, chosen):
+    """Only requested positive fits compile a fixed OpenSCAD template."""
+    selected = [(key, r) for key, r in enumerate(rows, 2) if r["id"] in chosen and r["family"] == "fit"]
+    if not selected:
+        return
+    from cym_fit_geometry import propose_fit_candidates, validate_fit_constraint
+
+    caps, _ = propose_fit_candidates(scene.v, scene.f, scene.regions.labels, parent=parent)
+    for key, row in selected:
+        if row["id"] > len(caps):
+            raise ValueError("Fit candidate changed during validation")
+        ids, facts = caps[row["id"] - 1]
+        if not np.array_equal(np.sort(ids), np.flatnonzero(overlay == key)):
+            raise ValueError("Selected geometry differs from the regenerated fit")
+        if not validate_fit_constraint(scene.v, scene.f, ids, facts):
+            raise ValueError("The fit failed its three-dimensional constraint")
+
+
+def _detail_samples(scene, camera, box):
+    from cym_relief_geometry import RELIEF_SAMPLE_SCALE
+
+    r = scene.views
+    screen, _, _, _ = r._project(*camera)
+    scale = RELIEF_SAMPLE_SCALE
+    x, y, right, bottom = box
+    screen[:, :2] -= [x, y]
+    screen[:, :2] *= scale
+    size = (scale * (right - x + 1), scale * (bottom - y + 1))
+    # Cull at the higher sampling rate; a thin facet may miss every base sample.
+    offered = _raster_faces(screen, r._f, r._face_ids, viewport=size)
+    if offered is None:
+        raise ValueError("Relief close-up exceeds the raster budget. Use a wider view.")
+    return _rasterize(screen, r._f, offered, None, viewport=size)[0]
+
+
+def relief_options(scene, parent, cameras, boxes, frames):
+    from cym_relief_geometry import ReliefView, propose_relief_candidate
+
+    views = []
+    rasters = []
+    for i, (camera, box) in enumerate(zip(cameras, boxes, strict=True)):
+        ids, depth, basis = _replay_raster(scene, camera, None if frames is None else frames[i])
+        high = _detail_samples(scene, camera, box)
+        views.append(ReliefView(ids, depth, high, tuple(box), basis[2]))
+        rasters.append((ids, depth, basis))
+    mask = scene.regions.labels == parent
+    candidate = propose_relief_candidate(scene.f, views, allowed_faces=mask)
+    if not len(candidate.face_ids):
+        raise ValueError("No shared raised detail. Check the boxes and leave some smooth surface around it.")
+    evidence = {
+        "components": len(candidate.component_sizes),
+        "largestComponent": max(candidate.component_sizes),
+        "unresolvedFaces": len(candidate.uncertain_face_ids),
+        "boundaryEdges": len(candidate.boundary_edges),
+    }
+    row = {
+        "id": 1,
+        "method": "raised_relief",
+        "family": "relief",
+        "evidence": evidence,
+        "faceCount": len(candidate.face_ids),
+    }
+    return [(candidate.face_ids, row)], rasters

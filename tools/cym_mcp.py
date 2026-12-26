@@ -564,7 +564,9 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
 
     @server.tool(annotations=READ, structured_output=False)
     def inspect_panel_cuts(label: Index | None = None, view_ids: list[str] | None = None,
-                           candidates: list[Index] | None = None):
+                           candidates: list[Index] | None = None,
+                           feature: Literal['fittings', 'relief'] | None = None,
+                           boxes: list[tuple[Index, Index, Index, Index]] | None = None):
         """Find separable skins, folded supports and inset panels in named parts.
         With no views, list options and suggested [azimuth,elevation]. The alternatives
         count covers nearby bevel variants. squareRimFraction measures how much of
@@ -573,9 +575,14 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         label, pass 2–4 current unfiltered views at least 30° apart. Optionally choose
         up to six nonoverlapping candidate numbers within that label. Slate is the
         remainder. Visible pixel pairs count candidate and remainder. Check physical
-        roles from both sides. Some geometric alternatives must be declined."""
+        roles from both sides. Some geometric alternatives must be declined.
+        Optional feature="fittings" on ONE label discovers sockets, tenons and joint
+        surfaces. Use suggestedViews to inspect, passing feature again. For a visible
+        raised motif use feature="relief" with 2-4 current close-ups and boxes, one
+        [left,top,right,bottom] in 0..767 per view. Leave smooth surface around it.
+        No boxes for other modes. Do not cut ordinary facial contours as relief."""
         from cym_panel_review import inspect_panels
-        data, images = inspect_panels(scene, label, view_ids, candidates)
+        data, images = inspect_panels(scene, label, view_ids, candidates, feature=feature, boxes=boxes)
         return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
 
     @server.tool(annotations=EDIT)

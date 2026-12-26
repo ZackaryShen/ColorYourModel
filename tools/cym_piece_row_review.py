@@ -18,6 +18,7 @@ from cym_review_views import (
     _replay_raster,
     _separated,
     _snapshot_views,
+    _verify_recorded_cameras,
     _view_ids,
 )
 from cym_semantics import _group_color
@@ -478,27 +479,7 @@ def verify_review(views, args, data, result, *, camera_arguments=None):
     ids = _review_ids(args.get("view_ids"), arrangement)
     directions = _directions(data.get("cameras"), arrangement)
     if arrangement == _CIRCUMFERENTIAL:
-        from cym_mcp import Point
-        from pydantic import TypeAdapter
-
-        if camera_arguments is None or any(key not in camera_arguments for key in ids):
-            raise ValueError("Missing exact circumferential orbit cameras")
-        # MCP accepts numeric strings inside Point. Compare the parsed values exactly.
-        point = TypeAdapter(Point)
-        expected = []
-        for key in ids:
-            observed = camera_arguments[key]
-            focus = observed.get("focus")
-            expected.append(
-                [
-                    float(observed["azimuth"]) % 360,
-                    float(observed["elevation"]) % 360,
-                    float(observed.get("zoom", 1)),
-                    list(point.validate_python(focus)) if focus is not None else None,
-                ]
-            )
-        if expected != data["cameras"]:
-            raise ValueError("Circumferential review used different camera settings")
+        _verify_recorded_cameras(ids, data["cameras"], camera_arguments)
     images = [
         sha256(b64decode(b["data"], validate=True)).hexdigest()
         for b in result.get("content", ())
