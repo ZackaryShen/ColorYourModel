@@ -1007,7 +1007,7 @@ mod reset_tests {
     use crate::mesh::model::{MeshModel, DEFAULT_FACE_COLOR};
     use std::{
         fs,
-        io::{BufWriter, Write},
+        io::BufReader,
         path::{Path, PathBuf},
     };
 
@@ -1037,18 +1037,8 @@ mod reset_tests {
     fn write_baseline_case(results: &Path, index: usize, payload: &impl Serialize) {
         let dest = results.join(format!("{index}.json"));
         let tmp = dest.with_extension("tmp");
-        let mut writer = BufWriter::new(fs::File::create(&tmp).unwrap());
-        serde_json::to_writer(&mut writer, payload).unwrap();
-        writer.flush().unwrap();
+        crate::native_review::write_json(&tmp, payload).unwrap();
         fs::rename(tmp, dest).unwrap();
-    }
-
-    fn write_native_words(path: &Path, words: impl Iterator<Item = [u8; 4]>) {
-        let mut writer = BufWriter::new(fs::File::create(path).unwrap());
-        for word in words {
-            writer.write_all(&word).unwrap();
-        }
-        writer.flush().unwrap();
     }
 
     fn write_white_baseline(results: &Path, index: usize, data: WhiteBaseline<'_>, binary: bool) {
@@ -1058,9 +1048,7 @@ mod reset_tests {
         }
         let folder = tempfile::tempdir_in(results).unwrap();
         let dir = folder.path();
-        write_native_words(&dir.join("v"), data.vertices.iter().flatten().map(|v| v.to_le_bytes()));
-        write_native_words(&dir.join("f"), data.faces.iter().flatten().map(|v| v.to_le_bytes()));
-        write_native_words(&dir.join("labels"), data.labels.iter().map(|v| v.to_le_bytes()));
+        crate::native_review::write_mesh_buffers(dir, data.vertices, data.faces, data.labels.iter().copied()).unwrap();
         fs::rename(dir, results.join(format!("{index}.white"))).unwrap();
         write_baseline_case(results, index, &serde_json::json!({
             "partitionMode": data.partition_mode, "formatVersion": 1,
@@ -1077,22 +1065,7 @@ mod reset_tests {
     ) {
         let folder = tempfile::tempdir_in(results).unwrap();
         let dir = folder.path();
-        assert_eq!(mesh.vertices.len(), trace.world_vertices.len());
-        assert_eq!(mesh.faces.len(), trace.parents.len());
-        write_native_words(&dir.join("v"), mesh.vertices.iter().flatten().map(|v| v.to_le_bytes()));
-        write_native_words(&dir.join("f"), mesh.faces.iter().flatten().map(|v| v.to_le_bytes()));
-        write_native_words(&dir.join("parents"), trace.parents.iter().map(|v| v.to_le_bytes()));
-        let exact_translation = mesh.vertices.iter().zip(&trace.world_vertices).all(|(local, world)| {
-            (0..3).all(|axis| {
-                ((f64::from(local[axis]) + trace.world_offset[axis]) as f32).to_bits() == world[axis].to_bits()
-            })
-        });
-        let mut info = serde_json::json!({ "formatVersion": 1, "worldOffset": trace.world_offset });
-        if !exact_translation {
-            write_native_words(&dir.join("worldVertices"), trace.world_vertices.iter().flatten().map(|v| v.to_le_bytes()));
-            info["worldVertices"] = "worldVertices".into();
-        }
-        fs::write(dir.join("info.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+        crate::native_review::write_trace(dir, &mesh, &trace).unwrap();
         fs::rename(dir, results.join(format!("{index}.native"))).unwrap();
         let labels = vec![1; trace.faces.len()];
         write_white_baseline(results, index, WhiteBaseline {
@@ -1189,13 +1162,10 @@ mod reset_tests {
             }
             // Keep evaluation-only data out of the geometry passed to the predictor.
             if let Some(dir) = &truth_dir {
-                let mut file =
-                    BufWriter::new(fs::File::create(dir.join(format!("{index}.json"))).unwrap());
-                serde_json::to_writer(&mut file, &serde_json::json!({
+                crate::native_review::write_json(&dir.join(format!("{index}.json")), &serde_json::json!({
                     "slots": mesh.source_material_slots,
                     "parts": mesh.authored_assembly.as_ref().and_then(|hints| hints.for_mesh(&mesh)),
                 })).unwrap();
-                file.flush().unwrap();
             }
             mesh.source_material_slots.clear();
             mesh.source_material_colors.clear();
@@ -1266,8 +1236,11 @@ mod reset_tests {
     #[test]
     #[ignore = "uses the frozen operator study cases and independent project copies"]
     fn operator_reference_projects() {
-        use crate::export::threemf::{write_project_3mf, ProjectPlate, ProjectWritePurpose};
-        use crate::threemf::paint_groups::{GroupLayer, PaintGroup, PaintGroups};
+        use crate::native_review::{
+            build_review_mesh, paint_groups, verify_geometry, write_checked_review, ReviewGeometry,
+            ReviewLabels, ReviewMetadata,
+        };
+        use crate::threemf::paint_groups::{GroupLayer, PaintGroup};
         use std::{fs, path::PathBuf};
 
         #[derive(Deserialize)]
@@ -1288,55 +1261,25 @@ mod reset_tests {
             #[serde(rename = "segmentsReadback")]
             segments_readback: Option<PathBuf>,
         }
-        #[derive(Deserialize)]
-        struct Geometry {
-            vertices: Vec<[f32; 3]>,
-            faces: Vec<[u32; 3]>,
-        }
         let path = std::env::var_os("CYM_OPERATOR_TRIALS").expect("operator trials path");
         let trials: Vec<Trial> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         let progress = |_, _: &str| {};
         for trial in trials {
-            let geometry: Geometry = serde_json::from_slice(&fs::read(trial.geometry).unwrap()).unwrap();
-            let mut mesh = MeshModel::new();
-            mesh.vertices = geometry.vertices;
-            mesh.faces = geometry.faces;
-            if trial.final_labels.is_none() {
-                // The trial starts with the saved candidate labels on a color-neutral mesh.
-                mesh.segment_labels = serde_json::from_slice(&fs::read(&trial.labels).unwrap()).unwrap();
-                assert_eq!(mesh.segment_labels.len(), mesh.faces.len());
-                for (i, name) in trial.names.iter().enumerate() {
-                    mesh.segment_names.insert((i + 1) as u32, name.clone());
-                }
-                if !trial.paint_groups.is_empty() {
-                    mesh.paint_groups = Some(PaintGroups::seal(&mesh, trial.paint_groups).unwrap());
-                }
-                if !trial.paint_families.is_empty() {
-                    mesh.paint_families = Some(PaintGroups::seal(&mesh, trial.paint_families).unwrap());
-                }
-                mesh.init_default_colors();
-                mesh.compute_bbox();
-                mesh.rebuild_segments();
-                let plate = ProjectPlate { name: "分区复核".into(), mesh: &mesh };
-                write_project_3mf(&[plate], 0, &trial.project, None, None,
-                    ProjectWritePurpose::EngineeringSave, &progress).unwrap();
-            }
-            let saved = crate::threemf::load_plate(&trial.project, 0, &progress).unwrap().mesh;
-            assert_eq!(saved.faces, mesh.faces, "operator study requires the original face ordinals");
-            assert_eq!(saved.vertices.len(), mesh.vertices.len());
-            for (a, b) in saved.vertices.iter().zip(&mesh.vertices) {
-                assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.0001));
-            }
-            if let Some(out) = trial.final_labels {
+            let geometry: ReviewGeometry = serde_json::from_reader(BufReader::new(fs::File::open(trial.geometry).unwrap())).unwrap();
+            let saved = if let Some(out) = trial.final_labels {
+                let saved = crate::threemf::load_plate(&trial.project, 0, &progress).unwrap().mesh;
+                verify_geometry(&geometry, &saved).unwrap();
                 serde_json::to_writer(fs::File::create(out).unwrap(), &saved.segment_labels).unwrap();
+                saved
             } else {
-                assert_eq!(saved.segment_labels, mesh.segment_labels);
-                assert_eq!(saved.segment_names, mesh.segment_names);
-                for layer in GroupLayer::ALL {
-                    assert_eq!(saved.active_group_layer(layer).map(PaintGroups::groups),
-                        mesh.active_group_layer(layer).map(PaintGroups::groups));
-                }
-            }
+                let labels: ReviewLabels = serde_json::from_reader(BufReader::new(fs::File::open(trial.labels).unwrap())).unwrap();
+                let mesh = build_review_mesh(geometry, labels.0, ReviewMetadata {
+                    names: trial.names,
+                    paint_groups: trial.paint_groups,
+                    paint_families: trial.paint_families,
+                }).unwrap();
+                write_checked_review(&mesh, &trial.project).unwrap().mesh
+            };
             if let Some(out) = trial.segments_readback {
                 let mut rows: Vec<_> = saved.segments.values().collect();
                 rows.sort_by_key(|s| s.id);
@@ -1344,7 +1287,7 @@ mod reset_tests {
             }
             for (layer, out) in GroupLayer::ALL.into_iter().zip([trial.paint_groups_readback, trial.paint_families_readback]) {
                 if let Some(out) = out {
-                    let groups = saved.active_group_layer(layer).map(PaintGroups::groups).unwrap_or_default();
+                    let groups = paint_groups(&saved, layer);
                     serde_json::to_writer(fs::File::create(out).unwrap(), groups).unwrap();
                 }
             }

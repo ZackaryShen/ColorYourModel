@@ -5,16 +5,7 @@ use std::sync::MutexGuard;
 
 use crate::export::source_presets::SourcePresets;
 use crate::mesh::model::{MeshDataDto, MeshModel};
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TabInfo {
-    pub id: u64,
-    pub name: String,
-    pub face_count: u32,
-    pub dirty: bool,
-}
+pub use crate::mesh::model::TabInfo;
 
 #[derive(Clone)]
 pub struct SourcePlate {

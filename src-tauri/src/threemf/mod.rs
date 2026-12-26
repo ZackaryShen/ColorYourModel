@@ -64,7 +64,7 @@ const ENGINEERING_HEADER_PART: &str = "Metadata/cym/project.json";
 
 // Bound reconstructed geometry per plate, including the native paint splits.
 // A dense source plate can already carry over two million base triangles.
-const MAX_EDITOR_FACES: usize = 3_000_000;
+pub(crate) const MAX_EDITOR_FACES: usize = 3_000_000;
 
 #[derive(Clone, Copy)]
 struct GeometryBudget {
@@ -197,7 +197,7 @@ pub(crate) struct WhiteTopologyTrace {
     pub(crate) world_offset: [f64; 3],
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "native-cli"))]
 pub(crate) fn load_plate_with_white_topology(
     path: &Path,
     index: usize,

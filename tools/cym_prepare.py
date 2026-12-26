@@ -1,4 +1,4 @@
-"""Export a geometry-only MCP input via CYM's native Rust test executable."""
+"""Export geometry-only MCP input via cym-native or the legacy Rust fixtures."""
 import argparse
 import json
 import os
@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 
 from cym_astra import digest
 from cym_motorcycle import record_motorcycle_assembly, motorcycle_geometry
+from cym_native import is_cli, prepare_white
 from cym_scene import load_mesh
 
 
@@ -41,6 +42,8 @@ def prepare(native, source, directory, *, plate=0, assembly=False, reference_pat
         raise ValueError('Source topology applies to 3MF only')
     if (not project and (assembly or plate != 0 or source.suffix.lower() != '.stl')) or plate < 0:
         raise ValueError('Expected a 3MF plate or one STL without assembly')
+    if is_cli(native) and not (binary_white and white_only and white_topology == project):
+        raise ValueError('cym-native needs --binary-white and --white-topology (3MF) or --white-only (STL)')
     directory = directory.resolve()
     directory.mkdir(parents=True, exist_ok=False, mode=0o700)
     source_hash = digest(source)
@@ -68,12 +71,18 @@ def prepare(native, source, directory, *, plate=0, assembly=False, reference_pat
             if result.returncode or '1 passed; 0 failed' not in result.stdout:
                 raise RuntimeError(f'Native CYM export failed: {test} {result.stdout[-600:]}')
 
-        export('segment::reset_tests::record_geometry_fusion_baseline')
-        mesh = json.loads((root/'0.json').read_text())
+        if is_cli(native):
+            bridge = root / 'prepared'
+            mesh = prepare_white(native, source, plate, bridge)
+            white, mapping = bridge / 'white', bridge / 'native'
+        else:
+            export('segment::reset_tests::record_geometry_fusion_baseline')
+            mesh = json.loads((root/'0.json').read_text())
+            white, mapping = root / '0.white', root / '0.native'
         if white_only:
             expected = 'white_topology' if white_topology else 'white_only'
             if binary_white:
-                _white_arrays(root / '0.white', mesh, expected)
+                _white_arrays(white, mesh, expected)
             elif (mesh.get('partitionMode') != expected
                     or set(mesh) != {'vertices', 'faces', 'labels', 'partitionMode'}
                     or any(type(n) is not int or n != 1 for n in mesh['labels'])):
@@ -103,7 +112,6 @@ def prepare(native, source, directory, *, plate=0, assembly=False, reference_pat
         proof = dict(sourceSha256=source_hash, nativeSha256=digest(native), plate=plate,
                      outputs={p.name: digest(p) for p in outputs})
         if white_topology:
-            mapping = root / '0.native'
             required = {'info.json', 'v', 'f', 'parents'}
             names = {p.name for p in mapping.iterdir()}
             if (mapping.is_symlink() or not required <= names <= required | {'worldVertices'}
@@ -112,7 +120,6 @@ def prepare(native, source, directory, *, plate=0, assembly=False, reference_pat
             proof['outputs'].update({f'native/{name}': digest(mapping / name) for name in sorted(names)})
             mapping.rename(directory / 'native')
         if binary_white:
-            white = root / '0.white'
             proof['outputs'].update({f'white/{p.name}': digest(p) for p in sorted(white.iterdir())})
             white.rename(directory / 'white')
         if reference_patches or white_only:
@@ -125,7 +132,7 @@ def prepare(native, source, directory, *, plate=0, assembly=False, reference_pat
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('native', type=Path, help='Compiled cargo test --lib executable')
+    cli.add_argument('native', type=Path, help='cym-native or the legacy cargo test --lib executable')
     cli.add_argument('source', type=Path)
     cli.add_argument('directory', type=Path, help='New private output directory')
     cli.add_argument('--plate', type=int, default=0, help='Zero-based 3MF plate index')

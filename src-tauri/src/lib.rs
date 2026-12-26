@@ -1,3 +1,4 @@
+#[cfg(feature = "desktop")]
 mod commands;
 mod engineering;
 mod export;
@@ -6,8 +7,15 @@ mod paint;
 mod segment;
 mod threemf;
 
+#[cfg(any(all(test, feature = "desktop"), feature = "native-cli"))]
+mod native_review;
+#[cfg(feature = "native-cli")]
+pub mod native_cli;
+
+#[cfg(feature = "desktop")]
 use commands::mesh::AppState;
 
+#[cfg(feature = "desktop")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Initialize logging: RUST_LOG=debug cargo run

@@ -280,6 +280,15 @@ impl VertexIncidence {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabInfo {
+    pub id: u64,
+    pub name: String,
+    pub face_count: u32,
+    pub dirty: bool,
+}
+
 /// Serializable mesh data for IPC transfer to frontend
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -287,7 +296,7 @@ pub struct MeshDataDto {
     #[serde(default)]
     pub tab_id: u64,
     #[serde(default)]
-    pub tabs: Vec<crate::commands::workspace::TabInfo>,
+    pub tabs: Vec<TabInfo>,
     pub vertices: Vec<f32>,
     pub faces: Vec<u32>,
     pub face_colors: Vec<u8>,

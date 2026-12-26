@@ -268,7 +268,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('source', type=Path, help='One 3MF, STL, mesh JSON, or binary mesh directory')
     cli.add_argument('directory', type=Path, help='New local directory for proofs and result')
-    cli.add_argument('--native', type=Path, help='CYM cargo test --lib executable, required for 3MF/STL')
+    cli.add_argument('--native', type=Path, help='Path to cym-native, required for 3MF/STL')
     cli.add_argument('--prior', type=Path, help='Start from a verified ungrouped preview of the supplied mesh')
     cli.add_argument('--resume-from', type=Path, help='Recheck verified stages of an earlier run in the new directory')
     cli.add_argument('--plate', type=int, default=0, help='Zero-based 3MF plate index')

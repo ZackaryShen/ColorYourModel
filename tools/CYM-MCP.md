@@ -4,22 +4,30 @@
 
 ## 准备
 
-在仓库根目录用 Python 3.12 创建独立环境。杯口与机车拟合使用项目的 Node 依赖和 OpenSCAD WASM。原生导入、导出复用 Rust 测试可执行文件，可运行 `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run` 生成。把输出中的测试程序绝对路径赋给 `NATIVE`。
+在仓库根目录用 Python 3.12 创建独立环境。杯口与机车拟合使用项目的 Node 依赖和 OpenSCAD WASM。普通白模流程通过独立的 `cym-native` 命令行程序读写工程，无需启动桌面窗口。
 
 ```sh
 python3.12 -m venv .venv-cym
 PY="$PWD/.venv-cym/bin/python"
 "$PY" -m pip install -r tools/requirements-cym-mcp.txt
 npm ci
+cargo build --manifest-path src-tauri/Cargo.toml --locked --release \
+  --no-default-features --features native-cli --bin cym-native
+NATIVE="${CARGO_TARGET_DIR:-$PWD/src-tauri/target}/release/cym-native"
+"$NATIVE" --protocol
 "$PY" -m unittest discover -s tools -p 'test_cym*.py'
 ```
 
+Windows 可执行文件名为 `cym-native.exe`。请保留文件名，脚本据此选择协议。版本 1 应同时列出 `prepare-white`、`export-review`、`readback-review`。手工导入 3MF 白模可运行 `"$PY" tools/cym_prepare.py "$NATIVE" "$MODEL" input --plate 0 --white-topology --binary-white`，导入 STL 时改用 `--white-only --binary-white`。两个命令都会生成 `input/white`，3MF 还会保留原生面的对应表。下面的单盘流程会自动传入对应表和校验参数。
+
 ## 一次机车试验
+
+此处的原装配坐标和旧版参考图细分专用模式仍使用 Rust 测试程序。执行 `cargo test --manifest-path src-tauri/Cargo.toml --lib --no-run`，把输出的测试程序绝对路径赋给 `TEST_NATIVE`。
 
 把 `MODEL` 和 `PHOTO` 指向自己的原始 3MF 和参考图。下列命令的输入目录和输出目录必须是新路径。盘号从 0 开始。机车使用原始零件位置与参考图流程的几何细分，保留原盘三角面序。缺少可逆装配信息时，可移除两条命令中的 `--assembly` 和对应参数，按普通白模探索。普通模型还支持单个 STL。
 
 ```sh
-"$PY" tools/cym_prepare.py "$NATIVE" "$MODEL" input --plate 0 --assembly
+"$PY" tools/cym_prepare.py "$TEST_NATIVE" "$MODEL" input --plate 0 --assembly
 "$PY" tools/cym_astra.py input/mesh.json run-01 --assembly input/assembly.json \
   --reference "$PHOTO" --task '核对轮组，按参考图的主要材质分区。说明看不清的部分。'
 "$PY" tools/cym_export.py "$NATIVE" input/mesh.json run-01/preview.json review.3mf
@@ -31,7 +39,7 @@ npm ci
 
 ## 从一个打印盘生成可编辑工程
 
-本地需要可用的 Codex CLI 和 Astra。用本分支新编译的 Rust 测试程序，先做一个小网格的双层导出与回读，再请求模型。下面两条命令任选其一，目录不能已存在。盘号从 0 开始，STL 不传盘号。
+本地需要可用的 Codex CLI 和 Astra。脚本先用 `cym-native` 做一次小网格的双层导出与回读，再请求模型。下面两条命令任选其一，目录不能已存在。盘号从 0 开始，STL 不传盘号。
 
 ```sh
 "$PY" tools/cym_paint_plan.py original.3mf plate-review --native "$NATIVE" --plate 0

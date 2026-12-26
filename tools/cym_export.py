@@ -11,6 +11,7 @@ import numpy as np
 
 from cym_preview import name_key, read_layers, unique_fields
 from cym_paint_groups import validate_groups
+from cym_native import is_cli, write_and_verify
 from cym_scene import load_mesh, mesh_fingerprint
 
 
@@ -193,10 +194,15 @@ def export_preview(native, mesh, preview, output, *, group_unassigned=False, fam
                 stream.write(',"faces":')
                 _write_array(stream, faces)
                 stream.write('}')
-        del vertices, faces, snapshot
         label_path, project = root/'labels.json', root/'preview.3mf'
         with label_path.open('w', encoding='utf-8') as stream:
             _write_array(stream, labels)
+        if is_cli(native):
+            project = write_and_verify(native, root, geometry, label_path, vertices, faces,
+                                       labels, ordered, groups, families, timeout)
+            os.link(project, output)
+            return
+        del vertices, faces, snapshot
         request = root/'export.json'
         trial = dict(geometry=str(geometry), labels=str(label_path), names=ordered, project=str(project))
         readback = root/'paint-groups.json'

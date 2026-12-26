@@ -243,6 +243,7 @@ fn projection_preserves_native_and_new_recipes_when_rgbs_collide() {
     assert!(restored.texture_slot_mapping.is_none());
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 #[ignore = "needs CYM_PROJECTION_NATIVE_3MF mixed cylinder and CYM_PROJECTION_QA_DIR"]
 fn bake_save_reopen_and_export_real_mixed_cylinder() {
