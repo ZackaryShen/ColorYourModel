@@ -14,7 +14,7 @@ import numpy as np
 from cym_character_run import _audit_stage, _check_files, _file
 from cym_disagreement_views import _raster_faces
 from cym_mcp import create_server
-from cym_paint_plan import _inputs, _verify_structure
+from cym_paint_plan import CONTROL_GUIDANCE, SURFACE_GUIDANCE, _inputs, _verify_structure
 from cym_preview import name_key, unique_fields
 from cym_receipts import VERSION
 from cym_scene import Scene
@@ -43,6 +43,7 @@ For paired_rim_skin, inspect one side of a separately rimmed display or ornament
 Choose a single coherent face if an independent finish makes sense. Its opposite
 stays with the backing. Never infer a physical joint from a matching boundary.
 Decline ordinary walls, nondescript bases, and panels obscured by another part.
+""" + SURFACE_GUIDANCE + """
 Prioritize checkTogether over checkSeparately. The two bend_end targets on a single
 continuous support can be separate uprights, feet, legs or arms as defined by load path.
 The bendReference field gives a 3D landmark. "near" aligns along the span with that
@@ -54,6 +55,7 @@ Once you decide on functional sections, leave the inner and outer skins alone.
 For repeated independent controls and prominent trim, inspect rows first. Use row
 with the index at THIS revision. Check every numbered member in both views. A row
 can be straight, repeat a pitch pattern, occupy part of a larger bank or follow a circle.
+""" + CONTROL_GUIDANCE + """
 Interlocked pieces pass through one another in two checked views. Keep the whole chain
 together unless individual links have independent roles. Number only complete, individually
 paintable instances. Skip fragments of continuous rails between intersections and
@@ -167,6 +169,7 @@ def _public(row):
             "areaFraction",
             "squareRimFraction",
             "workingFace",
+            "surfaceContext",
             "fasciaMethod",
             "fasciaEvidence",
             "oppositeId",
@@ -213,6 +216,10 @@ class _LaneIndex:
 
 def _row_context(row):
     detail = {key: row[key] for key in ("arrangement", "context", "series") if key in row}
+    if bank := row.get("controlBankEvidence"):
+        detail["anchor"] = {key: value for key, value in bank.items() if key != "bankId"}
+    if attached := row.get("dependentControlRows"):
+        detail["dependentGroups"] = len(attached)
     if proof := row.get("periodicEvidence"):
         detail["pitchCycle"] = proof["pattern"]
         detail["completeCycles"] = proof["completeCycles"]
@@ -231,6 +238,8 @@ def _row_priority(item):
         return (4, index)
     if row.get("context", {}).get("assessment") in ("structural_continuation", "common_support"):
         return (3, index)
+    if row.get("arrangement") == "control_bank":
+        return (-1, index)
     if "series" in row:
         return (0, row["series"]["bank"], row["series"]["lane"])
     return (1 if row.get("arrangement") in ("circular_pieces", "periodic_pitches") else 2, index)

@@ -47,6 +47,20 @@ every original name. Submit the current revision once and describe ambiguous bou
 Candidate receiver labels: """
 
 
+SURFACE_GUIDANCE = """Use surfaceContext with the white views. On a plausible control, display or instrument,
+check whether the candidate occupies most of the parent's visible front
+(candidateOwnedFrontFraction) with a narrow peripheral remainder. Compare its widthToLength,
+nearby similarPlanarPeers and reverse view. Keep hairline trim with its parent. A face on
+an already isolated key, button or thin cover usually just removes its own sidewalls.
+High oppositeFacingRemainderCoverageOfCandidate alone can also describe an intact slab.
+Split a broad operating zone only if the surrounding assembly supports a separate finish."""
+
+CONTROL_GUIDANCE = """Review control_bank groups BEFORE their supporting array. They use nearby short
+rows and the spacing of a larger bank to verify complete, separately operable controls.
+This evidence may disappear when a supporting row is edited. Re-read the current menu after
+each edit. Check that every member is a complete independent control. Retain separate
+selections for genuine edge keys even if they differ in size. Skip frames and spacers."""
+
 STRUCTURE_REVIEW = """Review an independent first pass for useful selections within named parts.
 Start with describe_model, inspect_regions and two different whole views. Check physical
 orientation and attachment points. The print may be inverted or exploded. Use
@@ -84,6 +98,7 @@ Select the paired insert as one part if the assembled container supports that ro
 Keep ordinary vessels intact. Do not invent details hidden inside.
 Use inspect_panel_cuts(label, view_ids, candidates) and split_panel_cuts with short role
 names. Compare overlapping alternatives separately. Slate is the part left behind.
+""" + SURFACE_GUIDANCE + """
 
 Next look for repeated independent instances. An ordered row of user-operated surfaces,
 moving parts, controls, strings, keys or prominent trim can deserve individual selection.
@@ -91,6 +106,7 @@ When the island inventory includes three or more pieces in a part, run inspect_p
 without arguments. The menu includes straight rows, parallel arrays, periodic spacing
 and circles of separate pieces. Check every lane of a control bank. In a periodic row
 the larger gaps can separate repeating groups within one ordered series of controls.
+""" + CONTROL_GUIDANCE + """
 Interlock reports indicate pieces threaded through each other in two verified views.
 If outsideRowPairIds are present, look for a chain alternating between rows. Preserve
 the chain as one leaf unless individual links serve distinct roles.

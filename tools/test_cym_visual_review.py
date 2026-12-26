@@ -283,6 +283,17 @@ class VisualReviewTests(unittest.TestCase):
 
 
 class OrderedReviewTests(unittest.TestCase):
+    def test_dependency_checks_precede_the_anchor_and_keep_physical_evidence(self):
+        from cym_visual_review import _public, _row_context, _row_priority
+
+        anchor = {"series": {"bank": 1, "lane": 1}, "dependentControlRows": ["g1", "g2"]}
+        edge = {"arrangement": "control_bank", "controlBankEvidence": {"bankId": "a", "anchorPieces": 30}}
+        self.assertLess(_row_priority((2, edge)), _row_priority((1, anchor)))
+        self.assertEqual(_row_context(anchor)["dependentGroups"], 2)
+        self.assertEqual(_row_context(edge)["anchor"], {"anchorPieces": 30})
+        facts = {"footprint": {"widthToLength": 0.14}}
+        self.assertEqual(_public({"surfaceContext": facts}), {"surfaceContext": facts})
+
     def test_review_summarizes_cross_row_threading_and_periodic_spacing(self):
         from cym_visual_review import _row_context
 
