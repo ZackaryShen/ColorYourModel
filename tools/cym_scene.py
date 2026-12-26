@@ -266,6 +266,10 @@ class Scene:
                 from cym_island_review import partition_named_pieces
                 result = partition_named_pieces(self, **params)
                 params = deepcopy(params)
+            elif operation == 'panel_cuts':
+                from cym_panel_review import partition_panels
+                result = partition_panels(self, **params)
+                params = deepcopy(params)
             elif operation == 'surface_detail':
                 from cym_detail_review import partition_detail
                 result = partition_detail(self, **params)

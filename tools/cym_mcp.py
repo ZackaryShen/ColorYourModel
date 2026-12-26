@@ -555,6 +555,30 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         return inspect(scene.regions, label, limit)
 
     @server.tool(annotations=READ, structured_output=False)
+    def inspect_panel_cuts(label: Index | None = None, view_ids: list[str] | None = None,
+                           candidates: list[Index] | None = None):
+        """Find separable skins, folded supports and inset panels in named parts.
+        With no views, list options and suggested [azimuth,elevation]. The alternatives
+        count covers nearby bevel variants. squareRimFraction measures how much of
+        the rim turns 90° into a sidewall. Pass a label
+        alone for anchors, detailed evidence and the full per-part list. To inspect a
+        label, pass 2–4 current unfiltered views at least 30° apart. Optionally choose
+        up to six nonoverlapping candidate numbers within that label. Slate is the
+        remainder. Visible pixel pairs count candidate and remainder. Check physical
+        roles from both sides. Some geometric alternatives must be declined."""
+        from cym_panel_review import inspect_panels
+        data, images = inspect_panels(scene, label, view_ids, candidates)
+        return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
+
+    @server.tool(annotations=EDIT)
+    def split_panel_cuts(proposal: str, names: dict[str, Index]) -> dict:
+        """Separate ready candidates from the latest inspect_panel_cuts. Use
+        {"new part name": candidate number}. Parent keeps the rest. Inspect again
+        after editing. Undo the split if it breaks a solid or separates a bevel."""
+        from cym_panel_review import accept_panels
+        return accept_panels(scene, proposal, names)
+
+    @server.tool(annotations=READ, structured_output=False)
     def inspect_named_pieces(label: Index, view_ids: list[str]):
         """Show up to 64 disconnected pieces of one named selection, with numbered
         overlays. Use 2–4 current unfiltered views 30° apart. Choose clear functions

@@ -102,6 +102,7 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
     current_views, terrace_receipt, terrace_edits = {}, None, []
     color_receipt, color_edits = None, []
     piece_receipt, piece_edits = None, []
+    panel_receipt, panel_edits = None, []
     detail_receipt, detail_edits, detail_cameras = None, [], {}
     reviewed_color = required_color_review is None
     measured = inspected = compared = submitted = False
@@ -136,6 +137,16 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             from cym_detail_review import verify_edit
             detail_edits.append(verify_edit(detail_receipt, args, data))
             detail_receipt = None
+        elif tool == 'inspect_panel_cuts':
+            panel_receipt = None
+            if data.get('proposal') and image:
+                from cym_panel_review import verify_review
+                panel_receipt = verify_review(current_views, args, data, result)
+                measured = True
+        elif tool == 'split_panel_cuts':
+            from cym_panel_review import verify_edit
+            panel_edits.append(verify_edit(panel_receipt, args, data))
+            panel_receipt = None
         elif tool == 'inspect_named_pieces':
             piece_receipt = None
             if data.get('proposal') and image:
@@ -212,6 +223,8 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
         raise ValueError('Replayed reference cuts differ from the visible proposals')
     if piece_edits != [step for step in preview.get('steps', []) if step['operation'] == 'island_split']:
         raise ValueError('Replayed pieces differ from the inspected native components')
+    if panel_edits != [step for step in preview.get('steps', []) if step['operation'] == 'panel_cuts']:
+        raise ValueError('Replayed panel cuts differ from the inspected surfaces')
     if detail_edits != [step for step in preview.get('steps', []) if step['operation'] == 'surface_detail']:
         raise ValueError('Replayed detail steps differ from the inspected surface')
     if organize_only and edits != preview['steps']:

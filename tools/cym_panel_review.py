@@ -1,0 +1,361 @@
+"""Present competing surface and bend hypotheses on a named part, and replay exact cuts."""
+
+import json
+from base64 import b64decode
+from hashlib import sha256
+
+import numpy as np
+from cym_preview import name_key
+from cym_review_views import (
+    _MIN_PIXELS,
+    _camera_values,
+    _check_current,
+    _replay_raster,
+    _separated,
+    _snapshot_views,
+    _view_ids,
+)
+from cym_semantics import _group_color
+from cym_views import SIZE, _image
+
+# Limit the number of simultaneous colors. Overlapping alternatives need separate views.
+_MAX_SHOWN = 6
+
+
+def _generate(v, f, labels, *, parent, named):
+    from cym_panel_geometry import propose_panel_candidates
+
+    return propose_panel_candidates(v, f, labels, parent=parent, named=named)
+
+
+def _options(scene, parent):
+    if parent is not None and (type(parent) is not int or parent not in scene.names):
+        raise ValueError("Choose an existing named part")
+    # Keep just one leaf cached. Replaying in a fresh scene regenerates every mask.
+    key = scene.revision, parent
+    previous = getattr(scene, "_last_panels", None)
+    if previous is not None and previous[0] == key:
+        return previous[1]
+    options, stats = _generate(
+        scene.v, scene.f, scene.regions.labels, parent=parent, named=scene.names
+    )
+    by_parent = {}
+    for ids, facts in options:
+        label = facts["parent"]
+        if label not in scene.names:
+            continue
+        group = by_parent.setdefault(label, [])
+        row = {
+            k: facts[k]
+            for k in (
+                "method",
+                "family",
+                "stability",
+                "areaFraction",
+                "area",
+                "normalWorld",
+                "centerWorld",
+                "alternatives",
+                "squareRimFraction",
+                "rawMedianAngle",
+            )
+            if k in facts
+        }
+        if "normalWorld" in row:
+            x, y, z = row["normalWorld"]
+            row["camera"] = [
+                round(float(np.degrees(np.arctan2(x, -y)) % 360), 1),
+                round(float(np.degrees(np.arcsin(np.clip(z, -1, 1)))), 1),
+            ]
+        row.update(id=len(group) + 1, faceCount=len(ids))
+        group.append((ids, row))
+    result = by_parent, {k: v for k, v in stats.items() if k != "seconds"}
+    scene._last_panels = key, result
+    return result
+
+
+def panel_summary(scene, parent=None):
+    groups, stats = _options(scene, parent)
+
+    def summary(row):
+        if parent is not None:
+            return dict(row)
+        # Keep the first pass small enough for a full plate. Scoped requests include 3D anchors.
+        return {
+            k: round(v, 4) if isinstance(v, float) else v
+            for k, v in row.items()
+            if k not in ("normalWorld", "centerWorld", "area")
+            and (k != "alternatives" or v)
+        }
+
+    parents = [
+        {
+            "label": k,
+            "name": scene.names[k],
+            "candidates": [summary(row) for _, row in group],
+        }
+        for k, group in groups.items()
+    ]
+    return {"revision": scene.revision, "parents": parents, "diagnostics": stats}
+
+
+def _overlay(scene, parent, candidates):
+    rows = _options(scene, parent)[0].get(parent, [])
+    if candidates is not None and (
+        not isinstance(candidates, list)
+        or not 1 <= len(candidates) <= _MAX_SHOWN
+        or any(type(i) is not int or not 1 <= i <= len(rows) for i in candidates)
+        or len(set(candidates)) != len(candidates)
+    ):
+        raise ValueError("Choose distinct panel candidate numbers for this part")
+    # Keys 0, 1 and 2+ distinguish the rest of the object, the remainder and each cut.
+    overlay = (scene.regions.labels == parent).astype(np.uint8)
+    selected = []
+    for indices, row in rows:
+        if candidates is not None and row["id"] not in candidates:
+            continue
+        if not np.all(overlay[indices] == 1) or len(indices) >= np.count_nonzero(
+            overlay == 1
+        ):
+            if candidates is not None:
+                raise ValueError(
+                    "Alternatives overlap or leave no remainder. Inspect them separately."
+                )
+            continue
+        overlay[indices] = len(selected) + 2
+        selected.append(dict(row, color=_group_color(len(selected)), visiblePixels=[]))
+        if len(selected) == _MAX_SHOWN:
+            break
+    if not selected:
+        raise ValueError("No supported cuts in this part")
+    return overlay, selected
+
+
+def _camera_directions(cameras):
+    if not isinstance(cameras, list) or not 2 <= len(cameras) <= 4:
+        raise ValueError("Require two to four review cameras")
+    directions = [_camera_values(c) for c in cameras]
+    if not _separated(directions):
+        raise ValueError("Use views at least 30 degrees apart")
+    return directions
+
+
+def _proof(scene, parent, overlay, cameras, rows):
+    keys = [(r["id"], r["faceCount"], r["visiblePixels"]) for r in rows]
+    fields = [
+        scene.fingerprint,
+        scene.revision,
+        parent,
+        scene.names[parent],
+        cameras,
+        keys,
+    ]
+    h = sha256(
+        json.dumps(
+            fields, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        ).encode()
+    )
+    h.update(np.ascontiguousarray(scene.regions.labels, dtype="<u4").data)
+    h.update(overlay.data)
+    return h.hexdigest()
+
+
+def _supported(samples, directions):
+    views = [
+        v
+        for pair, v in zip(samples, directions, strict=True)
+        if min(pair) >= _MIN_PIXELS
+    ]
+    return _separated(views)
+
+
+def _sample(scene, parent, candidates, cameras, frames=None):
+    directions = _camera_directions(cameras)
+    overlay, rows = _overlay(scene, parent, candidates)
+    colors = {
+        0: "#c3cbd2",
+        1: "#485c70",
+        **{i: r["color"] for i, r in enumerate(rows, 2)},
+    }
+    images = []
+    for i, camera in enumerate(cameras):
+        ids, depth, basis = _replay_raster(
+            scene, camera, None if frames is None else frames[i]
+        )
+        counts = np.bincount(overlay[ids[ids >= 0]], minlength=len(colors))
+        for j, row in enumerate(rows, 2):
+            row["visiblePixels"].append([int(counts[j]), int(counts[1])])
+        if frames is not None:
+            images.append(
+                _image(
+                    ids, depth, scene.views._normals, basis, overlay, "labels", colors
+                )
+            )
+    for row in rows:
+        row["ready"] = _supported(row["visiblePixels"], directions)
+    return _proof(scene, parent, overlay, cameras, rows), overlay, rows, images
+
+
+def inspect_panels(scene, label=None, view_ids=None, candidates=None):
+    scene._panel_review = None
+    if view_ids is None:
+        if candidates is not None:
+            raise ValueError("Render two or more views to preview candidates")
+        return panel_summary(scene, label), []
+    if label is None:
+        raise ValueError("Specify the parent of the panel candidates")
+    ids = _view_ids(view_ids)
+    rev, labels, history, meta, frames, cameras, _ = _snapshot_views(scene, ids)
+    token, _, rows, images = _sample(scene, label, candidates, cameras, frames)
+    _check_current(scene, ids, rev, labels, history, meta)
+    report = {
+        "parent": label,
+        "parentName": scene.names[label],
+        "revision": rev,
+        "views": ids,
+        "cameras": cameras,
+        "proposal": token,
+        "candidates": rows,
+        "images": [sha256(i).hexdigest() for i in images],
+    }
+    scene._panel_review = report
+    return report, images
+
+
+def _names(names, allowed):
+    if (
+        not isinstance(names, dict)
+        or not names
+        or any(type(i) is not int or i not in allowed for i in names.values())
+        or len(set(names.values())) != len(names)
+        or any(
+            not isinstance(n, str)
+            or n.strip() != n
+            or n == "?"
+            or not 1 <= len(n) <= 96
+            for n in names
+        )
+        or len({name_key(n) for n in names}) != len(names)
+    ):
+        raise ValueError("Give each selected ready candidate one unique name")
+    return {i: n for n, i in names.items()}
+
+
+def _params(receipt, proposal, names):
+    if not receipt or not proposal or proposal != receipt.get("proposal"):
+        raise ValueError("Inspect panels in current views first")
+    rows = receipt["candidates"]
+    _names(names, {r["id"] for r in rows if r["ready"]})
+    return {
+        "parent": receipt["parent"],
+        "cameras": receipt["cameras"],
+        "proposal": proposal,
+        "candidates": [r["id"] for r in rows],
+        "names": names,
+    }
+
+
+def accept_panels(scene, proposal, names):
+    params = _params(getattr(scene, "_panel_review", None), proposal, names)
+    return scene.modify("panel_cuts", **params)
+
+
+def partition_panels(scene, *, parent, candidates, cameras, proposal, names):
+    """Recompute occlusion and geometry even when replay has no frame history."""
+    digest, overlay, rows, _ = _sample(scene, parent, candidates, cameras)
+    if digest != proposal:
+        raise ValueError("Stale or tampered panel proposal")
+    chosen = _names(names, {r["id"] for r in rows if r["ready"]})
+    labels = scene.regions.labels
+    first = max(int(labels.max()), *scene.names) + 1
+    if first + len(chosen) > 2**32 or {name_key(n) for n in names} & {
+        name_key(n) for n in scene.names.values()
+    }:
+        raise ValueError("Panel labels or names conflict with existing parts")
+    splits = []
+    for key, row in enumerate(rows, 2):
+        i = row["id"]
+        if i in chosen:
+            label = first + len(splits)
+            labels[overlay == key] = label
+            scene.names[label] = chosen[i]
+            splits.append(
+                {
+                    "candidate": i,
+                    "label": label,
+                    "name": chosen[i],
+                    "faces": row["faceCount"],
+                }
+            )
+    return {"parent": parent, "proposal": proposal, "splits": splits}
+
+
+def verify_review(views, args, data, result):
+    from cym_mcp import parse_index
+
+    ids = _view_ids(args.get("view_ids"))
+    directions = _camera_directions(data.get("cameras"))
+    images = [
+        sha256(b64decode(b["data"], validate=True)).hexdigest()
+        for b in result.get("content", ())
+        if b.get("type") == "image" and b.get("data")
+    ]
+    rows = data.get("candidates")
+    rev = data.get("revision")
+    if (
+        data.get("views") != ids
+        or len(ids) != len(directions)
+        or len(images) != len(ids)
+        or images != data.get("images")
+        or data.get("parent") != parse_index(args.get("label"))
+        or type(rev) is not int
+        or not isinstance(rows, list)
+        or not 1 <= len(rows) <= _MAX_SHOWN
+        or any(
+            k not in views or views[k][0] != rev or not np.allclose(views[k][1], v)
+            for k, v in zip(ids, directions, strict=True)
+        )
+    ):
+        raise ValueError("Stale or incomplete panel review")
+    offered = [r["id"] for r in rows]
+    if (
+        offered != sorted(set(offered))
+        or args.get("candidates") is not None
+        and offered != sorted(map(parse_index, args["candidates"]))
+    ):
+        raise ValueError("Panel review shows different candidates")
+    for row in rows:
+        samples = row.get("visiblePixels")
+        if (
+            not isinstance(samples, list)
+            or len(samples) != len(ids)
+            or any(
+                not isinstance(p, list)
+                or len(p) != 2
+                or any(type(n) is not int or n < 0 for n in p)
+                or sum(p) > SIZE**2
+                for p in samples
+            )
+            or _supported(samples, directions) is not row.get("ready")
+        ):
+            raise ValueError("Invalid panel visibility evidence")
+    return data
+
+
+def verify_edit(receipt, args, data):
+    from cym_mcp import parse_index
+
+    args_names = {k: parse_index(v) for k, v in args["names"].items()}
+    params = _params(receipt, args.get("proposal"), args_names)
+    sizes = {r["id"]: r["faceCount"] for r in receipt["candidates"]}
+    implied = [(i, name, sizes[i]) for name, i in args_names.items()]
+    observed = [(r["candidate"], r["name"], r["faces"]) for r in data["splits"]]
+    if (
+        params["proposal"] != data.get("proposal")
+        or params["parent"] != data.get("parent")
+        or receipt["revision"] + 1 != data.get("revision")
+        or observed != sorted(implied)
+        or data.get("changedFaces") != sum(row[2] for row in implied)
+    ):
+        raise ValueError("Panel split differs from its visible preview")
+    return {"operation": "panel_cuts", "parameters": params}
