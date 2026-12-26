@@ -108,16 +108,46 @@ def _domes(scene, labels, names, parent, *, detail_version=None):
 
 def recovered_details(scene, original, names, parent, children):
     """Check every promotion against the unmodified source before keeping it standalone."""
-    if parent <= 0 or parent in scene.names or not all(child in scene.names for child in children):
-        return False
+    return (
+        _exact_recovered_details(
+            scene, original, names, parent, children, scene.regions.labels, scene.names
+        )
+        is not None
+    )
+
+
+def recovered_detail_backings(scene, original, names, parent, children, current, current_names):
+    """Return the unique original support for each exact recovered native leaf."""
+    matched = _exact_recovered_details(scene, original, names, parent, children, current, current_names)
+    if matched is None:
+        return None
+    backings = {}
+    for child, facts in matched.items():
+        supports = {row.get("backingLabel") for row in facts}
+        if len(supports) != 1 or None in supports:
+            return None
+        backings[child] = supports.pop()
+    return backings
+
+
+def _exact_recovered_details(scene, original, names, parent, children, current, current_names):
+    if parent <= 0 or parent in current_names or not all(child in current_names for child in children):
+        return None
     approved, _ = _domes(scene, original, names, parent)
     if len(children) > len(approved):
-        return False
+        return None
+    matched = {}
     for child in children:
-        ids = np.flatnonzero(scene.regions.labels == child)
-        if not any(np.array_equal(ids, candidate) for candidate, _ in approved):
-            return False
-    return True
+        ids = np.flatnonzero(current == child)
+        facts = [
+            facts
+            for candidate, facts in approved
+            if np.array_equal(ids, candidate)
+        ]
+        if not facts:
+            return None
+        matched[child] = facts
+    return matched
 
 
 def _dome_survey(scene, *, detail_version):

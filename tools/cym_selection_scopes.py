@@ -9,10 +9,13 @@ from uuid import uuid4
 
 import numpy as np
 from cym_assembly_geometry import propose_assembly_groups
+from cym_recovered_scopes import load_recovered_scope_source
 from cym_regions import _integer, _label
 from cym_review_views import _check_current
 from cym_surface import _face_geometry
 from cym_views import _camera
+
+__all__ = ["inspect_selection_scopes", "load_recovered_scope_source", "preview_selection_scope"]
 
 _CONTEXT = "#bcc6d1"
 _HIGHLIGHT = "#ff9254"
@@ -175,11 +178,12 @@ def _assert_current(scene, revision, labels, names, groups, exported):
         raise ValueError("The selection scopes are stale. Inspect this leaf again.")
 
 
-def inspect_selection_scopes(scene, leaf, *, assembly_candidates=None):
+def inspect_selection_scopes(scene, leaf, *, assembly_candidates=None, recovered_source=None):
     """List reversible selections that contain one currently named leaf.
 
     Pass the first result from `propose_assembly_groups` or a provider taking
     the current labels and named IDs. Equal member sets share one scope.
+    Pass a pinned recovered_source to include independently supported details.
     IDs are valid only for this scene's newest returned proposal.
     """
     leaf = _label(leaf)
@@ -208,6 +212,19 @@ def inspect_selection_scopes(scene, leaf, *, assembly_candidates=None):
             source = {"kind": kind, "name": name}
             if source not in row["sources"]:
                 row["sources"].append(source)
+
+    if recovered_source is not None:
+        for support, members, details in recovered_source.candidates(scene, labels, names):
+            if leaf not in members:
+                continue
+            row = catalog.setdefault(
+                members,
+                {"kind": "backed_detail", "name": f"{names[support]} with recovered details", "sources": []},
+            )
+            row["sources"].append({
+                "kind": "backed_detail", "backingLabel": support, "recoveredMembers": list(details),
+                "sourceSha256": recovered_source.digest,
+            })
 
     if assembly_candidates is None:
         assembly_candidates, _ = propose_assembly_groups(

@@ -12,7 +12,11 @@ from unittest.mock import patch
 
 import numpy as np
 from cym_scene import Scene
-from cym_selection_scopes import inspect_selection_scopes, preview_selection_scope
+from cym_selection_scopes import (
+    inspect_selection_scopes,
+    load_recovered_scope_source,
+    preview_selection_scope,
+)
 from PIL import Image
 
 
@@ -377,3 +381,143 @@ class SelectionScopeTests(TestCase):
 
     def view_from_hint(self, hint):
         return self.scene.render(**hint)[1]["view_id"]
+
+class RecoveredSelectionScopeTests(TestCase):
+    def make_recovery(self, *, divided_support=False):
+        from test_cym_domed_geometry import _spherical_cap
+
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name)
+        vertices, faces, bands = _spherical_cap()
+        original = np.where(np.isin(bands, [1, 2]), 3, 19)
+        original_names = {3: "Outer"}
+        if divided_support:
+            on_other_side = (vertices[faces].mean(axis=1)[:, 0] > 0) & (original == 3)
+            original[on_other_side] = 7
+            original_names[7] = "Other"
+        mesh = directory / "mesh.json"
+        mesh.write_text(
+            json.dumps({"vertices": vertices.tolist(), "faces": faces.tolist(), "labels": original.tolist()})
+        )
+        blank = Scene(mesh)
+        source = directory / "before.json"
+        source.write_text(
+            json.dumps({"meshSha256": blank.fingerprint, "labels": original.tolist(), "names": original_names})
+        )
+        current = np.where(bands >= 3, 20, original)
+        current[np.flatnonzero(original == 3)[0]] = 21
+        target = directory / "after.json"
+        groups = [_row("Original scope", 3, 21)]
+        target.write_text(
+            json.dumps({
+                "meshSha256": blank.fingerprint,
+                "labels": current.tolist(),
+                "names": {**original_names, 20: "New detail", 21: "Host section"},
+                "paintGroups": groups,
+            })
+        )
+        return mesh, source, target, current
+
+    def inspect_recovered(self, scene, prior, leaf):
+        return inspect_selection_scopes(scene, leaf, assembly_candidates=[], recovered_source=prior)
+
+    def test_mcp_whole_part_source_can_restore_the_original_or_include_a_recovered_detail(self):
+        from cym_mcp import create_server
+
+        mesh, source, target, _ = self.make_recovery()
+        doc = json.loads(target.read_text())
+        del doc["paintGroups"]
+        target.write_text(json.dumps(doc))
+        scene = Scene(mesh, prior=target, keep_parts=source)
+        saved = deepcopy(scene.paint_groups)
+        server = create_server(scene, organize_only=True)
+
+        async def inspect():
+            _, view = scene.render(0, 55, mode="named")
+            found = []
+            for leaf in (3, 20):
+                reply = await server.call_tool("inspect_selection_scopes", {"leaf": leaf})
+                plan = json.loads(reply[0].text)
+                by_members = {tuple(s["members"]): s for s in plan["scopes"]}
+                self.assertEqual((3, 21) in by_members, leaf == 3)
+                option = by_members[3, 20, 21]
+                self.assertEqual(option["kind"], "backed_detail")
+                self.assertEqual(option["sources"][0]["sourceSha256"], scene.parts_digest)
+                result = await server.call_tool("preview_selection_scope", {
+                    "proposal": plan["proposal"], "scope_id": option["id"], "view_id": view["view_id"],
+                })
+                found.append(json.loads(result[0].text)["scope"]["faceIndexSha256"])
+            self.assertEqual(found[0], found[1])
+            self.assertEqual((scene.revision, scene.steps, scene.paint_groups), (0, [], saved))
+
+        asyncio.run(inspect())
+
+    def test_changed_whole_part_source_is_rejected_before_first_inspection(self):
+        mesh, source, target, _ = self.make_recovery()
+        doc = json.loads(target.read_text())
+        del doc["paintGroups"]
+        target.write_text(json.dumps(doc))
+        scene = Scene(mesh, prior=target, keep_parts=source)
+        source.write_text(source.read_text() + " ")
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            _ = scene.recovered_scope_source
+
+    def test_exact_scope_and_backed_scope_coexist_and_reopen_with_the_same_sha(self):
+        from cym_local_surfaces import _domes
+
+        mesh, source, target, current = self.make_recovery()
+        scene = Scene(mesh, prior=target)
+        original_groups = deepcopy(scene.paint_groups)
+        source_sha = sha256(source.read_bytes()).hexdigest()
+        pinned = load_recovered_scope_source(scene, source, expected_sha256=source_sha)
+        with patch("cym_local_surfaces._domes", wraps=_domes) as domes:
+            host_plan = self.inspect_recovered(scene, pinned, 3)
+            scene.views.set_labels(scene.regions.labels)
+            detail_plan = self.inspect_recovered(scene, pinned, 20)
+            self.assertEqual(domes.call_count, 1)
+        exact = next(s for s in host_plan["scopes"] if s["kind"] == "assembly")
+        self.assertEqual(exact["members"], [3, 21])
+        recovered = detail_plan["scopes"][-1]
+        self.assertEqual(recovered["kind"], "backed_detail")
+        self.assertEqual(recovered["members"], [3, 20, 21])
+        self.assertEqual(
+            recovered["sources"],
+            [{"kind": "backed_detail", "backingLabel": 3,
+              "recoveredMembers": [20], "sourceSha256": source_sha}],
+        )
+        self.assertEqual(recovered["faceIndexSha256"], host_plan["scopes"][-1]["faceIndexSha256"])
+        self.assertEqual(recovered["overlaps"][0]["relation"], "contains")
+        _, view = scene.render(0, 55, mode="named")
+        shown, _ = preview_selection_scope(scene, detail_plan["proposal"], recovered["id"], view["view_id"])
+        self.assertEqual(shown["scope"]["faceIndexSha256"], recovered["faceIndexSha256"])
+        self.assertEqual(scene.paint_groups, original_groups)
+        np.testing.assert_array_equal(scene.regions.labels, current)
+        blank = Scene(mesh, prior=target)
+        pinned_again = load_recovered_scope_source(blank, source, expected_sha256=source_sha)
+        reopened = self.inspect_recovered(blank, pinned_again, 20)["scopes"][-1]
+        self.assertEqual(reopened["faceIndexSha256"], recovered["faceIndexSha256"])
+
+    def test_wrong_hash_ambiguous_support_and_missing_faces_yield_no_derived_scope(self):
+        mesh, source, target, current = self.make_recovery(divided_support=True)
+        scene = Scene(mesh, prior=target)
+        with self.assertRaisesRegex(ValueError, "pinned pre-refinement preview"):
+            load_recovered_scope_source(scene, source, expected_sha256="0" * 64)
+        pinned = load_recovered_scope_source(scene, source, expected_sha256=sha256(source.read_bytes()).hexdigest())
+        self.assertEqual(len(self.inspect_recovered(scene, pinned, 20)["scopes"]), 1)
+        mesh, source, target, current = self.make_recovery()
+        scene = Scene(mesh, prior=target)
+        pinned = load_recovered_scope_source(scene, source, expected_sha256=sha256(source.read_bytes()).hexdigest())
+        it = np.flatnonzero(current == 20)[0]
+        scene.regions.labels[it] = 19
+        scene.views.set_labels(scene.regions.labels)
+        self.assertEqual(len(self.inspect_recovered(scene, pinned, 20)["scopes"]), 1)
+
+    def test_merging_original_ownership_cannot_produce_a_scope(self):
+        mesh, source, target, current = self.make_recovery()
+        scene = Scene(mesh, prior=target)
+        pin = load_recovered_scope_source(scene, source, expected_sha256=sha256(source.read_bytes()).hexdigest())
+        self.assertEqual(len(self.inspect_recovered(scene, pin, 20)["scopes"]), 2)
+        scene.regions.labels[np.flatnonzero(current == 20)[0]] = 3
+        scene.views.set_labels(scene.regions.labels)
+        self.assertEqual(len(self.inspect_recovered(scene, pin, 20)["scopes"]), 1)

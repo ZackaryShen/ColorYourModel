@@ -112,10 +112,13 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         """List alternative whole-face selections containing one existing named leaf.
         The first scope is the leaf itself. Original, saved and geometric scopes
         keep their exact members. An overlap never adds members to another scope.
+        A separate backed_detail scope includes independently recovered fittings
+        with their verified support when a whole-part source was supplied.
         Use the returned proposal and scope ID to preview one on a current view.
         This is read only and does not save or apply groups."""
         from cym_selection_scopes import inspect_selection_scopes as inspect_scopes
-        return inspect_scopes(scene, leaf, assembly_candidates=raw_assembly_groups)
+        return inspect_scopes(scene, leaf, assembly_candidates=raw_assembly_groups,
+                              recovered_source=scene.recovered_scope_source)
 
     @server.tool(annotations=READ, structured_output=False)
     def preview_selection_scope(proposal: str, scope_id: Index, view_id: str):

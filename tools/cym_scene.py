@@ -116,11 +116,13 @@ class Scene:
             self.regions.labels[:] = labels
             self.views.set_labels(labels)
         self.kept_parts, self.parts_digest = [], None
+        self._keep_parts_path = None
         if keep_parts:
             from cym_paint_groups import preserved_parts
             if not prior or self.paint_groups or peer:
                 raise ValueError('Whole-part grouping requires ungrouped refined leaves')
             self.kept_parts, self.parts_digest = preserved_parts(self, keep_parts)
+            self._keep_parts_path = Path(keep_parts).resolve()
             self.paint_groups = deepcopy(self.kept_parts)
         self.peer = None
         if peer is not None:
@@ -130,6 +132,14 @@ class Scene:
             self.peer = Peer(self, peer)
             if self.peer.digest == self.prior_digest:
                 raise ValueError('Use a different peer preview')
+
+    @cached_property
+    def recovered_scope_source(self):
+        """Reuse only the pinned whole-part source. Never accept a path from a tool call."""
+        if self._keep_parts_path is None:
+            return None
+        from cym_recovered_scopes import load_recovered_scope_source
+        return load_recovered_scope_source(self, self._keep_parts_path, expected_sha256=self.parts_digest)
 
     @cached_property
     def materials(self):
