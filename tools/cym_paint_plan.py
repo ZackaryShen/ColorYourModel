@@ -23,12 +23,15 @@ from cym_topology import read_topology
 GAP_REVIEW = """Review missing surfaces in the existing named preview. Call inspect_gaps()
 and inspect_unassigned. Rotate the whole object in named and gaps mode to understand
 the pose and physical boundaries. Focus on the largest islands with named neighbors.
-For each plausible island call rotate_model with its suggestedViews (unfiltered),
-then inspect_gaps(candidate, view_ids) with 2–4 current views. Change angle if occluded.
+For each plausible island compare all named neighbors, including very short contacts.
+Use plan_gap_views(candidate, target) for the seam that best fits the surface,
+especially if hidden in the overview. Render the suggestedViews via rotate_model
+(unfiltered) and use inspect_gaps(candidate, view_ids) with 2–4 current views.
+Include an overview from the opposite side to check the full extent of the island.
 The color overlay shows contact, not part identity. Check the whole island. A long seam
 can be a cuff, collar, joint or neighboring part. Do not assign by majority contact or
 nearest name. Compare the shape on both sides of each seam in multiple views.
-Only use assign_gap(proposal, target) if one readyTarget clearly continues the same part
+Only use assign_gap(proposal, target) if one of readyTargets clearly continues the same part
 throughout. Leave ambiguous, occluded or mixed islands unclaimed. No other changes except
 undo. Refresh the menu and cameras after every edit. Check for spills in two final
 unfiltered named views at least 30 degrees apart. Explain any remaining ambiguity."""

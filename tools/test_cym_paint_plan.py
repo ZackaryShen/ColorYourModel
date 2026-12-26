@@ -89,8 +89,10 @@ class PaintPlanTests(unittest.TestCase):
                 if self.corrupt != 'skip-menu':
                     menu = await request('inspect_gaps')
                     item = menu['candidates'][0]
-                    ids = [(await request('rotate_model', azimuth=a, elevation=60, mode='gaps'))['view_id']
-                           for a in (0, 115)]
+                    plan = await request('plan_gap_views', candidate=item['candidate'], target=6, limit=2)
+                    self.assertTrue(plan['ready'])
+                    ids = [(await request('rotate_model', mode='gaps', **cam))['view_id']
+                           for cam in plan['suggestedViews']]
                     check = await request('inspect_gaps', candidate=item['candidate'], view_ids=ids)
                     self.assertIn(6, check['readyTargets'])
                     if self.corrupt != 'abstain':

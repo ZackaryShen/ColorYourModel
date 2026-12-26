@@ -306,10 +306,20 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
     def inspect_gaps(candidate: str | None = None, view_ids: list[str] | None = None):
         """List unclaimed surface islands and adjacent names. For one candidate, supply its
         token and two to four current unfiltered views. Inspect the entire island, seam
-        and surrounding parts. readyTargets establish visibility only, not identity."""
+        and surrounding parts. Use plan_gap_views for a hidden seam. readyTargets
+        establish visibility only, not identity."""
         from cym_gap_review import inspect_gaps as inspect
         data, images = inspect(scene, candidate, view_ids)
         return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
+
+    @server.tool(annotations=READ)
+    def plan_gap_views(candidate: str, target: Index, limit: Index = 4) -> dict:
+        """Find 2–4 viewpoints for the contact with one possible named neighbor.
+        In particular, check short seams hidden by surrounding parts. Render these
+        suggestedViews via rotate_model and use the view IDs with inspect_gaps.
+        Estimates alone never authorize an assignment."""
+        from cym_gap_cameras import suggest_gap_seam_views
+        return suggest_gap_seam_views(scene, candidate, target, limit=limit)
 
     @server.tool(annotations=EDIT)
     def absorb_gaps(view_id: str, target: Index, polygon: list[tuple[Index, Index]]) -> dict:
