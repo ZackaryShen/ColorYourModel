@@ -56,6 +56,32 @@ def _fixture(kind, *, count=16, square=False):
     return _lathe(levels, count, square=square)
 
 
+def _warped_end(kind, count=64):
+    """A cut surface with a gradual bend on one side, or an actual bevel."""
+    wall = 1.11 if kind == "weak_rim" else 1.0
+    v, f, source = _lathe([(0, 1), (0.16, wall), (0.38, 1.08), (0.65, 0.87), (0.93, 0.48)],
+                           count, top="tip")
+    points, previous, triangles = v.tolist(), np.arange(count), []
+    for radius in np.linspace(0.95, 0.45, 11):
+        ring = np.arange(len(points), len(points) + count)
+        points.extend((radius * v[:count]).tolist())
+        for i in range(count):
+            j = (i + 1) % count
+            triangles.extend([[previous[i], ring[i], ring[j]], [previous[i], ring[j], previous[j]]])
+        previous = ring
+    for i in range(count):
+        triangles.append([len(v) - 2, previous[(i + 1) % count], previous[i]])
+    points = np.asarray(points)
+    base = np.unique(triangles)
+    x = points[base, 0]
+    if kind == "bevel":
+        points[base, 2] = np.maximum(x - 0.79, 0) * 0.24
+    else:
+        points[base, 2] = np.maximum(x - 0.7, 0) ** 2 * (0.70 if kind == "flare" else 0.36)
+    faces = np.vstack((f[source != -1], np.asarray(triangles, np.uint32)))
+    return points, faces, np.arange(len(faces)) >= np.count_nonzero(source != -1)
+
+
 def _subdivide(vertices, faces, labels):
     new, edge_ids, output = vertices.tolist(), {}, []
     for a, b, c in faces.tolist():
@@ -72,6 +98,32 @@ def _subdivide(vertices, faces, labels):
 
 
 class FitGeometryTests(TestCase):
+    def test_gentle_warp_ends_on_the_same_native_rim_after_rotation_and_scaling(self):
+        v, f, cap = _warped_end("warp")
+        labels = np.ones(len(f), np.uint32)
+        for scale in (0.25, 45):
+            points = np.roll(v, 1, axis=1) * scale + [2, -1, 7]
+            before, _ = propose_fit_candidates(points, f, labels, parent=1, complete=True)
+            after, _ = propose_fit_candidates(points, f, labels, parent=1, complete=True, refine=True)
+            self.assertLess(len(before[0][0]), cap.sum())
+            ((ids, facts),) = after
+            np.testing.assert_array_equal(ids, np.flatnonzero(cap))
+            self.assertEqual(facts["evidence"]["rimExtensionFaces"], len(ids) - len(before[0][0]))
+            self.assertTrue(validate_fit_constraint(points, f, ids, facts))
+
+    def test_rim_never_claims_a_bevel_a_flare_an_unstable_fold_or_another_label(self):
+        for kind in ("bevel", "flare", "weak_rim", "different_parent"):
+            with self.subTest(kind=kind):
+                v, f, cap = _warped_end(kind)
+                labels = np.ones(len(f), np.uint32)
+                if kind == "different_parent":
+                    labels[cap & (v[f, 0].mean(axis=1) > 0.97)] = 2
+                before, _ = propose_fit_candidates(v, f, labels, parent=1, complete=True)
+                after, _ = propose_fit_candidates(v, f, labels, parent=1, complete=True, refine=True)
+                self.assertEqual(len(before), 1)
+                self.assertLess(len(before[0][0]), cap.sum())
+                np.testing.assert_array_equal(after[0][0], before[0][0])
+
     def test_trimmed_curved_body_has_one_supported_end_plane(self):
         v, f, source = _fixture("planar")
         labels = np.full(len(f), 9, dtype=np.uint32)

@@ -179,18 +179,25 @@ def _generate(v, f, labels, *, parent, named):
     }
 
 
-def _options(scene, parent, feature=None, *, complete=False):
+_CURRENT_DETAIL = {"fittings": 3, "plaque": 2}
+
+
+def _current_options(scene, parent, feature=None):
+    return _options(scene, parent, feature, detail_version=_CURRENT_DETAIL.get(feature))
+
+
+def _options(scene, parent, feature=None, *, detail_version=None):
     if parent is not None and (
         type(parent) is not int or parent <= 0 or (parent not in scene.names and feature != "domes")
     ):
         raise ValueError("Choose an existing named part")
     # Keep just one leaf cached. Replaying in a fresh scene regenerates every mask.
-    key = scene.revision, parent, feature, complete
+    key = scene.revision, parent, feature, detail_version
     previous = getattr(scene, "_last_panels", None)
     if previous is not None and previous[0] == key:
         return previous[1]
     if feature in ("fittings", "domes"):
-        result = fitting_options(scene, parent, feature, complete=complete)
+        result = fitting_options(scene, parent, feature, detail_version=detail_version)
         scene._last_panels = key, result
         return result
     options, stats = _generate(
@@ -336,7 +343,7 @@ def _surface_contexts(scene, groups, *, scoped):
 def panel_summary(scene, parent=None, *, feature=None):
     query = local_request(feature, None, parent, None)
     revision = scene.revision
-    groups, stats = _options(scene, parent, feature, complete=feature == "fittings")
+    groups, stats = _current_options(scene, parent, feature)
     contexts = _surface_contexts(scene, groups, scoped=parent is not None) if feature is None else {}
 
     def summary(label, row):
@@ -493,7 +500,9 @@ def _detail_rule(feature, version):
     # Pre-version previews are replayed against the original strict mask.
     if version is None:
         return {}
-    if type(version) is not int or version != 2 or feature not in ("fittings", "plaque"):
+    if type(version) is not int or not (
+        version == _CURRENT_DETAIL.get(feature) or (feature == "fittings" and version == 2)
+    ):
         raise ValueError("Unsupported native detail revision")
     return {"detail_version": version}
 
@@ -509,7 +518,8 @@ def _sample(scene, parent, candidates, cameras, frames=None, *, query, legacy_fa
             scene, parent, cameras, query["boxes"], frames, plaque=query["feature"] == "plaque", complete=complete
         )
     else:
-        options = _options(scene, parent, query.get("feature"), complete=complete)[0].get(parent, [])
+        groups, _ = _options(scene, parent, query.get("feature"), detail_version=query.get("detail_version"))
+        options = groups.get(parent, [])
     overlay, rows = _overlay(scene, parent, candidates, options, legacy_fascia=legacy_fascia)
     if frames is not None and not query:
         chosen = {row["id"] for row in rows}
@@ -562,8 +572,7 @@ def inspect_panels(scene, label=None, view_ids=None, candidates=None, *, feature
     if label is None:
         raise ValueError("Specify the parent of the panel candidates")
     ids = _view_ids(view_ids)
-    if feature in ("fittings", "plaque"):
-        query.update(_detail_rule(feature, 2))
+    query.update(_detail_rule(feature, _CURRENT_DETAIL.get(feature)))
     rev, labels, history, meta, frames, cameras, _ = _snapshot_views(scene, ids)
     token, _, rows, images = _sample(scene, label, candidates, cameras, frames, query=query)
     _check_current(scene, ids, rev, labels, history, meta)
@@ -653,7 +662,7 @@ def partition_panels(
     }:
         raise ValueError("Panel labels or names conflict with existing parts")
     if feature in ("fittings", "domes"):
-        verify_fits(scene, parent, rows, overlay, chosen, feature, complete=detail_version is not None)
+        verify_fits(scene, parent, rows, overlay, chosen, feature, detail_version=detail_version)
     splits = []
     for key, row in enumerate(rows, 2):
         i = row["id"]

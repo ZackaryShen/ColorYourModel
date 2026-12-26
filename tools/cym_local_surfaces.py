@@ -125,17 +125,25 @@ def _dome_survey(scene):
     return groups, {"skippedParents": skipped + eligible[32:], "screened": min(len(eligible), 32)}
 
 
-def fitting_options(scene, parent, feature, *, complete=False):
+def _fits(scene, parent, detail_version):
+    from cym_fit_geometry import propose_fit_candidates
+
+    return propose_fit_candidates(
+        scene.v, scene.f, scene.regions.labels, parent=parent,
+        complete=detail_version is not None, refine=detail_version == 3,
+    )
+
+
+def fitting_options(scene, parent, feature, *, detail_version=None):
     args = (scene.v, scene.f, scene.regions.labels)
     if feature == "domes":
         if parent is None:
             return _dome_survey(scene)
         candidates, stats = _domes(scene, scene.regions.labels, scene.names, parent)
     else:
-        from cym_fit_geometry import propose_fit_candidates
         from cym_socket_geometry import propose_socket_candidates
 
-        caps, raised = propose_fit_candidates(*args, parent=parent, complete=complete)
+        caps, raised = _fits(scene, parent, detail_version)
         holes, recessed = propose_socket_candidates(*args, parent=parent)
         candidates = caps + holes
         stats = {"positive": raised, "negative": recessed}
@@ -148,7 +156,7 @@ def fitting_options(scene, parent, feature, *, complete=False):
     return {parent: rows} if rows else {}, stats
 
 
-def verify_fits(scene, parent, rows, overlay, chosen, feature, *, complete=False):
+def verify_fits(scene, parent, rows, overlay, chosen, feature, *, detail_version=None):
     """Only requested positive fits compile a fixed OpenSCAD template."""
     selected = [(key, r) for key, r in enumerate(rows, 2) if r["id"] in chosen and r["family"] != "socket"]
     if not selected:
@@ -158,10 +166,9 @@ def verify_fits(scene, parent, rows, overlay, chosen, feature, *, complete=False
 
         caps, _ = _domes(scene, scene.regions.labels, scene.names, parent)
     else:
-        from cym_fit_geometry import propose_fit_candidates as discover
         from cym_fit_geometry import validate_fit_constraint as validate
 
-        caps, _ = discover(scene.v, scene.f, scene.regions.labels, parent=parent, complete=complete)
+        caps, _ = _fits(scene, parent, detail_version)
     for key, row in selected:
         if row["id"] > len(caps):
             raise ValueError("Fit candidate changed during validation")

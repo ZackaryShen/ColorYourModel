@@ -9,7 +9,7 @@ import numpy as np
 from cym_island_review import _mark
 from cym_local_surfaces import NoSharedRelief, local_request, reviewable_views
 from cym_paint_plan import _verify_local
-from cym_panel_review import _options
+from cym_panel_review import _current_options
 from cym_preview import name_key
 from cym_review_views import _separated
 from cym_views import SIZE, _camera
@@ -275,7 +275,7 @@ class LocalReview(Review):
         await self.call("inspect_panel_cuts", feature=feature, **args)
         # The catalog call has just built these same cached native masks. The
         # actual selection and its visibility are generated again by MCP.
-        parents, _ = _options(self.scene, label, feature, complete=feature == "fittings")
+        parents, _ = _current_options(self.scene, label, feature)
         self.options.extend(_checks(feature, parents, self.counts))
         if feature == "fittings":
             self.checked.add(label)

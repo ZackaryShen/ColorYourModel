@@ -11,12 +11,35 @@ from unittest.mock import patch
 import numpy as np
 from cym_panel_review import accept_panels, inspect_panels, verify_review
 from cym_scene import Scene
-from test_cym_fit_geometry import _fixture
+from test_cym_fit_geometry import _fixture, _warped_end
 from test_cym_relief_geometry import _surface
 from test_cym_socket_geometry import _RECTANGLE, _recess
 
 
 class LocalSurfaceTests(unittest.TestCase):
+    def test_warped_end_replays_its_original_revision_instead_of_expanding_old_masks(self):
+        from cym_panel_review import _CURRENT_DETAIL
+
+        v, f, cap = _warped_end("warp")
+        for version in (None, 2, 3):
+            with self.subTest(version=version):
+                scene = self.scene(v, f)
+                with patch.dict(_CURRENT_DETAIL, {"fittings": version}):
+                    inventory, _ = inspect_panels(scene, label=1, feature="fittings")
+                    row = inventory["parents"][0]["candidates"][0]
+                    views = [scene.render(**cam)[1]["view_id"] for cam in row["suggestedViews"]]
+                    report, _ = inspect_panels(scene, 1, views, [row["id"]], feature="fittings")
+                    accept_panels(scene, report["proposal"], {"Contact": row["id"]})
+                params = scene.steps[-1]["parameters"]
+                self.assertEqual(params.get("detail_version"), version)
+                other = self.scene(v, f)
+                other.modify("panel_cuts", **params)
+                np.testing.assert_array_equal(scene.regions.labels, other.regions.labels)
+                if version == 3:
+                    np.testing.assert_array_equal(scene.regions.labels == 2, cap)
+                else:
+                    self.assertLess(np.count_nonzero(scene.regions.labels == 2), cap.sum())
+
     def test_camera_suggestions_respect_actual_raster_limits_and_leave_inputs_intact(self):
         from cym_local_surfaces import reviewable_views
 
@@ -154,8 +177,8 @@ class LocalSurfaceTests(unittest.TestCase):
         accept_panels(scene, report["proposal"], {"Port": row["id"]})
         np.testing.assert_array_equal(scene.regions.labels == 2, inside)
         params = scene.steps[-1]["parameters"]
-        self.assertEqual(params["detail_version"], 2)
-        for bad in (None, False, 1, 2.0, 3):
+        self.assertEqual(params["detail_version"], 3)
+        for bad in (None, False, 1, 2, 3.0, 4):
             altered = dict(params, detail_version=bad)
             if bad is None:
                 del altered["detail_version"]

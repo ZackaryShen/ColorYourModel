@@ -285,6 +285,49 @@ def _planar_fit(mesh, cap, axis_depth, normal_fit, sections):
     }
 
 
+def _stable_end_rim(mesh, cap, depth, alignment, keep):
+    """Finish a slightly warped contact face at a closed, crease-stable perimeter."""
+    # A component grown across folds below 30 degrees, bordered everywhere
+    # by at least 60 degrees, is identical over that entire crease interval.
+    passable = mesh.cosine > np.cos(np.deg2rad(30))
+    labels = _components(len(mesh.faces), mesh.a[passable], mesh.b[passable])
+    full = labels == labels[cap.seed[0]]
+    extra = full & ~keep
+    if not extra.any() or not full[keep].all() or mesh.open_lengths[full].any():
+        return None
+    if mesh.area[extra].sum() > 0.15 * mesh.area[full].sum():
+        return None
+    boundary = _outer_boundary(mesh, full)
+    if boundary is None:
+        return None
+    rim, _, closed, branch = boundary
+    if branch or closed < 1 - 1e-8 or (mesh.cosine[rim] > np.cos(np.deg2rad(60))).any():
+        return None
+    # A chamfer can also end at a sharp border. Only cross a predominantly
+    # smooth continuation and keep the recovered skin shallow and front-facing.
+    crossing = (keep[mesh.a] != keep[mesh.b]) & full[mesh.a] & full[mesh.b]
+    span = mesh.lengths[crossing].sum()
+    if not span:
+        return None
+    smooth = mesh.lengths[crossing & (mesh.cosine >= _NORMAL_ROOM)].sum() / span
+    if smooth < 0.75 or np.abs(depth[extra]).max() > 0.05 * cap.width:
+        return None
+    if (alignment[extra] < np.cos(np.deg2rad(35))).any():
+        return None
+    # Most of the extension must remain within twice the seed's normal
+    # tolerance. A few narrow triangles can carry noisy normals at the rim.
+    steep_area = mesh.area[extra & (alignment < np.cos(np.deg2rad(16)))].sum()
+    if steep_area > 0.05 * mesh.area[extra].sum():
+        return None
+    return full, {
+        "rimExtensionFaces": int(extra.sum()),
+        "smoothCrossingFraction": float(smooth),
+        "steepRimLengthFraction": 1.0,
+        "closedRimFraction": float(min(1, closed)),
+        "branchedRimLengthFraction": float(branch),
+    }
+
+
 def _distance_summary(points, halfplanes, width):
     # Only walls near this profile are projected against all hull facets.
     d = np.full((len(points), 3), np.inf)
@@ -417,7 +460,7 @@ def _native_digest(ids, faces):
     return digest.hexdigest()
 
 
-def propose_fit_candidates(vertices, faces, labels, *, parent, complete=False):
+def propose_fit_candidates(vertices, faces, labels, *, parent, complete=False, refine=False):
     """Return disjoint optional native masks and replayable three-dimensional geometry evidence."""
     parent = _label(parent)
     if not parent:
@@ -495,6 +538,12 @@ def propose_fit_candidates(vertices, faces, labels, *, parent, complete=False):
                             steepRimLengthFraction=steep, closedRimFraction=closed,
                             branchedRimLengthFraction=branch, enclosedFaces=len(additions),
                         )
+        if refine and method == "planar_fit" and evidence["steepRimLengthFraction"] < 1:
+            extended = _stable_end_rim(mesh, cap, local[:, :, 2], normal_fit, keep)
+            if extended is not None:
+                keep, proof = extended
+                ids = native[keep].astype(np.uint32)
+                evidence.update(proof)
         if any(
             np.intersect1d(ids, old, assume_unique=True).size > 0.70 * min(len(ids), len(old))
             for old, _ in choices
