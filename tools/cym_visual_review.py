@@ -681,7 +681,7 @@ def _save(path, doc):
         json.dump(doc, stream, ensure_ascii=False, allow_nan=False)
 
 
-async def _turns(review, decide, turns):
+async def _turns(review, decide, turns, *, prompt_for=_prompt, validate_decision=validate, error_hint=_hint):
     """A rejected decision never changes the mesh or reinstates an expired proposal."""
     scene = review.scene
     directory = review.directory
@@ -692,9 +692,9 @@ async def _turns(review, decide, turns):
             remaining = turns - turn + 1
             if remaining == 1 and review.review is not None:
                 # Never request a final assessment on an uncommitted proposal image.
-                state, card = await review.overview(views=state["views"])
+                state, card = await review.overview(views=state.get("views"))
                 state["expired"] = True
-            prompt = _prompt(review, state, remaining)
+            prompt = prompt_for(review, state, remaining)
             log = {
                 "frame": sha256(card).hexdigest(),
                 "prompt": sha256(prompt.encode()).hexdigest(),
@@ -706,7 +706,7 @@ async def _turns(review, decide, turns):
             reply = decide(prompt, card)
             try:
                 choice = parse_reply(reply)
-                action = validate(choice)
+                action = validate_decision(choice)
                 if action not in review.allowed(remaining):
                     raise ValueError("Action unavailable at this step")
                 if action == "finish":
@@ -722,7 +722,7 @@ async def _turns(review, decide, turns):
                 log["rejected"] = type(error).__name__
                 if review.review is None and state.get("choices"):
                     state, card = await review.overview()
-                state["previousAttempt"] = _hint(error, review.review[0] if review.review else None)
+                state["previousAttempt"] = error_hint(error, review.review[0] if review.review else None)
             output.write(json.dumps(log, ensure_ascii=False) + "\n")
             output.flush()
             if scene.exported:
@@ -755,6 +755,35 @@ def parse_reply(reply):
 
 async def explore(mesh, prior, directory, model, decide, *, turns=12):
     """Ask decide(prompt, jpeg) for one JSON string at a time. Replay before publishing."""
+    return await _explore_verified(
+        mesh,
+        prior,
+        directory,
+        model,
+        decide,
+        turns=turns,
+        task=TASK,
+        review_factory=Review,
+        verify=_verify_structure,
+    )
+
+
+async def _explore_verified(
+    mesh,
+    prior,
+    directory,
+    model,
+    decide,
+    *,
+    turns,
+    task,
+    review_factory,
+    verify,
+    prompt_for=_prompt,
+    validate_decision=validate,
+    error_hint=_hint,
+):
+    """Share receipt verification and publication across bounded visual tasks."""
     if type(turns) is not int or not 2 <= turns <= 32:
         raise ValueError("Expected 2 to 32 turns")
     mesh, prior = Path(mesh).resolve(strict=True), Path(prior).resolve(strict=True)
@@ -765,7 +794,7 @@ async def explore(mesh, prior, directory, model, decide, *, turns=12):
         "inputs": _inputs(mesh),
         "prior": _file(prior),
         "editReceipts": VERSION,
-        "prompt": TASK,
+        "prompt": task,
         "turns": turns,
     }
     with TemporaryDirectory(prefix=".pending-", dir=directory) as work:
@@ -776,8 +805,15 @@ async def explore(mesh, prior, directory, model, decide, *, turns=12):
             raise ValueError("Use ungrouped native leaves")
         _save(directory / "request.json", meta)
         start = monotonic()
-        review = Review(scene, directory)
-        result = await _turns(review, decide, turns)
+        review = review_factory(scene, directory)
+        result = await _turns(
+            review,
+            decide,
+            turns,
+            prompt_for=prompt_for,
+            validate_decision=validate_decision,
+            error_hint=error_hint,
+        )
         trace = {"returncode": 0, "timedOut": False, "elapsed": monotonic() - start, "calls": review.calls}
         _save(directory / "trace.json", trace)
         _check_files([*meta["inputs"], meta["prior"]])
@@ -786,7 +822,7 @@ async def explore(mesh, prior, directory, model, decide, *, turns=12):
         checked = Scene(mesh, prior=prior)
         verified = _audit_stage(pending, checked, trace, 0, meta, compare=False)
         doc = json.loads(candidate.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
-        _verify_structure(checked, prior, doc, trace, review.check)
+        verify(checked, prior, doc, trace, review.check)
         _check_files([*meta["inputs"], meta["prior"]])
         if _file(candidate) != verified:
             raise ValueError("Preview changed after verification")
