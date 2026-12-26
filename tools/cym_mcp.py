@@ -541,6 +541,18 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
 
     if not organize_only:
         @server.tool(annotations=READ, structured_output=False)
+        def inspect_silhouette_samples(observations: dict[str, list[tuple[Index, Index]]]):
+            """Check picks across 2–4 current views BEFORE drawing split_silhouettes.
+            Observations use the same pixels as the split. Pink marks source picks.
+            Inspect every projected triangle in every view. Include its full bounds
+            if it belongs to the part. No depth hit may mean occlusion, a filter or
+            a tiny face. Recheck questionable seeds or change view, never force a cut.
+            The check leaves all view handles valid."""
+            from cym_sample_review import inspect_samples
+            data, images = inspect_samples(scene, observations)
+            return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
+
+        @server.tool(annotations=READ, structured_output=False)
         def inspect_terraces(view_ids: list[str]):
             """Test named, closed thin plates for raised decoration using 2–4 current
             unfiltered views >=30 degrees apart. Choose directions looking at

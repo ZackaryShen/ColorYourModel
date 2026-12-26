@@ -261,7 +261,27 @@ For a large curved error use partition_surface only if the two adjacent regions
 have clear boundaries and several anchors each. Avoid changes to other feet.
 Undo spill, inspect final labels, submit once and report uncertainty in Chinese."""
 
+_CONTACTS = """Review merged parts in this existing character or bust, using actual 3D contacts.
+Look at named and solid views from opposite directions. Find leaves that span distinct
+paintable surfaces. Prioritize real cuffs, footwear soles and straps, hands gripping or
+touching a prop, holes, armor inserts, hair and clothing trim. Only use features present.
+Trace continuity around each contact before choosing the physical boundary. A hand can
+be lower than a knee. Do not transfer labels from a nearby limb or another subject.
+For two or three useful refinements, isolate only the parent to keep neighboring parts
+out. Zoom in on the COMPLETE target from two complementary angles. Call
+inspect_silhouette_samples before split_silhouettes. Check parent IDs and projected
+triangle bounds from BOTH views. Enclose each verified triangle completely even where
+another piece occludes it. If a projection is implausible, check the original pick or
+replace the view. Never pad the whole outline to force a split. Check the new leaf and
+residual in unfiltered named and solid views, including a new direction. Undo spills,
+missing bands or holes. Keep physical names on the residual. Never turn a visible
+fragment into a claim about an entire hidden part. Use only split_silhouettes,
+rename_regions and undo for edits. Preserve all sound selections. Inspect final labels,
+submit even when no split is justified, and state remaining uncertainty in Chinese."""
+
+
 STAGES = {'base': _BASE, 'surface': _SURFACE, 'anatomy': _ANATOMY, 'detail': _DETAIL,
+          'contacts': _CONTACTS,
           'trim': _TRIM, 'compare': _COMPARE, 'accents': _ACCENTS, 'scenery': _SCENERY,
           'cleanup': _CLEANUP, 'retrace': _RETRACE, 'boundaries': _BOUNDARIES, 'wrap': _WRAP,
           'grooves': _GROOVES, 'tailoring': _TAILORING, 'joints': _JOINTS}
@@ -272,7 +292,8 @@ def character_task(stage, prior=None):
         raise ValueError('Unknown character stage')
     if (prior is None) != (stage == 'base'):
         raise ValueError('Use base without --prior; all review stages require --prior')
-    target = '32-45' if stage in ('base', 'compare', 'trim', 'accents', 'scenery', 'cleanup', 'retrace', 'boundaries') else '25-35'
+    target = '32-45' if stage in ('base', 'compare', 'trim', 'accents', 'scenery', 'cleanup',
+                                  'retrace', 'boundaries', 'contacts') else '25-35'
     naming = [_NAME_STYLE]
     if stage != 'compare':
         naming.append(_NAME_HINTS)

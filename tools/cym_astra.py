@@ -302,15 +302,17 @@ def main():
         options.update(organize_only=True, families=opts.families, keep_parts=opts.keep_parts)
     if opts.character == 'compare':
         options['defer_renames'] = True
-    if opts.silhouettes or opts.adaptive:
+    needs_solid = opts.silhouettes or opts.adaptive or opts.character == 'contacts'
+    if needs_solid:
         # Fail before starting a paid session if the local renderer is unavailable.
         from cym_solid import solid_profile
         solid_profile([[0, 0], [1, 0], [0, 1]], 0, 1)
+    if opts.silhouettes or opts.adaptive:
         task = ADAPTIVE if opts.adaptive else SILHOUETTES
         if opts.paint_groups:
             task += '\n' + PAINT_GROUPS
     result = run(opts.mesh, opts.reference, opts.directory, task, **options)
-    if opts.silhouettes or opts.adaptive:
+    if needs_solid:
         from cym_export_constraints import scad
         preview = json.loads((opts.directory/'preview.json').read_bytes())
         if not preview.get('names'):
