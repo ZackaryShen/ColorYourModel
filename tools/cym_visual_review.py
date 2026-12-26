@@ -39,6 +39,10 @@ specific colors. A plain seat or plain wall, a flat base or the inside of a cont
 with no other function does not qualify. A square rim alone does not count.
 Prioritize checkTogether over checkSeparately. The two bend_end targets on a single
 continuous support can be separate uprights, feet, legs or arms as defined by load path.
+The bendReference field gives a 3D landmark. "near" aligns along the span with that
+part, "opposite" is the other end. Verify the landmark visually and use that physical
+relationship when naming. Never infer left/right from the screen. If orientation is
+ambiguous keep the geometric split and use numbered roles.
 Keep the middle span as the original role and assign one role name to each end.
 Once you decide on functional sections, leave the inner and outer skins alone.
 For repeated independent controls and prominent trim, inspect rows first. Use row
@@ -49,7 +53,8 @@ outside a recognized row use pieces. Keep shafts,
 incidental small fasteners and concentric bearing layers together.
 Choose checks from the listed catalog. Prefer repeated independent controls and moving
 parts over speculative panel skins. For a long row inspect the remaining pieces after a split. A matched_floor_pair captures both surfaces of a recessed bottom supported by
-separate collars. Inspect and select the floor as a unit, leaving the walls.
+separate collars. This is a different check from a contact surface. It does not require
+traction or a mechanism. Check the setback and assembly, and leave the walls intact.
 For checkSeparately inspect each listed candidate alone. Use the default inspection cameras first.
 Use ONLY the decision IDs on the active preview to apply, revisit one if necessary.
 Slate is the remainder of its part. Other surfaces are pale gray.
@@ -143,6 +148,7 @@ def _public(row):
             "areaFraction",
             "squareRimFraction",
             "workingFace",
+            "bendReference",
             "surroundingBands",
             "recessRatio",
         )
@@ -362,7 +368,7 @@ class Review:
             return await self.inspect({k: v for k, v in decision.items() if k != "views"})
         ready = {r["id"] for r in rows if r["ready"]}
         if ready and report.get("proposal"):
-            self.review = (kind, report["proposal"], ready)
+            self.review = (kind, report["proposal"], ready, rows)
             card = _card(images)
         else:
             # No applicable proposal. Finishing still needs a current named view.
@@ -378,7 +384,7 @@ class Review:
             or not 1 <= len(parts) <= 8
         ):
             raise ValueError("Inspect a fresh proposal before applying")
-        kind, token, ready = self.review
+        kind, token, ready, rows = self.review
         used = set()
         groups = []
         for part in parts:
@@ -396,6 +402,8 @@ class Review:
                 raise ValueError("Use one disjoint set of ready IDs per new name")
             used.update(ids)
             groups.append({"name": part["name"], "pieces": ids})
+        if kind == "pieces" and len(used) == len(rows):
+            raise ValueError("Leave a piece in the original part or number a complete row")
         occupied = {name_key(n) for n in self.scene.names.values()}
         for group in groups:
             name = group["name"]
@@ -411,6 +419,14 @@ class Review:
         self.edits += 1
         state, card = await self.overview()
         state["applied"] = [g["name"] for g in groups]
+        if kind == "panels":
+            evidence = ("method", "workingFace", "bendReference", "surroundingBands", "recessRatio")
+            state["acceptedEvidence"] = [
+                {"name": g["name"], **{k: r[k] for k in evidence if k in r}}
+                for g in groups
+                for r in rows
+                if r["id"] in g["pieces"]
+            ]
         return state, card
 
     def allowed(self, remaining):
@@ -538,6 +554,10 @@ def _prompt(review, state, remaining):
 def _hint(error, active):
     if isinstance(error, NameConflict):
         return "Name conflict. Add a qualifier to each conflicting name. Use the same IDs and retry apply."
+    if active == "row":
+        return "Use number with one new prefix for the entire row, or skip the uncommitted row."
+    if active == "pieces":
+        return "Use only ready pieces and leave at least one in the original part. Retry apply or skip."
     if active:
         return "This is only a proposal. Use apply to keep ready IDs, or skip to discard it. Finish is unavailable until the proposal is resolved."
     return "Choose a listed inspection using the exact JSON schema. Use checkTogether as a pair and checkSeparately one at a time. No active selection."
@@ -589,7 +609,7 @@ async def _turns(review, decide, turns):
                 log["rejected"] = type(error).__name__
                 if review.review is None and state.get("choices"):
                     state, card = await review.overview()
-                state["previousAttempt"] = _hint(error, review.review is not None)
+                state["previousAttempt"] = _hint(error, review.review[0] if review.review else None)
             output.write(json.dumps(log, ensure_ascii=False) + "\n")
             output.flush()
             if scene.exported:

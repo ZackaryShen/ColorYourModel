@@ -65,6 +65,9 @@ crease_island over a curved skin that wraps over the rim. Check the surrounding
 attachments. For a bent support spanning different roles, consider both bend_end
 pieces together and keep the middle in place. Reject simple undersides, inner walls,
 fillets, smooth decoration guesses and inner/outer skins of a single structural role.
+Use bendReference when present. It measures which end aligns with a named landmark
+in 3D. Check the landmark's identity, and name the pair relative to it. When an axis
+is unclear use numbered roles. Never derive handedness from screen position.
 Check the surrounding object. A loop or a thin wall alone does not imply a useful part.
 A matched_floor_pair is a recessed bottom with two coaxial rims and external bands.
 Inspect it from outside the base using the suggested camera and two oblique views.

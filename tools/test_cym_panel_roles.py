@@ -81,3 +81,22 @@ class PanelRoleTests(unittest.TestCase):
                 evidence = working_face(v * scale, w, l, 1, np.array([2, 3]), n)
                 self.assertIsNotNone(evidence)
                 self.assertGreater(evidence["backSupport"], 0.04)
+
+
+class BendReferenceTests(unittest.TestCase):
+    def test_disambiguate_a_pair_from_a_separate_anchor_on_one_side(self):
+        from cym_panel_roles import bend_reference
+
+        for tilt in [True, False]:
+            for x in [-0.29, 0.29, 0.0, 5.0]:
+                v, f, labels, _n = _fixture(tilt=tilt, supports=(-0.29, 0.29, x))
+                labels[labels == 3] = 2
+                ends = [np.arange(12, 24), np.arange(24, 36)]
+                result = bend_reference(v, f, labels, {1: "Main", 2: "Braces", 4: "Offset"}, 2, ends)
+                if x in (0.0, 5.0):
+                    self.assertIsNone(result)
+                else:
+                    self.assertEqual(result[int(x > 0)]["alongSpan"], "near")
+                    self.assertEqual(result[int(x <= 0)]["alongSpan"], "opposite")
+                    self.assertEqual(result[0]["anchorLabel"], 4)
+                    self.assertEqual(result[::-1], bend_reference(v, f, labels, {4: "Offset"}, 2, ends[::-1]))

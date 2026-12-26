@@ -39,7 +39,7 @@ def _options(scene, parent):
     options, stats = _generate(
         scene.v, scene.f, scene.regions.labels, parent=parent, named=scene.names
     )
-    from cym_panel_roles import working_face
+    from cym_panel_roles import bend_reference, working_face
 
     by_parent = {}
     for ids, facts in options:
@@ -81,6 +81,18 @@ def _options(scene, parent):
             ]
         row.update(id=len(group) + 1, faceCount=len(ids))
         group.append((ids, row))
+    for label, group in by_parent.items():
+        families = {}
+        for ids, row in group:
+            if row["method"] == "bend_end":
+                families.setdefault(row["family"], []).append((ids, row))
+        for ends in families.values():
+            anchor = bend_reference(
+                scene.v, scene.f, scene.regions.labels, scene.names, label, [ids for ids, _ in ends]
+            )
+            if anchor:
+                for (_, row), hint in zip(ends, anchor, strict=True):
+                    row["bendReference"] = hint
     result = by_parent, {k: v for k, v in stats.items() if k != "seconds"}
     scene._last_panels = key, result
     return result

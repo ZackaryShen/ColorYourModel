@@ -104,3 +104,49 @@ def working_face(v, f, labels, parent, ids, normal):
         "frontObstruction": round(float(obstructed[area].mean()), 3),
         "relativeThickness": round(thickness, 4),
     }
+
+
+def bend_reference(v, f, labels, names, parent, parts):
+    """Find a named feature concentrated at one end of the actual bend axis."""
+    from cym_partition_metrics import _areas
+
+    if len(parts) != 2 or len(f) > _MAX_FACES:
+        return None
+    area = _areas(v, f)
+    centers = v[f].astype(float).mean(axis=1)
+    if not all(area[ids].sum() > 0 for ids in parts):
+        return None
+    start, end = (np.average(centers[ids], axis=0, weights=area[ids]) for ids in parts)
+    delta = end - start
+    if not delta @ delta > 0:
+        return None
+    along = (centers - start) @ delta / (delta @ delta)
+    keys, codes = np.unique(labels, return_inverse=True)
+    codes = codes.ravel()
+    weight = np.bincount(codes, weights=area)
+    mean = np.bincount(codes, weights=area * along) / np.maximum(weight, 1e-300)
+    first = np.bincount(codes, weights=area * (along < 0.5)) / np.maximum(weight, 1e-300)
+    # Small decorations, centered features and far-off bodies are unreliable landmarks.
+    keep = (weight >= 0.02 * weight.sum()) & (np.minimum(abs(mean), abs(mean - 1)) <= 0.25)
+    keep &= ((first >= 0.9) & (mean < 0.5)) | ((first <= 0.1) & (mean > 0.5))
+    for i in np.argsort(-weight * keep, kind="stable"):
+        if not keep[i]:
+            break
+        key = int(keys[i])
+        if key not in names or key == parent:
+            continue
+        # Ignore remote objects that happen to project onto one end.
+        extent = np.linalg.norm(end - start)
+        target = start if mean[i] < 0.5 else end
+        if np.min(np.linalg.norm(centers[labels == key] - target, axis=1)) > extent:
+            continue
+        return [
+            {
+                "anchorLabel": key,
+                "anchorName": names[key],
+                "alongSpan": "near" if (rank == 0) == (mean[i] < 0.5) else "opposite",
+                "fractionOnNearHalf": round(float(max(first[i], 1 - first[i])), 3),
+            }
+            for rank in range(2)
+        ]
+    return None
