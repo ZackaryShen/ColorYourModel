@@ -7,7 +7,7 @@ from itertools import zip_longest
 
 import numpy as np
 from cym_island_review import _mark
-from cym_local_surfaces import local_request, reviewable_views
+from cym_local_surfaces import NoSharedRelief, local_request, reviewable_views
 from cym_paint_plan import _verify_local
 from cym_panel_review import _options
 from cym_preview import name_key
@@ -21,6 +21,7 @@ from cym_visual_review import (
     _explore_verified,
     _review_zoom,
 )
+from mcp.server.fastmcp.exceptions import ToolError
 from PIL import Image, ImageDraw, ImageFont
 
 _MAX_FITTING_PARENTS = 6
@@ -37,6 +38,11 @@ Review sockets, fittings, whole rounded details and clear raised plaques. Select
 with a distinct purpose or finish. Keep together ordinary casing folds, bevels, plain surfaces,
 and small incidental hardware. A geometric candidate does not establish a physical joint.
 A residual dome can be selected only when the geometry tool reports its named backing.
+Use measured shape as a constraint on naming. A protruding_tenon is a projecting
+connector or peg. A socket is a recessed opening. A planar_fit is a flat contact face.
+Reserve plaque for a raised pad with a continuous shoulder. Use relative location
+and geometric role when you cannot identify the connected body part. Prefer skipping
+a disputed role to assigning a contradictory name.
 Several similar parts under one parent may be reviewed together. Name each accepted ready item
 separately. Skip fragments, overlap, unclear boundaries, or objects you cannot see.
 Each accepted item must be visible with its surrounding parent or backing in two views. Check the
@@ -53,6 +59,7 @@ current proposal only. After an edit verify the named view and use the refreshed
 {"action":"inspect","index":1,"why":"Check the listed candidates together"}
 {"action":"inspect","index":1,"ids":[2],"views":[[0,80],[45,35]],"why":"Check only candidate 2 from new directions"}
 {"action":"accept","parts":[{"id":2,"name":"Recess"}],"why":"..."}
+{"action":"focus","target":1,"why":"Review the raised surface in the overview"}
 {"action":"plaque","label":3,"view":1,"box":[140,160,620,600],"why":"Inspect a raised pad"}
 {"action":"plaque_check","why":"The three boxes surround the same pad"}
 {"action":"plaque_check","boxes":[[150,140,600,620],[124,159,610,610],[142,168,605,618]],"why":"Correct the three boxes"}
@@ -122,6 +129,26 @@ def _positions(jpeg, rows):
     return output.getvalue()
 
 
+_VIEW_MATCH = 0.88  # Same angular support window as the grouped camera picker.
+
+
+def _shared_orbit(members):
+    """Only batch details that can share two independent views."""
+    directions = [[_camera(*_az_el(cam))[2] for cam in row.get("suggestedViews", [])] for _, row in members]
+    directions = [group for group in directions if group]
+    if len(directions) < 2:
+        return True
+    shared = [
+        axis
+        for group in directions
+        for axis in group
+        if all(any(axis @ other > _VIEW_MATCH for other in angles) for angles in directions)
+    ]
+    # Deep bores may supply only the axial hint. The picker adds an oblique
+    # view and the native review still requires two visible observations.
+    return _separated(shared) or (bool(shared) and all(len(group) == 1 for group in directions))
+
+
 def _checks(feature, parents, counts):
     """Batch same-role masks under one parent only when native regions are disjoint."""
     results = []
@@ -137,6 +164,7 @@ def _checks(feature, parents, counts):
                     len(row.members) < _MAX_MEMBERS
                     and len(ids) + sum(len(part) for part, _ in row.members) < counts[parent]
                     and all(not np.intersect1d(ids, part, assume_unique=True).size for part, _ in row.members)
+                    and _shared_orbit([*row.members, (ids, info)])
                 ):
                     row.members.append((ids, info))
                     break
@@ -149,13 +177,17 @@ def _checks(feature, parents, counts):
 
 def _focus_cameras(scene, members, directions):
     hints = [camera for _, row in members for camera in row["suggestedViews"]]
-    if (
-        directions is None
-        and len(members) == 1
-        and _separated([_camera(*_az_el(cam))[2] for cam in hints[:4]])
-    ):
-        return hints[:4]
+    if directions is None and len(members) == 1:
+        shots = reviewable_views(scene, hints[:4])
+        if _separated([_camera(*_az_el(cam))[2] for cam in shots]):
+            return shots
     az_els = directions
+    if az_els is None and len(members) > 1:
+        # Retain the measured lines of sight if they fit in a single review.
+        # Replacing a near-duplicate with a back view can hide a recessed detail.
+        measured = list(dict.fromkeys(tuple(_az_el(cam)) for cam in hints))
+        if len(measured) <= 4 and _separated([_camera(*angles)[2] for angles in measured]):
+            az_els = measured
     if az_els is None:
         # Repeated fits typically share directions. Keep a distinct oblique
         # angle, then use the remaining slots to cover members on other sides.
@@ -164,7 +196,7 @@ def _focus_cameras(scene, members, directions):
         vectors = [_camera(*angles)[2] for angles in options]
         support = [
             sum(
-                any(vectors[i] @ _camera(*_az_el(cam))[2] > 0.88 for cam in row["suggestedViews"])
+                any(vectors[i] @ _camera(*_az_el(cam))[2] > _VIEW_MATCH for cam in row["suggestedViews"])
                 for _, row in members
             )
             for i in range(len(vectors))
@@ -204,11 +236,13 @@ class LocalReview(Review):
         self.options = []
         self.seed_views = []
         self.proposal = None
+        self.targets = []
 
     def _clear(self):
         self.review = None
         self.proposal = None
         self.seed_views = []
+        self.targets = []
 
     async def _discover(self):
         if self.menu_revision == self.scene.revision:
@@ -241,7 +275,7 @@ class LocalReview(Review):
         await self.call("inspect_panel_cuts", feature=feature, **args)
         # The catalog call has just built these same cached native masks. The
         # actual selection and its visibility are generated again by MCP.
-        parents, _ = _options(self.scene, label, feature)
+        parents, _ = _options(self.scene, label, feature, complete=feature == "fittings")
         self.options.extend(_checks(feature, parents, self.counts))
         if feature == "fittings":
             self.checked.add(label)
@@ -276,6 +310,7 @@ class LocalReview(Review):
     async def overview(self, *, views=None, cameras=None):
         self._clear()
         await self._discover()
+        survey = cameras is None
         if cameras is None:
             views = _angles(DEFAULT_VIEWS[:3] if views is None else views)
             cameras = [
@@ -288,6 +323,10 @@ class LocalReview(Review):
         _, named = await self._images(cameras, "named")
         numbered, visible = [], []
         for i, (key, jpeg) in enumerate(zip(ids, named, strict=True), 1):
+            if survey:
+                result, _ = await self.call("inspect_detail_sites", view_id=key)
+                for site in result["sites"][:2]:
+                    self.targets.append({"view": i, "label": site["label"], "box": site["box"]})
             rows, _ = await self.call("region_atlas", view_id=key, limit=_ATLAS_LIMIT)
             numbered.append(_positions(jpeg, rows))
             visible.append(
@@ -309,6 +348,7 @@ class LocalReview(Review):
             "revision": self.scene.revision,
             "views": views,
             "atlas": visible,
+            "targets": [dict(t, target=i) for i, t in enumerate(self.targets, 1)],
             "fittingParentsScanned": len(self.checked),
         }, _card(white, numbered, "Named regions")
 
@@ -442,7 +482,21 @@ class LocalReview(Review):
         boxes = decision.get("boxes", boxes)
         local_request("plaque", boxes, label, ids)
         args = {"label": label, "view_ids": ids, "boxes": boxes, "feature": "plaque"}
-        report, images = await self.call("inspect_panel_cuts", **args)
+        try:
+            report, images = await self.call("inspect_panel_cuts", **args)
+        except ToolError as error:
+            if not isinstance(error.__cause__, NoSharedRelief):
+                raise
+            # A legitimate geometric abstention must not consume an invalid-action retry.
+            _, named = await self._images(cameras, "named")
+            return {
+                "stage": "plaque orbit",
+                "label": label,
+                "views": [_az_el(c) for c in cameras],
+                "boxes": boxes,
+                "inconclusive": "No common raised surface. Skip or correct the boxes.",
+                "choices": [1, 2, 3],
+            }, _card(white, named, "Named regions", boxes=boxes)
         return self._present(report, white, images, cameras)
 
     def allowed(self, remaining):
@@ -461,6 +515,8 @@ class LocalReview(Review):
                 actions.append("scan")
         if remaining >= 4 and self.seed_views:
             actions.append("plaque")
+            if self.targets:
+                actions.append("focus")
         if remaining >= 3 and self.review and self.review[0] == "plaque orbit":
             actions.append("plaque_check")
         return actions
@@ -473,6 +529,11 @@ class LocalReview(Review):
             return await self._accept(decision["parts"])
         if action == "plaque":
             return await self._plan(decision["label"], decision["view"], decision["box"])
+        if action == "focus":
+            target = decision["target"]
+            if type(target) is not int or not 1 <= target <= len(self.targets):
+                raise ValueError("Use a listed camera target")
+            return await self._plan(**self.targets[target - 1])
         if action == "plaque_check":
             return await self._plaque_check(decision)
         if action == "scan":
@@ -504,6 +565,7 @@ def validate(decision):
         "inspect": ({"index"}, {"ids", "views"}),
         "accept": ({"parts"}, set()),
         "plaque": ({"label", "view", "box"}, set()),
+        "focus": ({"target"}, set()),
         "plaque_check": (set(), {"boxes"}),
         "skip": (set(), set()),
         "undo": (set(), set()),
@@ -534,6 +596,8 @@ def _prompt(review, state, remaining):
     if "accept" in actions:
         data["occupiedNames"] = list(review.scene.names.values())[-80:]
         data["readyIDs"] = sorted(review.proposal[2])
+    if "scan" in actions:
+        data["scanLabels"] = [key for key in review.scene.names if key not in review.checked]
     lines = [
         line
         for line in TASK.splitlines()
@@ -541,14 +605,23 @@ def _prompt(review, state, remaining):
     ]
     if remaining == 1:
         lines.append("Final review. Use finish now.")
+    elif state.get("inconclusive"):
+        lines.append("Skip this inconclusive target unless a corrected box would change the evidence.")
     elif "plaque_check" in actions:
         lines.append("Verify the full orbit. Use plaque_check without boxes if the three boxes fit.")
     elif "accept" in actions:
         lines.append("For confirmed details use accept, with one id and one new name per ready item.")
+    elif "focus" in actions:
+        lines.append(
+            "CYM found possible raised surfaces listed as targets. Prefer focus with a target number "
+            "to frame a plausible pad automatically. Skip bevels, plain facets and natural bumps."
+        )
     elif not review.review and data["checks"] and "inspect" in actions:
         lines.append(
             "Check any remaining clear details. Example action for the first check is inspect with index 1."
         )
+    if "scan" in actions:
+        lines.append("Only labels listed in scanLabels may be scanned further.")
     return (
         "\n".join(lines) + "\n" + json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     )

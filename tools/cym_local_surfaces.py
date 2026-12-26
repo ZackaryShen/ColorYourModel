@@ -6,6 +6,10 @@ from cym_review_views import _replay_raster
 from cym_views import SIZE, _rasterize
 
 
+class NoSharedRelief(ValueError):
+    """The cameras do not support the same raised detail."""
+
+
 def local_request(feature, boxes, parent, views):
     """Canonicalize the evidence query before it is bound to the proof."""
     if feature is None and boxes is None:
@@ -201,7 +205,7 @@ def relief_options(scene, parent, cameras, boxes, frames, *, plaque=False, compl
     propose = propose_plaque_candidate if plaque else propose_relief_candidate
     candidate = propose(scene.f, views, allowed_faces=mask)
     if not len(candidate.face_ids):
-        raise ValueError("No shared raised detail. Check the boxes and leave some smooth surface around it.")
+        raise NoSharedRelief("No shared raised detail. Check the boxes and leave some smooth surface around it.")
     enclosed = 0
     if complete and plaque:
         from dataclasses import replace

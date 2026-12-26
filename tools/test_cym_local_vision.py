@@ -6,9 +6,10 @@ import unittest
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
-from cym_local_vision import _checks, explore_local
+from cym_local_vision import _checks, _focus_cameras, explore_local
 from cym_scene import Scene, mesh_fingerprint
 from PIL import Image
 from test_cym_domed_geometry import _spherical_cap
@@ -216,6 +217,45 @@ class LocalVisionTests(unittest.TestCase):
         np.testing.assert_array_equal(labels, replay.regions.labels)
         self.assertEqual(replay.names, {3: "Coat"})
 
+    def test_focus_uses_current_geometry_instead_of_provider_coordinates(self):
+        self.fixture(*_surface("pad")[:2])
+
+        def aim(data):
+            self.assertIn("focus", data["allowed"])
+            site = data["current"]["targets"][0]
+            self.assertEqual(site["label"], 1)
+            self.assertNotIn("accept", data["allowed"])
+            return self.choice("focus", target=site["target"])
+
+        result = self.scripted(
+            self.choice("look", views=[[22, 20], [180, 12]]),
+            aim,
+            self.choice("plaque_check"),
+            self.choice("accept", parts=[{"id": 1, "name": "Pad"}]),
+            self.choice("finish"),
+        )
+        self.assertEqual((result["errors"], result["revision"]), (0, 1))
+        self.assertEqual(len(self.calls("plan_detail_views")), 1)
+        self.output_replays()
+
+    def test_hollow_orbit_is_geometric_abstention_and_does_not_offer_accept(self):
+        self.fixture(*_surface("thin hollow frame")[:2])
+
+        def reject(data):
+            self.assertNotIn("accept", data["allowed"])
+            self.assertIn("inconclusive", data["current"])
+            return self.choice("skip")
+
+        result = self.scripted(
+            self.choice("look", views=[[22, 20], [180, 12]]),
+            self.choice("plaque", label=1, view=1, box=[155, 225, 630, 545]),
+            self.choice("plaque_check"),
+            reject,
+            self.choice("finish"),
+        )
+        self.assertEqual((result["errors"], result["revision"]), (0, 0))
+        self.assertFalse(self.calls("split_panel_cuts"))
+
     def test_plaque_seed_only_plans_views_and_real_check_authorizes_the_edit(self):
         v, f, lift = _surface("pad")
         self.fixture(v, f)
@@ -269,6 +309,30 @@ class LocalVisionTests(unittest.TestCase):
             self.scripted(self.inspect_sockets, accept, corrupt)
         self.assertFalse((self.out / "preview.json").exists())
         self.assertFalse((self.out / "verified.json").exists())
+
+    def test_opposite_sockets_get_distinct_reviews_but_same_side_repeats_share_one(self):
+        rows = [
+            (
+                np.array([i]),
+                {
+                    "id": i,
+                    "method": "socket",
+                    "suggestedViews": [{"azimuth": az, "elevation": el} for el in (-20, 20)],
+                },
+            )
+            for i, az in enumerate((355, 180, 5, 185))
+        ]
+        options = _checks("fittings", {1: rows}, {1: 5})
+        self.assertEqual([[r["id"] for _, r in o.members] for o in options], [[0, 2], [1, 3]])
+
+    def test_single_detail_also_obeys_the_native_raster_budget(self):
+        hints = [{"azimuth": az, "elevation": 0, "zoom": 3.5} for az in (0, 40)]
+        affordable = [{**cam, "zoom": 1.5} for cam in hints]
+        scene = object()
+        with patch("cym_local_vision.reviewable_views", return_value=affordable) as budget:
+            shots = _focus_cameras(scene, [(np.array([0]), {"suggestedViews": hints})], None)
+        budget.assert_called_once_with(scene, hints)
+        self.assertEqual(shots, affordable)
 
     def test_overlaps_and_exhaustive_native_masks_never_share_a_check(self):
         rows = [
