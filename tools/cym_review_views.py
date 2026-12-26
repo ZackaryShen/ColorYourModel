@@ -62,7 +62,7 @@ def _verify_recorded_cameras(ids, cameras, camera_arguments):
         raise ValueError('Review used different camera settings')
 
 
-def _snapshot_views(scene, ids):
+def _current_views(scene, ids):
     renderer = scene.views
     with renderer._lock:
         revision = scene.revision
@@ -78,9 +78,14 @@ def _snapshot_views(scene, ids):
         cameras.append([_orbit_angle(view.azimuth), _orbit_angle(view.elevation), view.zoom,
                         None if view.focus is None else view.focus.tolist()])
     directions = [_camera_values(camera) for camera in cameras]
-    if not _separated(directions):
-        raise ValueError('Use directions at least 30 degrees apart')
     return revision, originals, history, metadata, frames, cameras, directions
+
+
+def _snapshot_views(scene, ids):
+    snapshot = _current_views(scene, ids)
+    if not _separated(snapshot[-1]):
+        raise ValueError('Use directions at least 30 degrees apart')
+    return snapshot
 
 
 def _replay_raster(scene, camera, cached=None):

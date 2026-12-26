@@ -599,6 +599,16 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
             return inspect_named_islands(scene.regions, scene.names)
         return inspect(scene.regions, label, limit)
 
+    @server.tool(annotations=READ)
+    def plan_detail_views(label: Index, view_id: str, box: tuple[Index, Index, Index, Index]) -> dict:
+        """Plan three cameras for a broad raised detail. Center an inclusive
+        [left,top,right,bottom] box on it in one current unfiltered view, with a
+        margin of smooth skin. Render all returned cameras with rotate_model and
+        check that the boxes fit before calling inspect_panel_cuts with those new
+        view_ids and boxes. This plan alone never approves or selects any faces."""
+        from cym_detail_orbit import plan_detail_views as plan
+        return plan(scene, label, view_id, box)
+
     @server.tool(annotations=READ, structured_output=False)
     def inspect_panel_cuts(label: Index | None = None, view_ids: list[str] | None = None,
                            candidates: list[Index] | None = None,
