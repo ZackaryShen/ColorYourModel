@@ -1,0 +1,171 @@
+"""Local stdio tool semantics and actual receipt validation, no model requests."""
+import asyncio
+from copy import deepcopy
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from cym_astra import prompt_for
+from cym_character_run import _file
+from cym_mcp import create_server
+from cym_paint_plan import main, paint_plan
+from cym_receipts import VERSION
+from cym_scene import Scene
+from test_cym_regions import cube
+
+
+def _write(path, data):
+    path.write_text(json.dumps(data))
+
+
+class PaintPlanTests(unittest.TestCase):
+    def setUp(self):
+        d = TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.root = Path(d.name).resolve()
+        self.mesh = self.root / 'block.json'
+        self.dest = self.root / 'out'
+        v, f = cube()
+        _write(self.mesh, dict(vertices=np.concatenate([v + (i * 8, 0, 0) for i in range(3)]).tolist(),
+                               faces=np.concatenate([f + i * len(v) for i in range(3)]).tolist(),
+                               labels=[91, 23, 7] * len(f)))
+        self.original = self.mesh.read_bytes()
+        self.history = []
+        self.corrupt = ''
+
+    def explore(self, mesh, images, path, task, *, prior, timeout, organize_only, families, keep_parts):
+        self.history.append((path.name, prior))
+        path.mkdir()
+        scene = Scene(mesh, images, path / 'preview.json', prior=prior, keep_parts=keep_parts)
+        self.assertEqual(set(scene.base.tolist()), {1})
+        server = create_server(scene, organize_only=organize_only, edit_receipts=True)
+        meta = dict(model='gpt-6.3-astra', editReceipts=VERSION,
+                    prompt=prompt_for(task, organize_only=organize_only, families=families),
+                    inputs=[_file(mesh / k) for k in ('v', 'f', 'labels')])
+        if prior:
+            meta['prior'] = _file(prior)
+        if organize_only:
+            meta.update(organizeOnly=True, groupLayer='family' if families else 'assembly')
+        events = []
+        calls = []
+
+        async def request(name, **args):
+            blocks = await server.call_tool(name, args)
+            call = dict(tool=name, arguments=args, server='cym', status='completed')
+            calls.append(call)
+            content = [item.model_dump(mode='json') for item in blocks]
+            events.append(dict(type='item.completed', item=dict(type='mcp_tool_call', **call,
+                                                               result=dict(content=content))))
+
+        async def act():
+            if organize_only:
+                await request('set_paint_groups', groups={'Pair': [1, 3] if families else [1, 2]})
+            else:
+                await request('propose_parts')
+                await request('claim_regions', groups={'Foot': [1], 'Panel': [2], 'Handle': [3]})
+            await request('inspect_regions')
+            for azimuth in [20, 120]:
+                await request('rotate_model', azimuth=azimuth, elevation=35,
+                              mode='grouped' if organize_only else 'named')
+            await request('submit_preview', revision=scene.revision, rationale='Checked')
+
+        asyncio.run(act())
+        if not organize_only and self.corrupt == 'arguments':
+            calls[1]['arguments']['groups'] = {'Body': [1, 2], 'Handle': [3]}
+        if not organize_only and self.corrupt == 'preview':
+            candidate = json.loads(scene.output.read_text())
+            candidate['steps'][1]['parameters']['groups']['Roof'] = [1]
+            _write(scene.output, candidate)
+        if self.corrupt == 'layer' and families:
+            meta['groupLayer'] = 'assembly'
+        if self.corrupt == 'prompt':
+            meta['prompt'] = 'Skip checks'
+        if self.corrupt == 'missing':
+            meta.pop('editReceipts')
+        if self.corrupt == 'failed' and families:
+            raise RuntimeError('No submission')
+        if self.corrupt == 'mesh':
+            (mesh / 'labels').write_bytes(b'bad')
+        trace = dict(returncode=0, timedOut=False, elapsed=0.25, calls=calls)
+        _write(path / 'request.json', meta)
+        _write(path / 'trace.json', trace)
+        (path / 'events.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in events))
+        return trace
+
+    def run_plan(self, dest=None):
+        with patch('cym_solid.solid_profile'):
+            return paint_plan(self.mesh, dest or self.dest, runner=self.explore)
+
+    def test_same_leaves_two_independent_views_and_original_untouched(self):
+        result = self.run_plan()
+        self.assertEqual(result['status'], 'verified')
+        leaf = self.dest / 'base' / 'preview.json'
+        self.assertEqual(self.history, [('base', None), ('assembly', leaf), ('family', leaf)])
+        self.assertEqual(self.mesh.read_bytes(), self.original)
+        self.assertEqual([s['groups'] for s in result['stages']], [0, 1, 1])
+        self.assertEqual(result['relief']['candidates'], 0)
+        with self.assertRaises(FileExistsError):
+            self.run_plan()
+
+    def test_tampering_or_missing_review_stops_publication(self):
+        for fault in ['arguments', 'preview', 'prompt', 'missing', 'mesh', 'layer', 'failed']:
+            with self.subTest(fault=fault):
+                self.corrupt = fault
+                path = self.root / fault
+                with self.assertRaises((ValueError, RuntimeError)):
+                    self.run_plan(path)
+                self.assertEqual(json.loads((path / 'batch.json').read_text())['status'], 'failed')
+                self.assertFalse((path / 'preview.3mf').exists())
+                self.assertEqual(self.mesh.read_bytes(), self.original)
+
+    def test_resume_replays_verified_steps_and_only_requests_missing_family(self):
+        self.corrupt = 'failed'
+        with self.assertRaisesRegex(RuntimeError, 'No submission'):
+            self.run_plan()
+        before = (self.dest / 'batch.json').read_bytes()
+        self.corrupt = ''
+        self.history.clear()
+        with patch('cym_solid.solid_profile'):
+            resumed = paint_plan(self.mesh, self.root / 'new', resume_from=self.dest, runner=self.explore)
+            self.assertEqual([x['replayed'] for x in resumed['stages']], [True, True, False])
+            self.assertEqual([k for k, p in self.history], ['family'])
+            self.assertEqual((self.dest / 'batch.json').read_bytes(), before)
+            self.history.clear()
+            repeated = paint_plan(self.mesh, self.root / 'another',
+                                  resume_from=self.root / 'new', runner=self.explore)
+            self.assertTrue(all(x['replayed'] for x in repeated['stages']))
+            self.assertEqual(self.history, [])
+
+    def test_resume_rejects_changed_source_or_broken_evidence_before_spending(self):
+        self.run_plan()
+        self.history.clear()
+        with patch('cym_solid.solid_profile'):
+            self.mesh.write_bytes(self.original + b' ')
+            with self.assertRaisesRegex(ValueError, 'different source'):
+                paint_plan(self.mesh, self.root / 'other', resume_from=self.dest, runner=self.explore)
+            self.mesh.write_bytes(self.original)
+            (self.dest / 'assembly' / 'events.jsonl').write_text('')
+            with self.assertRaises(ValueError):
+                paint_plan(self.mesh, self.root / 'tamper', resume_from=self.dest, runner=self.explore)
+            self.assertEqual(self.history, [])
+
+    def test_malformed_writer_and_invalid_input_do_not_call_model(self):
+        with patch('cym_paint_plan._probe_writer', side_effect=RuntimeError('old writer')):
+            with self.assertRaisesRegex(RuntimeError, 'old writer'):
+                paint_plan(self.mesh, self.dest, native=self.mesh, runner=self.explore)
+        for kwargs in [dict(plate=1), dict(timeout=0), dict(references=[self.mesh]*6)]:
+            with self.assertRaises(ValueError):
+                paint_plan(self.mesh, self.root / 'invalid', runner=self.explore, **kwargs)
+        self.assertEqual(self.history, [])
+
+    def test_cli_passes_repeatable_references(self):
+        with patch('sys.argv', ['cym_paint_plan', 'in.json', 'out', '--reference', 'a.png',
+                                '--reference', 'b.png']), patch('cym_paint_plan.paint_plan',
+                                                               return_value={}) as execute:
+            with patch('builtins.print'):
+                main()
+        self.assertEqual(execute.call_args.kwargs['references'], [Path('a.png'), Path('b.png')])

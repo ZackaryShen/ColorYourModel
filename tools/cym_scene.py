@@ -90,7 +90,7 @@ def reference_band(v, f, labels, references):
 
 
 class Scene:
-    def __init__(self, mesh, references=(), output=None, assembly=None, prior=None, peer=None):
+    def __init__(self, mesh, references=(), output=None, assembly=None, prior=None, peer=None, keep_parts=None):
         from cym_regions import Regions
         from cym_views import Views
 
@@ -115,6 +115,13 @@ class Scene:
             self.names = {k: row['name'] for k, row in names.items()}
             self.regions.labels[:] = labels
             self.views.set_labels(labels)
+        self.kept_parts, self.parts_digest = [], None
+        if keep_parts:
+            from cym_paint_groups import preserved_parts
+            if not prior or self.paint_groups or peer:
+                raise ValueError('Whole-part grouping requires ungrouped refined leaves')
+            self.kept_parts, self.parts_digest = preserved_parts(self, keep_parts)
+            self.paint_groups = deepcopy(self.kept_parts)
         self.peer = None
         if peer is not None:
             from cym_peer import Peer
@@ -247,9 +254,16 @@ class Scene:
                 for target, faces in selection.items():
                     labels[faces] = target
                 params = dict(donor=int(donor), targets=list(map(int, targets)), max_faces=int(max_faces))
+            elif operation == 'terraces':
+                from cym_relief_review import partition_terraces
+                result = partition_terraces(self, **params)
+                params = deepcopy(params)
             elif operation == 'paint_groups':
                 from cym_paint_groups import validate_groups
                 self.paint_groups = validate_groups(params['groups'], self.names)
+                membership = {frozenset(g['members']) for g in self.paint_groups}
+                if any(frozenset(row['members']) not in membership for row in self.kept_parts):
+                    raise ValueError('Keep all fixed whole parts intact in this layer')
                 params = deepcopy(params)
                 result = dict(paintGroups=deepcopy(self.paint_groups))
             elif operation == 'rename':
@@ -334,7 +348,9 @@ class Scene:
         self.frames.clear()
         self.revision += 1
         self.steps.append({'operation': operation, 'parameters': params})
-        return dict(result, revision=self.revision, changedFaces=int(np.count_nonzero(prev != labels)))
+        from cym_receipts import bind_edit
+        reply = dict(result, revision=self.revision, changedFaces=int(np.count_nonzero(prev != labels)))
+        return bind_edit(reply, self.steps[-1])
 
     def submit(self, revision, rationale, *, organize_only=False):
         if self.output is None:
@@ -350,6 +366,8 @@ class Scene:
                       names=self.names, rationale=rationale, labels=self.regions.labels.tolist())
         if self.paint_groups:
             report['paintGroups'] = self.paint_groups
+        if self.parts_digest:
+            report['keepPartsSha256'] = self.parts_digest
         if self.prior_digest:
             report['priorSha256'] = self.prior_digest
         if self.peer is not None:
@@ -361,4 +379,9 @@ class Scene:
                 json.dump(report, file, ensure_ascii=False, allow_nan=False)
             os.link(path, self.output)
         self.exported = True
-        return {'submitted': True, 'revision': revision, 'faceCount': len(self.f)}
+        from cym_receipts import current_call
+        result = {'submitted': True, 'revision': revision, 'faceCount': len(self.f)}
+        if current_call.get():
+            with self.output.open('rb') as src:
+                result['previewSha256'] = hashlib.file_digest(src, 'sha256').hexdigest()
+        return result

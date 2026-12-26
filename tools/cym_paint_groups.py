@@ -88,3 +88,28 @@ def verify_group_edit(tool, args, data, revision):
     if rows != data.get('paintGroups'):
         raise ValueError('Paint group membership differs from requested edit')
     return dict(operation='paint_groups', parameters=dict(groups=rows))
+
+
+def preserved_parts(scene, previous):
+    """Recover whole physical parts from a verified refinement on the same native mesh."""
+    from cym_preview import read_layers
+    original, parents, _, digest = read_layers(previous, scene)
+    current = scene.regions.labels
+    pairs = np.unique((original.astype(np.uint64) << 32) | current)
+    by_parent, owner = {}, {}
+    for pair in pairs.tolist():
+        old, new = pair >> 32, pair & 0xffffffff
+        if new in owner:
+            raise ValueError('Refinement joins faces from different source parts')
+        owner[new] = old
+        by_parent.setdefault(old, []).append(new)
+    groups = []
+    for old, leaves in by_parent.items():
+        if old not in leaves or (old in parents and scene.names.get(old) != parents[old]['name']):
+            raise ValueError('Refinement removed or renamed the original base')
+        if len(leaves) <= 1:
+            continue
+        if old not in parents or any(key not in scene.names for key in leaves):
+            raise ValueError('Only named leaves can form a whole part')
+        groups.append(dict(name=parents[old]['name'], members=leaves))
+    return validate_groups(groups, scene.names), digest

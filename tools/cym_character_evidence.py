@@ -89,11 +89,17 @@ def _direction(data):
     return vector
 
 
-def audit_events(path, trace, preview, reference_count, *, compare=False, organize_only=False):
+def audit_events(path, trace, preview, reference_count, *, compare=False, organize_only=False,
+                 receipts=None, preview_digest=None):
+    from cym_receipts import VERSION, CHANGES, check_edit
+    if receipts is not None and (type(receipts) is not int or receipts != VERSION):
+        raise ValueError('Unknown edit receipt protocol')
+    revision = 0
     if not path.is_file():
         raise ValueError('Missing CYM MCP event evidence')
     directions, seen = [], set()
     group_views, edits = [], []
+    terrace_views, terrace_receipt, terrace_edits = {}, None, []
     measured = inspected = compared = submitted = False
     for expected, event in zip_longest(trace['calls'], _event_calls(path)):
         if event is None or event[0] != expected:
@@ -103,12 +109,26 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             continue
         tool, args = call['tool'], call['arguments']
         data, image = _result(result)
+        if tool in CHANGES:
+            revision += 1
+            check_edit(preview['steps'], revision, tool, args, data, required=receipts is not None)
+        if tool == 'inspect_terraces':
+            terrace_receipt = None
+            if data.get('proposal') and image:
+                from cym_relief_review import verify_review
+                terrace_receipt = verify_review(terrace_views, args, data, result)
+        elif tool == 'split_terraces':
+            from cym_relief_review import verify_edit
+            terrace_edits.append(verify_edit(terrace_receipt, args, data))
+            terrace_receipt = None
         if organize_only and tool in ('set_paint_groups', 'revert_preview'):
             from cym_paint_groups import verify_group_edit
             edits.append(verify_group_edit(tool, args, data, len(edits) + 1))
         if tool == 'rotate_model' and image:
             direction = _direction(data)
             if direction is not None:
+                if data.get('view_id') and data.get('filtered') is False:
+                    terrace_views[data['view_id']] = (data.get('revision'), direction)
                 if all(direction @ prev < .99999 for prev in directions):
                     directions.append(direction)
                 measured |= data.get('filtered') is True and any(args.get(key) for key in ('only', 'hide', 'clip'))
@@ -141,10 +161,14 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
         elif tool == 'reference_image' and image:
             seen.add(args['index'])
         elif tool == 'submit_preview':
+            if receipts is not None and (not preview_digest or data.get('previewSha256') != preview_digest):
+                raise ValueError('Submitted preview does not match the native output digest')
             submitted = (data.get('submitted') is True and data.get('revision') == preview['revision']
                          and data.get('faceCount') == len(preview['labels']))
         else:
             measured |= _measured(tool, data)
+    if terrace_edits != [step for step in preview.get('steps', []) if step['operation'] == 'terraces']:
+        raise ValueError('Replayed relief steps differ from the reviewed plate edits')
     if organize_only and edits != preview['steps']:
         raise ValueError('Recorded paint group commands differ from replay steps')
     if organize_only or preview.get('paintGroups'):

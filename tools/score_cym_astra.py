@@ -8,6 +8,7 @@ import numpy as np
 
 from cym_character_evidence import audit_events
 from cym_scene import Scene, load_mesh
+from cym_receipts import CHANGES
 from cym_views import _camera
 from score_reference_partition import read_json, score
 
@@ -15,11 +16,6 @@ MEASURE = {'inspect_folds', 'preview_groove', 'preview_wrap', 'preview_subdivisi
            'preview_detail_scan', 'preview_relief_refit', 'preview_footwear_rim', 'preview_enclosed', 'preview_relief', 'inspect_peer', 'inspect_islands',
            'inspect_unassigned', 'inspect_regions', 'pick_surface', 'query_adjacency', 'inspect_cross_section',
            'fit_limb', 'inspect_assembly', 'preview_patch'}
-CHANGES = {'set_paint_groups', 'split_silhouettes', 'split_contact', 'split_profile',
-           'apply_boundary', 'fill_enclosed', 'apply_relief', 'use_intersection', 'absorb_gaps', 'rename_regions', 'partition_surface', 'outline_detail',
-           'refine_region', 'claim_regions', 'propose_parts',
-           'propose_rim_band', 'propose_motorcycle', 'propose_split',
-           'merge_adjacent', 'assign_materials', 'revert_preview', 'reassign_patch'}
 
 
 def audit_trace(trace, preview, reference_count):
@@ -105,7 +101,8 @@ def audit_case(case, root, jobs):
         raise ValueError('Preview is from another mesh or baseline')
     trace = read_json(job / 'trace.json')
     case['exploration'] = audit_trace(trace, preview, len(case['references']))
-    audit_events(job / 'events.jsonl', trace, preview, len(case['references']))
+    audit_events(job / 'events.jsonl', trace, preview, len(case['references']),
+                 receipts=request.get('editReceipts'), preview_digest=digest(job / 'preview.json'))
     case['firstPreviewEvidence'] = str(job / 'preview.json')
     labels = job / 'labels.json'
     if labels.exists():

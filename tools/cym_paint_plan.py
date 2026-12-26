@@ -1,0 +1,282 @@
+"""Explore one uncolored plate, review independent selections, optionally publish one new 3MF."""
+import argparse
+import json
+import shutil
+from pathlib import Path
+from time import monotonic
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+from cym_astra import ADAPTIVE, prompt_for, run
+from cym_receipts import VERSION
+from cym_character_run import (_audit_stage, _check_files, _file, _read,
+                               _snapshot_references, _write_manifest)
+from cym_export import check_editor_budget, export_preview
+from cym_export_constraints import scad
+from cym_prepare import prepare
+from cym_scene import Scene, load_mesh
+from cym_relief_review import relief_candidates
+from cym_topology import read_topology
+
+
+RELIEF = """The named starting point is a coarse first pass. Inspect closed thin objects for true
+raised decoration. Use inspect_regions for scale and location, then use inspect_terraces
+with two to four actual unfiltered views, 30+ degrees apart, showing the raised face.
+Look from the other side if plates are inverted. Backing and uncertain walls must stay
+with each existing base. Use split_terraces only for ready candidates that give useful
+selections. Select all good ones at once. Separate native leaves per object are valuable.
+Inspect the named result and the underside. If useful, rename new regions to succinct
+visual roles, keeping distinct, consistent part identities. Do not invent the maker's
+materials or colors. Only use split_terraces, rename_regions and undo for edits.
+Abstain if no supported raised pattern. Review and submit the actual current revision."""
+
+
+def _probe_writer(native, directory):
+    """Check an actual two-layer round trip before any paid request."""
+    with TemporaryDirectory(dir=directory) as scratch:
+        root = Path(scratch)
+        mesh = root / 'check.json'
+        mesh.write_text(json.dumps(dict(
+            vertices=[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]],
+            faces=[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]], labels=[1] * 4)))
+        common = dict(meshSha256=Scene(mesh).fingerprint,
+                      labels=[1, 2, 3, 3], names={'1': 'A', '2': 'B', '3': 'C'})
+        first, second = root / 'first.json', root / 'second.json'
+        for path, ids in ((first, [1, 2]), (second, [1, 3])):
+            path.write_text(json.dumps(dict(common, paintGroups=[dict(name='Test', members=ids)])))
+        export_preview(native, mesh, first, root / 'probe.3mf', family_preview=second)
+
+
+def _white_input(source, native, directory, plate):
+    """Keep original face order but withhold all painting, names and source metadata."""
+    if source.is_file() and source.suffix.lower() in ('.stl', '.3mf'):
+        prepare(native, source, directory / 'import', plate=plate, white_only=True, binary_white=True,
+                white_topology=source.suffix.lower() == '.3mf')
+        return directory / 'import' / 'white'
+    v, f, labels = load_mesh(source)
+    mesh = directory / 'white'
+    mesh.mkdir(mode=0o700)
+    v.tofile(mesh / 'v')
+    f.tofile(mesh / 'f')
+    np.ones_like(labels).tofile(mesh / 'labels')
+    return mesh
+
+
+def _inputs(path):
+    return [_file(path / name) for name in ('v', 'f', 'labels')] if path.is_dir() else [_file(path)]
+
+
+def _relief_candidates(mesh, prior):
+    scene = Scene(mesh, prior=prior)
+    report = relief_candidates(scene)
+    # Never expose guessed physical part counts or original slots to the agent.
+    return dict(status=report['status'], candidates=len(report['candidates']),
+                seamCheck=report.get('seamCheck', False), unnamedParents=report.get('unnamedParents', 0))
+
+
+def _verify_relief(scene, preview):
+    starting = scene.names.copy()
+    for step in preview['steps']:
+        if step['operation'] not in ('terraces', 'rename', 'undo'):
+            raise ValueError('Unexpected geometry edit during relief review')
+        scene.modify(step['operation'], **step['parameters'])
+        if any(scene.names.get(k) != v for k, v in starting.items()):
+            raise ValueError('Relief review must preserve existing leaf names')
+
+
+def _resume_stages(folder, manifest):
+    if folder is None:
+        return {}
+    record = _read(folder / 'batch.json')
+    if (record['source'] != manifest['source'] or record['plate'] != manifest['plate']
+            or [i['sha256'] for i in record['modelInputs']] != [i['sha256'] for i in manifest['modelInputs']]):
+        raise ValueError('Cannot resume a different source, plate, white mesh or reference set')
+    rows = {}
+    for item in record['stages']:
+        if item['status'] != 'verified':
+            break
+        name = item['stage']
+        if name in rows or name not in ('base', 'relief', 'assembly', 'family'):
+            raise ValueError('Invalid stage history')
+        rows[name] = item
+    return rows
+
+
+def _resume_stage(folder, path, row, expected):
+    """Copy immutable evidence into a new run. Verify every edit as for a live stage."""
+    stage = folder / path.name
+    if stage.is_symlink() or row['output'] != _file(stage / 'preview.json'):
+        raise ValueError('Changed source preview in the earlier run')
+    actual = row['inputs']
+    for key in ('model', 'editReceipts', 'prompt', 'organizeOnly', 'groupLayer'):
+        if expected.get(key) != actual.get(key):
+            raise ValueError(f'Cannot resume with changed {key}')
+    for key in ('prior', 'keepParts'):
+        if expected.get(key, {}).get('sha256') != actual.get(key, {}).get('sha256'):
+            raise ValueError(f'Cannot resume with changed {key} preview')
+    if [i['sha256'] for i in expected['inputs']] != [i['sha256'] for i in actual['inputs']]:
+        raise ValueError('Cannot resume with changed stage inputs')
+    path.mkdir(mode=0o700)
+    for name in ('request.json', 'trace.json', 'events.jsonl', 'preview.json'):
+        source = stage / name
+        if source.is_symlink() or not source.is_file():
+            raise ValueError(f'Missing replay evidence: {name}')
+        shutil.copyfile(source, path / name)
+    if _file(path / 'preview.json')['sha256'] != row['output']['sha256']:
+        raise ValueError('Preview changed while copying evidence')
+    return _read(path / 'trace.json'), actual
+
+
+def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=None,
+               timeout=1200, relief=True, resume_from=None, runner=run):
+    """Run the fixed stages once each. Never publish an unverified or one-sided result."""
+    source = Path(source).resolve(strict=True)
+    directory = Path(directory).resolve()
+    native = Path(native).resolve(strict=True) if native is not None else None
+    prior = Path(prior).resolve(strict=True) if prior is not None else None
+    previous = Path(resume_from).resolve(strict=True) if resume_from is not None else None
+    references = [Path(p).resolve(strict=True) for p in references]
+    original = source.is_file() and source.suffix.lower() in ('.3mf', '.stl')
+    if original and (not native or prior):
+        raise ValueError('Use --native for 3MF/STL. An existing --prior requires its original mesh.')
+    if plate < 0 or (plate and (not original or source.suffix.lower() != '.3mf')):
+        raise ValueError('Only a 3MF accepts a nonzero plate number')
+    if not 1 <= timeout <= 86400:
+        raise ValueError('Provide a stage timeout from 1 to 86400 seconds')
+    if len(references) > 5:
+        raise ValueError('Choose up to five references')
+    inputs = _inputs(source)
+    if prior:
+        initial = Scene(source, prior=prior)
+        if initial.paint_groups:
+            raise ValueError('Use the named leaves before grouping as --prior')
+        inputs.append(_file(prior))
+        del initial
+    directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    manifest = dict(status='preparing', source=inputs, plate=plate, stages=[])
+    _write_manifest(directory, manifest)
+    watched = list(inputs)
+    if native:
+        manifest['native'] = _file(native)
+        watched.append(manifest['native'])
+    try:
+        if native:
+            _probe_writer(native, directory)
+        images, manifest['references'] = _snapshot_references(references, directory)
+        mesh = source if prior else _white_input(source, native, directory, plate)
+        topology = None
+        if original and source.suffix.lower() == '.3mf':
+            location = directory / 'import' / 'native'
+            watched.extend(_file(p) for p in sorted(location.iterdir()))
+            topology = read_topology(mesh, location)
+            manifest['nativeMapping'] = topology.metrics
+        if native:
+            if topology is not None:
+                check_editor_budget(len(topology.vertices), len(topology.faces))
+            else:
+                v, f, _ = load_mesh(mesh)
+                check_editor_budget(len(v), len(f))
+                del v, f, _
+        submitted = _inputs(mesh) + [_file(p) for p in images]
+        watched.extend(submitted)
+        manifest['modelInputs'] = submitted
+        manifest['status'] = 'exploring'
+        if previous:
+            manifest['resumeFrom'] = _file(previous / 'batch.json')
+        cached = _resume_stages(previous, manifest)
+
+        def stage(name, base=None, *, keep_parts=None):
+            _check_files(watched)
+            path = directory / name
+            grouping = name in ('assembly', 'family')
+            task = ADAPTIVE if name == 'base' else RELIEF if name == 'relief' else ''
+            expected = dict(inputs=submitted, model='gpt-6.3-astra', editReceipts=VERSION,
+                            prompt=prompt_for(task, organize_only=grouping, families=name == 'family',
+                                              keep_parts=keep_parts))
+            if base:
+                expected['prior'] = _file(base)
+            if keep_parts:
+                expected['keepParts'] = _file(keep_parts)
+            if grouping:
+                expected.update(organizeOnly=True, groupLayer=name)
+            row = dict(stage=name, status='running', timeout=timeout, inputs=expected)
+            manifest['stages'].append(row)
+            _write_manifest(directory, manifest)
+            started = monotonic()
+            try:
+                if name in cached:
+                    trace, expected = _resume_stage(previous, path, cached[name], expected)
+                    row.update(inputs=expected, replayedFrom=cached[name]['output'])
+                else:
+                    trace = runner(mesh, images, path, task, prior=base, timeout=timeout,
+                                   organize_only=grouping, families=name == 'family', keep_parts=keep_parts)
+                _check_files(watched)
+                scene = Scene(mesh, images, prior=base, keep_parts=keep_parts)
+                output = _audit_stage(path, scene, trace, len(images), expected, compare=False)
+                doc = _read(path / 'preview.json')
+                if grouping and any(step['operation'] not in ('undo', 'paint_groups') for step in doc['steps']):
+                    raise ValueError('Grouping changed the immutable leaves')
+                if name == 'relief':
+                    _verify_relief(Scene(mesh, prior=base), doc)
+                if name == 'base':
+                    source_code = scad(doc['steps'], allow_empty=True)
+                    if source_code:
+                        (path / 'constraints.scad').write_text(source_code, encoding='utf-8')
+                        row['constraints'] = _file(path / 'constraints.scad')
+                row.update(output=output, status='verified', calls=len(trace['calls']), replayed=name in cached,
+                           leaves=len(scene.names), groups=len(scene.paint_groups))
+                watched.append(output)
+                return path / 'preview.json'
+            except Exception as error:
+                row.update(status='failed', error=type(error).__name__)
+                raise
+            finally:
+                row['seconds'] = round(monotonic() - started, 3)
+                _write_manifest(directory, manifest)
+
+        if prior is None:
+            from cym_solid import solid_profile
+            solid_profile([[0, 0], [1, 0], [0, 1]], 0, 1)
+            prior = stage('base')
+        keep_parts = None
+        if relief:
+            manifest['relief'] = _relief_candidates(mesh, prior)
+            if manifest['relief']['candidates']:
+                keep_parts, prior = prior, stage('relief', prior)
+        # Both reviews start at exactly the same leaves. Neither gets to see its peer.
+        assembly = stage('assembly', prior, keep_parts=keep_parts)
+        family = stage('family', prior)
+        _check_files(watched)
+        if native:
+            manifest['status'] = 'exporting'
+            _write_manifest(directory, manifest)
+            target = directory / 'preview.3mf'
+            export_preview(native, mesh, assembly, target, group_unassigned=True,
+                           family_preview=family, native_topology=topology)
+            manifest['project'] = _file(target)
+        manifest['status'] = 'verified'
+        _write_manifest(directory, manifest)
+        return manifest
+    except Exception as error:
+        manifest.update(status='failed', error=type(error).__name__)
+        _write_manifest(directory, manifest)
+        raise
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('source', type=Path, help='One 3MF, STL, mesh JSON, or binary mesh directory')
+    cli.add_argument('directory', type=Path, help='New local directory for proofs and result')
+    cli.add_argument('--native', type=Path, help='CYM cargo test --lib executable, required for 3MF/STL')
+    cli.add_argument('--prior', type=Path, help='Start from a verified ungrouped preview of the supplied mesh')
+    cli.add_argument('--resume-from', type=Path, help='Recheck verified stages of an earlier run in the new directory')
+    cli.add_argument('--plate', type=int, default=0, help='Zero-based 3MF plate index')
+    cli.add_argument('--reference', dest='references', action='append', type=Path, default=[])
+    cli.add_argument('--timeout', type=int, default=1200, help='Wall-clock seconds per stage')
+    cli.add_argument('--no-relief', dest='relief', action='store_false', help='Keep existing detail boundaries')
+    print(json.dumps(paint_plan(**vars(cli.parse_args())), ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    main()

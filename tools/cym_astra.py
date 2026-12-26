@@ -98,6 +98,14 @@ its contrasting inlays, control elements, exposed hardware and attached accessor
 Use repeatedGeometry (shape matches, center positions and coordinate bands) to look for
 missing mates. Similarity does not prove identical use. Do not assume actual colors from white
 geometry, use recognizable surface roles as names and keep speculative leaves independent.
+Before submitting, check the largest named surface leaves by actual area. Consider how
+a painter lays down each main surface across pieces. Is the dominant garment, outer shell,
+body covering, trim run or frame fragmented over separate pieces? A material role may
+span separately named parts of a coordinated outfit, coordinated exterior panels, or
+repeated units. If the geometry supports a coherent common finish give all such base
+pieces one joint selection even when their shapes or part identities differ. Do not
+include contrasting accents, fasteners or controls merely because they are attached.
+A big standalone piece needs no group. Compare both sides before adding small pairs.
 Do not collapse the whole scene. Distinct, unrelated parts are not a useful group.
 Use set_paint_groups to replace the complete parent layer at once. Each existing leaf at
 most once. Omit standalone details. If nothing benefits, abstain. Check every group on the
@@ -111,8 +119,21 @@ def digest(path):
         return hashlib.file_digest(src, 'sha256').hexdigest()
 
 
+def prompt_for(task, *, organize_only=False, families=False, keep_parts=None):
+    if not (organize_only or families):
+        return PROMPT + task
+    review_prompt = FAMILIES if families else ORGANIZE
+    if keep_parts:
+        review_prompt += ('\nThe prefilled fixedParts are whole parts. Preserve each exact member set in '
+                          'every replacement. If there are no additional useful groups, inspect the '
+                          'existing grouped result from two directions and submit without an edit.')
+    return review_prompt
+
+
 def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=None, peer=None,
-        defer_renames=False, organize_only=False, families=False):
+        defer_renames=False, organize_only=False, families=False, keep_parts=None):
+    if keep_parts and (not organize_only or families):
+        raise ValueError('Only --organize can preserve physical parts')
     organize_only = organize_only or families
     if organize_only and (not prior or peer or assembly or defer_renames):
         raise ValueError('Organize requires an existing named preview and no other inputs except images')
@@ -124,7 +145,7 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
     work = directory/'work'
     work.mkdir()
     server = Path(__file__).resolve().with_name('cym_mcp.py')
-    args = ['-B', str(server), str(mesh), '--output', str(directory/'preview.json')]
+    args = ['-B', str(server), str(mesh), '--output', str(directory/'preview.json'), '--edit-receipts']
     if assembly:
         args.extend(['--assembly', str(assembly.resolve())])
     if prior:
@@ -135,7 +156,9 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
         args.append('--defer-renames')
     if organize_only:
         from cym_scene import Scene
-        original = Scene(mesh, prior=prior)
+        original = Scene(mesh, prior=prior, keep_parts=keep_parts)
+        if keep_parts:
+            args.extend(['--keep-parts', str(keep_parts.resolve(strict=True))])
         args.append('--organize')
     for ref in references:
         args.extend(['--reference', str(ref.resolve())])
@@ -147,12 +170,15 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
            '-c', config+'startup_timeout_sec=60', '-c', config+'tool_timeout_sec=120', '-']
     files = [mesh] if mesh.is_file() else [mesh/k for k in ('v', 'f', 'labels')]
     inputs = files + list(references) + ([assembly] if assembly else [])
-    review_prompt = FAMILIES if families else ORGANIZE
-    meta = dict(model='gpt-6.3-astra', effort='medium', prompt=review_prompt if organize_only else PROMPT+task,
+    request_prompt = prompt_for(task, organize_only=organize_only, families=families, keep_parts=keep_parts)
+    from cym_receipts import VERSION
+    meta = dict(editReceipts=VERSION, model='gpt-6.3-astra', effort='medium', prompt=request_prompt,
                 inputs=[dict(file=str(p), sha256=digest(p)) for p in inputs])
     if organize_only:
         meta['organizeOnly'] = True
         meta['groupLayer'] = 'family' if families else 'assembly'
+    if keep_parts:
+        meta['keepParts'] = dict(file=str(keep_parts.resolve()), sha256=digest(keep_parts))
     if prior:
         meta['prior'] = dict(file=str(prior.resolve()), sha256=digest(prior))
     if peer:
@@ -186,7 +212,7 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
     if code or len(submissions) != 1 or not (directory/'preview.json').exists():
         raise RuntimeError(f'No completed preview, see {directory}')
     preview = json.loads((directory/'preview.json').read_text())
-    for key in ('prior', 'peer'):
+    for key in ('prior', 'peer', 'keepParts'):
         if preview.get(key + 'Sha256') != meta.get(key, {}).get('sha256'):
             raise RuntimeError(f'Changed {key} preview, see {directory}')
     if preview['revision'] != submissions[0]['arguments']['revision'] or not preview['labels']:
@@ -197,6 +223,9 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
             raise RuntimeError('Unexpected edit during paint group review')
         if original.prior_digest != meta['prior']['sha256'] or digest(prior) != original.prior_digest:
             raise RuntimeError('Prior changed during paint group review')
+        if keep_parts and (digest(keep_parts) != original.parts_digest
+                           or original.parts_digest != meta['keepParts']['sha256']):
+            raise RuntimeError('Pre-refinement parts changed during review')
         _audit_stage(directory, original, result, len(references), meta, compare=False)
     return result
 
@@ -206,9 +235,11 @@ def main():
     parser.add_argument('mesh', type=Path)
     parser.add_argument('directory', type=Path, help='A new private directory for this run')
     parser.add_argument('--reference', type=Path, action='append', default=[])
+    parser.add_argument('--timeout', type=int, help='Wall-clock limit in seconds for this exploration')
     parser.add_argument('--assembly', type=Path)
     parser.add_argument('--prior', type=Path)
     parser.add_argument('--peer', type=Path)
+    parser.add_argument('--keep-parts', type=Path, help='Keep original part selections in --organize')
     from cym_character import STAGES, character_task
     intent = parser.add_mutually_exclusive_group(required=True)
     intent.add_argument('--task')
@@ -224,8 +255,12 @@ def main():
     parser.add_argument('--paint-groups', action='store_true',
                         help='Ask --adaptive to prioritize broad functional paint groups')
     opts = parser.parse_args()
+    if opts.timeout is not None and not 1 <= opts.timeout <= 86400:
+        parser.error('Choose a timeout from 1 to 86400 seconds')
     if (opts.organize or opts.families) and (not opts.prior or opts.peer or opts.assembly):
         parser.error('Both --organize and --families require --prior without --peer or --assembly')
+    if opts.keep_parts and not opts.organize:
+        parser.error('--keep-parts requires --organize')
     if opts.paint_groups and not opts.adaptive:
         parser.error('--paint-groups requires --adaptive')
     if opts.character == 'compare' and not opts.peer:
@@ -246,8 +281,10 @@ def main():
     except ValueError as exc:
         parser.error(str(exc))
     options = dict(assembly=opts.assembly, prior=opts.prior, peer=opts.peer)
+    if opts.timeout is not None:
+        options['timeout'] = opts.timeout
     if opts.organize or opts.families:
-        options.update(organize_only=True, families=opts.families)
+        options.update(organize_only=True, families=opts.families, keep_parts=opts.keep_parts)
     if opts.character == 'compare':
         options['defer_renames'] = True
     if opts.silhouettes or opts.adaptive:

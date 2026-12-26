@@ -73,9 +73,12 @@ def _snapshot_references(paths, directory):
 
 def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare):
     request = _read(directory / 'request.json')
-    for field in ('inputs', 'prior', 'peer'):
+    for field in ('inputs', 'prior', 'peer', 'keepParts', 'groupLayer'):
         if request.get(field) != inputs.get(field):
             raise ValueError(f'Request input mismatch: {field}')
+    for field in ('editReceipts', 'prompt', 'model'):
+        if field in inputs and request.get(field) != inputs[field]:
+            raise ValueError(f'Request provenance mismatch: {field}')
     if request.get('deferRenames', False) is not compare:
         raise ValueError('Request mode mismatch: deferRenames')
     if _read(directory / 'trace.json') != trace:
@@ -85,7 +88,7 @@ def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare):
     raw = output.read_bytes()
     output_snapshot = {'file': str(output), 'sha256': hashlib.sha256(raw).hexdigest()}
     preview = json.loads(raw, object_pairs_hook=unique_fields)
-    for field in ('prior', 'peer'):
+    for field in ('prior', 'peer', 'keepParts'):
         if preview.get(f'{field}Sha256') != inputs.get(field, {}).get('sha256'):
             raise ValueError(f'Output digest mismatch: {field}')
     if trace.get('timedOut'):
@@ -95,7 +98,8 @@ def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare):
     if request.get('organizeOnly', False) is not organizing:
         raise ValueError('Request mode mismatch: organizeOnly')
     audit_events(directory / 'events.jsonl', trace, preview, reference_count, compare=compare,
-                 organize_only=organizing)
+                 organize_only=organizing, receipts=request.get('editReceipts'),
+                 preview_digest=output_snapshot['sha256'])
 
     labels, names, groups, output_digest = read_layers(output, scene)
     if output_digest != output_snapshot['sha256']:
