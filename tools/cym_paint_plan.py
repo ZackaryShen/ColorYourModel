@@ -100,6 +100,44 @@ sides. Undo mistakes. Submit the current revision once even when abstaining. Men
 ambiguous or missing details. Avoid guessing materials or colors."""
 
 
+LOCAL_REVIEW = """Inspect the existing named white model for local paint details and assembly interfaces.
+Work independently from the visible geometry. Find the pose of each object with several
+complementary views, including the undersides. A missing side, detached pieces, support
+base or print orientation may be deliberate. Do not assume the object is whole.
+Use only inspect_panel_cuts with feature="fittings" or "relief", split_panel_cuts
+and undo for local refinements. Never change existing names or merge base parts.
+
+First identify substantial bodies by region_atlas, pick_surface and inspect_regions.
+For each likely cut end or joint on a substantial body call inspect_panel_cuts(label,
+feature="fittings"). Check at least one even if uncertain. A fitting can be a flat
+attachment face separate from a curved skin, a protruding joint including sidewalls,
+or a blind socket including walls and floor. They are useful separate selections when
+masking paint during assembly. Check every candidate against the actual white view.
+A flat cut with a continuous closed rim on a curved body is useful even when its
+mating part is missing. Name the actual surface. Do not assert an unseen connection.
+Small edge triangles alone need not disqualify a coherent selection. Decline ordinary
+facets, ambiguous ridges, or visible spill beyond the interface.
+For each, use its suggestedViews first with rotate_model, no filters. Add an
+oblique if needed. Call inspect_panel_cuts with feature="fittings", same label, one
+candidate ID and 2–4 fresh view_ids. Inspect BOTH the colored patch and the dark
+remainder. Split only a coherent ready surface. Re-query the parent on the new revision
+before considering another, never subdivide a fitting or reuse an old view.
+
+Then look for visible raised ornament or relief on a curved surface. Inspect with
+unfiltered white close-ups after using pick_surface to find the parent and XYZ.
+Keep the ornament near the center of each view. Use 2-3 close-ups from directions
+at least 30 degrees apart, with a clear margin of smooth skin around the entire
+ornament. In inspect_panel_cuts use feature="relief", label, view_ids and boxes,
+one inclusive [left,top,right,bottom] in each 768x768 image. This is a search window,
+not a traced boundary. Keep surrounding edges outside. Review the highlighted geometry.
+Do not split skin folds, anatomy, ordinary ridges, or ambiguous natural bumps as ornament.
+
+For accepted proposals call split_panel_cuts with distinct, concise functional names
+in the prior language. Check the updated view from other directions. Undo any spill.
+Conserve whole-part structure. Check the final unfiltered named and labels views and
+submit exactly once, even when abstaining. Note missed areas without guessing a score."""
+
+
 COLOR_REVIEW = """Check one or more photo-supported cuts inside the existing named parts.
 Start with describe_model, examine every reference_image and inspect_regions for scale and roles.
 Use inspect_color_cuts on the suggested reference with 2 to 4 current unfiltered views.
@@ -261,6 +299,20 @@ def _verify_structure(scene, prior, preview, trace, check):
     preserved_parts(scene, prior)
 
 
+def _verify_local(scene, prior, preview, trace):
+    from cym_paint_groups import preserved_parts
+    if not any(call['tool'] == 'inspect_panel_cuts' and call['status'] == 'completed'
+               and call['arguments'].get('feature') == 'fittings' for call in trace['calls']):
+        raise ValueError('Inspect fittings before submitting the local review')
+    for step in preview['steps']:
+        if step['operation'] == 'undo':
+            continue
+        if (step['operation'] != 'panel_cuts'
+                or step['parameters'].get('feature') not in ('fittings', 'relief')):
+            raise ValueError('Unexpected edit during local review')
+    return preserved_parts(scene, prior)[0]
+
+
 def _resume_stages(folder, manifest):
     if folder is None:
         return {}
@@ -273,7 +325,8 @@ def _resume_stages(folder, manifest):
         if item['status'] != 'verified':
             break
         name = item['stage']
-        if name in rows or name not in ('base', 'connections', 'relief', 'details', 'structure', 'assembly', 'family'):
+        if name in rows or name not in ('base', 'connections', 'relief', 'details', 'structure',
+                                        'local', 'assembly', 'family'):
             raise ValueError('Invalid stage history')
         rows[name] = item
     return rows
@@ -306,7 +359,7 @@ def _resume_stage(folder, path, row, expected):
 
 def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=None,
                timeout=1200, relief=True, review_colors=False, review_structure=False,
-               review_connections=False, resume_from=None, runner=run):
+               review_connections=False, review_local=False, resume_from=None, runner=run):
     """Run the fixed stages once each. Never publish an unverified or one-sided result."""
     source = Path(source).resolve(strict=True)
     directory = Path(directory).resolve()
@@ -369,7 +422,8 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
             _check_files(watched)
             path = directory / name
             grouping = name in ('assembly', 'family')
-            task = {'base': ADAPTIVE, 'relief': RELIEF, 'structure': STRUCTURE_REVIEW}.get(name, '')
+            task = {'base': ADAPTIVE, 'relief': RELIEF, 'structure': STRUCTURE_REVIEW,
+                    'local': LOCAL_REVIEW}.get(name, '')
             if name == 'connections':
                 task = CONNECTION_REVIEW + json.dumps(manifest['connectionCheck']['receivers'])
             if name == 'details':
@@ -411,6 +465,8 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
                     _verify_colors(initial_names, scene.names, doc, color_check)
                 if name == 'structure':
                     _verify_structure(scene, base, doc, trace, manifest['structureCheck'])
+                if name == 'local':
+                    row['refinedParents'] = len(_verify_local(scene, base, doc, trace))
                 if name == 'base':
                     source_code = scad(doc['steps'], allow_empty=True)
                     if source_code:
@@ -449,6 +505,11 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
             check = manifest['structureCheck'] = _structure_check(mesh, prior)
             if any(item['candidates'] for item in check.values()):
                 keep_parts, prior = keep_parts or prior, stage('structure', prior)
+        if review_local:
+            local = stage('local', prior)
+            if manifest['stages'][-1]['refinedParents']:
+                keep_parts = keep_parts or prior
+            prior = local
         # Both reviews start at exactly the same leaves. Neither gets to see its peer.
         assembly = stage('assembly', prior, keep_parts=keep_parts)
         family = stage('family', prior)
@@ -486,6 +547,8 @@ def main():
                      help='Check continuous tube ends before grouping or splitting the original parts')
     cli.add_argument('--review-structure', action='store_true',
                      help='Review folded supports, working faces and individual repeated parts')
+    cli.add_argument('--review-local', action='store_true',
+                     help='Inspect blind sockets, fitted ends and raised detail before forming groups')
     print(json.dumps(paint_plan(**vars(cli.parse_args())), ensure_ascii=False, indent=2))
 
 

@@ -84,6 +84,11 @@ class PaintPlanTests(unittest.TestCase):
                                           candidate=menu['candidates'][0]['candidate'])
                     self.assertTrue(check['ready'])
                     await request('extend_tube', proposal=check['proposal'])
+            elif path.name == 'local':
+                if self.corrupt != 'skip-menu':
+                    await request('inspect_panel_cuts', label=1, feature='fittings')
+                if self.corrupt == 'rename':
+                    await request('rename_regions', names={'Unexpected': 2})
             elif path.name == 'structure':
                 if self.corrupt != 'skip-menu':
                     await request('inspect_panel_cuts')
@@ -136,6 +141,23 @@ class PaintPlanTests(unittest.TestCase):
     def run_plan(self, dest=None):
         with patch('cym_solid.solid_profile'):
             return paint_plan(self.mesh, dest or self.dest, runner=self.explore)
+
+    def test_local_review_can_keep_a_white_model_intact_and_resume(self):
+        options = dict(runner=self.explore, relief=False, review_local=True)
+        with patch('cym_solid.solid_profile'):
+            result = paint_plan(self.mesh, self.dest, **options)
+            resumed = paint_plan(self.mesh, self.root / 'again', resume_from=self.dest, **options)
+        self.assertEqual([r['stage'] for r in result['stages']], ['base', 'local', 'assembly', 'family'])
+        self.assertTrue(all(r['replayed'] for r in resumed['stages']))
+        self.assertEqual([r['leaves'] for r in result['stages']], [3, 3, 3, 3])
+
+    def test_local_review_cannot_skip_the_evidence_or_replace_a_parent(self):
+        for problem in ('skip-menu', 'rename'):
+            self.corrupt = problem
+            with self.subTest(problem=problem), patch('cym_solid.solid_profile'):
+                with self.assertRaisesRegex(ValueError, 'local'):
+                    paint_plan(self.mesh, self.root / problem, runner=self.explore,
+                               relief=False, review_local=True)
 
     def test_optional_color_pass_and_resume(self):
         from PIL import Image
