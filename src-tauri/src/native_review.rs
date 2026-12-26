@@ -6,7 +6,7 @@ use std::path::Path;
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::export::threemf::{write_project_3mf, ProjectPlate, ProjectWritePurpose};
+use crate::export::threemf::write_review_project_3mf;
 use crate::mesh::exchange::validate_geometry;
 #[cfg(feature = "native-cli")]
 use crate::mesh::model::Segment;
@@ -163,18 +163,7 @@ pub(crate) fn read_review(path: &Path, plate: usize) -> Result<ImportedPlate, St
 }
 
 pub(crate) fn write_checked_review(mesh: &MeshModel, path: &Path) -> Result<ImportedPlate, String> {
-    write_project_3mf(
-        &[ProjectPlate {
-            name: "分区复核".into(),
-            mesh,
-        }],
-        0,
-        path,
-        None,
-        None,
-        ProjectWritePurpose::EngineeringSave,
-        &|_, _| {},
-    )?;
+    write_review_project_3mf(mesh, path)?;
     let opened = read_review(path, 0)?;
     let saved = &opened.mesh;
     compare_geometry(&mesh.vertices, &mesh.faces, saved)?;
@@ -190,6 +179,84 @@ pub(crate) fn write_checked_review(mesh: &MeshModel, path: &Path) -> Result<Impo
         }
     }
     Ok(opened)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::export::threemf::{write_project_3mf, ProjectPlate, ProjectWritePurpose};
+    use crate::threemf::opc::Package;
+    use crate::threemf::test_support::Fixture;
+
+    #[test]
+    fn review_preserves_local_vertices_and_standard_print_placement() {
+        let mesh = build_review_mesh(
+            ReviewGeometry {
+                vertices: vec![
+                    [-4., -2., -11288.696],
+                    [6., -2., 8301.156],
+                    [-4., 8., 5.],
+                    [6., 8., 5.],
+                ],
+                faces: vec![[0, 1, 2], [1, 3, 2]],
+            },
+            vec![1, 2],
+            ReviewMetadata {
+                names: vec!["First".into(), "Second".into()],
+                paint_groups: vec![PaintGroup { name: "Assembly".into(), members: vec![1, 2] }],
+                paint_families: vec![PaintGroup { name: "Family".into(), members: vec![1, 2] }],
+            },
+        ).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let previous = temp.path().join("legacy.3mf");
+        write_project_3mf(
+            &[ProjectPlate { name: "Legacy".into(), mesh: &mesh }],
+            0, &previous, None, None, ProjectWritePurpose::EngineeringSave, &|_, _| {},
+        ).unwrap();
+        let legacy = read_review(&previous, 0).unwrap();
+        assert_eq!(legacy.mesh.faces, mesh.faces);
+        assert_eq!(legacy.mesh.segment_labels, mesh.segment_labels);
+        let old_error = (legacy.mesh.vertices[1][2] - mesh.vertices[1][2]).abs();
+        assert_eq!(old_error, 0.0009765625);
+
+        let path = temp.path().join("review.3mf");
+        let review = write_checked_review(&mesh, &path).unwrap();
+        assert_eq!(review.mesh.vertices, mesh.vertices);
+
+        // A reader without CYM metadata must still use the standard build placement.
+        let read_without_cym = |path| {
+            let mut package = Package::open(path).unwrap();
+            let external = Fixture::new(&[
+                ("_rels/.rels", package.read("_rels/.rels").unwrap()),
+                ("3D/3dmodel.model", package.read("3D/3dmodel.model").unwrap()),
+            ]);
+            load_plate(external.path(), 0, &|_, _| {}).unwrap()
+        };
+        let external = read_without_cym(path.as_path());
+        let legacy_external = read_without_cym(previous.as_path());
+        assert_eq!(external.engineering_state, EngineeringState::Absent);
+        assert_eq!(external.mesh.faces, mesh.faces);
+        assert_eq!(external.mesh.vertices, legacy_external.mesh.vertices);
+
+        // A changed build pose must not pass the engineering placement check.
+        let mut package = Package::open(&path).unwrap();
+        let model = String::from_utf8(package.read("3D/3dmodel.model").unwrap()).unwrap();
+        let changed = model.replace("transform=\"1 0 0 0 1 0 0 0 1 ", "transform=\"1 0 0 0 1 0 0 0 2 ");
+        assert_ne!(model, changed);
+        let edited = Fixture::new(&[
+            ("_rels/.rels", package.read("_rels/.rels").unwrap()),
+            ("3D/3dmodel.model", changed.into_bytes()),
+            ("Metadata/cym/project.json", package.read("Metadata/cym/project.json").unwrap()),
+            ("Metadata/cym/plate_1.bin", package.read("Metadata/cym/plate_1.bin").unwrap()),
+            (
+                crate::export::project_state::REVIEW_LOCAL_GEOMETRY,
+                package.read(crate::export::project_state::REVIEW_LOCAL_GEOMETRY).unwrap(),
+            ),
+        ]);
+        let edited = load_plate(edited.path(), 0, &|_, _| {}).unwrap();
+        assert_eq!(edited.engineering_state, EngineeringState::Dropped);
+        assert_ne!(edited.mesh.vertices, mesh.vertices);
+    }
 }
 
 pub(crate) fn paint_groups(mesh: &MeshModel, layer: GroupLayer) -> &[PaintGroup] {

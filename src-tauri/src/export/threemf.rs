@@ -120,6 +120,12 @@ pub enum ProjectWritePurpose {
     PrintExport,
 }
 
+enum ProjectContent<'a> {
+    Standard,
+    MappedTexture(&'a TextureExportSnapshot),
+    Review,
+}
+
 /// All plates share one palette and one source preset snapshot.
 pub fn export_project_3mf(
     plates: &[ProjectPlate<'_>],
@@ -156,9 +162,26 @@ pub fn write_project_3mf(
         selection,
         source,
         purpose,
-        None,
+        ProjectContent::Standard,
         progress,
     )
+}
+
+pub(crate) fn write_review_project_3mf(mesh: &MeshModel, output_path: &Path) -> Result<(), String> {
+    write_project(
+        &[ProjectPlate {
+            name: "分区复核".into(),
+            mesh,
+        }],
+        0,
+        output_path,
+        None,
+        None,
+        ProjectWritePurpose::EngineeringSave,
+        ProjectContent::Review,
+        &|_, _| {},
+    )
+    .map(|_| ())
 }
 
 pub(crate) fn write_mapped_texture_3mf(
@@ -185,7 +208,7 @@ pub(crate) fn write_mapped_texture_3mf(
             None
         },
         ProjectWritePurpose::PrintExport,
-        Some(texture),
+        ProjectContent::MappedTexture(texture),
         progress,
     )
 }
@@ -197,9 +220,13 @@ fn write_project(
     selection: Option<&ExportSelection>,
     source: Option<&super::source_presets::SourcePresets>,
     purpose: ProjectWritePurpose,
-    texture: Option<&TextureExportSnapshot>,
+    content: ProjectContent<'_>,
     progress: &dyn Fn(f32, &str),
 ) -> Result<ProjectExportReport, String> {
+    let texture = match content {
+        ProjectContent::MappedTexture(texture) => Some(texture),
+        _ => None,
+    };
     if plates.is_empty() || active_index >= plates.len() {
         return Err("Project has no valid active plate".into());
     }
@@ -521,6 +548,7 @@ fn write_project(
     }
     let mut worlds = Vec::with_capacity(plates.len());
     let mut headers = Vec::with_capacity(plates.len());
+    let mut review_placement = [0.; 3];
     for (i, plate) in plates.iter().enumerate() {
         let origin = crate::threemf::plate_origin(i as u32 + 1, plates.len(), bed_width, bed_depth);
         let placement = placement_offset(
@@ -547,7 +575,23 @@ fn write_project(
         }
         let (history, history_truncated, history_kept) =
             project_state::encode_project_history(&plate.mesh.history);
-        let fingerprint = project_state::fingerprint_of(&world, &plate.mesh.faces);
+        let (vertices, fingerprint) =
+            if matches!(content, ProjectContent::Review) && placement != [0.; 3] {
+                review_placement = placement;
+                let raw = &plate.mesh.vertices;
+                let local = project_state::fingerprint_of(raw, &plate.mesh.faces);
+                entries.push((
+                    project_state::REVIEW_LOCAL_GEOMETRY.into(),
+                    serde_json::to_vec(&local).map_err(|error| error.to_string())?,
+                ));
+                (
+                    raw.clone(),
+                    project_state::translated_fingerprint(raw, &plate.mesh.faces, placement),
+                )
+            } else {
+                let fingerprint = project_state::fingerprint_of(&world, &plate.mesh.faces);
+                (world, fingerprint)
+            };
         headers.push(project_state::PlateStateHeader {
             plater_id: i as u32 + 1,
             name: plate.name.clone(),
@@ -556,7 +600,7 @@ fn write_project(
             history_truncated,
             placement_offset: placement,
         });
-        worlds.push(world);
+        worlds.push(vertices);
         entries.push((
             format!("Metadata/cym/plate_{}.bin", i + 1),
             project_state::encode_plate_state(plate.mesh),
@@ -631,6 +675,7 @@ fn write_project(
             &quantized.face_slots,
             definitions.is_some_and(|d| !d.is_empty()),
             anycubic.is_some(),
+            review_placement,
         )?.into_bytes(),
     ));
     entries.push((
@@ -639,6 +684,7 @@ fn write_project(
             plates,
             quantized.palette.len() + anycubic_recipes.len(),
             anycubic.is_some(),
+            review_placement,
         )
         .into_bytes(),
     ));
@@ -758,6 +804,7 @@ fn build_project_model_xml(
     slots: &[u8],
     has_native_slots: bool,
     anycubic: bool,
+    review_placement: [f32; 3],
 ) -> Result<String, String> {
     use std::fmt::Write;
     let encode_slot = if has_native_slots || anycubic {
@@ -809,13 +856,23 @@ fn build_project_model_xml(
     }
     xml.push_str("</resources><build>");
     for i in 0..plates.len() {
-        write!(xml, r#"<item objectid="{}" printable="1"/>"#, i + 1).unwrap();
+        write!(xml, r#"<item objectid="{}" printable="1""#, i + 1).unwrap();
+        if review_placement != [0.; 3] {
+            let [x, y, z] = review_placement.map(f64::from);
+            write!(xml, r#" transform="1 0 0 0 1 0 0 0 1 {x} {y} {z}""#).unwrap();
+        }
+        xml.push_str("/>");
     }
     xml.push_str("</build></model>");
     Ok(xml)
 }
 
-fn build_model_settings(plates: &[ProjectPlate<'_>], slots: usize, anycubic: bool) -> String {
+fn build_model_settings(
+    plates: &[ProjectPlate<'_>],
+    slots: usize,
+    anycubic: bool,
+    review_placement: [f32; 3],
+) -> String {
     use std::fmt::Write;
     let mut xml = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><config>"#);
     for (i, plate) in plates.iter().enumerate() {
@@ -839,8 +896,9 @@ fn build_model_settings(plates: &[ProjectPlate<'_>], slots: usize, anycubic: boo
         write!(xml,r#"<metadata key="locked" value="false"/><metadata key="filament_map_mode" value="Auto For Flush"/><metadata key="filament_maps" value="{}"/><model_instance><metadata key="object_id" value="{}"/><metadata key="instance_id" value="0"/><metadata key="identify_id" value="{}"/></model_instance></plate>"#,maps,i+1,i+1).unwrap();
     }
     xml.push_str("<assemble>");
+    let [x, y, z] = review_placement.map(f64::from);
     for i in 0..plates.len() {
-        write!(xml,r#"<assemble_item object_id="{}" instance_id="0" transform="1 0 0 0 1 0 0 0 1 0 0 0" offset="0 0 0"/>"#,i+1).unwrap();
+        write!(xml,r#"<assemble_item object_id="{}" instance_id="0" transform="1 0 0 0 1 0 0 0 1 {x} {y} {z}" offset="0 0 0"/>"#,i+1).unwrap();
     }
     xml.push_str("</assemble></config>");
     xml

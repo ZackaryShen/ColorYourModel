@@ -597,8 +597,31 @@ fn import_plate(
 ) -> Result<ImportedPlate, String> {
     let plater_id = group.plater_id.unwrap_or(index as u32 + 1);
 
-    let mut assembled = assemble::assemble(context.scene, group, context.settings)
-        .map_err(|error| format!("plate {plater_id}: {error}"))?;
+    let saved_plate = engineering_header
+        .and_then(|header| header.plates.iter().find(|plate| plate.plater_id == plater_id));
+    let local_fingerprint = saved_plate
+        .filter(|saved| context.plate_count == 1 && saved.placement_offset != [0.; 3])
+        .and_then(|_| {
+            package
+                .read_at_most(project_state::REVIEW_LOCAL_GEOMETRY, 4096)
+                .ok()
+        })
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let review = match (saved_plate, local_fingerprint) {
+        (Some(saved), Some(local)) => {
+            assemble::assemble_review(context.scene, group, context.settings, saved, local)
+                .map_err(|error| format!("plate {plater_id}: {error}"))?
+        }
+        _ => None,
+    };
+    let (review_mesh, mut assembled) = match review {
+        Some((local, world)) => (Some(local), world),
+        None => (
+            None,
+            assemble::assemble(context.scene, group, context.settings)
+                .map_err(|error| format!("plate {plater_id}: {error}"))?,
+        ),
+    };
     let budget = GeometryBudget::new(MAX_EDITOR_FACES);
     let (trees, face_count) = decode_paint(&assembled.paint, budget.faces)?;
     // Each split adds at most one vertex per additional triangle.
@@ -725,16 +748,17 @@ fn import_plate(
 
     let mut placement_offset = [0.; 3];
     if restore.state == EngineeringState::Restored {
-        if let Some(saved) = engineering_header.and_then(|header| {
-            header
-                .plates
-                .iter()
-                .find(|plate| plate.plater_id == plater_id)
-        }) {
+        if let Some(saved) = saved_plate {
             placement_offset = saved.placement_offset;
-            for vertex in &mut mesh.vertices {
-                for axis in 0..3 {
-                    vertex[axis] -= saved.placement_offset[axis];
+            if let Some(local) = review_mesh.filter(|local| {
+                local.vertices.len() == mesh.vertices.len() && local.faces == mesh.faces
+            }) {
+                mesh.vertices.copy_from_slice(&local.vertices);
+            } else {
+                for vertex in &mut mesh.vertices {
+                    for axis in 0..3 {
+                        vertex[axis] -= saved.placement_offset[axis];
+                    }
                 }
             }
         }

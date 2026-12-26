@@ -40,6 +40,8 @@ pub const CYM_FORMAT_VERSION: u32 = 1;
 /// `format_version`, not on this string.
 const PROJECT_APP: &str = "ColorYourModel";
 
+pub(crate) const REVIEW_LOCAL_GEOMETRY: &str = "Metadata/cym/review_local_geometry.json";
+
 /// The unit a project written before the `unit` field existed is assumed to
 /// be in. The 3MF exporter always writes millimetres.
 fn default_unit() -> String {
@@ -137,9 +139,28 @@ mod fingerprint_hash {
 /// intended call: canonicalisation happens inside, so both sides of a
 /// write/read round trip hash the same values.
 pub fn fingerprint_of(vertices: &[[f32; 3]], faces: &[[u32; 3]]) -> Fingerprint {
+    fingerprint_in_world(vertices, faces, |vertex| vertex)
+}
+
+/// A review project stores local vertices and puts its print placement in the build item.
+pub(crate) fn translated_fingerprint(
+    vertices: &[[f32; 3]],
+    faces: &[[u32; 3]],
+    placement: [f32; 3],
+) -> Fingerprint {
+    fingerprint_in_world(vertices, faces, |vertex| {
+        std::array::from_fn(|axis| canonical_component(vertex[axis]) + placement[axis])
+    })
+}
+
+fn fingerprint_in_world(
+    vertices: &[[f32; 3]],
+    faces: &[[u32; 3]],
+    world: impl Fn([f32; 3]) -> [f32; 3],
+) -> Fingerprint {
     let mut hash = FNV_OFFSET_BASIS;
-    for vertex in vertices {
-        for &component in vertex {
+    for &vertex in vertices {
+        for component in world(vertex) {
             hash = fnv1a_update(hash, &canonical_component(component).to_le_bytes());
         }
     }

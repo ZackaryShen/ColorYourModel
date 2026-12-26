@@ -20,6 +20,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::export::project_state::{
+    fingerprint_of, translated_fingerprint, Fingerprint, PlateStateHeader,
+};
+
 use super::assembly_hints::AuthoredPlacement;
 use super::model::{unit_scale, RawMesh, Scene, Transform};
 use super::plates::{ModelSettings, PlateGroup};
@@ -183,6 +187,45 @@ pub(super) fn assemble(
     )
 }
 
+/// Keep the original vertex order for a review project's verified print placement.
+pub(super) fn assemble_review<'a>(
+    scene: &'a Scene,
+    group: &PlateGroup,
+    settings: &ModelSettings,
+    header: &PlateStateHeader,
+    local_fingerprint: Fingerprint,
+) -> Result<Option<(&'a RawMesh, AssembledMesh)>, String> {
+    let shift = header.placement_offset;
+    if shift == [0.; 3] {
+        return Ok(None);
+    }
+    let mut placement = Transform::identity();
+    placement.0[9..].copy_from_slice(&shift);
+    let Some((mesh, object_id)) = single_verbatim_mesh(scene, group, placement) else {
+        return Ok(None);
+    };
+    if header.object_ids.as_slice() != [object_id]
+        || fingerprint_of(&mesh.vertices, &mesh.faces) != local_fingerprint
+        || translated_fingerprint(&mesh.vertices, &mesh.faces, shift) != header.fingerprint
+    {
+        return Ok(None);
+    }
+    AssemblyBudget::new(super::MAX_EDITOR_FACES).claim_mesh(mesh)?;
+    let vertices = mesh
+        .vertices
+        .iter()
+        .map(|point| std::array::from_fn(|axis| point[axis] + shift[axis]))
+        .collect();
+    let assembled = AssembledMesh {
+        vertices,
+        faces: mesh.faces.clone(),
+        paint: mesh.paint.clone(),
+        base_slots: vec![object_base(settings, object_id); mesh.faces.len()],
+        authored_placements: Vec::new(),
+    };
+    Ok(Some((mesh, assembled)))
+}
+
 fn assemble_with_budget(
     scene: &Scene,
     group: &PlateGroup,
@@ -193,7 +236,7 @@ fn assemble_with_budget(
         return Ok(AssembledMesh::default());
     }
     let mut budget = AssemblyBudget::from_geometry(geometry);
-    if let Some((mesh, object_id)) = single_verbatim_mesh(scene, group) {
+    if let Some((mesh, object_id)) = single_verbatim_mesh(scene, group, Transform::identity()) {
         budget.claim_mesh(mesh)?;
         let base = object_base(settings, object_id);
         return Ok(AssembledMesh {
@@ -234,16 +277,20 @@ fn object_base(settings: &ModelSettings, object_id: u32) -> Option<u8> {
 /// qualifies for the verbatim path. The object id is returned so the caller can
 /// resolve that object's base extruder.
 ///
-/// Qualifying means a single build item with the identity transform whose
+/// Qualifying means a single build item with the expected transform whose
 /// object is an inline mesh with no components, or a component-free leaf
 /// reached through exactly one identity component. No dedupe and no reordering
 /// happens on this path; the geometry fingerprint downstream depends on it.
-fn single_verbatim_mesh<'a>(scene: &'a Scene, group: &PlateGroup) -> Option<(&'a RawMesh, u32)> {
+fn single_verbatim_mesh<'a>(
+    scene: &'a Scene,
+    group: &PlateGroup,
+    transform: Transform,
+) -> Option<(&'a RawMesh, u32)> {
     let [index] = group.item_indices.as_slice() else {
         return None;
     };
     let item = scene.build.get(*index)?;
-    if item.transform != Transform::identity() {
+    if item.transform != transform {
         return None;
     }
     let part = build_part_key(scene, item.object_id).ok()?;
