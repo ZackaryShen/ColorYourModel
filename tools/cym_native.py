@@ -79,6 +79,23 @@ def prepare_white(native, source, plate, directory, timeout=300):
     return header
 
 
+def fuse_white(native, source, directory, timeout=600):
+    """Require explicit geometry voting support only when that operation was requested."""
+    protocol = _invoke(native, directory.parent, ['--protocol'], 30)
+    flags = protocol.get('capabilities')
+    if (not isinstance(flags, dict) or flags.get('fuseWhite') is not True
+            or not isinstance(protocol.get('operations'), list) or 'fuse-white' not in protocol['operations']):
+        raise RuntimeError('Build cym-native with fuse-white support before reviewing geometry votes')
+    receipt = _operation(native, directory, 'fuse-white', ['--input', source], timeout)
+    metrics = _json(_file(directory, 'metrics.json').read_bytes())
+    if (receipt.get('partitionMode') != 'q0' or metrics.get('partitionMode') != 'q0'
+            or _counts(receipt) != (metrics.get('inputVertexCount'), metrics.get('inputFaceCount'))
+            or type(receipt.get('regionCount')) is not int
+            or receipt['regionCount'] != metrics.get('regionCount')):
+        raise RuntimeError('Inconsistent native fusion report')
+    return metrics
+
+
 def _selections(report, counts, names, groups, families, labels):
     if report.get('engineeringState') != 'restored' or _counts(report) != counts:
         raise RuntimeError('Unrestored or inconsistent engineering project')

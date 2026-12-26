@@ -257,6 +257,13 @@ pub(crate) fn write_mesh_buffers(
     labels: impl Iterator<Item = u32>,
 ) -> Result<(), String> {
     write_geometry(dir, vertices, faces)?;
+    write_label_buffer(dir, labels)
+}
+
+pub(crate) fn write_label_buffer(
+    dir: &Path,
+    labels: impl Iterator<Item = u32>,
+) -> Result<(), String> {
     write_words(&dir.join("labels"), labels.map(u32::to_le_bytes))
 }
 

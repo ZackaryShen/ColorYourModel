@@ -16,14 +16,18 @@ use crate::native_review::{
 };
 use crate::threemf::load_plate_with_white_topology;
 
+#[path = "native_fuse_white.rs"]
+mod fuse_white;
+
 const PROTOCOL_VERSION: u8 = 1;
 const FORMAT_VERSION: u8 = 1;
-const OPERATIONS: [&str; 3] = ["prepare-white", "export-review", "readback-review"];
+const OPERATIONS: [&str; 4] = ["prepare-white", "export-review", "readback-review", "fuse-white"];
 const USAGE: &str = "cym-native --protocol
 cym-native --version
 cym-native prepare-white --input FILE --plate INDEX --out NEW_DIR
 cym-native export-review --geometry FILE --labels FILE --metadata FILE --out NEW_DIR
 cym-native readback-review --input FILE.3mf --plate INDEX --out NEW_DIR
+cym-native fuse-white --input WHITE_DIR --out NEW_DIR
 
 Plate indices start at zero. The output directory must be new.
 ";
@@ -49,6 +53,10 @@ enum Command {
         plate: usize,
         output: PathBuf,
     },
+    FuseWhite {
+        input: PathBuf,
+        output: PathBuf,
+    },
 }
 
 fn parse(mut arguments: impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -56,6 +64,7 @@ fn parse(mut arguments: impl Iterator<Item = OsString>) -> Result<Command, Strin
     let allowed: &[&str] = match command.to_str() {
         Some("prepare-white" | "readback-review") => &["--input", "--plate", "--out"],
         Some("export-review") => &["--geometry", "--labels", "--metadata", "--out"],
+        Some("fuse-white") => &["--input", "--out"],
         _ => return Err("Unknown command".into()),
     };
     let mut options = BTreeMap::new();
@@ -85,6 +94,12 @@ fn parse(mut arguments: impl Iterator<Item = OsString>) -> Result<Command, Strin
             geometry: path("--geometry")?,
             labels: path("--labels")?,
             metadata: path("--metadata")?,
+            output,
+        });
+    }
+    if command == "fuse-white" {
+        return Ok(Command::FuseWhite {
+            input: path("--input")?,
             output,
         });
     }
@@ -283,7 +298,8 @@ fn execute(command: Command) -> Result<Value, String> {
     let output = match &command {
         Command::Prepare { output, .. }
         | Command::Export { output, .. }
-        | Command::Readback { output, .. } => output,
+        | Command::Readback { output, .. }
+        | Command::FuseWhite { output, .. } => output,
     };
     if output.file_name().is_none() {
         return Err("Choose a new output directory".into());
@@ -297,6 +313,9 @@ fn execute(command: Command) -> Result<Value, String> {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    if let Command::FuseWhite { input, .. } = &command {
+        return fuse_white::execute(input, parent, output);
+    }
     let stage = tempfile::Builder::new()
         .prefix(".cym-native-")
         .tempdir_in(parent)
@@ -310,6 +329,7 @@ fn execute(command: Command) -> Result<Value, String> {
             ..
         } => export_review(geometry, labels, metadata, stage.path()),
         Command::Readback { input, plate, .. } => readback_review(input, *plate, stage.path()),
+        Command::FuseWhite { .. } => unreachable!("handled before legacy publication"),
     }?;
     let mut created = Vec::new();
     if let Err(error) = install_outputs(stage.path(), output, &mut created) {
@@ -346,6 +366,7 @@ pub fn run() -> ExitCode {
         [flag] if flag == "--protocol" => Ok(json!({
             "protocolVersion": PROTOCOL_VERSION, "version": env!("CARGO_PKG_VERSION"),
             "operations": OPERATIONS,
+            "capabilities": {"fuseWhite": true},
         })),
         _ => {
             let command = match parse(arguments.into_iter()) {
@@ -370,6 +391,21 @@ pub fn run() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_fuse_white_paths_and_rejects_non_white_options() {
+        let parse_args = |args: &[&str]| parse(args.iter().map(OsString::from));
+        assert!(matches!(
+            parse_args(&["fuse-white", "--input", "white path", "--out", "new dir"]),
+            Ok(Command::FuseWhite { input, output })
+                if input == Path::new("white path") && output == Path::new("new dir")
+        ));
+        assert!(parse_args(&["fuse-white", "--input", "white"]).is_err());
+        assert!(parse_args(&[
+            "fuse-white", "--input", "white", "--out", "new", "--plate", "0"
+        ])
+        .is_err());
+    }
 
     fn review_inputs(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
         let geometry = root.join("geometry.json");
