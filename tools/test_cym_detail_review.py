@@ -111,6 +111,8 @@ class DetailReviewTests(unittest.TestCase):
             blocks = await server.call_tool("inspect_surface_detail", args)
             data = json.loads(blocks[0].text)
             self.assertTrue(data["ready"], data)
+            self.assertTrue(data["query"]["extendMouth"])
+            self.assertEqual(data["proof"]["wallExtension"]["added"], 0)
             result = dict(content=[x.model_dump() for x in blocks])
             receipt = verify_review(args, data, result, {})
             with self.assertRaises(ValueError):
@@ -134,6 +136,16 @@ class DetailReviewTests(unittest.TestCase):
             )
 
         asyncio.run(check())
+
+    def test_legacy_bore_replay_does_not_silently_change_the_extent(self):
+        from cym_detail_review import _proposal
+
+        s, expected = self.scene("through")
+        query = dict(kind="bore", parent=3)
+        with patch("cym_bore_extension.extend_bore", side_effect=AssertionError):
+            _, _, old_token = _proposal(s, query)
+            out = s.modify("surface_detail", query=query, proposal=old_token, name="Bore")
+        np.testing.assert_array_equal(np.flatnonzero(s.regions.labels == out["label"]), expected)
 
     def test_axis_uncertainty_low_pixels_and_budget_are_preview_only(self):
         s, expected = self.scene("through")

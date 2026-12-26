@@ -14,6 +14,9 @@ def _query(scene, kind, parent, view_id, pixel):
     if type(parent) is not int or parent not in scene.names:
         raise ValueError("Choose a single named parent")
     query = dict(kind=kind, parent=parent)
+    if kind == "bore":
+        # Persist the policy in the operation so core-only previews still replay.
+        query["extendMouth"] = True
     if kind == "bore" and view_id is None and pixel is None:
         return query
     meta = scene.frames.get(view_id)
@@ -50,6 +53,11 @@ def _compute(scene, query):
             direction_world=query.get("direction"),
             search=True,
         )
+        if query.get("extendMouth") is True and _sufficient(kind, result.report):
+            from cym_bore_extension import extend_bore
+
+            wall, extra = extend_bore(scene.v, scene.f, scope, result.face_ids, result.report)
+            return wall, dict(result.report, wallExtension=extra)
         return result.face_ids, result.report
     if kind != "outer_band":
         raise ValueError("Unsupported surface detail")
@@ -77,10 +85,18 @@ def _proposal(scene, query):
 
 def _sufficient(kind, proof):
     if kind == "bore":
+        growth = proof.get("wallExtension", {})
         return (
             proof.get("status") == "verified"
             and proof.get("adjacentRay", {}).get("status") == "corroborated"
             and proof.get("assemblyRay", {}).get("status") == "clear"
+            and (
+                not growth.get("added")
+                or (
+                    growth.get("status") == "extended"
+                    and growth.get("assemblyRay", {}).get("status") == "clear"
+                )
+            )
         )
     return kind == "outer_band" and proof.get("status") == "candidate"
 
