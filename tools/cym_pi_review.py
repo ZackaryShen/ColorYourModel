@@ -32,6 +32,16 @@ def _assistant(events, provider, model):
         kind = item.get("type")
         if kind in ("tool_execution_start", "tool_execution_end"):
             raise ValueError("Pi tools must be disabled")
+        if kind in ("message_start", "message_update"):
+            update = item.get("assistantMessageEvent")
+            partial = update.get("partial") if isinstance(update, dict) else None
+            for message in (item.get("message"), partial):
+                if not isinstance(message, dict) or message.get("role") != "assistant":
+                    continue
+                for field, expected in (("provider", provider), ("model", model)):
+                    value = message.get(field)
+                    if isinstance(value, str) and value.strip() and value != expected:
+                        raise ValueError("Pi switched providers or models")
         if kind == "message_end" and item.get("message", {}).get("role") == "assistant":
             messages.append(item["message"])
     if len(messages) != 1 or messages[0].get("stopReason") != "stop":

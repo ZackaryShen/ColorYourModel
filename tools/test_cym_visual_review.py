@@ -19,6 +19,7 @@ from cym_visual_review import (
     parse_reply,
     validate,
 )
+from PIL import Image
 
 
 def _bends(v, f, labels, *, parent, named):
@@ -89,6 +90,7 @@ class VisualReviewTests(unittest.TestCase):
         self.assertEqual(result["revision"], 1)
         self.assertEqual(result["errors"], 2)
         self.assertEqual(json.loads((self.out / "verified.json").read_text()), result)
+        self.assertEqual(result["output"]["file"], str(self.out.resolve() / "preview.json"))
         preview = json.loads((self.out / "preview.json").read_text())
         self.assertEqual(preview["labels"], [2, 2, 1, 1, 3, 3])
         self.assertEqual(len(preview["steps"][0]["parameters"]["cameras"]), 4)
@@ -104,6 +106,37 @@ class VisualReviewTests(unittest.TestCase):
         )
         self.assertEqual((result["revision"], result["errors"]), (0, 2))
         self.assertEqual(json.loads((self.out / "preview.json").read_text())["steps"], [])
+
+    def _rotations(self):
+        events = (self.out / "events.jsonl").read_text().splitlines()
+        calls = [json.loads(line)["item"] for line in events]
+        return [call["arguments"] for call in calls if call["tool"] == "rotate_model"]
+
+    def test_repeated_free_views_can_finish_with_a_fresh_named_partition(self):
+        views = [[10, 27], [82, 47], [161, -39], [319, -46]]
+        result = self.review(
+            *([{"action": "look", "views": views}] * 6), {"action": "finish"}, {"action": "finish"}
+        )
+        self.assertEqual((result["turns"], result["revision"], result["errors"]), (7, 0, 0))
+        latest = self._rotations()[-8:]
+        self.assertEqual([row["mode"] for row in latest], ["solid"] * 4 + ["named"] * 4)
+        self.assertEqual([[row["azimuth"], row["elevation"]] for row in latest], views * 2)
+        self.assertEqual([row["zoom"] for row in latest[:4]], [row["zoom"] for row in latest[4:]])
+        with Image.open(self.out / "07.jpg") as card:
+            self.assertEqual(card.size, (1280, 2560))
+
+    def test_last_turn_expires_proposal_and_names_its_custom_angles(self):
+        views = [[10, 45], [190, -45]]
+        result = self.review(
+            {"action": "panels", "label": 1, "ids": [1, 2], "views": views},
+            {"action": "finish"},
+            {"action": "finish"},
+        )
+        self.assertEqual((result["revision"], result["errors"]), (0, 1))
+        latest = self._rotations()[-2:]
+        self.assertTrue(all(row["mode"] == "named" for row in latest))
+        self.assertEqual([[row["azimuth"], row["elevation"]] for row in latest], views)
+        self.assertIn('"expired":true', (self.out / "03.txt").read_text())
 
     def test_skip_and_undo_leave_native_labels_intact(self):
         result = self.review(
@@ -124,9 +157,27 @@ class VisualReviewTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Input changed"):
             asyncio.run(explore(self.mesh, self.prior, self.out, "example/test", replace_source, turns=2))
+        self.assertFalse((self.out / "preview.json").exists())
         self.assertFalse((self.out / "verified.json").exists())
         with self.assertRaises(FileExistsError):
             self.review({"action": "finish"}, {"action": "finish"})
+
+    def test_replay_failure_does_not_publish_the_private_candidate(self):
+        def reject(directory, *_args, **_kwargs):
+            self.assertNotEqual(directory, self.out)
+            self.assertTrue((directory / "preview.json").is_file())
+            self.assertTrue((directory / "events.jsonl").samefile(self.out / "events.jsonl"))
+            self.assertFalse((self.out / "preview.json").exists())
+            raise ValueError("Rejected replay")
+
+        with (
+            patch("cym_visual_review._audit_stage", side_effect=reject),
+            self.assertRaisesRegex(ValueError, "Rejected replay"),
+        ):
+            self.review({"action": "finish"}, {"action": "finish"})
+        self.assertFalse((self.out / "preview.json").exists())
+        self.assertFalse((self.out / "verified.json").exists())
+        self.assertEqual(list(self.out.glob(".pending-*")), [])
 
     def test_json_envelope_has_no_escape_to_tools(self):
         for raw in [

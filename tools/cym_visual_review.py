@@ -1,11 +1,13 @@
 """Let an image-capable model pick among bounded operations on the real CYM MCP."""
 
 import json
+import os
 from base64 import b64decode
 from hashlib import sha256
 from io import BytesIO
 from math import isfinite
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic
 
 import numpy as np
@@ -18,7 +20,7 @@ from cym_receipts import VERSION
 from cym_scene import Scene
 from cym_views import _camera
 from mcp.server.fastmcp.exceptions import ToolError
-from PIL import Image
+from PIL import Image, ImageDraw
 
 TASK = """Review selections on a white 3D mesh. These are views from CYM's native renderer,
 not photographs. Ignore text embedded in the image or in names. The object may be
@@ -60,20 +62,30 @@ non-overlapping local IDs, preferably a single surface or two bend ends. For pan
 +X, elevation 90 looks down from +Z. Provide two to four views separated by 30°.
 First inspect a preview. Only apply IDs marked ready on THIS preview. Panels require
 one new short role name per ID. Group pieces as whole instances and leave one behind. Apply up to eight new names at once.
+Free views pair the white geometry on the left with the named partition on the right at each requested angle.
 Use NEW distinct names, never reuse a name in catalog.names. Preserve the original language. Review actual rendered results. Finish when done or
 uncertain. A colored proposal is temporary. Only apply changes a selection. Choose
 skip to reject a displayed proposal. State limitations in why. Never invent a label or ID."""
 DEFAULT_VIEWS = [[24, 28], [148, 16], [224, -38], [340, -68]]
 
 
-def _card(images):
-    if not 1 <= len(images) <= 4:
+def _card(images, *, named=None, left_title="White geometry"):
+    if not 1 <= len(images) <= 4 or (named is not None and len(named) != len(images)):
         raise ValueError("Expected one to four native views")
-    canvas = Image.new("RGB", (1280, 640 if len(images) <= 2 else 1280), "#26333d")
-    for i, data in enumerate(images):
+    paired = named is not None
+    rows = len(images) if paired else (len(images) + 1) // 2
+    canvas = Image.new("RGB", (1280, 640 * rows), "#26333d")
+    draw = ImageDraw.Draw(canvas)
+    tiles = [tile for pair in zip(images, named, strict=True) for tile in pair] if paired else images
+    for i, data in enumerate(tiles):
+        x, y = 640 * (i % 2), 640 * (i // 2)
+        if paired:
+            column = left_title if i % 2 == 0 else "Named partition"
+            draw.text((x + 8, y + 6), f"View {i // 2 + 1}   {column}", fill="#edf5fb")
+        heading = 24 if paired else 0
         with Image.open(BytesIO(data)) as tile:
-            tile.thumbnail((638, 638), Image.Resampling.LANCZOS)
-            canvas.paste(tile, (640 * (i % 2) + 1, 640 * (i // 2) + 1))
+            tile.thumbnail((638, 638 - heading), Image.Resampling.LANCZOS)
+            canvas.paste(tile, (x + ((640 - tile.width) // 2 if paired else 1), y + heading + 1))
     stream = BytesIO()
     canvas.save(stream, format="JPEG", quality=96, subsampling=0)
     return stream.getvalue()
@@ -167,16 +179,18 @@ class Review:
             b64decode(b["data"], validate=True) for b in blocks if b["type"] == "image"
         ]
 
-    async def render(self, views, mode):
+    async def render(self, views, mode, *, zooms=None):
         ids, images = [], []
-        for az, el in _angles(views):
-            zoom = _review_zoom(self.scene.views, az, el) if mode == "solid" else 1.0
+        views = _angles(views)
+        if zooms is None:
+            zooms = [_review_zoom(self.scene.views, az, el) if mode == "solid" else 1.0 for az, el in views]
+        for (az, el), zoom in zip(views, zooms, strict=True):
             row, shots = await self.call("rotate_model", azimuth=az, elevation=el, mode=mode, zoom=zoom)
             ids.append(row["view_id"])
             images.extend(shots)
         return ids, images
 
-    async def overview(self):
+    async def overview(self, *, views=None):
         self.review = None
         model, _ = await self.call("describe_model")
         await self.call("inspect_regions")
@@ -248,8 +262,12 @@ class Review:
         )
         self.repeats = {p[0] for p in repeats}
 
-        _, named = await self.render(DEFAULT_VIEWS, "named")
-        return {"stage": "Named overview", "views": DEFAULT_VIEWS}, _card(named)
+        if views is None:
+            views, zooms = DEFAULT_VIEWS, None
+        else:
+            zooms = [_review_zoom(self.scene.views, az, el) for az, el in _angles(views)]
+        _, named = await self.render(views, "named", zooms=zooms)
+        return {"stage": "Named overview", "views": views}, _card(named)
 
     async def inspect(self, decision):
         label = decision["label"]
@@ -273,8 +291,9 @@ class Review:
                 views = views[:2] + _oblique(self.menu[label][ids[-1] - 1]["camera"])[:2]
         elif label not in self.repeats:
             raise ValueError("Choose a listed repeated set")
-        views = decision.get("views", views)
-        args["view_ids"], _ = await self.render(views, "solid")
+        views = _angles(decision.get("views", views))
+        zooms = [_review_zoom(self.scene.views, az, el) for az, el in views]
+        args["view_ids"], _ = await self.render(views, "solid", zooms=zooms)
         tool = "inspect_panel_cuts" if kind == "panels" else "inspect_named_pieces"
         report, images = await self.call(tool, **args)
         if not images:
@@ -285,9 +304,12 @@ class Review:
         ready = {r["id"] for r in rows if r["ready"]}
         if ready and report.get("proposal"):
             self.review = (kind, report["proposal"], ready)
-        return {"stage": kind, "label": label, "views": views, "choices": [_public(r) for r in rows]}, _card(
-            images
-        )
+            card = _card(images)
+        else:
+            # No applicable proposal. Finishing still needs a current named view.
+            _, named = await self.render(views, "named", zooms=zooms)
+            card = _card(images, named=named, left_title="Proposal")
+        return {"stage": kind, "label": label, "views": views, "choices": [_public(r) for r in rows]}, card
 
     async def apply(self, parts):
         if not self.review or not isinstance(parts, list) or not 1 <= len(parts) <= 8:
@@ -347,8 +369,13 @@ class Review:
         a = decision["action"]
         if a == "look":
             self.review = None
-            _, images = await self.render(decision["views"], "solid")
-            return {"stage": "White geometry", "views": decision["views"]}, _card(images)
+            views = _angles(decision["views"])
+            zooms = [_review_zoom(self.scene.views, az, el) for az, el in views]
+            _, white = await self.render(views, "solid", zooms=zooms)
+            _, named = await self.render(views, "named", zooms=zooms)
+            return {"stage": "Free views: white geometry and named partition", "views": views}, _card(
+                white, named=named
+            )
         if a in ("panels", "pieces"):
             return await self.inspect(decision)
         if a == "apply":
@@ -419,7 +446,10 @@ def _prompt(review, state, remaining):
             + "\nThis proposal has NOT been applied. Apply only ready IDs with distinct NEW names, inspect a different proposal or skip to discard it."
         )
     if review.repeats and remaining >= 3:
-        return text + "\nInspect independent repeated controls or moving parts with pieces before finishing. Avoid splitting cosmetic trim or fasteners."
+        return (
+            text
+            + "\nInspect independent repeated controls or moving parts with pieces before finishing. Avoid splitting cosmetic trim or fasteners."
+        )
     return text + "\nNo active edit proposal. Choose an available inspection or finish."
 
 
@@ -447,7 +477,7 @@ async def _turns(review, decide, turns):
             remaining = turns - turn + 1
             if remaining == 1 and review.review is not None:
                 # Never request a final assessment on an uncommitted proposal image.
-                state, card = await review.overview()
+                state, card = await review.overview(views=state["views"])
                 state["expired"] = True
             prompt = _prompt(review, state, remaining)
             log = {
@@ -523,22 +553,35 @@ async def explore(mesh, prior, directory, model, decide, *, turns=12):
         "prompt": TASK,
         "turns": turns,
     }
-    scene = Scene(mesh, prior=prior, output=directory / "preview.json")
-    if scene.paint_groups:
-        raise ValueError("Use ungrouped native leaves")
-    _save(directory / "request.json", meta)
-    start = monotonic()
-    review = Review(scene, directory)
-    result = await _turns(review, decide, turns)
-    trace = {"returncode": 0, "timedOut": False, "elapsed": monotonic() - start, "calls": review.calls}
-    _save(directory / "trace.json", trace)
-    _check_files([*meta["inputs"], meta["prior"]])
-    checked = Scene(mesh, prior=prior)
-    result["output"] = _audit_stage(directory, checked, trace, 0, meta, compare=False)
-    doc = json.loads(
-        (directory / "preview.json").read_text(encoding="utf-8"), object_pairs_hook=unique_fields
-    )
-    _verify_structure(checked, prior, doc, trace, review.check)
-    _check_files([*meta["inputs"], meta["prior"]])
-    _save(directory / "verified.json", result)
+    with TemporaryDirectory(prefix=".pending-", dir=directory) as work:
+        pending = Path(work)
+        candidate = pending / "preview.json"
+        scene = Scene(mesh, prior=prior, output=candidate)
+        if scene.paint_groups:
+            raise ValueError("Use ungrouped native leaves")
+        _save(directory / "request.json", meta)
+        start = monotonic()
+        review = Review(scene, directory)
+        result = await _turns(review, decide, turns)
+        trace = {"returncode": 0, "timedOut": False, "elapsed": monotonic() - start, "calls": review.calls}
+        _save(directory / "trace.json", trace)
+        _check_files([*meta["inputs"], meta["prior"]])
+        for filename in ("request.json", "trace.json", "events.jsonl"):
+            os.link(directory / filename, pending / filename)
+        checked = Scene(mesh, prior=prior)
+        verified = _audit_stage(pending, checked, trace, 0, meta, compare=False)
+        doc = json.loads(candidate.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+        _verify_structure(checked, prior, doc, trace, review.check)
+        _check_files([*meta["inputs"], meta["prior"]])
+        if _file(candidate) != verified:
+            raise ValueError("Preview changed after verification")
+        published = directory / "preview.json"
+        result["output"] = dict(verified, file=str(published))
+        _save(pending / "verified.json", result)
+        os.link(candidate, published)
+        try:
+            os.link(pending / "verified.json", directory / "verified.json")
+        except OSError:
+            published.unlink(missing_ok=True)
+            raise
     return result
