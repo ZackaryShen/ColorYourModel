@@ -142,6 +142,9 @@ class PieceRowReviewTests(unittest.TestCase):
         self.assertFalse(report["proposal"])
         with self.assertRaises(ValueError):
             accept_piece_row(scene, "f" * 64, "Rail")
+        auto, _, _ = self.inspect(scene)
+        self.assertTrue(auto["ready"], auto["remainderVisiblePixels"])
+        self.assertTrue(all(n > 0 for n in auto["remainderVisiblePixels"]))
         wide = [
             {"azimuth": az, "elevation": 55.0, "focus": [0.0, 4.0, 0.0], "zoom": 0.68} for az in (10.0, 65.0)
         ]

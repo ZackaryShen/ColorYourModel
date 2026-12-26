@@ -514,15 +514,19 @@ def _directional_hints(pieces, geometry):
     return hints
 
 
-def _camera_review(vertices, faces, row, work):
+def _camera_review(vertices, faces, labels, row, work):
     pieces = [row[2][i] for i in row[1].members]
     geometry = row[1]
-    point_ids = np.unique(faces[np.concatenate([p.native for p in pieces])])
     # Large scenes retain fit-based hints; the optional small native raster
     # can attest practical visibility on modest inputs within a separate budget.
     if len(faces) > _MAX_CAMERA_SCENE_FACES or len(vertices) > _MAX_CAMERA_SCENE_VERTICES:
         return _directional_hints(pieces, geometry), {"status": "scene_budget"}
     overlay = np.zeros(len(faces), dtype=np.uint8)
+    # The parent can include another row across the object. Its residual faces
+    # need two visible views just as much as the numbered members do.
+    parent = labels == pieces[0].parent
+    point_ids = np.unique(faces[parent])
+    overlay[parent] = len(pieces) + 1
     for rank, piece in enumerate(pieces, 1):
         overlay[piece.native] = rank
     options, fallback = [], []
@@ -541,7 +545,9 @@ def _camera_review(vertices, faces, row, work):
             if pixels is None:
                 continue
             if pixels.sum():
-                supported = dict(hint, zoom=wider, probePixelsByMember=pixels.tolist())
+                supported = dict(hint, zoom=wider, probePixelsByMember=pixels[: len(pieces)].tolist())
+                if len(pixels) > len(pieces):
+                    supported["probeRemainderPixels"] = int(pixels[-1])
                 options.append((supported, direction, pixels))
             break
     pairs = []
@@ -549,11 +555,13 @@ def _camera_review(vertices, faces, row, work):
         if first[1] @ second[1] > np.cos(np.deg2rad(30.0)):
             continue
         floor = np.minimum(first[2], second[2])
-        score = int(np.count_nonzero(floor >= 2)), int(floor.sum())
+        count = int(np.count_nonzero(floor[: len(pieces)] >= 2))
+        rest = len(floor) == len(pieces) or floor[-1] >= 2
+        score = (count == len(pieces) and bool(rest), count, bool(rest), int(floor[: len(pieces)].sum()))
         pairs.append((score, first[0], second[0]))
     if pairs:
         score, a, b = max(pairs, key=lambda value: value[0])
-        return [a, b], {"status": "observed", "membersSeenTwice": score[0], "probeSize": _CAMERA_SIZE}
+        return [a, b], {"status": "observed", "membersSeenTwice": score[1], "probeSize": _CAMERA_SIZE}
     if len(fallback) < 2:
         return _directional_hints(pieces, geometry), {"status": "camera_budget"}
     return fallback[:2], {"status": "insufficient_views"}
@@ -692,7 +700,7 @@ def propose_piece_rows(vertices, faces, labels, *, parent=None, camera_hints=Tru
     for option in rows[:_MAX_ROWS]:
         row = option[0]
         if camera_hints:
-            row["cameraHints"], row["cameraEvidence"] = _camera_review(vertices, faces, option, work)
+            row["cameraHints"], row["cameraEvidence"] = _camera_review(vertices, faces, labels, option, work)
         retained.append(row)
     return retained, {
         "status": "alignment_budget" if work.limited else "piece_budget" if limited else "ok",
