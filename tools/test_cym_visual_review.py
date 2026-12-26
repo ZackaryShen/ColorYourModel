@@ -1,0 +1,211 @@
+"""Bounded vision actions use the same MCP calls, render checks and native replay as Astra."""
+
+import asyncio
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+from cym_pi_review import _assistant, _backend, pi_reviewer
+from cym_scene import Scene
+from cym_visual_review import (
+    _angles,
+    _oblique,
+    _review_zoom,
+    explore,
+    parse_reply,
+    validate,
+)
+
+
+def _bends(v, f, labels, *, parent, named):
+    if len(named) != 1:
+        return [], {"status": "ok"}
+    return [
+        (
+            np.array([i, i + 1], np.uint32),
+            {
+                "parent": 1,
+                "method": "bend_end",
+                "family": "turn",
+                "normalWorld": [0, 0, z],
+                "areaFraction": 1 / 3,
+            },
+        )
+        for i, z in [(0, 1), (4, -1)]
+    ], {"status": "ok"}
+
+
+class VisualReviewTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.mesh = root / "mesh.json"
+        self.prior = root / "prior.json"
+        self.out = root / "output"
+        vertices = [[x, y, 0] for y in (-1, 1) for x in range(4)]
+        faces = [pair for i in range(3) for pair in ([i, i + 1, i + 4], [i + 1, i + 5, i + 4])]
+        self.mesh.write_text(json.dumps({"vertices": vertices, "faces": faces, "labels": [1] * 6}))
+        self.prior.write_text(
+            json.dumps(
+                {"meshSha256": Scene(self.mesh).fingerprint, "labels": [1] * 6, "names": {"1": "Middle"}}
+            )
+        )
+        stub = patch("cym_panel_review._generate", side_effect=_bends)
+        self.addCleanup(stub.stop)
+        stub.start()
+
+    @staticmethod
+    def _actions(*items):
+        items = iter(items)
+
+        def decide(prompt, card):
+            if not card.startswith(b"\xff\xd8") or not card.endswith(b"\xff\xd9"):
+                raise ValueError("Expected a native review card")
+            action = next(items)
+            return json.dumps({**action, "why": "Reviewed visible boundaries"})
+
+        return decide
+
+    def review(self, *actions):
+        return asyncio.run(
+            explore(
+                self.mesh, self.prior, self.out, "example/test", self._actions(*actions), turns=len(actions)
+            )
+        )
+
+    def test_collision_can_be_fixed_without_losing_oblique_proof(self):
+        result = self.review(
+            {"action": "panels", "ids": [1, 2], "label": 1},
+            {"action": "finish"},
+            {"action": "apply", "parts": [{"name": "MIDDLE", "ids": [1]}]},
+            {"action": "apply", "parts": [{"name": "A", "ids": [1]}, {"name": "B", "ids": [2]}]},
+            {"action": "finish"},
+        )
+        self.assertEqual(result["revision"], 1)
+        self.assertEqual(result["errors"], 2)
+        self.assertEqual(json.loads((self.out / "verified.json").read_text()), result)
+        preview = json.loads((self.out / "preview.json").read_text())
+        self.assertEqual(preview["labels"], [2, 2, 1, 1, 3, 3])
+        self.assertEqual(len(preview["steps"][0]["parameters"]["cameras"]), 4)
+        self.assertEqual(json.loads(self.prior.read_text())["labels"], [1] * 6)
+
+    def test_rotation_revokes_proposal_and_no_raw_face_or_file_commands(self):
+        result = self.review(
+            {"action": "panels", "ids": [1, 2], "label": 1},
+            {"action": "look", "views": [[10, 50], [45, -60]]},
+            {"action": "apply", "parts": [{"name": "Stale", "ids": [1]}]},
+            {"action": "finish", "file": "unexpected"},
+            {"action": "finish"},
+        )
+        self.assertEqual((result["revision"], result["errors"]), (0, 2))
+        self.assertEqual(json.loads((self.out / "preview.json").read_text())["steps"], [])
+
+    def test_skip_and_undo_leave_native_labels_intact(self):
+        result = self.review(
+            {"action": "panels", "ids": [1, 2], "label": 1},
+            {"action": "skip"},
+            {"action": "panels", "ids": [1, 2], "label": 1},
+            {"action": "apply", "parts": [{"name": "A", "ids": [2]}]},
+            {"action": "undo"},
+            {"action": "finish"},
+        )
+        self.assertEqual((result["revision"], result["leaves"], result["errors"]), (2, 1, 0))
+        self.assertEqual(json.loads((self.out / "preview.json").read_text())["labels"], [1] * 6)
+
+    def test_timeout_or_bad_source_cannot_publish_verified_preview(self):
+        def replace_source(prompt, card):
+            self.prior.write_text("{}")
+            return '{"action":"finish","why":"check"}'
+
+        with self.assertRaisesRegex(ValueError, "Input changed"):
+            asyncio.run(explore(self.mesh, self.prior, self.out, "example/test", replace_source, turns=2))
+        self.assertFalse((self.out / "verified.json").exists())
+        with self.assertRaises(FileExistsError):
+            self.review({"action": "finish"}, {"action": "finish"})
+
+    def test_json_envelope_has_no_escape_to_tools(self):
+        for raw in [
+            '{"action":"apply","action":"finish","why":"?"}',
+            "[1]",
+            "<tool>finish</tool>",
+            '{"action":"finish","why":"x","source":123}',
+            '{"action":"shell","why":"x"}',
+            '{"action":"finish","why":"\\ud801"}',
+            '{"action":"finish","why":NaN}',
+        ]:
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                validate(parse_reply(raw))
+        self.assertEqual(validate(parse_reply('```json\n{"action":"finish","why":"ok"}\n```')), "finish")
+
+    def test_camera_limits_are_checked_before_rpc(self):
+        for views in (
+            [[0, 90], [90, 90]],
+            [[True, 45], [0, -45]],
+            [[0, 0], [0, float("inf")]],
+            [[0, 0], [0, 91]],
+        ):
+            with self.assertRaises(ValueError):
+                _angles(views)
+        _angles(_oblique([32, 90]))
+        with patch("cym_visual_review._raster_faces", side_effect=[None, None, [1]]):
+            self.assertEqual(_review_zoom(Scene(self.mesh).views, 15, 15), 0.5)
+
+
+class PiReviewerTests(unittest.TestCase):
+    @staticmethod
+    def event(**overrides):
+        msg = {
+            "role": "assistant",
+            "stopReason": "stop",
+            "model": "vision",
+            "provider": "test",
+            "content": [{"type": "text", "text": "result"}],
+            **overrides,
+        }
+        return json.dumps({"type": "message_end", "message": msg}) + "\n"
+
+    def test_rejects_tool_invocation_and_provider_change(self):
+        self.assertEqual(_assistant(self.event(), "test", "vision"), "result")
+        for raw in [
+            self.event(provider="other"),
+            self.event(stopReason="error"),
+            self.event() * 2,
+            self.event(model="fallback"),
+            self.event(content=[{"type": "toolCall"}]),
+            '{"type":"tool_execution_start"}\n' + self.event(),
+        ]:
+            with self.assertRaises(ValueError):
+                _assistant(raw, "test", "vision")
+        for name in ["--model/name", "provider/../x", "example/name\n", "name", "provider/a --tools"]:
+            with self.assertRaises(ValueError):
+                _backend(name)
+
+    @patch("cym_pi_review.shutil.which", return_value="/tools/pi")
+    def test_pi_disposable_profile_and_no_raw_credentials(self, _which):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        source = Path(tmp.name)
+        (source / "models.json").write_text("do-not-share")
+        paths = []
+
+        def run(args, **kw):
+            self.assertIn("--no-tools", args)
+            self.assertIn("--no-mcp", args)
+            self.assertIn("--no-context-files", args)
+            self.assertNotIn("do-not-share", " ".join(args))
+            paths.append(kw["cwd"])
+            self.assertEqual((kw["cwd"] / "card.jpg").read_bytes(), b"card")
+            return SimpleNamespace(returncode=0, stdout=self.event())
+
+        with (
+            patch.dict("os.environ", PI_CODING_AGENT_DIR=str(source)),
+            patch("cym_pi_review.subprocess.run", side_effect=run),
+        ):
+            self.assertEqual(pi_reviewer("test/vision")("prompt", b"card"), "result")
+        self.assertFalse(paths[0].exists())
+        self.assertEqual((source / "models.json").read_text(), "do-not-share")

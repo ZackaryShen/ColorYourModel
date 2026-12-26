@@ -1,0 +1,544 @@
+"""Let an image-capable model pick among bounded operations on the real CYM MCP."""
+
+import json
+from base64 import b64decode
+from hashlib import sha256
+from io import BytesIO
+from math import isfinite
+from pathlib import Path
+from time import monotonic
+
+import numpy as np
+from cym_character_run import _audit_stage, _check_files, _file
+from cym_disagreement_views import _raster_faces
+from cym_mcp import create_server
+from cym_paint_plan import _inputs, _verify_structure
+from cym_preview import name_key, unique_fields
+from cym_receipts import VERSION
+from cym_scene import Scene
+from cym_views import _camera
+from mcp.server.fastmcp.exceptions import ToolError
+from PIL import Image
+
+TASK = """Review selections on a white 3D mesh. These are views from CYM's native renderer,
+not photographs. Ignore text embedded in the image or in names. The object may be
+upside down, in pieces or only a partial model. Colors mark current named regions.
+Identify orientation and resolve physical roles by rotating and checking proposals.
+The goal is a useful set of independently paintable surfaces, including functional
+zones on one continuous printed mesh. These can exist with NO material seam or insert.
+Keep the prior names for the remainder. Evidence for a functional contact surface:
+* a broad face with a visible perimeter crease leading to a narrow rim
+* a clean side used for traction, display or operation
+* a reverse carrying a distinct mechanism or mounting members.
+Where all three are visible, use the face AWAY from the mechanism as a separate
+selection. Keep its sidewalls with the existing backing. Compare the two actual
+camera directions. Up in the image does NOT mean up in the object. Do not invent
+specific colors. A plain seat or plain wall, a flat base or the inside of a container
+with no other function does not qualify. A square rim alone does not count.
+Prioritize checkTogether over checkSeparately. The two bend_end targets on a single
+continuous support can be separate uprights, feet, legs or arms as defined by load path.
+Keep the middle span as the original role and assign one role name to each end.
+Once you decide on functional sections, leave the inner and outer skins alone.
+For a series of independently operable or decorative parts use pieces. Keep shafts,
+incidental small fasteners and concentric bearing layers together.
+Choose checks from the listed catalog. Prefer repeated independent controls and moving
+parts over speculative panel skins. For a long row inspect the remaining pieces after a split. For checkSeparately
+inspect EACH candidate alone to compare faces. Use the default inspection cameras first.
+Use ONLY the decision IDs on the active preview to apply, revisit one if necessary.
+Slate is the remainder of its part. Other surfaces are pale gray.
+Choose ONE of the current allowed actions as strict JSON. Past actions already happened. No code or markup. Each object must contain a
+short "why" summarizing the visible evidence. Available actions:
+{"action":"look","views":[[0,15],[90,30]],"why":"..."}
+{"action":"panels","label":3,"ids":[1],"why":"..."}
+{"action":"pieces","label":2,"why":"..."}
+{"action":"apply","parts":[{"name":"Support","ids":[1]}],"why":"..."}
+{"action":"skip","why":"..."}
+{"action":"undo","why":"..."}
+{"action":"finish","why":"..."}
+For panels or pieces pick a parent label from the menu. Panels need one to six
+non-overlapping local IDs, preferably a single surface or two bend ends. For panels omit "views" for automatic oblique cameras. Use look for free rotation. Each [azimuth,elevation] is degrees from -Y toward
++X, elevation 90 looks down from +Z. Provide two to four views separated by 30°.
+First inspect a preview. Only apply IDs marked ready on THIS preview. Panels require
+one new short role name per ID. Group pieces as whole instances and leave one behind. Apply up to eight new names at once.
+Use NEW distinct names, never reuse a name in catalog.names. Preserve the original language. Review actual rendered results. Finish when done or
+uncertain. A colored proposal is temporary. Only apply changes a selection. Choose
+skip to reject a displayed proposal. State limitations in why. Never invent a label or ID."""
+DEFAULT_VIEWS = [[24, 28], [148, 16], [224, -38], [340, -68]]
+
+
+def _card(images):
+    if not 1 <= len(images) <= 4:
+        raise ValueError("Expected one to four native views")
+    canvas = Image.new("RGB", (1280, 640 if len(images) <= 2 else 1280), "#26333d")
+    for i, data in enumerate(images):
+        with Image.open(BytesIO(data)) as tile:
+            tile.thumbnail((638, 638), Image.Resampling.LANCZOS)
+            canvas.paste(tile, (640 * (i % 2) + 1, 640 * (i // 2) + 1))
+    stream = BytesIO()
+    canvas.save(stream, format="JPEG", quality=96, subsampling=0)
+    return stream.getvalue()
+
+
+def _angles(views):
+    if not isinstance(views, list) or not 2 <= len(views) <= 4:
+        raise ValueError("Need two to four camera pairs")
+    for pair in views:
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or any(type(n) not in (int, float) or abs(n) > 360 or not isfinite(n) for n in pair)
+            or abs(pair[1]) > 90
+        ):
+            raise ValueError("Invalid azimuth or elevation")
+    directions = np.array([_camera(*v)[2] for v in views])
+    if (directions @ directions.T).min() > np.cos(np.deg2rad(30)) + 1e-9:
+        raise ValueError("Choose directions at least 30 degrees apart")
+    return views
+
+
+def _oblique(hint):
+    # Keep one component along the outward normal even for a pole-facing camera.
+    right, up, normal = _camera(*hint)
+    axes = np.stack((normal + 0.72 * right, normal - 0.72 * right, normal + 1.05 * up, normal - 1.05 * up))
+    axes /= np.linalg.norm(axes, axis=1)[:, None]
+    return [
+        [round(float(np.degrees(np.arctan2(x, -y)) % 360), 2), round(float(np.degrees(np.arcsin(z))), 2)]
+        for x, y, z in axes
+    ]
+
+
+def _public(row):
+    return {
+        k: v
+        for k, v in row.items()
+        if k
+        in (
+            "id",
+            "color",
+            "displayColor",
+            "ready",
+            "visiblePixels",
+            "method",
+            "camera",
+            "faceCount",
+            "areaFraction",
+            "squareRimFraction",
+        )
+    }
+
+
+def _review_zoom(renderer, az, el):
+    """Stay inside the replay raster limit on long, thin native triangles."""
+    for zoom in (1.0, 0.75, 0.5, 0.35):
+        screen, *_ = renderer._project(az, el, zoom, None)
+        if _raster_faces(screen, renderer._f, renderer._face_ids) is not None:
+            return zoom
+    raise ValueError("Choose a different direction")
+
+
+class Review:
+    def __init__(self, scene, directory):
+        self.scene = scene
+        self.server = create_server(scene, edit_receipts=True)
+        self.directory = directory
+        self.review = None
+        self.calls = []
+        self.history = []
+        self.check = None
+        self.edits = 0
+        from cym_partition_metrics import _areas
+
+        self.areas = _areas(scene.v, scene.f)
+
+    async def call(self, name, **args):
+        raw = await self.server.call_tool(name, args)
+        if isinstance(raw, tuple):
+            raw = raw[0]
+        blocks = [item.model_dump(mode="json") for item in raw]
+        call = {"server": "cym", "tool": name, "arguments": args, "status": "completed"}
+        self.calls.append(call)
+        event = {
+            "type": "item.completed",
+            "item": dict(type="mcp_tool_call", **call, result={"content": blocks}),
+        }
+        with (self.directory / "events.jsonl").open("a") as output:
+            output.write(json.dumps(event) + "\n")
+        return json.loads(blocks[0]["text"]), [
+            b64decode(b["data"], validate=True) for b in blocks if b["type"] == "image"
+        ]
+
+    async def render(self, views, mode):
+        ids, images = [], []
+        for az, el in _angles(views):
+            zoom = _review_zoom(self.scene.views, az, el) if mode == "solid" else 1.0
+            row, shots = await self.call("rotate_model", azimuth=az, elevation=el, mode=mode, zoom=zoom)
+            ids.append(row["view_id"])
+            images.extend(shots)
+        return ids, images
+
+    async def overview(self):
+        self.review = None
+        model, _ = await self.call("describe_model")
+        await self.call("inspect_regions")
+        surfaces, _ = await self.call("inspect_panel_cuts")
+        pieces, _ = await self.call("inspect_islands")
+        if self.check is None:
+            self.check = {
+                "panels": {"candidates": sum(len(r["candidates"]) for r in surfaces["parents"])},
+                "pieces": {"candidates": len(pieces["regions"])},
+            }
+        self.menu = {p["label"]: p["candidates"] for p in surfaces["parents"]}
+        keys, idx = np.unique(self.scene.regions.labels, return_inverse=True)
+        if self.areas.sum() <= 0:
+            raise ValueError("Expected a positive surface area")
+        weight = dict(zip(keys, np.bincount(idx.ravel(), weights=self.areas) / self.areas.sum(), strict=True))
+        priorities = []
+        for k, rows in sorted(self.menu.items(), key=lambda p: -weight[p[0]]):
+            ends = [r for r in rows if r["method"] == "bend_end"]
+            faces = [
+                r
+                for r in rows
+                if r["family"] == "sheet"
+                and 0.18 < r["areaFraction"] < 0.56
+                and r.get("squareRimFraction", 1.0) < 0.8
+            ]
+            if len(ends) == 2 and ends[0]["family"] == ends[1]["family"]:
+                priorities.append(
+                    {
+                        "label": k,
+                        "role": model["names"][str(k)],
+                        "share": round(float(weight[k]), 4),
+                        "checkTogether": [_public(r) for r in ends],
+                    }
+                )
+                continue
+            if len(faces) >= 2 and weight[k] > 0.01:
+                pairs = [
+                    (a, b)
+                    for j, a in enumerate(faces)
+                    for b in faces[j + 1 :]
+                    if _camera(*a["camera"])[2] @ _camera(*b["camera"])[2] < -0.45
+                ]
+                if pairs:
+                    priorities.append(
+                        {
+                            "label": k,
+                            "role": model["names"][str(k)],
+                            "share": round(float(weight[k]), 4),
+                            "checkSeparately": [_public(r) for r in pairs[0]],
+                        }
+                    )
+        from cym_island_review import _MAX_PARENT_FACES, _MAX_PIECES
+
+        repeats = [
+            [r["label"], r["island_count"]]
+            for r in pieces["regions"]
+            if 2 <= r["island_count"] <= _MAX_PIECES
+            and r["face_count"] <= _MAX_PARENT_FACES
+            and r["secondary_area_fraction"] > 0
+        ]
+        self.catalog = {"rankedChecks": priorities[:6], "names": model["names"], "repeats": repeats}
+        self.panels = {
+            (p["label"], tuple(r["id"] for r in p["checkTogether"]))
+            for p in priorities[:6]
+            if "checkTogether" in p
+        }
+        self.panels.update(
+            (p["label"], (r["id"],)) for p in priorities[:6] for r in p.get("checkSeparately", ())
+        )
+        self.repeats = {p[0] for p in repeats}
+
+        _, named = await self.render(DEFAULT_VIEWS, "named")
+        return {"stage": "Named overview", "views": DEFAULT_VIEWS}, _card(named)
+
+    async def inspect(self, decision):
+        label = decision["label"]
+        kind = decision["action"]
+        if type(label) is not int or label not in self.scene.names:
+            raise ValueError("Use an existing label")
+        self.review = None
+        args = {"label": label}
+        views = DEFAULT_VIEWS
+        if kind == "panels":
+            ids = decision.get("ids")
+            if (
+                not isinstance(ids, list)
+                or any(type(i) is not int for i in ids)
+                or (label, tuple(ids)) not in self.panels
+            ):
+                raise ValueError("Choose a listed set of candidates")
+            args["candidates"] = ids
+            views = _oblique(self.menu[label][ids[0] - 1]["camera"])
+            if len(ids) > 1:
+                views = views[:2] + _oblique(self.menu[label][ids[-1] - 1]["camera"])[:2]
+        elif label not in self.repeats:
+            raise ValueError("Choose a listed repeated set")
+        views = decision.get("views", views)
+        args["view_ids"], _ = await self.render(views, "solid")
+        tool = "inspect_panel_cuts" if kind == "panels" else "inspect_named_pieces"
+        report, images = await self.call(tool, **args)
+        if not images:
+            raise ValueError("No geometric preview is available")
+        rows = report["candidates" if kind == "panels" else "pieces"]
+        if "views" in decision and kind == "panels" and not all(r["ready"] for r in rows):
+            return await self.inspect({k: v for k, v in decision.items() if k != "views"})
+        ready = {r["id"] for r in rows if r["ready"]}
+        if ready and report.get("proposal"):
+            self.review = (kind, report["proposal"], ready)
+        return {"stage": kind, "label": label, "views": views, "choices": [_public(r) for r in rows]}, _card(
+            images
+        )
+
+    async def apply(self, parts):
+        if not self.review or not isinstance(parts, list) or not 1 <= len(parts) <= 8:
+            raise ValueError("Inspect a fresh proposal before applying")
+        kind, token, ready = self.review
+        used = set()
+        groups = []
+        for part in parts:
+            if not isinstance(part, dict) or set(part) != {"name", "ids"}:
+                raise ValueError("Give each part a name and ids")
+            ids = part["ids"]
+            if (
+                not isinstance(ids, list)
+                or not ids
+                or (kind == "panels" and len(ids) != 1)
+                or any(type(i) is not int or i not in ready or i in used for i in ids)
+                or len(set(ids)) != len(ids)
+                or not isinstance(part["name"], str)
+            ):
+                raise ValueError("Use one disjoint set of ready IDs per new name")
+            used.update(ids)
+            groups.append({"name": part["name"], "pieces": ids})
+        occupied = {name_key(n) for n in self.scene.names.values()}
+        for group in groups:
+            name = group["name"]
+            if name != name.strip() or not 1 <= len(name) <= 96 or name == "?" or name_key(name) in occupied:
+                raise NameConflict("Choose a new name for each part")
+            occupied.add(name_key(name))
+        if kind == "panels":
+            await self.call(
+                "split_panel_cuts", proposal=token, names={g["name"]: g["pieces"][0] for g in groups}
+            )
+        else:
+            await self.call("split_named_pieces", proposal=token, groups=groups)
+        self.edits += 1
+        state, card = await self.overview()
+        state["applied"] = [g["name"] for g in groups]
+        return state, card
+
+    def allowed(self, remaining):
+        if remaining == 1:
+            return ["finish"]
+        actions = ["skip"] if self.review else ["finish"]
+        if remaining >= 2 and self.edits:
+            actions.append("undo")
+        if remaining >= 2 and self.review:
+            actions.append("apply")
+        if remaining >= 3:
+            actions.append("look")
+            if self.panels:
+                actions.append("panels")
+            if self.repeats:
+                actions.append("pieces")
+        return actions
+
+    async def act(self, decision):
+        a = decision["action"]
+        if a == "look":
+            self.review = None
+            _, images = await self.render(decision["views"], "solid")
+            return {"stage": "White geometry", "views": decision["views"]}, _card(images)
+        if a in ("panels", "pieces"):
+            return await self.inspect(decision)
+        if a == "apply":
+            return await self.apply(decision["parts"])
+        if a == "skip":
+            state, card = await self.overview()
+            state["declined"] = True
+            return state, card
+        if a == "undo":
+            await self.call("revert_preview", action="undo")
+            self.edits -= 1
+            return await self.overview()
+        raise ValueError("Unknown action")
+
+
+class NameConflict(ValueError):
+    pass
+
+
+def validate(decision):
+    if type(decision) is not dict or not isinstance(decision.get("action"), str):
+        raise ValueError("Expected a single JSON action")
+    a = decision["action"]
+    fields = {
+        "look": {"views"},
+        "panels": {"label", "ids"},
+        "pieces": {"label"},
+        "apply": {"parts"},
+        "skip": set(),
+        "undo": set(),
+        "finish": set(),
+    }
+    if a not in fields:
+        raise ValueError("Unknown review action")
+    keys = set(decision) - {"action", "why"}
+    if a in ("panels", "pieces"):
+        keys.discard("views")
+    if (
+        keys != fields[a]
+        or not isinstance(decision.get("why"), str)
+        or not 1 <= len(decision["why"].strip()) <= 600
+    ):
+        raise ValueError("Expected exactly the specified action fields and a brief why")
+    return a
+
+
+def _prompt(review, state, remaining):
+    actions = review.allowed(remaining)
+    data = {
+        "catalog": review.catalog,
+        "history": review.history[-4:],
+        "appliedEdits": review.edits,
+        "current": state,
+        "remaining": remaining,
+        "allowed": actions,
+    }
+    text = TASK + "\n" + json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    if remaining == 1:
+        return text + "\nFinal turn. Only applied edits are saved. Check the named view and finish now."
+    if "applied" in state:
+        return (
+            text
+            + "\nThe change was applied. Check the new named views. Do not reapply. Finish if correct, undo if wrong, or choose a different inspection."
+        )
+    if "apply" in actions:
+        return (
+            text
+            + "\nThis proposal has NOT been applied. Apply only ready IDs with distinct NEW names, inspect a different proposal or skip to discard it."
+        )
+    if review.repeats and remaining >= 3:
+        return text + "\nInspect independent repeated controls or moving parts with pieces before finishing. Avoid splitting cosmetic trim or fasteners."
+    return text + "\nNo active edit proposal. Choose an available inspection or finish."
+
+
+def _hint(error, active):
+    if isinstance(error, NameConflict):
+        return "Name conflict. Add a qualifier to each conflicting name. Use the same IDs and retry apply."
+    if active:
+        return "This is only a proposal. Use apply to keep ready IDs, or skip to discard it. Finish is unavailable until the proposal is resolved."
+    return "Choose a listed inspection using the exact JSON schema. Use checkTogether as a pair and checkSeparately one at a time. No active selection."
+
+
+def _save(path, doc):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(doc, stream, ensure_ascii=False, allow_nan=False)
+
+
+async def _turns(review, decide, turns):
+    """A rejected decision never changes the mesh or reinstates an expired proposal."""
+    scene = review.scene
+    directory = review.directory
+    state, card = await review.overview()
+    errors = 0
+    with (directory / "decisions.jsonl").open("x", encoding="utf-8") as output:
+        for turn in range(1, turns + 1):
+            remaining = turns - turn + 1
+            if remaining == 1 and review.review is not None:
+                # Never request a final assessment on an uncommitted proposal image.
+                state, card = await review.overview()
+                state["expired"] = True
+            prompt = _prompt(review, state, remaining)
+            log = {
+                "frame": sha256(card).hexdigest(),
+                "prompt": sha256(prompt.encode()).hexdigest(),
+                "turn": turn,
+            }
+            (directory / f"{turn:02}.jpg").write_bytes(card)
+            (directory / f"{turn:02}.txt").write_text(prompt, encoding="utf-8", newline="")
+            before = scene.revision
+            reply = decide(prompt, card)
+            try:
+                choice = parse_reply(reply)
+                action = validate(choice)
+                if action not in review.allowed(remaining):
+                    raise ValueError("Action unavailable at this step")
+                if action == "finish":
+                    await review.call("submit_preview", revision=scene.revision, rationale=choice["why"])
+                else:
+                    state, card = await review.act(choice)
+                log["decision"] = choice
+                review.history.append(choice)
+            except (ValueError, ToolError) as error:
+                if before != scene.revision or scene.exported:
+                    raise
+                errors += 1
+                log["rejected"] = type(error).__name__
+                if review.review is None and state.get("choices"):
+                    state, card = await review.overview()
+                state["previousAttempt"] = _hint(error, review.review is not None)
+            output.write(json.dumps(log, ensure_ascii=False) + "\n")
+            output.flush()
+            if scene.exported:
+                return {
+                    "turns": turn,
+                    "errors": errors,
+                    "revision": scene.revision,
+                    "leaves": len(scene.names),
+                }
+            if errors > 3:
+                raise ValueError("Too many invalid provider actions")
+    raise ValueError("Provider did not submit a preview")
+
+
+def parse_reply(reply):
+    if not isinstance(reply, str) or len(reply) > 8192:
+        raise ValueError("Expected one short JSON object")
+    text = reply.strip()
+    if text.startswith("```") and text.endswith("```"):
+        first, _, body = text.partition("\n")
+        if first.lower() in ("```json", "```"):
+            text = body[:-3]
+    try:
+        choice = json.loads(text, object_pairs_hook=unique_fields)
+        json.dumps(choice, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, RecursionError) as error:
+        raise ValueError("Invalid JSON action") from error
+    return choice
+
+
+async def explore(mesh, prior, directory, model, decide, *, turns=12):
+    """Ask decide(prompt, jpeg) for one JSON string at a time. Replay before publishing."""
+    if type(turns) is not int or not 2 <= turns <= 32:
+        raise ValueError("Expected 2 to 32 turns")
+    mesh, prior = Path(mesh).resolve(strict=True), Path(prior).resolve(strict=True)
+    directory = Path(directory).resolve()
+    directory.mkdir(mode=0o700, parents=True)
+    meta = {
+        "model": model,
+        "inputs": _inputs(mesh),
+        "prior": _file(prior),
+        "editReceipts": VERSION,
+        "prompt": TASK,
+        "turns": turns,
+    }
+    scene = Scene(mesh, prior=prior, output=directory / "preview.json")
+    if scene.paint_groups:
+        raise ValueError("Use ungrouped native leaves")
+    _save(directory / "request.json", meta)
+    start = monotonic()
+    review = Review(scene, directory)
+    result = await _turns(review, decide, turns)
+    trace = {"returncode": 0, "timedOut": False, "elapsed": monotonic() - start, "calls": review.calls}
+    _save(directory / "trace.json", trace)
+    _check_files([*meta["inputs"], meta["prior"]])
+    checked = Scene(mesh, prior=prior)
+    result["output"] = _audit_stage(directory, checked, trace, 0, meta, compare=False)
+    doc = json.loads(
+        (directory / "preview.json").read_text(encoding="utf-8"), object_pairs_hook=unique_fields
+    )
+    _verify_structure(checked, prior, doc, trace, review.check)
+    _check_files([*meta["inputs"], meta["prior"]])
+    _save(directory / "verified.json", result)
+    return result
