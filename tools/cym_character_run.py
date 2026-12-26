@@ -118,8 +118,10 @@ def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare, r
         from cym_peer_evidence import verify_peer_evidence
         verify_peer_evidence(scene, directory, trace, preview)
     else:
+        from cym_row_scopes import remember_accepted_row
         for step in preview['steps']:
-            scene.modify(step['operation'], **step['parameters'])
+            edit = scene.modify(step['operation'], **step['parameters'])
+            remember_accepted_row(scene, edit)
     if (scene.revision != preview['revision'] or not np.array_equal(scene.regions.labels, labels)
             or scene.paint_groups != groups or scene.names != {key: item['name'] for key, item in names.items()}):
         raise ValueError('Replayed preview differs in revision, native-face labels, paint groups or names')

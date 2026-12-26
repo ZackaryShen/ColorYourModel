@@ -135,7 +135,9 @@ def verify_peer_evidence(scene, path, trace, preview):
                     raise ValueError("Peer intersection differs from its recorded arguments")
                 review.apply(**parameters)
             else:
-                scene.modify(operation, **parameters)
+                edit = scene.modify(operation, **parameters)
+                from cym_row_scopes import remember_accepted_row
+                remember_accepted_row(scene, edit)
             views.clear()
             final_views.clear()
     if scene.revision != preview["revision"] or scene.steps != preview["steps"]:
