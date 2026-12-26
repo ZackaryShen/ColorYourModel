@@ -75,6 +75,61 @@ def _profile_faces(vertices, faces, axis, span, profile):
     return valid
 
 
+def silhouette_cutters(scene, outlines, observations):
+    """Freeze camera geometry before the edit expires the view handles."""
+    if outlines.keys() != observations.keys() or not 2 <= len(outlines) <= 4:
+        raise ValueError('Use the same 2-4 current views for outlines and target samples')
+    seeds = contact_samples(scene, observations)
+    cutters = []
+    for view, polygon in outlines.items():
+        camera = scene.frames[view]['camera']
+        points = np.asarray(polygon, float)
+        if (points.ndim != 2 or points.shape[1] != 2 or not 3 <= len(points) <= 32
+                or not np.isfinite(points).all()):
+            raise ValueError('Supply 3-32 finite pixel pairs per outline')
+        profile = (points - camera['center_pixel']) / camera['pixels_per_unit']
+        # Right x down points away from the camera. Use a right-handed frame.
+        basis = np.array([camera['right'], camera['down'], -np.array(camera['toward_camera'])])
+        origin = camera['origin']
+        depth = (scene.v - origin) @ basis[2]
+        # Pad the caps past the object, including a flat input mesh.
+        margin = 1 / camera['pixels_per_unit']
+        span = [float(depth.min() - margin), float(depth.max() + margin)]
+        cutters.append(dict(origin=origin, basis=basis.tolist(), span=span,
+                            profile=profile.tolist(), pixels_per_unit=camera['pixels_per_unit'],
+                            center_pixel=camera['center_pixel']))
+    return dict(kind='silhouettes', seeds=seeds, cutters=cutters)
+
+
+def _intersect_silhouettes(vertices, faces, cutters, seeds):
+    """Intersect each rendered extrusion on the original mesh, without remeshing."""
+    if not 2 <= len(cutters) <= 4:
+        raise ValueError('Expected 2-4 camera extrusions')
+    bases = np.asarray([c['basis'] for c in cutters], float)
+    if (bases.shape != (len(cutters), 3, 3)
+            or not np.allclose(bases @ bases.transpose(0, 2, 1), np.eye(3), atol=1e-10)
+            or not np.allclose(np.linalg.det(bases), 1)):
+        raise ValueError('Expected right-handed camera frames')
+    axes = bases[:, 2]
+    # At 30 degrees one pixel of transverse error gives two pixels of depth error.
+    if np.min(np.abs(axes @ axes.T)) > np.cos(np.pi / 6) + 1e-12:
+        raise ValueError('Pick at least two directions 30-150 degrees apart')
+    valid = np.ones(len(faces), bool)
+    for i, (cut, basis) in enumerate(zip(cutters, bases), 1):
+        origin = np.asarray(cut['origin'], float)
+        if origin.shape != (3,) or not np.isfinite(origin).all():
+            raise ValueError('Invalid camera origin')
+        local = (vertices - origin) @ basis.T
+        valid[valid] = _profile_faces(local, faces[valid], 'z', cut['span'], cut['profile'])
+        lost = [k for k in seeds if not valid[k]]
+        if lost:
+            triangles = local[faces[lost[:4]], :2] * cut['pixels_per_unit'] + cut['center_pixel']
+            examples = dict(zip(lost, triangles.round(1).tolist()))
+            raise ValueError(f'Outline {i} clips sampled triangles {lost}. '
+                             f'Projected corners (pixels): {examples}. Check occlusion or change view.')
+    return valid
+
+
 def contact_faces(v, f, labels, parents, seeds, angle, kind, **shape):
     """Keep only seeded manifold components whose vertices pass the solid test."""
     from cym_solid import solid_planes
@@ -87,7 +142,9 @@ def contact_faces(v, f, labels, parents, seeds, angle, kind, **shape):
     if not seeds or any(_label(i) >= len(f) for i in seeds):
         raise ValueError('Need native face samples')
     vertices = v.astype(float, copy=False)
-    if kind == 'profile':
+    if kind == 'silhouettes':
+        valid = _intersect_silhouettes(vertices, f, seeds=seeds, **shape)
+    elif kind == 'profile':
         valid = _profile_faces(vertices, f, **shape)
     else:
         inside = _inside(vertices, solid_planes(kind, **shape))

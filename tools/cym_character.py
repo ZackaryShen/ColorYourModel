@@ -12,7 +12,13 @@ seated, leaning on its hands, a bust, or several detached pieces. Inspect oppose
 and label views with region_atlas. Check proposed labels using only=[...] and pick_surface.
 Use claim_regions for unambiguous groups. Where a label mixes parts, restrict a claim to
 measured planes or use partition_surface from opposing samples. Use short English names.
-At a fused contact, rotate to see behind it and pick both sides. For a measured
+At a fused contact, rotate to see behind it and pick both sides. Prefer
+split_silhouettes: trace the entire part in two near-perpendicular views,
+allow for hidden portions, and pick visible interior seeds in each. Verify
+the contact from a new oblique view and undo any spill. On paired parts,
+use the near side for each seed and keep opposite limbs separate. Combine
+contiguous pieces of one paint material (e.g. locks of hair) by reusing
+the exact name, while protecting separate trim. For a measured
 plate, shaft or base use split_contact with a snug OpenSCAD box or cylinder. Pick
 the intended surface from different directions. Use split_profile to follow an
 uneven joint with a measured extrusion. Isolate the result and check the

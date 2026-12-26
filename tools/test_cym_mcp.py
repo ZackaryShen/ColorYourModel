@@ -114,7 +114,7 @@ class PreviewTests(unittest.TestCase):
         def call(tool, **args):
             return dict(tool=tool, server='cym', status='completed', arguments=args)
 
-        for tool in ('split_profile', 'split_contact'):
+        for tool in ('split_silhouettes', 'split_profile', 'split_contact'):
             calls = [call('rotate_model', azimuth=0, elevation=20, mode='labels'),
                      call('rotate_model', azimuth=90, elevation=20), call('pick_surface'),
                      call(tool), call('submit_preview', revision=1, rationale='checked')]

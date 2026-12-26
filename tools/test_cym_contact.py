@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 
-from cym_contact import contact_faces, contact_samples, _profile_faces
+from cym_contact import contact_faces, contact_samples, _profile_faces, silhouette_cutters
 from cym_scene import Scene
 from test_cym_regions import cube
 
@@ -84,6 +84,74 @@ class ContactTests(unittest.TestCase):
         s.modify('reset')
         with self.assertRaises(ValueError):
             contact_samples(s, {a: [[384, 384]], c: [[384, 384]]})
+
+    def test_silhouette_baseline_and_view_binding(self):
+        s = self.scene
+        a, b = (s.render(az, 0)[1]['view_id'] for az in (0, 180))
+        outlines = {k: [[0, 0], [768, 0], [768, 768], [0, 768]] for k in (a, b)}
+        samples = {k: [[384, 384]] for k in (a, b)}
+        with self.assertRaisesRegex(ValueError, 'same 2-4'):
+            silhouette_cutters(s, outlines, {a: samples[a]})
+        with self.assertRaisesRegex(ValueError, '30-150'):
+            s.modify('contact', parents=[1], name='test', angle=180,
+                     **silhouette_cutters(s, outlines, samples))
+        self.assertFalse(s.steps)
+        s.modify('reset')
+        with self.assertRaisesRegex(ValueError, 'current'):
+            silhouette_cutters(s, outlines, samples)
+
+    def test_silhouette_conflict_shows_pixel_corners_without_editing(self):
+        s = self.scene
+        a, b = (s.render(az, 0)[1]['view_id'] for az in (0, 90))
+        outlines = {k: [[300, 300], [500, 300], [500, 500], [300, 500]] for k in (a, b)}
+        samples = {k: [[384, 384]] for k in (a, b)}
+        with self.assertRaisesRegex(ValueError, 'Projected corners'):
+            s.modify('contact', parents=[1], name='test', angle=180,
+                     **silhouette_cutters(s, outlines, samples))
+        self.assertFalse(s.history)
+        np.testing.assert_array_equal(s.base, s.regions.labels)
+
+    @unittest.skipUnless(importlib.util.find_spec('mcp'), 'Install the MCP SDK')
+    def test_mcp_silhouettes_oblique_zoom_replay_and_undo(self):
+        from cym_mcp import create_server
+        s = self.scene
+        outlines, samples = {}, {}
+        for az, el, zoom in [(27, 20, 1.2), (118, 25, .8)]:
+            meta = s.render(az, el, focus=[.5, .5, 1], zoom=zoom)[1]
+            key = meta['view_id']
+            # All four top corners project inside this upper band, bottom ones do not.
+            outlines[key] = [[-100, -100], [900, -100], [900, 548], [-100, 548]]
+            samples[key] = [[384, 384]]
+        server = create_server(s)
+        asyncio.run(server.call_tool('split_silhouettes', dict(
+            parents=[1], name='cap', outlines=outlines, observations=samples)))
+        np.testing.assert_array_equal(np.flatnonzero(s.regions.labels == 2), [2, 3])
+        params = json.loads(json.dumps(s.steps[-1]['parameters'], allow_nan=False))
+        self.assertNotIn(next(iter(samples)), json.dumps(params))
+        s.modify('undo')
+        np.testing.assert_array_equal(s.regions.labels, s.base)
+        s.modify('contact', **params)
+        np.testing.assert_array_equal(np.flatnonzero(s.regions.labels == 2), [2, 3])
+
+    def test_export_only_active_numeric_extrusions(self):
+        from cym_export_constraints import scad
+        cut = dict(basis=np.eye(3).tolist(), span=[-3, 2], origin=[1, 2, 3],
+                   profile=[[0, 0], [0, 1], [1, 0]])
+        edit = dict(operation='contact', parameters=dict(
+            kind='silhouettes', name='untrusted text', cutters=[cut, cut]))
+        reset, undo = dict(operation='reset'), dict(operation='undo')
+        text = scad([edit, reset, edit, edit, undo])
+        self.assertEqual(text.count('intersection()'), 1)
+        self.assertEqual(text.count('linear_extrude(height=5.0)'), 2)
+        self.assertNotIn('untrusted text', text)
+        self.assertIsNone(scad([edit, undo], allow_empty=True))
+        with self.assertRaisesRegex(ValueError, 'No active'):
+            scad([edit, reset])
+        with self.assertRaises(ValueError):
+            scad([undo])
+        cut['profile'][0][0] = 'not a coordinate'
+        with self.assertRaises(ValueError):
+            scad([edit])
 
     def test_coarse_triangle_cannot_bridge_a_concavity(self):
         loop = [[0, 0], [4, 0], [4, 4], [3, 4], [3, 1], [1, 1], [1, 4], [0, 4]]

@@ -20,6 +20,16 @@ State the unresolved limitations. Do not claim an accuracy score. Be economical 
 Task: """
 
 
+SILHOUETTES = """Use split_silhouettes for a first pass over the entire model.
+Infer the part hierarchy from geometry. Pick interior points in each of two
+near-perpendicular views, using the nearer side of each paired part. Trace
+the entire projected part, allowing for occlusion. Reuse the same name for
+parts of one continuous paint region. Keep paired limbs or accessories
+separate. Inspect each ambiguous seam from a fresh direction and undo spill.
+Use only split_silhouettes and revert_preview for changes. Preserve uncertain
+residuals and report them. Check the final named and label views."""
+
+
 def digest(path):
     with path.open('rb') as src:
         return hashlib.file_digest(src, 'sha256').hexdigest()
@@ -108,12 +118,16 @@ def main():
     from cym_character import STAGES, character_task
     intent = parser.add_mutually_exclusive_group(required=True)
     intent.add_argument('--task')
+    intent.add_argument('--silhouettes', action='store_true',
+                        help='Explore the white mesh and export fitted OpenSCAD search volumes')
     intent.add_argument('--character', choices=STAGES, help='Run one character pass')
     opts = parser.parse_args()
     if opts.character == 'compare' and not opts.peer:
         parser.error('--character compare requires --peer')
     if opts.peer and not opts.prior:
         parser.error('--peer requires --prior')
+    if opts.silhouettes and (opts.prior or opts.peer):
+        parser.error('--silhouettes starts from the original mesh')
     try:
         task = character_task(opts.character, opts.prior) if opts.character else opts.task
     except ValueError as exc:
@@ -121,7 +135,18 @@ def main():
     options = dict(assembly=opts.assembly, prior=opts.prior, peer=opts.peer)
     if opts.character == 'compare':
         options['defer_renames'] = True
-    print(json.dumps(run(opts.mesh, opts.reference, opts.directory, task, **options), indent=2))
+    if opts.silhouettes:
+        task = SILHOUETTES
+    result = run(opts.mesh, opts.reference, opts.directory, task, **options)
+    if opts.silhouettes:
+        from cym_export_constraints import scad
+        preview = json.loads((opts.directory/'preview.json').read_bytes())
+        source = scad(preview['steps'], allow_empty=True)
+        result['constraintsExported'] = source is not None
+        if source:
+            with (opts.directory/'constraints.scad').open('x', encoding='utf-8') as stream:
+                stream.write(source)
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == '__main__':

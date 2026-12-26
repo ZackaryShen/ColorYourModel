@@ -438,6 +438,22 @@ def create_server(scene, *, defer_renames=False):
         return inspect(scene.regions, label, limit)
 
     @server.tool(annotations=EDIT)
+    def split_silhouettes(parents: list[Index], name: str,
+                          outlines: dict[str, list[tuple[float, float]]],
+                          observations: dict[str, list[tuple[Index, Index]]],
+                          angle: float = 180) -> dict:
+        """Fit OpenSCAD constraints from 2-4 current views. Choose a pair
+        30-150 degrees apart. In each outline {view_id:[[x,y],...]} trace the
+        whole projected part, including occluded areas, with 3-32 pixel corners
+        (no repeated endpoint). In observations give 1-16 visible target pixels
+        per matching view. Pick each disconnected piece. CYM grows only through
+        complete triangles inside ALL extrusions and across folds <= angle.
+        Each parent must retain faces. Inspect another side and undo any spill."""
+        from cym_contact import silhouette_cutters
+        shape = silhouette_cutters(scene, outlines, observations)
+        return scene.modify('contact', parents=parents, name=name, angle=angle, **shape)
+
+    @server.tool(annotations=EDIT)
     def split_contact(parents: list[Index], name: str, kind: Literal['box', 'cylinder'],
                       start: Point, end: Point,
                       observations: dict[str, list[tuple[Index, Index]]],
