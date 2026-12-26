@@ -6,6 +6,7 @@ from pathlib import Path
 from cym_astra import digest
 import numpy as np
 
+from cym_character_evidence import audit_events
 from cym_scene import Scene, load_mesh
 from cym_views import _camera
 from score_reference_partition import read_json, score
@@ -104,6 +105,7 @@ def audit_case(case, root, jobs):
         raise ValueError('Preview is from another mesh or baseline')
     trace = read_json(job / 'trace.json')
     case['exploration'] = audit_trace(trace, preview, len(case['references']))
+    audit_events(job / 'events.jsonl', trace, preview, len(case['references']))
     case['firstPreviewEvidence'] = str(job / 'preview.json')
     labels = job / 'labels.json'
     if labels.exists():

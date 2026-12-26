@@ -110,6 +110,13 @@ def audit_events(path, trace, preview, reference_count, *, compare=False):
                 measured |= data.get('filtered') is True and any(args.get(key) for key in ('only', 'hide', 'clip'))
                 inspected |= (data.get('mode') in ('labels', 'named')
                               and data.get('revision') == preview['revision'])
+        elif tool == 'inspect_assembly' and image:
+            measured |= any(_positive(part, 'number') and type(part.get('firstFace')) is int
+                            and type(part.get('endFace')) is int
+                            and 0 <= part['firstFace'] < part['endFace'] <= len(preview['labels'])
+                            for part in data.get('parts', []))
+        elif tool == 'preview_patch' and image:
+            measured |= bool(data.get('patch')) and _positive(data, 'faces') and _positive(data, 'area')
         elif tool == 'inspect_folds' and image:
             measured |= _positive(data, 'convexEdges') or _positive(data, 'concaveEdges')
         elif tool == 'inspect_peer' and _peer_evidence(data, image):
