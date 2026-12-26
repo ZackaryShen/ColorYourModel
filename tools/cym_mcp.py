@@ -614,7 +614,9 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         remainder. Visible pixel pairs count candidate and remainder. Check physical
         roles from both sides. Some geometric alternatives must be declined.
         Optional feature="fittings" on ONE label discovers sockets, tenons and joint
-        surfaces. Use "domes" for small round protrusions with a physical rim.
+        surfaces. Use "domes" without a label for a plate survey of round details,
+        then inspect each returned label. A null name means a residual patch.
+        Its backingLabel, rendered in slate, stays intact and supplies the context count.
         Inspect suggestedViews, passing feature again. For a raised motif use "relief"
         or "plaque" for a flat raised pad with 2-4 current close-ups and boxes, one
         [left,top,right,bottom] in 0..767 per view. Leave smooth surface around it.

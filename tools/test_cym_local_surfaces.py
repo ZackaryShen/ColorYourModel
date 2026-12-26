@@ -86,6 +86,39 @@ class LocalSurfaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.scene(v, f).modify("panel_cuts", **{**params, "feature": "fittings"})
 
+    def test_recover_one_unassigned_cap_without_grouping_or_naming_the_leftovers(self):
+        from cym_paint_groups import preserved_parts
+        from test_cym_domed_geometry import _spherical_cap
+
+        v, f, bands = _spherical_cap()
+        labels = np.where(np.isin(bands, [1, 2]), 3, 19)
+        scene = self.scene(v, f)
+        scene.regions.labels[:] = labels
+        scene.views.set_labels(labels)
+        scene.names = {3: "Coat"}
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        prior = Path(directory.name) / "prior.json"
+        prior.write_text(
+            json.dumps({"meshSha256": scene.fingerprint, "labels": labels.tolist(), "names": scene.names})
+        )
+        summary, _ = inspect_panels(scene, feature="domes")
+        item = next(x for x in summary["parents"] if x["label"] == 19)
+        self.assertIsNone(item["name"])
+        with self.assertRaises(ValueError):
+            inspect_panels(scene, 19, feature="fittings")
+        views = [scene.render(az, el)[1]["view_id"] for az, el in [(0, 42), (90, 38)]]
+        report, _ = inspect_panels(scene, 19, views, feature="domes")
+        self.assertTrue(report["candidates"][0]["ready"])
+        accept_panels(scene, report["proposal"], {"Button": 1})
+        self.assertNotIn(19, scene.names)
+        np.testing.assert_array_equal(scene.regions.labels == 20, bands >= 3)
+        np.testing.assert_array_equal(scene.regions.labels == 3, labels == 3)
+        self.assertEqual(preserved_parts(scene, prior)[0], [])
+        scene.regions.labels[np.flatnonzero(bands >= 3)[0]] = 19
+        with self.assertRaises(ValueError):
+            preserved_parts(scene, prior)
+
     def test_flat_plaque_review_is_bound_to_its_view_boxes_and_surface_model(self):
         from test_cym_plaque_geometry import _surface as plaque
 
@@ -169,7 +202,7 @@ class LocalSurfaceTests(unittest.TestCase):
         ids = [scene.render(0, el)[1]["view_id"] for el in (90, 50)]
         bad = [
             {"feature": "plaque", "label": 1, "view_ids": ids},
-            {"feature": "domes"},
+            {"feature": "domes", "view_ids": ids},
             {"feature": "domes", "label": 1, "view_ids": ids, "boxes": [[9, 12, 50, 60]] * 2},
             {"feature": "relief", "label": 1},
             {"feature": "fittings"},

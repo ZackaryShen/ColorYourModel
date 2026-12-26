@@ -109,6 +109,10 @@ def preserved_parts(scene, previous):
             raise ValueError('Refinement removed or renamed the original base')
         if len(leaves) <= 1:
             continue
+        if old not in parents:
+            from cym_local_surfaces import recovered_details
+            if recovered_details(scene, original, parents, old, [key for key in leaves if key != old]):
+                continue
         if old not in parents or any(key not in scene.names for key in leaves):
             raise ValueError('Only named leaves can form a whole part')
         groups.append(dict(name=parents[old]['name'], members=leaves))

@@ -36,7 +36,9 @@ def _generate(v, f, labels, *, parent, named):
 
 
 def _options(scene, parent, feature=None):
-    if parent is not None and (type(parent) is not int or parent not in scene.names):
+    if parent is not None and (
+        type(parent) is not int or parent <= 0 or (parent not in scene.names and feature != "domes")
+    ):
         raise ValueError("Choose an existing named part")
     # Keep just one leaf cached. Replaying in a fresh scene regenerates every mask.
     key = scene.revision, parent, feature
@@ -138,7 +140,7 @@ def panel_summary(scene, parent=None, *, feature=None):
     parents = [
         {
             "label": k,
-            "name": scene.names[k],
+            "name": scene.names.get(k),
             "candidates": [summary(row) for _, row in group],
         }
         for k, group in groups.items()
@@ -192,7 +194,7 @@ def _proof(scene, parent, overlay, cameras, rows, query):
         scene.fingerprint,
         scene.revision,
         parent,
-        scene.names[parent],
+        scene.names.get(parent),
         cameras,
         keys,
     ]
@@ -219,7 +221,7 @@ def _supported(samples, directions):
 
 def _sample(scene, parent, candidates, cameras, frames=None, *, query):
     directions = _camera_directions(cameras)
-    if parent not in scene.names:
+    if parent not in scene.names and query.get("feature") != "domes":
         raise ValueError("Choose an existing named part")
     rasters = None
     if query.get("feature") in ("relief", "plaque"):
@@ -229,6 +231,11 @@ def _sample(scene, parent, candidates, cameras, frames=None, *, query):
     else:
         options = _options(scene, parent, query.get("feature"))[0].get(parent, [])
     overlay, rows = _overlay(scene, parent, candidates, options)
+    display = overlay
+    if parent not in scene.names:
+        display = overlay.copy()
+        display[display == 1] = 0
+        display[np.isin(scene.regions.labels, [r["backingLabel"] for r in rows])] = 1
     colors = {
         0: "#c3cbd2",
         1: "#485c70",
@@ -239,13 +246,17 @@ def _sample(scene, parent, candidates, cameras, frames=None, *, query):
         ids, depth, basis = rasters[i] if rasters is not None else _replay_raster(
             scene, camera, None if frames is None else frames[i]
         )
-        counts = np.bincount(overlay[ids[ids >= 0]], minlength=len(colors))
+        visible = ids[ids >= 0]
+        counts = np.bincount(overlay[visible], minlength=len(colors))
         for j, row in enumerate(rows, 2):
-            row["visiblePixels"].append([int(counts[j]), int(counts[1])])
+            context = counts[1]
+            if "backingLabel" in row:
+                context = np.count_nonzero(scene.regions.labels[visible] == row["backingLabel"])
+            row["visiblePixels"].append([int(counts[j]), int(context)])
         if frames is not None:
             images.append(
                 _image(
-                    ids, depth, scene.views._normals, basis, overlay, "labels", colors
+                    ids, depth, scene.views._normals, basis, display, "labels", colors
                 )
             )
     for row in rows:
@@ -268,7 +279,7 @@ def inspect_panels(scene, label=None, view_ids=None, candidates=None, *, feature
     _check_current(scene, ids, rev, labels, history, meta)
     report = {
         "parent": label,
-        "parentName": scene.names[label],
+        "parentName": scene.names.get(label),
         "revision": rev,
         "views": ids,
         "cameras": cameras,

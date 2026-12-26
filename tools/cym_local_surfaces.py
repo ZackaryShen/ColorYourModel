@@ -10,11 +10,18 @@ def local_request(feature, boxes, parent, views):
     """Canonicalize the evidence query before it is bound to the proof."""
     if feature is None and boxes is None:
         return {}
+    if feature == "domes" and parent is None and boxes is None and views is None:
+        return {"feature": feature}
     if type(parent) is not int or parent <= 0:
         raise ValueError("Choose one named parent for a local review")
     if feature in ("fittings", "domes") and boxes is None:
         return {"feature": feature}
-    if feature not in ("relief", "plaque") or not isinstance(boxes, list) or not views or len(boxes) != len(views):
+    if (
+        feature not in ("relief", "plaque")
+        or not isinstance(boxes, list)
+        or not views
+        or len(boxes) != len(views)
+    ):
         raise ValueError("Relief and plaque reviews need one pixel box in each current view")
     for box in boxes:
         if (
@@ -65,12 +72,61 @@ def reviewable_views(scene, cameras):
     return result
 
 
+def _domes(scene, labels, names, parent):
+    from cym_domed_geometry import propose_domed_candidates
+
+    rows, stats = propose_domed_candidates(scene.v, scene.f, labels, parent=parent)
+    if parent in names:
+        return rows, stats
+    # A residual region can span unrelated objects. Only recover entire
+    # closed details backed by a single known part, never its partial faces.
+    recovered = []
+    for ids, facts in rows:
+        evidence = facts["evidence"]
+        support = evidence["adjacentParents"]
+        if (
+            evidence["entireBaseBordersAdjacentParent"]
+            and evidence["nativeRimClosed"]
+            and len(support) == 1
+            and support[0] in names
+        ):
+            recovered.append((ids, dict(facts, backingLabel=support[0])))
+    return recovered, {**stats, "candidates": len(recovered), "residual": True}
+
+
+def recovered_details(scene, original, names, parent, children):
+    """Check every promotion against the unmodified source before keeping it standalone."""
+    if parent <= 0 or parent in scene.names or not all(child in scene.names for child in children):
+        return False
+    approved, _ = _domes(scene, original, names, parent)
+    if len(children) > len(approved):
+        return False
+    for child in children:
+        ids = np.flatnonzero(scene.regions.labels == child)
+        if not any(np.array_equal(ids, candidate) for candidate, _ in approved):
+            return False
+    return True
+
+
+def _dome_survey(scene):
+    # Cap repeated whole-mesh adjacency scans. Scoped queries remain available.
+    labels, counts = np.unique(scene.regions.labels, return_counts=True)
+    eligible = [int(labels[i]) for i in np.argsort(-counts, kind="stable") if labels[i] and counts[i] >= 22]
+    groups, skipped = {}, []
+    for parent in eligible[:32]:
+        local, stats = fitting_options(scene, parent, "domes")
+        groups.update(local)
+        if stats.get("status") != "ok":
+            skipped.append(parent)
+    return groups, {"skippedParents": skipped + eligible[32:], "screened": min(len(eligible), 32)}
+
+
 def fitting_options(scene, parent, feature):
     args = (scene.v, scene.f, scene.regions.labels)
     if feature == "domes":
-        from cym_domed_geometry import propose_domed_candidates
-
-        candidates, stats = propose_domed_candidates(*args, parent=parent)
+        if parent is None:
+            return _dome_survey(scene)
+        candidates, stats = _domes(scene, scene.regions.labels, scene.names, parent)
     else:
         from cym_fit_geometry import propose_fit_candidates
         from cym_socket_geometry import propose_socket_candidates
@@ -94,13 +150,14 @@ def verify_fits(scene, parent, rows, overlay, chosen, feature):
     if not selected:
         return
     if feature == "domes":
-        from cym_domed_geometry import propose_domed_candidates as discover
         from cym_domed_geometry import validate_domed_constraint as validate
+
+        caps, _ = _domes(scene, scene.regions.labels, scene.names, parent)
     else:
         from cym_fit_geometry import propose_fit_candidates as discover
         from cym_fit_geometry import validate_fit_constraint as validate
 
-    caps, _ = discover(scene.v, scene.f, scene.regions.labels, parent=parent)
+        caps, _ = discover(scene.v, scene.f, scene.regions.labels, parent=parent)
     for key, row in selected:
         if row["id"] > len(caps):
             raise ValueError("Fit candidate changed during validation")

@@ -126,9 +126,11 @@ candidate ID and 2–4 fresh view_ids. Inspect BOTH the colored patch and the da
 remainder. Split only a coherent ready surface. Re-query the parent on the new revision
 before considering another, never subdivide a fitting or reuse an old view.
 
-For small buttons, rivets or studs, inspect "domes" on their supporting parts,
-including adjoining panels where an existing boundary cuts across a series. Use
-suggestedViews, then check matched sets together in two unfiltered close-ups.
+For small buttons, rivets or studs, call inspect_panel_cuts(feature="domes") once.
+Check matching series across adjoining panels, including residual labels. The
+slate backingLabel on a residual is the visible support and remains unchanged.
+Compare nearby details together. When one is hidden, check that candidate
+alone from its own suggestedViews. Use two current unfiltered views each time.
 Confirm each separate ready detail with its own concise role and stable position.
 Reject natural bumps, fabric folds and anatomy. A circular rim alone proves no role.
 
