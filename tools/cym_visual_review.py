@@ -53,7 +53,9 @@ Keep the middle span as the original role and assign one role name to each end.
 Once you decide on functional sections, leave the inner and outer skins alone.
 For repeated independent controls and prominent trim, inspect rows first. Use row
 with the index at THIS revision. Check every numbered member in both views. A row
-can be straight or a circle of separate objects. Number only complete, individually
+can be straight, repeat a pitch pattern, occupy part of a larger bank or follow a circle.
+Interlocked pieces pass through one another in two checked views. Keep the whole chain
+together unless individual links have independent roles. Number only complete, individually
 paintable instances. Skip fragments of continuous rails between intersections and
 rows forming one stationary grille. Shared appearance alone does not imply independence.
 If the instances qualify, number the row with one new singular prefix. When no
@@ -209,13 +211,29 @@ class _LaneIndex:
         return self.lanes.get((row["parent"], row["rowId"]))
 
 
+def _row_context(row):
+    detail = {key: row[key] for key in ("arrangement", "context", "series") if key in row}
+    if proof := row.get("periodicEvidence"):
+        detail["pitchCycle"] = proof["pattern"]
+        detail["completeCycles"] = proof["completeCycles"]
+    if links := row.get("interlock"):
+        detail["threads"] = {
+            "inside": len(links["withinRowPairIds"]),
+            "toOtherPieces": len(links["outsideRowPairIds"]),
+            "crossesRows": bool(links["crossRowIds"]),
+        }
+    return detail
+
+
 def _row_priority(item):
     index, row = item
+    if row.get("interlock"):
+        return (4, index)
     if row.get("context", {}).get("assessment") in ("structural_continuation", "common_support"):
         return (3, index)
     if "series" in row:
         return (0, row["series"]["bank"], row["series"]["lane"])
-    return (1 if row.get("arrangement") == "circular_pieces" else 2, index)
+    return (1 if row.get("arrangement") in ("circular_pieces", "periodic_pitches") else 2, index)
 
 
 class Review:
@@ -344,7 +362,8 @@ class Review:
                         "index": index,
                         "label": row["parent"],
                         "count": len(row["pieces"]),
-                        **{k: row[k] for k in ("spacing", "arrangement", "context", "series") if k in row},
+                        **_row_context(row),
+                        **({"spacing": row["spacing"]} if "spacing" in row else {}),
                         "remainderFaces": row["remainderFaces"],
                     }
                 )
@@ -408,7 +427,7 @@ class Review:
             "label": data["parent"],
             "views": views,
             "count": len(data["pieces"]),
-            **{k: row[k] for k in ("arrangement", "context", "series") if k in row},
+            **_row_context(row),
             "ready": True,
             "hasRemainder": data["hasRemainder"],
         }, _card(images)
@@ -663,6 +682,12 @@ def _prompt(review, state, remaining):
         )
     if "number" in actions:
         assessment = state.get("context", {}).get("assessment")
+        if state.get("threads"):
+            return (
+                text
+                + "\nThe unfiltered mesh confirms mutual threading. A spatial row may alternate "
+                + "with other links in a single chain. Skip this row if the chain serves one role."
+            )
         if assessment in ("structural_continuation", "common_support"):
             return (
                 text
@@ -676,6 +701,12 @@ def _prompt(review, state, remaining):
                 + "separate buttons. Number every complete member if independently usable. Skip rails "
                 + "or shared structures. Use a fresh role prefix for this lane, e.g. the physical role "
                 + f"followed by 'bank {group['bank']} row {group['lane']}'. Ranks are appended automatically."
+            )
+        if state.get("pitchCycle"):
+            return (
+                text
+                + "\nThis series repeats a pattern of small and large gaps. Check both views from "
+                + "end to end. If these are individual controls, number the entire row in one action."
             )
         return (
             text

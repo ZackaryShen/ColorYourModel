@@ -88,7 +88,12 @@ names. Compare overlapping alternatives separately. Slate is the part left behin
 Next look for repeated independent instances. An ordered row of user-operated surfaces,
 moving parts, controls, strings, keys or prominent trim can deserve individual selection.
 When the island inventory includes three or more pieces in a part, run inspect_piece_rows
-without arguments. The menu includes straight rows and circles of separate pieces.
+without arguments. The menu includes straight rows, parallel arrays, periodic spacing
+and circles of separate pieces. Check every lane of a control bank. In a periodic row
+the larger gaps can separate repeating groups within one ordered series of controls.
+Interlock reports indicate pieces threaded through each other in two verified views.
+If outsideRowPairIds are present, look for a chain alternating between rows. Preserve
+the chain as one leaf unless individual links serve distinct roles.
 Read context when available. For structural_continuation or common_support, look for
 spans of one panel cut at each intersection, or slats of one fixed grille. Preserve
 these as a unit unless there is evidence of independent function or ornament.

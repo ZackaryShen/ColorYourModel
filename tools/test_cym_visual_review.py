@@ -283,6 +283,17 @@ class VisualReviewTests(unittest.TestCase):
 
 
 class OrderedReviewTests(unittest.TestCase):
+    def test_review_summarizes_cross_row_threading_and_periodic_spacing(self):
+        from cym_visual_review import _row_context
+
+        self.assertEqual(_row_context({"rowId": "ordinary"}), {})
+        joint = {"withinRowPairIds": [], "outsideRowPairIds": ["a", "b"], "crossRowIds": ["other"]}
+        self.assertEqual(_row_context({"interlock": joint})["threads"],
+                         {"inside": 0, "toOtherPieces": 2, "crossesRows": True})
+        proof = {"pattern": [0, 0, 1], "completeCycles": 3, "pitchWorld": [1.0, 2.0]}
+        self.assertEqual(_row_context({"periodicEvidence": proof}),
+                         {"pitchCycle": [0, 0, 1], "completeCycles": 3})
+
     def test_repacked_arrays_keep_original_lanes_with_unrelated_menu_indices(self):
         from cym_visual_review import _LaneIndex
 
