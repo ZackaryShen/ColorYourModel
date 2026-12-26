@@ -129,6 +129,31 @@ class StrictPeerEvidenceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must retain positive-area faces"):
             self.see(scene, Inspection(scene, strict=True), 0)
 
+    def test_small_parent_remainder_is_reported_per_parent_without_an_area_gate(self):
+        new = _scene(
+            self.root,
+            (
+                ((-2, 0, 0), 2.0, 1, 41),
+                ((-4, 0, 0), 0.1, 1, 42),
+                ((2, 0, 0), 1.0, 3, 41),
+                ((4, 0, 0), 0.5, 3, 42),
+            ),
+        )
+        scene = new()
+        review = Inspection(scene, strict=True)
+        _, frame = scene.render(45, 10, mode="named")
+        result, _ = review.inspect(frame["view_id"], [1, 3], [41])
+        first, other = result["parentRemainders"]
+        self.assertEqual([first["parent"], other["parent"]], [1, 3])
+        self.assertAlmostEqual(first["remainderFraction"], 0.1**2 / (2.0**2 + 0.1**2), places=6)
+        self.assertAlmostEqual(other["remainderFraction"], 0.2, places=6)
+        self.assertEqual(first["remainderFaceCount"], 12)
+        for row in (first, other):
+            self.assertAlmostEqual(row["parentFraction"] + row["remainderFraction"], 1.0)
+        self.assertFalse(self.see(scene, review, 0)["ready"])
+        self.assertTrue(self.see(scene, review, 45)["ready"])
+        self.assertEqual(review.apply([1], [41], "Detail")["changedFaces"], 12)
+
     def transcript(self, *, edit=True, final=(0, 60)):
         new = _scene(
             self.root,

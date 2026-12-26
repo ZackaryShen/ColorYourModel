@@ -134,9 +134,21 @@ class _ComponentReview:
         _, areas = scene.regions._geometry()
         slots = np.full(len(scene.f), -1, dtype=np.int32)
         slots[faces] = np.arange(len(faces), dtype=np.int32)
+        self.remainders = []
         for parent in parents:
-            if not np.any((current == parent) & (slots < 0) & (areas > 0)):
+            inside = current == parent
+            kept = inside & (slots < 0)
+            kept_area = areas[kept].sum()
+            if kept_area <= 0:
                 raise ValueError(f'Parent label {parent} must retain positive-area faces')
+            selected_area = areas[inside & (slots >= 0)].sum()
+            total = kept_area + selected_area
+            self.remainders.append({
+                'parent': int(parent), 'parentArea': float(total),
+                'parentFraction': float(selected_area / total),
+                'remainderFraction': float(kept_area / total), 'remainderArea': float(kept_area),
+                'remainderFaceCount': int(np.count_nonzero(kept)),
+            })
         a, b = edges
         connected = ((slots[a] >= 0) & (slots[b] >= 0) & (current[a] == current[b])
                      & (peer[a] == peer[b]) & (areas[a] > 0) & (areas[b] > 0))
@@ -167,7 +179,7 @@ class _ComponentReview:
         rows = [{'parent': int(self.parents[i]), 'alternative': int(self.alternatives[i]),
                  'component': int(i) + 1, 'faces': int(self.counts[i]), 'visiblePixels': int(pixels[i])}
                 for i in pending[:_MAX_COMPONENT_ROWS]]
-        return {'needsAnotherView': rows, 'pendingComponents': len(pending),
+        return {'needsAnotherView': rows, 'pendingComponents': len(pending), 'parentRemainders': self.remainders,
                     'componentCount': len(self.counts), 'viewCountsAsEvidence': admitted,
                     'minPixelsPerView': _COMPONENT_PIXELS, 'ready': not len(pending)}
 

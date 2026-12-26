@@ -116,7 +116,7 @@ def verify_peer_evidence(scene, path, trace, preview):
             for field in ("visibleFaces", "selectedFaces"):
                 if data.get(field) != observed[field]:
                     raise ValueError("Recorded peer coverage differs from native replay")
-            if "componentCount" in data and data != observed:
+            if "componentCount" in data and any(data[key] != observed.get(key) for key in data):
                 raise ValueError("Recorded peer component evidence differs from native replay")
         elif tool in CHANGES:
             if scene.revision >= len(preview["steps"]):
