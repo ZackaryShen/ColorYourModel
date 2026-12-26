@@ -75,6 +75,17 @@ class PaintPlanTests(unittest.TestCase):
                     check = await request('inspect_color_cuts', index=0, view_ids=ids)
                     if self.corrupt != 'declined':
                         await request('split_color_cuts', index=0, proposal=check['proposal'], candidates=[1])
+            elif path.name == 'structure':
+                if self.corrupt != 'skip-menu':
+                    await request('inspect_panel_cuts')
+                await request('inspect_islands')
+                ids = [(await request('rotate_model', azimuth=a, elevation=35))['view_id']
+                       for a in (15, 130)]
+                if self.corrupt == 'rename':
+                    await request('rename_regions', names={'Updated part': 1})
+                elif self.corrupt != 'skip-menu':
+                    check = await request('inspect_panel_cuts', label=1, view_ids=ids, candidates=[1])
+                    await request('split_panel_cuts', proposal=check['proposal'], names={'Top': 1})
             elif organize_only and keep_parts:
                 self.assertEqual(scene.kept_parts, [dict(name='Foot', members=[1, 4])])
             elif organize_only:
@@ -137,6 +148,28 @@ class PaintPlanTests(unittest.TestCase):
             self.corrupt = 'skipped'
             with self.assertRaisesRegex(ValueError, 'Inspect the preflight'):
                 paint_plan(self.mesh, self.root / 'missing', **options)
+
+    def test_optional_structure_review_keeps_original_selection_and_replays(self):
+        candidate = (np.array([2, 3], dtype=np.uint32), dict(parent=1, method='crease_island'))
+        options = dict(review_structure=True, runner=self.explore)
+        with patch('cym_solid.solid_profile'), patch('cym_panel_review._generate',
+                                                       return_value=([candidate], dict(status='ok'))):
+            result = paint_plan(self.mesh, self.dest, **options)
+            self.assertEqual([r['stage'] for r in result['stages']], ['base', 'structure', 'assembly', 'family'])
+            self.assertEqual([r['leaves'] for r in result['stages']], [3, 4, 4, 4])
+            self.assertEqual(result['structureCheck']['panels']['candidates'], 1)
+            resumed = paint_plan(self.mesh, self.root / 'replay', resume_from=self.dest, **options)
+            self.assertTrue(all(row['replayed'] for row in resumed['stages']))
+            for fault, message in [('skip-menu', 'preflight panels'), ('rename', 'Unexpected edit')]:
+                self.corrupt = fault
+                with self.assertRaisesRegex(ValueError, message):
+                    paint_plan(self.mesh, self.root / fault, **options)
+
+    def test_empty_structure_menu_skips_model(self):
+        with patch('cym_solid.solid_profile'), patch('cym_panel_review._generate', return_value=([], {})):
+            result = paint_plan(self.mesh, self.dest, review_structure=True, runner=self.explore)
+        self.assertEqual(result['structureCheck']['pieces']['candidates'], 0)
+        self.assertEqual([r['stage'] for r in result['stages']], ['base', 'assembly', 'family'])
 
     def test_no_matching_camera_skips_extra_call(self):
         from PIL import Image
@@ -211,8 +244,9 @@ class PaintPlanTests(unittest.TestCase):
 
     def test_cli_passes_repeatable_references(self):
         with patch('sys.argv', ['cym_paint_plan', 'in.json', 'out', '--reference', 'a.png',
-                                '--reference', 'b.png']), patch('cym_paint_plan.paint_plan',
+                                '--reference', 'b.png', '--review-structure']), patch('cym_paint_plan.paint_plan',
                                                                return_value={}) as execute:
             with patch('builtins.print'):
                 main()
         self.assertEqual(execute.call_args.kwargs['references'], [Path('a.png'), Path('b.png')])
+        self.assertTrue(execute.call_args.kwargs['review_structure'])

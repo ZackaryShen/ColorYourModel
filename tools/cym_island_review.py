@@ -25,6 +25,18 @@ _PROPOSAL = re.compile(r'i1\.([A-Za-z0-9_-]{1,1800})\.([0-9a-f]{64})')
 _DIGEST = re.compile(r'[0-9a-f]{64}')
 
 
+def piece_summary(scene):
+    """Bound the discovery pass and exclude pieces that the edit tool cannot split."""
+    from cym_islands import inspect_named_islands
+    if len(scene.f) > _MAX_MESH_FACES:
+        return dict(status='scope_budget', inspected=0, candidates=0)
+    menu = inspect_named_islands(scene.regions, scene.names)
+    eligible = [row for row in menu['regions']
+                if row['face_count'] <= _MAX_PARENT_FACES and row['island_count'] <= _MAX_PIECES
+                and row['secondary_area_fraction'] > 0]
+    return dict(status='ok', inspected=menu['inspected_label_count'], candidates=len(eligible))
+
+
 def _json(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(',', ':'), sort_keys=True).encode()
 

@@ -32,6 +32,41 @@ materials or colors. Only use split_terraces, rename_regions and undo for edits.
 Abstain if no supported raised pattern. Review and submit the actual current revision."""
 
 
+STRUCTURE_REVIEW = """Review an independent first pass for useful selections within named parts.
+Start with describe_model, inspect_regions and two different whole views. Check physical
+orientation and attachment points. The print may be inverted or exploded. Use
+inspect_panel_cuts and inspect_islands with no arguments to locate candidates.
+
+Look first for distinct working faces and load-bearing sections. Compare the two sides
+of a plate. Require evidence for a SECOND function. An ordinary top and underside of
+one intact solid do not qualify. A high squareRimFraction means a rectangular edge
+where the surface simply turns into sidewalls. Keep these together unless independent
+evidence shows a separate insert. When a working face has a distinct rim and a
+different role from the backing, separate that surface alone. Prefer a continuous
+crease_island over a curved skin that wraps over the rim. Check the surrounding
+attachments. For a bent support spanning different roles, consider both bend_end
+pieces together and keep the middle in place. Reject simple undersides, inner walls,
+fillets, smooth decoration guesses and inner/outer skins of a single structural role.
+Check the surrounding object. A loop or a thin wall alone does not imply a useful part.
+Use inspect_panel_cuts(label, view_ids, candidates) and split_panel_cuts with short role
+names. Compare overlapping alternatives separately. Slate is the part left behind.
+
+Next look for repeated independent instances. An ordered row of user-operated surfaces,
+moving parts, controls, strings, keys or prominent trim can deserve individual selection.
+Keep incidental hardware, small attachments, shaft segments, mating ends and bearing
+layers together. Avoid disassembling every subpart of a unit. Check up to five candidate
+sets with inspect_named_pieces and use split_named_pieces for whole supported instances.
+Leave one in the original leaf. Number new names consistently. For a long series, split
+up to eight at a time and re-inspect the remainder on the new revision.
+
+All splits require a fresh preview from two to four unfiltered views at least 30 degrees
+apart with both cut and remainder visible. Use the camera hints, close views and opposite
+obliques. Keep each original ID and name. Match its language. Use only split_panel_cuts,
+split_named_pieces and undo for edits. Check the result in fresh named views from both
+sides. Undo mistakes. Submit the current revision once even when abstaining. Mention
+ambiguous or missing details. Avoid guessing materials or colors."""
+
+
 COLOR_REVIEW = """Check one or more photo-supported cuts inside the existing named parts.
 Start with describe_model, examine every reference_image and inspect_regions for scale and roles.
 Use inspect_color_cuts on the suggested reference with 2 to 4 current unfiltered views.
@@ -132,6 +167,29 @@ def _verify_relief(scene, preview):
             raise ValueError('Relief review must preserve existing leaf names')
 
 
+def _structure_check(mesh, prior):
+    from cym_island_review import piece_summary
+    from cym_panel_review import panel_summary
+    scene = Scene(mesh, prior=prior)
+    menu = panel_summary(scene)
+    panels = menu['diagnostics'].copy()
+    panels['candidates'] = sum(len(row['candidates']) for row in menu['parents'])
+    return dict(panels=panels, pieces=piece_summary(scene))
+
+
+def _verify_structure(scene, prior, preview, trace, check):
+    from cym_paint_groups import preserved_parts
+    if any(step['operation'] not in ('panel_cuts', 'island_split', 'undo') for step in preview['steps']):
+        raise ValueError('Unexpected edit during structure review')
+    for kind, tool in [('panels', 'inspect_panel_cuts'), ('pieces', 'inspect_islands')]:
+        if check[kind]['candidates'] and not any(
+            call['tool'] == tool and call['status'] == 'completed' and call['arguments'].get('label') is None
+            for call in trace['calls']
+        ):
+            raise ValueError(f'Inspect the preflight {kind} before submitting')
+    preserved_parts(scene, prior)
+
+
 def _resume_stages(folder, manifest):
     if folder is None:
         return {}
@@ -144,7 +202,7 @@ def _resume_stages(folder, manifest):
         if item['status'] != 'verified':
             break
         name = item['stage']
-        if name in rows or name not in ('base', 'relief', 'details', 'assembly', 'family'):
+        if name in rows or name not in ('base', 'relief', 'details', 'structure', 'assembly', 'family'):
             raise ValueError('Invalid stage history')
         rows[name] = item
     return rows
@@ -176,7 +234,7 @@ def _resume_stage(folder, path, row, expected):
 
 
 def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=None,
-               timeout=1200, relief=True, review_colors=False, resume_from=None, runner=run):
+               timeout=1200, relief=True, review_colors=False, review_structure=False, resume_from=None, runner=run):
     """Run the fixed stages once each. Never publish an unverified or one-sided result."""
     source = Path(source).resolve(strict=True)
     directory = Path(directory).resolve()
@@ -239,7 +297,7 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
             _check_files(watched)
             path = directory / name
             grouping = name in ('assembly', 'family')
-            task = ADAPTIVE if name == 'base' else RELIEF if name == 'relief' else ''
+            task = {'base': ADAPTIVE, 'relief': RELIEF, 'structure': STRUCTURE_REVIEW}.get(name, '')
             if name == 'details':
                 task = COLOR_REVIEW + f" Suggested zero-based reference index {manifest['colorCheck']['index']}."
             expected = dict(inputs=submitted, model='gpt-6.3-astra', editReceipts=VERSION,
@@ -275,6 +333,8 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
                     _verify_relief(Scene(mesh, prior=base), doc)
                 if name == 'details':
                     _verify_colors(initial_names, scene.names, doc, color_check)
+                if name == 'structure':
+                    _verify_structure(scene, base, doc, trace, manifest['structureCheck'])
                 if name == 'base':
                     source_code = scad(doc['steps'], allow_empty=True)
                     if source_code:
@@ -304,6 +364,10 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
             manifest['colorCheck'] = _color_check(mesh, prior, images)
             if manifest['colorCheck']['index'] is not None:
                 keep_parts, prior = keep_parts or prior, stage('details', prior)
+        if review_structure:
+            check = manifest['structureCheck'] = _structure_check(mesh, prior)
+            if any(item['candidates'] for item in check.values()):
+                keep_parts, prior = keep_parts or prior, stage('structure', prior)
         # Both reviews start at exactly the same leaves. Neither gets to see its peer.
         assembly = stage('assembly', prior, keep_parts=keep_parts)
         family = stage('family', prior)
@@ -337,6 +401,8 @@ def main():
     cli.add_argument('--no-relief', dest='relief', action='store_false', help='Keep existing detail boundaries')
     cli.add_argument('--review-colors', action='store_true',
                      help='Review stable color and fold splits on the first supported reference')
+    cli.add_argument('--review-structure', action='store_true',
+                     help='Review folded supports, working faces and individual repeated parts')
     print(json.dumps(paint_plan(**vars(cli.parse_args())), ensure_ascii=False, indent=2))
 
 
