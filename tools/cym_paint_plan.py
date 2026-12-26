@@ -31,6 +31,10 @@ Include an overview from the opposite side to check the full extent of the islan
 The color overlay shows contact, not part identity. Check the whole island. A long seam
 can be a cuff, collar, joint or neighboring part. Do not assign by majority contact or
 nearest name. Compare the shape on both sides of each seam in multiple views.
+Read competition.continuousNeighbors as possible continuations, never automatic labels.
+If multiple neighbors continue smoothly, inspect the competing contacts from both sides.
+When nativeFold cannot separate them, treat the whole island as ambiguous unless
+the full views clearly show one part. A fold cannot authorize a partial assignment.
 Only use assign_gap(proposal, target) if one of readyTargets clearly continues the same part
 throughout. Leave ambiguous, occluded or mixed islands unclaimed. No other changes except
 undo. Refresh the menu and cameras after every edit. Check for spills in two final

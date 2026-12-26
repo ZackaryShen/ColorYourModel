@@ -93,12 +93,16 @@ class GapReviewTests(unittest.TestCase):
         self.assertAlmostEqual(a["areaFraction"], .8)
         self.assertEqual(a["neighbors"]["2"]["name"], "Lower")
         self.assertEqual(a["neighbors"]["3"]["sharedEdges"], 1)
+        self.assertEqual(a["competition"]["continuousNeighbors"], [2, 3])
+        self.assertNotIn("nativeFold", a["competition"])
+        self.assertEqual(b["competition"]["assessment"], "uncertain_contact")
         self.assertFalse(b["neighbors"])
         self.assertNotIn("faces", a)
 
     def test_review_assignment_and_native_replay_preserve_other_faces_and_names(self):
         review, args, photos, calls, observed = self.inspect()
         self.assertEqual(review["readyTargets"], [2, 3])
+        self.assertIn("nativeFold", review["competition"])
         self.assertTrue(all(n >= 9 for n in review["visibleGapPixels"]))
         audit = verify_review(observed, args, review, photos, camera_arguments=calls)
         original = self.scene.regions.labels.copy()

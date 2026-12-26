@@ -7,6 +7,7 @@ from copy import deepcopy
 from hashlib import sha256
 
 import numpy as np
+from cym_gap_competition import summarize_gap_competition
 from cym_gap_geometry import _named_contacts, propose_gap_components
 from cym_piece_row_review import _raster_digest
 from cym_regions import _label
@@ -84,10 +85,11 @@ def _source_totals(scene, labels, parents):
     return {int(p): (int(n), float(a)) for p, n, a in zip(parents, counts, area_by_parent, strict=True)}
 
 
-def _summary(token, facts, names, totals):
+def _summary(token, facts, names, totals, **geometry):
     source_faces, source_area = totals[facts["parent"]]
     return {
         **facts,
+        "competition": summarize_gap_competition(facts, **geometry),
         "candidate": token,
         "displayColor": _GAP_COLOR,
         "sourceArea": source_area,
@@ -157,7 +159,9 @@ def _sample(scene, candidate, cameras, *, frames=None):
     if selected is None:
         raise ValueError("Unknown or stale native gap candidate")
     ids, facts = selected
-    summary = _summary(candidate, facts, names, _source_totals(scene, labels, [facts["parent"]]))
+    # Competition is advisory. Keep fold analysis off the replay and authorization path.
+    geometry = {} if frames is None else dict(vertices=scene.v, faces=scene.f, labels=labels, ids=ids)
+    summary = _summary(candidate, facts, names, _source_totals(scene, labels, [facts["parent"]]), **geometry)
     neighbors = summary["neighbors"]
     overlay, seam, colors, target_ids = _overlay(scene, labels, ids, neighbors)
     selected_faces = np.r_[overlay == 1, False]
