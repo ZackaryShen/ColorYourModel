@@ -19,6 +19,7 @@ from cym_island_review import _mark, _next_label, _pieces
 from cym_local_surfaces import reviewable_views
 from cym_piece_rows import propose_piece_rows
 from cym_preview import name_key
+from cym_radial_arms import MIN_RADIAL_ARMS, RADIAL_ARMS, propose_radial_arms
 from cym_regions import _label
 from cym_review_views import (
     _MIN_PIXELS,
@@ -36,7 +37,7 @@ from cym_staggered_pieces import propose_staggered_pieces
 from cym_views import SIZE, _image
 
 _OPERATION = "piece_row_split"
-_ROW_ID = re.compile(r"(?:row|circle|bank)-[0-9a-f]{20}")
+_ROW_ID = re.compile(r"(?:row|circle|bank|radial)-[0-9a-f]{20}")
 _RING_ID = re.compile(r"ring-[0-9a-f]{20}")
 _CIRCUMFERENTIAL = "circumferential"
 _CIRCULAR_PIECES = "circular_pieces"
@@ -59,6 +60,8 @@ def _reported_arrangement(row_id, arrangement):
             return _CIRCULAR_PIECES
         if row_id.startswith("bank-"):
             return CONTROL_BANK
+        if row_id.startswith("radial-"):
+            return RADIAL_ARMS
     return arrangement
 
 
@@ -203,7 +206,7 @@ def _interlock_catalog(scene, parent, labels, revision, rows):
     targets = {parent} if parent is not None else set()
     for row in rows if parent is None else ():
         label = row["parent"]
-        if row["arrangement"] == CONTROL_BANK or label in targets or label not in scene.names:
+        if row["arrangement"] in (CONTROL_BANK, RADIAL_ARMS) or label in targets or label not in scene.names:
             continue
         if any(could_be_closed_ring(scene.f, native) for native, _ in row["members"]):
             targets.add(label)
@@ -259,15 +262,20 @@ def _summary(scene, parent, labels, arrangement, revision):
             anchor_rows=arrays if parent is None else None,
             camera_hints=True,
         )
+        radial, radial_diagnostics = propose_radial_arms(
+            scene.v, scene.f, labels, parent=parent, named=scene.names
+        )
         rows = _add_control_rows(
             _add_periodic_rows(_add_array_rows(linear + circular, arrays), periodic), controls
         )
+        rows.extend(radial)
         diagnostics = dict(
             diagnostics,
             circularPieces=circular_diagnostics,
             staggeredPieces=array_diagnostics,
             periodicPieces=periodic_diagnostics,
             controlBank=control_diagnostics,
+            radialArms=radial_diagnostics,
         )
     interlocks = {} if arrangement else _interlock_catalog(scene, parent, labels, revision, rows)
     counts = {int(label): int(count) for label, count in zip(*np.unique(labels, return_counts=True))}
@@ -291,6 +299,7 @@ def _summary(scene, parent, labels, arrangement, revision):
                     "periodicEvidence",
                     "controlBankEvidence",
                     "dependentControlRows",
+                    "radialArmEvidence",
                     "arrayArrangement",
                     *_ARRAY_FIELDS,
                 )
@@ -419,10 +428,17 @@ def _native_row(scene, parent, row_id, old_labels):
     )
 
 
-def _native_ring(scene, parent, row_id, labels):
-    rows, _ = _ring_geometry(scene, parent, labels, camera_hints=False)
+def _native_sections(scene, parent, row_id, labels, arrangement):
+    radial = arrangement == RADIAL_ARMS
+    if radial:
+        rows, _ = propose_radial_arms(
+            scene.v, scene.f, labels, parent=parent, named=scene.names, camera_hints=False
+        )
+    else:
+        rows, _ = _ring_geometry(scene, parent, labels, camera_hints=False)
+    description = "radial arms" if radial else "circumferential selection"
     if len(rows) != 1 or rows[0]["rowId"] != row_id:
-        raise ValueError("Unknown or stale circumferential selection")
+        raise ValueError(f"Unknown or stale {description}")
     group = rows[0]["members"]
     original = labels == parent
     overlay = np.zeros(len(labels), dtype=np.uint8)
@@ -430,12 +446,16 @@ def _native_ring(scene, parent, row_id, labels):
         if (
             evidence["pieceId"] != rank
             or not len(native)
+            or radial
+            and np.any(native[1:] <= native[:-1])
             or not original[native].all()
             or overlay[native].any()
         ):
-            raise ValueError("Circumferential native faces overlap or cross the parent")
+            raise ValueError(f"{description.capitalize()} native faces overlap or cross the parent")
         overlay[native] = rank
     leftover = original & (overlay == 0)
+    if arrangement == RADIAL_ARMS and np.any(leftover):
+        raise ValueError("The radial arms must cover the current parent")
     overlay[leftover] = len(group) + 1
     rest = scene.v[scene.f[leftover]].astype(float)
     area = np.cross(rest[:, 1] - rest[:, 0], rest[:, 2] - rest[:, 0])
@@ -507,8 +527,12 @@ def _sample(scene, parent, row_id, cameras, arrangement=None):
     revision = scene.revision
     names = sorted(scene.names.items())
     labels = scene.regions.labels.copy()
-    select = _native_ring if arrangement == _CIRCUMFERENTIAL else _native_row
-    overlay, pieces, old_count, remaining_count, positive_remainder = select(scene, parent, row_id, labels)
+    reported = _reported_arrangement(row_id, arrangement)
+    if reported in (_CIRCUMFERENTIAL, RADIAL_ARMS):
+        selection = _native_sections(scene, parent, row_id, labels, reported)
+    else:
+        selection = _native_row(scene, parent, row_id, labels)
+    overlay, pieces, old_count, remaining_count, positive_remainder = selection
     rest = len(pieces) + 1
     colors = {0: "#c4ccd4", rest: "#526277", **{p["rank"]: p["displayColor"] for p in pieces}}
     pictures, raster_proofs, remainder = [], [], []
@@ -556,7 +580,6 @@ def _sample(scene, parent, row_id, cameras, arrangement=None):
         "ready": ready and label_budget,
         "cameras": cameras,
     }
-    reported = _reported_arrangement(row_id, arrangement)
     if reported is not None:
         data["arrangement"] = reported
     data["proposal"] = _proof(scene, labels, names, overlay, data, cameras) if data["ready"] else None
@@ -760,6 +783,9 @@ def verify_review(views, args, data, result, *, camera_arguments=None):
     reported = _reported_arrangement(row_id, arrangement)
     if reported is not None:
         _verify_recorded_cameras(ids, data["cameras"], camera_arguments)
+    min_pieces = 2 if reported == CONTROL_BANK else 3
+    if reported == RADIAL_ARMS:
+        min_pieces = MIN_RADIAL_ARMS
     images = [
         sha256(b64decode(b["data"], validate=True)).hexdigest()
         for b in result.get("content", ())
@@ -789,7 +815,7 @@ def verify_review(views, args, data, result, *, camera_arguments=None):
             for k, direction in zip(ids, directions, strict=True)
         )
         or not isinstance(pieces, list)
-        or not (2 if reported == CONTROL_BANK else 3) <= len(pieces) <= _MAX_PIECES
+        or not min_pieces <= len(pieces) <= _MAX_PIECES
         or any(not isinstance(piece, dict) for piece in pieces)
         or not _pixels(remain, len(ids))
         or type(data.get("hasRemainder")) is not bool
@@ -808,7 +834,7 @@ def verify_review(views, args, data, result, *, camera_arguments=None):
             type(code) is not int
             or not 1 <= code <= _MAX_PIECES
             or code in seen
-            or arrangement == _CIRCUMFERENTIAL
+            or reported in (_CIRCUMFERENTIAL, RADIAL_ARMS)
             and code != index
             or piece.get("rank") != index
             or piece.get("id") != index
@@ -828,6 +854,8 @@ def verify_review(views, args, data, result, *, camera_arguments=None):
     )
     if (
         total_faces != data["parentFaceCount"]
+        or reported == RADIAL_ARMS
+        and data["remainderFaces"] != 0
         or max(per_view) > SIZE**2
         or data["hasRemainder"]
         and not data["remainderFaces"]

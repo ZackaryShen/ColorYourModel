@@ -33,6 +33,7 @@ from test_cym_interlock import _torus
 from test_cym_irregular_controls import _CADENCE
 from test_cym_irregular_controls import _row as _periodic_row
 from test_cym_piece_rows import _box, _join
+from test_cym_radial_arms import _brace_fixture
 from test_cym_staggered_pieces import _controls
 
 
@@ -287,6 +288,55 @@ class PieceRowReviewTests(unittest.TestCase):
             return scene
 
         return fresh, labels
+
+    def test_radial_surface_sections_require_two_unfiltered_views_and_replay_exactly(self):
+        vertices, faces, labels, arms = _brace_fixture(7, lift=0.17)
+        source = self.directory / "radial.json"
+        source.write_text(
+            json.dumps({"vertices": vertices.tolist(), "faces": faces.tolist(), "labels": labels.tolist()})
+        )
+
+        def fresh():
+            scene = Scene(source)
+            scene.names = {7: "Frame", 8: "Hub"}
+            return scene
+
+        scene = fresh()
+        menu, _ = inspect_piece_rows(scene)
+        (row,) = [item for item in menu["rows"] if item["arrangement"] == "radial_arms"]
+        self.assertTrue(row["rowId"].startswith("radial-"))
+        self.assertEqual(row["radialArmEvidence"]["proximalFoldEdges"], 7)
+        self.assertEqual(row["remainderFaces"], 0)
+        self.assertEqual(menu["diagnostics"]["radialArms"]["rows"], 1)
+        first, second = row["cameras"]
+        a = scene.render(**first)[1]["view_id"]
+        filtered = scene.render(**second, only=[7])[1]["view_id"]
+        for views in ([a], [a, filtered]):
+            with self.assertRaises(ValueError):
+                inspect_piece_rows(scene, 7, row["rowId"], views)
+        with patch(
+            "cym_piece_row_review._pieces", side_effect=AssertionError("The original arms are connected")
+        ):
+            receipt = self._check_row(scene, row)
+            self.assertEqual(receipt["arrangement"], "radial_arms")
+            self.assertEqual(len(receipt["pieces"]), 7)
+            args = {"proposal": receipt["proposal"], "prefix": "Arm"}
+            edited = accept_piece_row(scene, **args)
+            step = verify_edit(receipt, args, edited)
+            self.assertEqual(step, scene.steps[-1])
+            self.assertNotIn("arrangement", step["parameters"])
+            self.assertEqual(edited["changedFaces"], sum(map(len, arms)) - len(arms[-1]))
+            replay = fresh()
+            replay.modify(step["operation"], **step["parameters"])
+        np.testing.assert_array_equal(replay.regions.labels, scene.regions.labels)
+        np.testing.assert_array_equal(replay.f, faces)
+        self.assertEqual(replay.names, scene.names)
+        selections = [
+            tuple(np.flatnonzero(replay.regions.labels == label)) for label in replay.names if label != 8
+        ]
+        self.assertEqual(set(selections), set(map(tuple, arms)))
+        scene.modify("undo")
+        np.testing.assert_array_equal(scene.regions.labels, labels)
 
     def _check_row(self, scene, row):
         cameras = {scene.render(**camera)[1]["view_id"]: camera for camera in row["cameras"]}
