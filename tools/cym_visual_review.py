@@ -603,7 +603,12 @@ class Review:
         opening_check = self.panels and not any(
             item["action"] in ("panels", "pieces", "row") for item in self.history
         )
-        if remaining >= 3 and not self.review and (opening_check or self.pending_rows()):
+        if (
+            remaining >= 3
+            and not self.review
+            and (opening_check or self.pending_rows())
+            and "finish" in actions
+        ):
             actions.remove("finish")
         if remaining >= 2 and self.edits:
             actions.append("undo")
