@@ -257,6 +257,18 @@ Windows 可执行文件名为 `cym-native.exe`。请保留文件名，脚本据�
 
 `truth.npz` 需含整数 `part_ids`，默认仅评正标签，可用等长布尔数组 `known_mask` 指明已知面。可加入字符串标量 `meshSha256` 校验网格和初始标签。缺少它时输出的 `truthFingerprintVerified` 为假，需另行核实面序。第二份预览可省略。
 
+要把桌面纯几何融合放进同一对照，先将匿名白模放在 `inputs/A01/`，仅含原生 `v`、`f` 和全 1 的 `labels`。命令在仓库根目录运行，`q0` 应是尚未创建的输出目录。
+
+```sh
+CYM_Q0_WHITE_INPUTS="$PWD/inputs" CYM_Q0_CASES=A01 CYM_Q0_NATIVE_OUTPUT="$PWD/q0" \
+  cargo test --locked --manifest-path src-tauri/Cargo.toml --no-default-features \
+  --features native-cli --lib q0_native_white_baseline -- --ignored --nocapture
+"$PY" tools/score_cym_partitions.py inputs/A01 truth.npz run/preview.json \
+  --geometry-baseline q0/A01 > comparison.json
+```
+
+多件白模用逗号分隔编号。原生入口调用桌面的平面、多视图和折角投票，按默认阈值 2、自动最小区域、5° 折角和标准合并运行，不提供眼部提示。双方必须使用逐字节一致的顶点和面序。评估器校验参数与区域统计，将所有正编号作为可选几何区，结果位于 `predictions.geometry`。此处的覆盖率只说明可选择的面积，不能说明已正确命名。
+
 - 每个标注实例对照一次可点击的完整选区，分别报告等部件平均和按面积加权的 IoU。严格一对一匹配用两侧有效区数的较大值作分母，同时惩罚漏分和拆碎。父组折叠后的结果单列。
 - 混区与过切统计已命名面的面积。边界按原生共边长度核对，只计恰有两个邻面且两侧标注已知的边。无分母时返回 `null`。未命名面占比、独立件和未焊合顶点会影响解释。
 - 指标只比较选区和标注的重合。名称是否合适需另查。命名覆盖率、最佳点击、严格一对一和手修总分分开报告。

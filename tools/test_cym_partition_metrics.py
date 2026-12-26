@@ -1,14 +1,13 @@
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
-from scipy.optimize import linear_sum_assignment
-from scipy.sparse import csr_matrix
-
 from cym_partition_metrics import _matching, score_layers, score_partition
 from cym_scene import mesh_fingerprint
+from scipy.optimize import linear_sum_assignment
+from scipy.sparse import csr_matrix
 from score_cym_partitions import score_previews
 
 
@@ -71,8 +70,8 @@ class RegionMetrics(unittest.TestCase):
         self.assertAlmostEqual(result['leafOnly']['oneToOne']['meanIoU'],5/9)
         group = result['groupLayers']['paint']
         best = group['bestClickWithGroups']['regions']
-        self.assertEqual(best[0]['selection'],dict(kind='group',members=[8,9]))
-        self.assertEqual(best[1]['selection'],dict(kind='leaf',id=10))
+        self.assertEqual(best[0]['selection'],{'kind': 'group','members': [8,9]})
+        self.assertEqual(best[1]['selection'],{'kind': 'leaf','id': 10})
         self.assertEqual(group['oneToOne']['meanIoU'],1.)
         self.assertEqual(group['oneToOne']['namedCount'],2)
         overmerge = score([2.,1.], [1,2], [8,9], {8,9}, groups={'paint':[(9,8)]})
@@ -204,6 +203,40 @@ class BoundaryMetrics(unittest.TestCase):
 
 
 class GenericCli(unittest.TestCase):
+    def test_native_geometry_control_rejects_face_or_vote_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            output = root / 'vote'
+            output.mkdir()
+            v, f = square()
+            v, f = v.astype('<f4'), f.astype('<u4')
+            base = np.ones(2, dtype='<u4')
+            for folder in (root, output):
+                v.tofile(folder / 'v')
+                f.tofile(folder / 'f')
+            base.tofile(root / 'labels')
+            np.array([1, 2], dtype='<u4').tofile(output / 'labels')
+            truth, preview = root / 'parts.npz', root / 'prediction.json'
+            np.savez(truth, part_ids=[1, 1])
+            preview.write_text(json.dumps({'meshSha256': mesh_fingerprint(v, f, base),
+                                           'labels': [1, 1], 'names': {'1': 'Body'}}))
+            receipt = {'partitionMode': 'q0', 'regionCount': 2, 'movedFaces': 1, 'inputFaceCount': 2,
+                       'inputVertexCount': len(v), 'parameters': {
+                           'cutThreshold': 2, 'minRegionFaces': 0, 'dihedralDeg': 5,
+                           'eyeSets': 0, 'mergePolicy': 'standard'}}
+            (output / 'metrics.json').write_text(json.dumps(receipt))
+            report = score_previews(root, truth, preview, geometry_baseline=output)
+            layers = report['predictions']['geometry']['layers']['part']
+            self.assertEqual(layers['leafOnly']['oneToOne']['meanIoU'], .25)
+            f[::-1].tofile(output / 'f')
+            with self.assertRaisesRegex(ValueError, 'native face'):
+                score_previews(root, truth, preview, geometry_baseline=output)
+            f.tofile(output / 'f')
+            receipt['parameters']['dihedralDeg'] = 20
+            (output / 'metrics.json').write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(ValueError, 'settings'):
+                score_previews(root, truth, preview, geometry_baseline=output)
+
     def test_two_previews_are_independent_and_tied_to_native_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -218,8 +251,8 @@ class GenericCli(unittest.TestCase):
             truth = root/'truth.npz'
             np.savez(truth, part_ids=np.array([7,7],dtype='<u4'), meshSha256=checksum)
             primary, second = root/'preview.json', root/'second.json'
-            both = dict(meshSha256=checksum, labels=[1,2], names={'1':'first region','2':'second region'})
-            primary.write_text(json.dumps(dict(both,paintGroups=[dict(name='paint',members=[1,2])])))
+            both = {'meshSha256': checksum, 'labels': [1,2], 'names': {'1':'first region','2':'second region'}}
+            primary.write_text(json.dumps(dict(both,paintGroups=[{'name': 'paint','members': [1,2]}])))
             second.write_text(json.dumps(dict(both,labels=[1,1],names={'1':'whole region'})))
             report = score_previews(root, truth, primary, second_preview=second)
             self.assertTrue(report['truthFingerprintVerified'])

@@ -152,3 +152,7 @@ fn run_with_policy(
 #[cfg(test)]
 #[path = "geometry_audit.rs"]
 mod audit;
+
+#[cfg(all(test, feature = "native-cli"))]
+#[path = "geometry_q0_native.rs"]
+mod q0_native;
