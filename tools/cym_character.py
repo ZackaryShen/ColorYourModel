@@ -12,6 +12,11 @@ seated, leaning on its hands, a bust, or several detached pieces. Inspect oppose
 and label views with region_atlas. Check proposed labels using only=[...] and pick_surface.
 Use claim_regions for unambiguous groups. Where a label mixes parts, restrict a claim to
 measured planes or use partition_surface from opposing samples. Use short English names.
+At a fused contact, rotate to see behind it and pick both sides. For a measured
+plate, shaft or base use split_contact with a snug OpenSCAD box or cylinder. Pick
+the intended surface from different directions. Use split_profile to follow an
+uneven joint with a measured extrusion. Isolate the result and check the
+neighbor and underside before continuing. Leave uncertain residuals unassigned.
 Keep brushable groups distinct: hair, face, neck, clothing layers, accessories, skin, armor,
 hands, footwear, base, effects and assembly hardware when present. A limb is defined by
 its joint connections, not its height. Avoid a single label joining hand and forearm,

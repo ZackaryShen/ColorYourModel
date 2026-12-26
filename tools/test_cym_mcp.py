@@ -110,6 +110,21 @@ class PreviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit_trace(trace, dict(preview, revision=1, steps=[{}]), 1)
 
+    def test_contact_edits_require_reinspection(self):
+        def call(tool, **args):
+            return dict(tool=tool, server='cym', status='completed', arguments=args)
+
+        for tool in ('split_profile', 'split_contact'):
+            calls = [call('rotate_model', azimuth=0, elevation=20, mode='labels'),
+                     call('rotate_model', azimuth=90, elevation=20), call('pick_surface'),
+                     call(tool), call('submit_preview', revision=1, rationale='checked')]
+            trace = dict(returncode=0, calls=calls, elapsed=1)
+            preview = dict(revision=1, steps=[{}], rationale='checked')
+            with self.assertRaises(ValueError):
+                audit_trace(trace, preview, 0)
+            calls.insert(-1, call('rotate_model', azimuth=180, elevation=15, mode='named'))
+            self.assertEqual(audit_trace(trace, preview, 0)['directions'], 3)
+
     def test_patch_requires_final_plate_inspection_from_audited_directions(self):
         def call(tool, **arguments):
             return dict(server='cym', status='completed', tool=tool, arguments=arguments)

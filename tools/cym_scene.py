@@ -250,6 +250,13 @@ class Scene:
                 self.names, target = outline(self.regions, self.names, params['parents'],
                                              params['name'], faces.tolist())
                 result = dict(label=target, selectedFaces=len(faces))
+            elif operation == 'contact':
+                from cym_contact import contact_faces
+                from cym_semantics import outline
+                geometry = {k: v for k, v in params.items() if k != 'name'}
+                faces, result = contact_faces(self.v, self.f, labels, **geometry)
+                self.names, result['label'] = outline(self.regions, self.names, params['parents'],
+                                                      params['name'], faces.tolist())
             elif operation == 'outline':
                 from cym_semantics import outline
                 self.names, target = outline(self.regions, self.names, **params)

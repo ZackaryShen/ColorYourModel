@@ -438,6 +438,37 @@ def create_server(scene, *, defer_renames=False):
         return inspect(scene.regions, label, limit)
 
     @server.tool(annotations=EDIT)
+    def split_contact(parents: list[Index], name: str, kind: Literal['box', 'cylinder'],
+                      start: Point, end: Point,
+                      observations: dict[str, list[tuple[Index, Index]]],
+                      radius: float = 0, angle: float = 180) -> dict:
+        """Separate a fused part with a measured OpenSCAD solid and CYM surface growth.
+        Use pick_surface to measure XYZ. Box: opposite corners. Cylinder: end centers
+        plus positive radius. Supply target pixels {view_id:[[x,y],...]} from 2-8
+        current directions. Only complete triangles inside the solid, connected to
+        a pick across folds <= angle degrees, move. Pick every disconnected piece.
+        Each positive parent must retain faces. Reuse names to join pieces. Inspect
+        the contact from another angle and undo if the solid captured a neighbor."""
+        from cym_contact import contact_samples
+        seeds = contact_samples(scene, observations)
+        return scene.modify('contact', parents=parents, name=name, kind=kind, start=start,
+                            end=end, radius=radius, angle=angle, seeds=seeds)
+
+    @server.tool(annotations=EDIT)
+    def split_profile(parents: list[Index], name: str, axis: Literal['x', 'y', 'z'],
+                      span: tuple[float, float], profile: list[tuple[float, float]],
+                      observations: dict[str, list[tuple[Index, Index]]], angle: float = 180) -> dict:
+        """Split a curved contact with an OpenSCAD extrusion. Pick the target
+        from 2-8 current directions as in split_contact. Specify [low,high] along
+        axis and a simple loop of 3-32 world points in the remaining coordinates
+        (x: YZ, y: XZ, z: XY). Do not repeat the first point. Growth requires all
+        three vertices inside. Inspect coarse triangles across concavities."""
+        from cym_contact import contact_samples
+        seeds = contact_samples(scene, observations)
+        return scene.modify('contact', parents=parents, name=name, kind='profile',
+                            axis=axis, span=span, profile=profile, angle=angle, seeds=seeds)
+
+    @server.tool(annotations=EDIT)
     def partition_surface(parents: list[Index], seeds: dict[str, list[Index]],
                           crease: float = 8.0, smooth: bool = False) -> dict:
         """Separate fused parts on the 3D surface inside explicit labels only.
