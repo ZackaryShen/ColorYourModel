@@ -1,13 +1,14 @@
 import json
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import numpy as np
 
-from cym_export import export_preview, project_labels
+from cym_export import _native_timeout, check_editor_budget, export_preview, project_labels
 from cym_scene import Scene
 from test_cym_regions import cube
 
@@ -119,6 +120,116 @@ class ExportPreviewTests(unittest.TestCase):
         with patch('cym_export.subprocess.run', side_effect=bad_native):
             with self.assertRaisesRegex(RuntimeError, 'readback failed'):
                 export_preview(self.native, self.mesh, self.preview, self.output, group_unassigned=True)
+        self.assertFalse(self.output.exists())
+
+    def test_binary_geometry_and_labels_round_trip_across_blocks(self):
+        geometry = json.loads(self.mesh.read_text())
+        vertices = np.asarray(geometry['vertices'], dtype='<f4')
+        faces = np.asarray(geometry['faces'], dtype='<u4')
+        vertices[0, 0] = np.nextafter(np.float32(1.), np.float32(2.))
+        vertices[0, 1] = np.float32(-0.)
+        self.mesh = self.mesh.with_name('binary')
+        self.mesh.mkdir()
+        for name, data in [('v', vertices), ('f', faces), ('labels', np.asarray(self.labels, dtype='<u4'))]:
+            data.tofile(self.mesh / name)
+        self.write_submission(meshSha256=Scene(self.mesh).fingerprint)
+        before = {p.name: p.read_bytes() for p in self.mesh.iterdir()}
+
+        def native(args, **kwargs):
+            request, = json.loads(Path(kwargs['env']['CYM_OPERATOR_TRIALS']).read_text())
+            observed = json.loads(Path(request['geometry']).read_text())
+            self.assertEqual(before['v'], np.asarray(observed['vertices'], dtype='<f4').tobytes())
+            self.assertEqual(before['f'], np.asarray(observed['faces'], dtype='<u4').tobytes())
+            self.assertEqual(json.loads(Path(request['labels']).read_text()),
+                             [0, 1, 2, 3, 1, 3, 2, 3, 3, 3, 3, 0])
+            self.assertEqual(kwargs['timeout'], 300)
+            Path(request['project']).write_bytes(b'project')
+            return CompletedProcess(args, 0, '1 passed; 0 failed', '')
+
+        with patch('cym_export._EXPORT_BLOCK', 3), patch('cym_export.subprocess.run', side_effect=native):
+            export_preview(self.native, self.mesh, self.preview, self.output, group_unassigned=True)
+        self.assertEqual({p.name: p.read_bytes() for p in self.mesh.iterdir()}, before)
+
+    def test_abstaining_two_layer_reviews_keep_separate_unnamed_leaves(self):
+        family = self.preview.with_name('family.json')
+        family.write_bytes(self.preview.read_bytes())
+
+        def native(args, **kwargs):
+            request, = json.loads(Path(kwargs['env']['CYM_OPERATOR_TRIALS']).read_text())
+            self.assertEqual(request['names'], ['hair', 'eye'])
+            self.assertEqual(json.loads(Path(request['labels']).read_text()),
+                             [0, 1, 2, 3, 1, 3, 2, 4, 5, 4, 6, 0])
+            self.assertNotIn('paintGroups', request)
+            self.assertNotIn('paintFamilies', request)
+            Path(request['project']).write_bytes(b'project')
+            return CompletedProcess(args, 0, '1 passed; 0 failed', '')
+
+        with patch('cym_export.subprocess.run', side_effect=native):
+            export_preview(self.native, self.mesh, self.preview, self.output, group_unassigned=True,
+                           family_preview=family)
+        self.assertEqual(self.output.read_bytes(), b'project')
+
+    def test_export_timeout_has_a_size_budget_and_does_not_publish(self):
+        self.assertEqual(_native_timeout(1_000_000), 300)
+        self.assertEqual(_native_timeout(3_000_000), 900)
+        self.assertEqual(_native_timeout(20_000_000), 1800)
+        with patch('cym_export.subprocess.run', side_effect=TimeoutExpired('native', 300)):
+            with self.assertRaisesRegex(RuntimeError, 'timed out after 300 seconds'):
+                export_preview(self.native, self.mesh, self.preview, self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_editor_budget_is_enforced_before_writing_a_project(self):
+        check_editor_budget(9_000_000, 3_000_000)
+        for vertices, faces in [(9_000_001, 1), (1, 3_000_001)]:
+            with self.subTest(vertices=vertices, faces=faces), self.assertRaisesRegex(ValueError, 'one plate'):
+                check_editor_budget(vertices, faces)
+        with patch('cym_export._MAX_EDITOR_FACES', 11), patch('cym_export.subprocess.run') as native:
+            with self.assertRaisesRegex(ValueError, 'budget exceeded'):
+                export_preview(self.native, self.mesh, self.preview, self.output)
+            native.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_native_topology_copies_each_white_label_to_its_native_children(self):
+        vertices, faces = cube()
+        points = np.vstack((vertices, vertices[faces[3]].mean(axis=0)))
+        xyz = faces[3].tolist()
+        children = [[xyz[0], xyz[1], len(vertices)], [xyz[1], xyz[2], len(vertices)],
+                    [xyz[2], xyz[0], len(vertices)]]
+        native_faces = np.vstack((faces[4:], children, faces[:3]))
+        parent_ids = np.array([*range(4, 12), 3, 3, 3, 0, 1, 2], dtype=np.uint32)
+        topology = SimpleNamespace(vertices=points, faces=native_faces, parents=parent_ids)
+        family = self.preview.with_name('family.json')
+        family.write_bytes(self.preview.read_bytes())
+
+        def native(args, **kwargs):
+            request, = json.loads(Path(kwargs['env']['CYM_OPERATOR_TRIALS']).read_text())
+            self.assertNotEqual(Path(request['geometry']), self.mesh)
+            seen = json.loads(Path(request['geometry']).read_text())
+            np.testing.assert_array_equal(seen['vertices'], points)
+            np.testing.assert_array_equal(seen['faces'], native_faces)
+            compact_white = np.array([0, 1, 2, 3, 1, 3, 2, 4, 5, 4, 6, 0])
+            np.testing.assert_array_equal(json.loads(Path(request['labels']).read_text()), compact_white[parent_ids])
+            Path(request['project']).write_bytes(b'project')
+            return CompletedProcess(args, 0, '1 passed; 0 failed', '')
+
+        with patch('cym_export.subprocess.run', side_effect=native):
+            export_preview(self.native, self.mesh, self.preview, self.output,
+                           family_preview=family, native_topology=topology)
+        self.assertEqual(self.output.read_bytes(), b'project')
+
+    def test_native_topology_rejects_invalid_parents_and_uses_native_budget(self):
+        vertices, faces = cube()
+        with patch('cym_export.subprocess.run') as native:
+            for parents in (np.arange(11), np.arange(12, dtype=float), np.arange(-1, 11),
+                            np.arange(1, 13), np.zeros(12, np.uint32), np.ones(12, np.bool_)):
+                topology = SimpleNamespace(vertices=vertices, faces=faces, parents=parents)
+                with self.subTest(parents=parents), self.assertRaises(ValueError):
+                    export_preview(self.native, self.mesh, self.preview, self.output, native_topology=topology)
+            topology = SimpleNamespace(vertices=vertices, faces=np.vstack((faces, faces[0])),
+                                       parents=np.array([*range(12), 0]))
+            with patch('cym_export._MAX_EDITOR_FACES', 12), self.assertRaisesRegex(ValueError, '13 faces'):
+                export_preview(self.native, self.mesh, self.preview, self.output, native_topology=topology)
+            native.assert_not_called()
         self.assertFalse(self.output.exists())
 
 

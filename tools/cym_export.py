@@ -5,12 +5,35 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import numpy as np
 
 from cym_preview import name_key, read_layers, unique_fields
 from cym_paint_groups import validate_groups
-from cym_scene import Scene
+from cym_scene import load_mesh, mesh_fingerprint
+
+
+_EXPORT_BLOCK = 16_384
+# Mirror the single-plate editor readback budget in src-tauri/src/threemf/mod.rs.
+_MAX_EDITOR_FACES = 3_000_000
+_MAX_EDITOR_VERTICES = 3 * _MAX_EDITOR_FACES
+
+
+def check_editor_budget(vertex_count, face_count):
+    """Require geometry that the desktop editor can reopen as one 3MF plate."""
+    if vertex_count > _MAX_EDITOR_VERTICES or face_count > _MAX_EDITOR_FACES:
+        raise ValueError(f'CYM editor 3MF budget exceeded for one plate ({vertex_count:,} vertices, '
+                         f'{face_count:,} faces, limits {_MAX_EDITOR_VERTICES:,} vertices and '
+                         f'{_MAX_EDITOR_FACES:,} faces)')
+
+
+def _remap_labels(labels, present, values):
+    translated = np.empty(len(labels), dtype=np.uint32)
+    for start in range(0, len(labels), _EXPORT_BLOCK):
+        block = slice(start, start + _EXPORT_BLOCK)
+        translated[block] = values[np.searchsorted(present, labels[block])]
+    return translated
 
 
 def project_labels(labels, names, *, group_unassigned=False, compact=False):
@@ -23,7 +46,7 @@ def project_labels(labels, names, *, group_unassigned=False, compact=False):
                 or (labels.size and (labels.min() < 0 or labels.max() >= 2**32))):
             raise ValueError('Invalid preview labels')
     keys = [int(k) for k in names]
-    present, inverse = np.unique(labels, return_inverse=True)
+    present = np.unique(labels)
     if (len(set(keys)) != len(keys) or 0 in keys or not set(keys) <= set(present)
             or not all(isinstance(name, str) and name.strip() for name in names.values())):
         raise ValueError('Invalid named regions')
@@ -43,15 +66,15 @@ def project_labels(labels, names, *, group_unassigned=False, compact=False):
                 suffix += 1
             group = len(named_ids) + 1
             mapping = {key: i for i, key in enumerate(named_ids, 1)}
-            translated = np.array([mapping.get(key, group) if key else 0 for key in present],
-                                  dtype=np.uint32)[inverse]
+            values = np.array([mapping.get(key, group) if key else 0 for key in present], dtype=np.uint32)
+            translated = _remap_labels(labels, present, values)
             return translated, [*ordered_names, name]
     if consecutive and not compact:
         return labels, ordered_names
     # Remap bijectively only in the exported copy, preserving every unknown region.
     ordered = named_ids + sorted(unassigned_ids)
     mapping = {key: i for i, key in enumerate(ordered, 1)}
-    translated = np.array([mapping.get(k, 0) for k in present], np.uint32)[inverse]
+    translated = _remap_labels(labels, present, np.array([mapping.get(k, 0) for k in present], np.uint32))
     return translated, ordered_names
 
 
@@ -61,9 +84,9 @@ def project_layers(labels, names, groups, *, group_unassigned=False):
     return projected, ordered, mapped
 
 
-def project_selections(labels, names, groups, families, *, group_unassigned=False):
+def project_selections(labels, names, groups, families, *, group_unassigned=False, preserve_leaves=False):
     """Both independent layers use the same dense native IDs, including sparse unknowns."""
-    if not groups and not families:
+    if not groups and not families and not preserve_leaves:
         return (*project_labels(labels, names, group_unassigned=group_unassigned), [], [])
 
     projected, ordered = project_labels(labels, names, compact=True)
@@ -77,7 +100,7 @@ def project_selections(labels, names, groups, families, *, group_unassigned=Fals
 
     assemblies, surfaces = mapped(groups), mapped(families)
     valid = set(np.unique(projected).tolist())
-    if group_unassigned:
+    if group_unassigned and (assemblies or surfaces):
         # Preserve every unknown leaf. Only the legacy flat export coalesces them.
         unknown = sorted(k for k in valid if k > len(ordered))
         if unknown:
@@ -110,27 +133,70 @@ def _check_readback(path, groups, labels):
         raise RuntimeError('Native paint group readback differs from the exported selections')
 
 
-def export_preview(native, mesh, preview, output, *, group_unassigned=False, family_preview=None):
+def _write_array(stream, values):
+    stream.write('[')
+    for start in range(0, len(values), _EXPORT_BLOCK):
+        if start:
+            stream.write(',')
+        block = values[start:start + _EXPORT_BLOCK].tolist()
+        stream.write(json.dumps(block, allow_nan=False, separators=(',', ':'))[1:-1])
+    stream.write(']')
+
+
+def _native_timeout(face_count):
+    # Native export and verification both visit every face. Preserve the
+    # legacy budget for typical meshes and scale it for multi-million faces.
+    return min(1800, max(300, 300 * face_count / 1_000_000))
+
+
+def export_preview(native, mesh, preview, output, *, group_unassigned=False, family_preview=None,
+                   native_topology=None):
     if output.suffix.lower() != '.3mf' or output.exists():
         raise ValueError('Choose a new 3MF path')
-    scene = Scene(mesh)
-    labels, named, groups, _ = read_layers(preview, scene)
+    vertices, faces, original_labels = load_mesh(mesh)
+    if native_topology is None:
+        check_editor_budget(len(vertices), len(faces))
+    snapshot = SimpleNamespace(f=faces, fingerprint=mesh_fingerprint(vertices, faces, original_labels))
+    del original_labels
+    labels, named, groups, _ = read_layers(preview, snapshot)
     names = {key: region['name'] for key, region in named.items()}
     families = []
     if family_preview is not None:
-        other, leaves, families, _ = read_layers(family_preview, scene)
+        other, leaves, families, _ = read_layers(family_preview, snapshot)
         if leaves != named or not np.array_equal(labels, other):
             raise ValueError('Both selections must have the same leaf names and per-face IDs')
+        del other
+    if native_topology is not None:
+        parents = np.asarray(native_topology.parents)
+        vertices, faces = native_topology.vertices, native_topology.faces
+        if (parents.shape != (len(faces),) or parents.dtype.kind not in 'iu' or not len(parents)
+                or parents.min() < 0 or parents.max() >= len(labels)):
+            raise ValueError('Expected one valid white-face parent index per native face')
+        covered = np.zeros(len(labels), dtype=bool)
+        covered[parents] = True
+        if not covered.all():
+            raise ValueError('Native face mapping must retain at least one child for every white face')
+        check_editor_budget(len(vertices), len(faces))
+        labels = labels[parents]
     labels, ordered, groups, families = project_selections(
-        labels, names, groups, families, group_unassigned=group_unassigned)
+        labels, names, groups, families, group_unassigned=group_unassigned,
+        preserve_leaves=family_preview is not None)
+    timeout = _native_timeout(len(faces))
     with TemporaryDirectory(dir=output.parent.resolve()) as folder:
         root = Path(folder)
         geometry = mesh.resolve()
-        if mesh.is_dir():
+        if mesh.is_dir() or native_topology is not None:
             geometry = root/'geometry.json'
-            geometry.write_text(json.dumps(dict(vertices=scene.v.tolist(), faces=scene.f.tolist())))
+            with geometry.open('w', encoding='utf-8') as stream:
+                stream.write('{"vertices":')
+                _write_array(stream, vertices)
+                stream.write(',"faces":')
+                _write_array(stream, faces)
+                stream.write('}')
+        del vertices, faces, snapshot
         label_path, project = root/'labels.json', root/'preview.3mf'
-        label_path.write_text(json.dumps(labels.tolist()))
+        with label_path.open('w', encoding='utf-8') as stream:
+            _write_array(stream, labels)
         request = root/'export.json'
         trial = dict(geometry=str(geometry), labels=str(label_path), names=ordered, project=str(project))
         readback = root/'paint-groups.json'
@@ -141,10 +207,13 @@ def export_preview(native, mesh, preview, output, *, group_unassigned=False, fam
             trial.update(paintFamilies=families, paintFamiliesReadback=str(family_readback))
         request.write_text(json.dumps([trial]))
         env = dict(os.environ, CYM_OPERATOR_TRIALS=str(request))
-        result = subprocess.run([str(native.resolve(strict=True)), '--exact',
-                                 'commands::segment::reset_tests::operator_reference_projects',
-                                 '--ignored'], cwd=root, env=env, capture_output=True,
-                                timeout=300, text=True)
+        try:
+            result = subprocess.run([str(native.resolve(strict=True)), '--exact',
+                                     'commands::segment::reset_tests::operator_reference_projects',
+                                     '--ignored'], cwd=root, env=env, capture_output=True,
+                                    timeout=timeout, text=True)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f'CYM native export and readback timed out after {timeout:g} seconds') from error
         if result.returncode or '1 passed; 0 failed' not in result.stdout:
             raise RuntimeError(f'CYM native export or readback failed: {result.stdout[-600:]}')
         if groups:
