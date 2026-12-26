@@ -567,7 +567,7 @@ def render_anchor_camera(v, f, image, candidate):
 
 
 def observe_anchor_camera(v, f, image, candidate, labels, strength, parents):
-    """Use calibrated native pixel votes; omit subpixel borrowing for perspective."""
+    """Use calibrated native pixel votes and visible same-parent perspective bridges."""
     from cym_photo_evidence import _ballots, _projected_area, _supported_components, observe_camera
 
     camera = _replay_camera(candidate)
@@ -598,6 +598,11 @@ def observe_anchor_camera(v, f, image, candidate, labels, strength, parents):
         hidden = totals + 1 < 0.60 * projected
         result.colors[hidden] = 0
         result.samples[hidden] = 0
+        from cym_anchor_subpixel import interpolate_visible_perspective
+
+        interpolate_visible_perspective(
+            v, faces, image, camera[3], screen, ids, labels, strength, parents, result, totals, projected
+        )
         _supported_components(faces, parents, result)
     return result
 

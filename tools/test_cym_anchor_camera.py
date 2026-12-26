@@ -287,5 +287,139 @@ class NativeVisibilityTests(unittest.TestCase):
         self.assertAlmostEqual(float(depth[22, 22]), expected, places=6)
 
 
+
+def _world_from_screen(xy, depth, camera):
+    c = camera['camera']
+    distance = float(c['translation'][2]) + depth
+    focal = float(c['focalPx'])
+    xy = (np.asarray(xy, dtype=float) - c['principalPoint']) * distance / focal
+    return np.column_stack((xy, np.full(len(xy), depth)))
+
+
+def _dense_grid(*, fringe=False, facing=True):
+    pose = _persp_screen()
+    x = np.linspace(12.13, 50.16, 110)
+    if fringe:
+        x = np.r_[x, 50.28]
+    y = np.linspace(12.18, 50.19, 109)
+    xx, yy = np.meshgrid(x, y)
+    verts = _world_from_screen(np.column_stack((xx.ravel(), yy.ravel())), 0., pose)
+    row, col = np.meshgrid(np.arange(len(y)-1), np.arange(len(x)-1), indexing='ij')
+    start = (row*len(x)+col).ravel()
+    lo, hi = start+len(x), start+len(x)+1
+    first = np.column_stack((start,lo,start+1))
+    second = np.column_stack((start+1,lo,hi))
+    faces = np.stack((first,second),axis=1).reshape(-1,3).astype(np.uint32)
+    if not facing:
+        faces = faces[:, [0,2,1]]
+    fringe_faces = np.repeat((col == len(x)-2).ravel(),2)
+    return verts,faces,pose,fringe_faces
+
+
+def _evidence(v,f,pose,image=None,labels=None,parents=None):
+    if image is None:
+        image = Image.new('RGBA', (64,64), (190,55,30,255))
+    if labels is None:
+        labels = np.ones((64,64), np.uint8)
+    if parents is None:
+        parents = np.ones(len(f), np.uint32)
+    return observe_anchor_camera(v,f,image,pose,labels,np.ones(labels.shape,np.float32),parents)
+
+
+class PerspectiveSubpixelTests(unittest.TestCase):
+    def test_dense_plane_reconnects_original_pixels_without_new_votes(self):
+        v,f,pose,_ = _dense_grid()
+        ids,_ = render_anchor_camera(v,f,Image.new('RGB',(64,64)),pose)
+        votes = _evidence(v,f,pose)
+        derived = (votes.colors>0)&(votes.samples==0)
+        self.assertGreater(np.count_nonzero(derived), 3000)
+        self.assertGreater(votes.samples.sum(), 1000)
+        self.assertLessEqual(votes.samples.sum(), (ids>=0).sum())
+        self.assertFalse(np.isin(np.flatnonzero(derived), ids[ids>=0]).any())
+
+    def test_back_facing_dense_mesh_cannot_borrow(self):
+        v,f,pose,_ = _dense_grid(facing=False)
+        actual = _evidence(v,f,pose)
+        self.assertFalse(((actual.colors>0)&(actual.samples==0)).any())
+
+    def test_visible_fine_layer_never_colors_occluded_layer(self):
+        v,f,pose,_ = _dense_grid()
+        rear = v.copy()
+        z = float(pose['camera']['translation'][2])
+        rear[:, :2] *= (z+.030)/z
+        rear[:, 2] += .030
+        all_vertices = np.r_[v,rear]
+        all_faces = np.r_[f,f+len(v)]
+        evidence = _evidence(all_vertices,all_faces,pose)
+        self.assertGreater(np.count_nonzero(evidence.colors[:len(f)]), 3000)
+        self.assertFalse(evidence.colors[len(f):].any())
+
+    def test_surface_with_same_parent_can_still_be_partially_occluded(self):
+        v,f,pose,_ = _dense_grid()
+        before = _evidence(v,f,pose)
+        camera = pose['camera']
+        scale = 5
+        fine = dict(camera, focalPx=camera['focalPx']*scale,
+                    principalPoint=(np.asarray(camera['principalPoint'])*scale).tolist())
+        ids,_ = render_anchor_camera(v,f,Image.new('RGB',(320,320)),{'camera':fine})
+        count = np.bincount(ids[ids>=0], minlength=len(f))
+        usable = np.flatnonzero((count>=2)&(before.colors>0)&(before.samples==0))
+        self.assertGreater(len(usable), 20)
+        chosen = int(usable[len(usable)//2])
+        y,x = np.argwhere(ids==chosen)[0]
+        xy = np.array([(x+.5)/scale,(y+.5)/scale])
+        cover = _world_from_screen(xy+[[-.06,-.06],[-.06,.09],[.10,-.06]], -.13, pose)
+        with_cover = _evidence(np.r_[v,cover], np.r_[f,[[len(v),len(v)+1,len(v)+2]]], pose)
+        self.assertEqual(with_cover.colors[chosen], 0)
+        self.assertGreater(with_cover.samples.sum(), 1000)
+
+    def test_occluder_between_fine_ray_centers_is_detected(self):
+        v,f,pose,_ = _dense_grid()
+        before = _evidence(v,f,pose)
+        centroids = project_landmarks(v,pose)[f,:2].mean(axis=1)
+        grid_distance = np.abs((centroids*5-.5) - np.round(centroids*5-.5))/5
+        candidates = np.flatnonzero((before.colors>0)&(before.samples==0)
+                                    &(grid_distance.min(axis=1)>.045))
+        self.assertGreater(len(candidates), 20)
+        chosen = int(candidates[len(candidates)//2])
+        cover = _world_from_screen(centroids[chosen]+[[-.018,-.018],[-.018,.020],[.020,-.018]],
+                                   -.13, pose)
+        with_cover = _evidence(np.r_[v,cover],np.r_[f,[[len(v),len(v)+1,len(v)+2]]],pose)
+        self.assertEqual(with_cover.colors[chosen],0)
+        self.assertGreater(with_cover.samples.sum(),1000)
+
+    def test_same_color_across_a_native_parent_is_not_a_donor(self):
+        v,f,pose,_ = _dense_grid()
+        votes = _evidence(v,f,pose)
+        chosen = np.flatnonzero((votes.colors>0)&(votes.samples==0))[len(f)//10]
+        parents = np.ones(len(f),np.uint32)
+        parents[chosen] = 2
+        guarded = _evidence(v,f,pose,parents=parents)
+        self.assertEqual(guarded.colors[chosen], 0)
+        self.assertGreater(np.count_nonzero(guarded.colors), 1000)
+
+    def test_silhouette_fringe_and_transparent_mask_have_no_borrowed_background(self):
+        v,f,pose,fringe = _dense_grid(fringe=True)
+        image = Image.new('RGBA',(64,64),(189,71,28,255))
+        rgba = np.asarray(image).copy()
+        rgba[:,32:,3] = 0
+        # Even a caller supplying strong palette IDs in the masked half
+        # cannot create derived evidence from those original pixels.
+        votes = _evidence(v,f,pose,image=Image.fromarray(rgba))
+        screen = project_landmarks(v,pose)
+        outside = screen[f,0].min(axis=1)>=32.
+        derived = (votes.colors>0)&(votes.samples==0)
+        self.assertFalse(np.any(derived&outside))
+        self.assertFalse(np.any(derived&fringe))
+        self.assertGreater(np.count_nonzero(derived), 1000)
+
+    def test_color_boundaries_do_not_sprout_bridges(self):
+        v,f,pose,_ = _dense_grid()
+        yy,xx = np.indices((64,64))
+        labels = ((xx+yy)%2+1).astype(np.uint8)
+        evidence = _evidence(v,f,pose,labels=labels)
+        self.assertFalse(((evidence.colors>0)&(evidence.samples==0)).any())
+
+
 if __name__ == '__main__':
     unittest.main()
