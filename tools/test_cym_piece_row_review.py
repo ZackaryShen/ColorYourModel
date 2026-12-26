@@ -21,11 +21,13 @@ from cym_piece_row_review import (
 )
 from cym_piece_rows import propose_piece_rows
 from cym_receipts import VERSION
+from cym_row_context import row_context
 from cym_scene import Scene, mesh_fingerprint
+from test_cym_circular_pieces import _combine, _orbit
 from test_cym_piece_rows import _box, _join
 
 
-def piece_row_fixture(path, *, count=12, remainder=False):
+def piece_row_fixture(path, *, count=12, remainder=False, circle=False):
     """Write a native prior for independent row and MCP integration tests."""
     path = Path(path)
     positions = [(n - (count - 1) / 2) * 1.0 for n in range(count)]
@@ -33,6 +35,12 @@ def piece_row_fixture(path, *, count=12, remainder=False):
     if remainder:
         parts.append((*_box([0.0, 9.0, 0.0], [3.0, 2.0, 0.75]), 7))
     vertices, faces, labels = _join(parts)
+    names = {"7": "Series"}
+    if circle:
+        cv, cf, cl = _orbit()
+        circle_part = cv + [0.0, 0.0, 8.0], cf, np.full_like(cl, 8)
+        vertices, faces, labels = _combine((vertices, faces, labels), circle_part)
+        names["8"] = "Orbit"
     vertices = vertices.astype("<f4")
     faces = faces.astype("<u4")
     base = np.ones(len(faces), dtype="<u4")
@@ -46,7 +54,7 @@ def piece_row_fixture(path, *, count=12, remainder=False):
             {
                 "meshSha256": mesh_fingerprint(vertices, faces, base),
                 "labels": labels.tolist(),
-                "names": {"7": "Series"},
+                "names": names,
             }
         ),
         encoding="utf-8",
@@ -166,6 +174,78 @@ class PieceRowReviewTests(unittest.TestCase):
         self.scene.modify("undo")
         self.assertEqual(self.scene.names, {7: "Series"})
         self.assertTrue(np.all(self.scene.regions.labels == 7))
+
+    def test_default_menu_reviews_and_replays_exact_discrete_circle(self):
+        mesh, prior = piece_row_fixture(self.directory, circle=True)
+        scene = Scene(mesh, prior=prior)
+        budget = {"assessment": "undetermined", "reason": "scene_budget", "evidence": {}}
+
+        with (
+            patch("cym_row_context._MAX_FACES", 0),
+            patch("cym_piece_row_review.row_context", wraps=row_context) as contexts,
+        ):
+            menu, images = inspect_piece_rows(scene)
+        contexts.assert_called_once()
+        vertices, faces, labels, context_rows = contexts.call_args.args
+        self.assertIs(vertices, scene.v)
+        self.assertIs(faces, scene.f)
+        np.testing.assert_array_equal(labels, scene.regions.labels)
+        self.assertFalse(images)
+        line, circle = menu["rows"]
+        self.assertEqual([row["rowId"] for row in context_rows], [line["rowId"]])
+        self.assertEqual(line["context"], budget)
+        self.assertNotIn("context", circle)
+        self.assertEqual(circle["arrangement"], "circular_pieces")
+        self.assertTrue(circle["rowId"].startswith("circle-"))
+        self.assertEqual(menu["diagnostics"]["circularPieces"]["rows"], 1)
+        np.testing.assert_allclose(circle["geometryEvidence"]["angularSpacingDegrees"], 45)
+        old = scene.regions.labels.copy()
+        raw_inputs = {
+            scene.render(**camera, mode="labels")[1]["view_id"]: camera for camera in circle["cameras"]
+        }
+        views = list(raw_inputs)
+        with patch("cym_piece_row_review.row_context", side_effect=AssertionError("context was used for editing")):
+            data, jpegs = inspect_piece_rows(scene, 8, circle["rowId"], views)
+            self.assertTrue(data["ready"], data)
+            args = {"label": 8, "row": circle["rowId"], "view_ids": views}
+            observed = {
+                key: (scene.revision, np.array(scene.frames[key]["camera"]["toward_camera"])) for key in views
+            }
+            raw = {"content": [{"type": "image", "data": b64encode(body).decode()} for body in jpegs]}
+            receipt = verify_review(observed, args, data, raw, camera_arguments=raw_inputs)
+            wrong = dict(raw_inputs)
+            wrong[views[0]] = dict(wrong[views[0]], zoom=0.5)
+            with self.assertRaisesRegex(ValueError, "different camera"):
+                verify_review(observed, args, data, raw, camera_arguments=wrong)
+            keep = data["pieces"][2]["pieceId"]
+            accept = {"proposal": data["proposal"], "prefix": "Spike", "keep": keep}
+            reply = accept_piece_row(scene, **accept)
+            with self.assertRaises(ValueError):
+                accept_piece_row(scene, **accept)
+            step = scene.steps[-1]
+            self.assertEqual(verify_edit(receipt, accept, reply), step)
+            self.assertNotIn("arrangement", step["parameters"])
+            replay = Scene(mesh, prior=prior)
+            replay.modify(step["operation"], **step["parameters"])
+        self.assertEqual(data["rowId"], reply["rowId"])
+        self.assertEqual(reply["arrangement"], "circular_pieces")
+        self.assertEqual(reply["changedFaces"], 7 * 12)
+        self.assertEqual(reply["keptPiece"], keep)
+        self.assertEqual(scene.names[8], "Orbit")
+        self.assertEqual(scene.names, replay.names)
+        np.testing.assert_array_equal(scene.regions.labels, replay.regions.labels)
+        np.testing.assert_array_equal(scene.regions.labels[old != 8], old[old != 8])
+
+    def test_discrete_circles_and_explicit_wall_sections_use_separate_ids(self):
+        views = ["one", "two", "three", "four"]
+        for row, arrangement in (("circle", "circumferential"), ("row", "circumferential"), ("ring", None)):
+            with (
+                self.subTest(row=row, arrangement=arrangement),
+                self.assertRaisesRegex(ValueError, "requested arrangement"),
+            ):
+                inspect_piece_rows(self.scene, 7, row + "-" + "0" * 20, views, arrangement)
+        with self.assertRaisesRegex(ValueError, "explicitly selected parent"):
+            inspect_piece_rows(self.scene, 7, arrangement="circular_pieces")
 
     def test_the_reviewed_piece_id_can_keep_the_parent_label(self):
         report, _, _ = self.inspect()
