@@ -2,12 +2,19 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { useT } from "../i18n";
 import { useAppStore } from "../store/appStore";
 import { useTauriCommand } from "./useTauriCommand";
+import { queueHistoryAction } from "./useHistory";
 import { log } from "../utils/logger";
+import { captureTabOwnership, isCurrentTabOwnership } from "../utils/tabCommand";
 
 /** Save 3MF engineering state, retaining the imported project's presets.
  * The first save of an imported model chooses a project destination.
  */
 let savingProject = false;
+
+function canSave(state: ReturnType<typeof useAppStore.getState>): boolean {
+  return state.meshData !== null && !state.isLoading && !state.importBusy &&
+    !state.pendingImportPath && state.pendingCloseTabId == null;
+}
 
 export function useProjectSave() {
   const t = useT();
@@ -17,36 +24,44 @@ export function useProjectSave() {
 
   const write = async (saveAs: boolean) => {
     const state = useAppStore.getState();
-    if (!state.meshData || state.isLoading || state.importBusy ||
-        state.pendingImportPath || state.pendingCloseTabId != null || state.saveBusy || savingProject) return;
+    if (!canSave(state) || state.saveBusy || savingProject) return;
+    const owner = captureTabOwnership();
     savingProject = true;
-    useAppStore.setState({ saveBusy: true });
     let path = state.projectPath;
     try {
-      if (saveAs || !path) {
-        const target = await save({
-          filters: [{ name: "3MF Project", extensions: ["3mf"] }],
-          defaultPath: path ?? state.importSourcePath?.replace(/\.3mf$/i, ".cym.3mf") ?? "project.3mf",
-        });
-        if (!target) return;
-        path = target;
-      }
-      // A save dialog can stay open while an import replaces the current mesh.
-      const current = useAppStore.getState();
-      if (current.meshData !== state.meshData || current.isLoading ||
-          current.importBusy || current.pendingImportPath || current.pendingCloseTabId != null) return;
-      // Save the current project or the exact destination confirmed above.
-      setStatusMessage(t("status.projectSaving"));
-      const result = await export3mf(path, undefined, true);
-      const actualPath = result.startsWith("Exported to ") ? result.slice(12) : path;
-      setProjectPath(actualPath);
-      setStatusMessage(`${t("status.projectSaved")}: ${actualPath}`);
+      // Earlier paint and undo commands need to finish before saveBusy blocks edits.
+      await queueHistoryAction(async () => {
+        const current = useAppStore.getState();
+        if (!isCurrentTabOwnership(owner) || !canSave(current) || current.saveBusy) return;
+        useAppStore.setState({ saveBusy: true });
+        path = current.projectPath;
+        try {
+          if (saveAs || !path) {
+            const target = await save({
+              filters: [{ name: "3MF Project", extensions: ["3mf"] }],
+              defaultPath: path ?? current.importSourcePath?.replace(/\.3mf$/i, ".cym.3mf") ?? "project.3mf",
+            });
+            if (!target) return;
+            path = target;
+          }
+          const confirmed = useAppStore.getState();
+          if (!isCurrentTabOwnership(owner) || !canSave(confirmed) ||
+              confirmed.meshData !== current.meshData) return;
+          setStatusMessage(t("status.projectSaving"));
+          const result = await export3mf(path, undefined, true);
+          if (!isCurrentTabOwnership(owner)) return;
+          const actualPath = result.startsWith("Exported to ") ? result.slice(12) : path;
+          setProjectPath(actualPath);
+          setStatusMessage(`${t("status.projectSaved")}: ${actualPath}`);
+        } finally {
+          useAppStore.setState({ saveBusy: false });
+        }
+      });
     } catch (e) {
       log.error("projectSave", "save failed", { path, error: String(e) });
-      setStatusMessage(`${t("toolbar.saveProjectFailed")}: ${e}`);
+      if (isCurrentTabOwnership(owner)) setStatusMessage(`${t("toolbar.saveProjectFailed")}: ${e}`);
     } finally {
       savingProject = false;
-      useAppStore.setState({ saveBusy: false });
     }
   };
 

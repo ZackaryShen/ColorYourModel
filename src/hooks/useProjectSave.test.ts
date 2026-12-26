@@ -2,13 +2,14 @@ import { act, renderHook } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { useAppStore } from '../store/appStore';
 import { useProjectSave } from './useProjectSave';
+import { queueHistoryAction } from './useHistory';
 import type { MeshData } from '../types/mesh';
 const mocks = vi.hoisted(() => ({ save: vi.fn(), export3mf: vi.fn() }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ save: mocks.save }));
 vi.mock('./useTauriCommand', () => ({ useTauriCommand: () => ({ export3mf: mocks.export3mf }) }));
 beforeEach(() => {
   vi.clearAllMocks();
-  useAppStore.setState({ meshData: { plateCount: 1 } as MeshData, projectPath: '/tmp/source.3mf', importSourcePath: null, isLoading: false, importBusy: false, saveBusy: false, pendingImportPath: null, language: 'en' });
+  useAppStore.setState({ meshData: { plateCount: 1 } as MeshData, projectPath: '/tmp/source.3mf', importSourcePath: null, isLoading: false, importBusy: false, saveBusy: false, activeTabId: 1, tabEpoch: 1, pendingImportPath: null, pendingCloseTabId: null, language: 'en' });
   mocks.export3mf.mockResolvedValue('Exported to /tmp/source.3mf');
 });
 it('keeps the current path when the backend rejects a multi-plate overwrite', async () => {
@@ -90,4 +91,126 @@ it("uses a distinct CYM copy for the first save and writes there directly afterw
   expect(mocks.export3mf.mock.calls).toEqual([
     ["/tmp/Model.cym.3mf", undefined, true], ["/tmp/Model.cym.3mf", undefined, true],
   ]);
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+it("saves after earlier edits have applied and before later edits", async () => {
+  const prior = deferred<void>();
+  const patchApplied = deferred<void>();
+  const exportStarted = deferred<void>();
+  const exportResult = deferred<string>();
+  const operations: string[] = [];
+  const { result } = renderHook(() => useProjectSave());
+  mocks.export3mf.mockImplementationOnce(() => {
+    operations.push("save");
+    expect(useAppStore.getState().saveBusy).toBe(true);
+    exportStarted.resolve();
+    return exportResult.promise;
+  });
+  await act(async () => {
+    const firstPaint = queueHistoryAction(async () => {
+      await prior.promise;
+      operations.push("first fill");
+    });
+    const secondPaint = queueHistoryAction(async () => {
+      expect(useAppStore.getState().saveBusy).toBe(false);
+      useAppStore.setState({ meshData: { plateCount: 1 } as MeshData });
+      operations.push("second fill");
+      patchApplied.resolve();
+    });
+    const save = result.current.saveProject();
+    const laterPaint = queueHistoryAction(async () => { operations.push("later fill"); });
+    expect(useAppStore.getState().saveBusy).toBe(false);
+    expect(mocks.export3mf).not.toHaveBeenCalled();
+    prior.resolve();
+    await patchApplied.promise;
+    await exportStarted.promise;
+    expect(operations).toEqual(["first fill", "second fill", "save"]);
+    exportResult.resolve("Exported to /tmp/source.3mf");
+    await Promise.all([firstPaint, secondPaint, save, laterPaint]);
+  });
+  expect(operations).toEqual(["first fill", "second fill", "save", "later fill"]);
+});
+
+it("can save after an earlier queued edit fails", async () => {
+  const { result } = renderHook(() => useProjectSave());
+  await act(async () => {
+    const edit = queueHistoryAction(async () => { throw new Error("edit failed"); });
+    const rejected = expect(edit).rejects.toThrow("edit failed");
+    await result.current.saveProject();
+    await rejected;
+  });
+  expect(mocks.export3mf).toHaveBeenCalledTimes(1);
+  expect(useAppStore.getState().saveBusy).toBe(false);
+});
+
+it("releases the save reservation after canceling Save As", async () => {
+  const { result } = renderHook(() => useProjectSave());
+  mocks.save.mockResolvedValueOnce(null);
+  await act(() => result.current.saveProjectAs());
+  expect(mocks.export3mf).not.toHaveBeenCalled();
+  expect(useAppStore.getState().saveBusy).toBe(false);
+  await act(() => result.current.saveProject());
+  expect(mocks.export3mf).toHaveBeenCalledTimes(1);
+});
+
+it.each([{ activeTabId: 2 }, { tabEpoch: 2 }])(
+  "cancels a queued save when its tab ownership changes %j", async replacement => {
+    const prior = deferred<void>();
+    const { result } = renderHook(() => useProjectSave());
+    await act(async () => {
+      const edit = queueHistoryAction(() => prior.promise);
+      const save = result.current.saveProjectAs();
+      useAppStore.setState(replacement);
+      prior.resolve();
+      await Promise.all([edit, save]);
+    });
+    expect(mocks.save).not.toHaveBeenCalled();
+    expect(mocks.export3mf).not.toHaveBeenCalled();
+    expect(useAppStore.getState().saveBusy).toBe(false);
+  },
+);
+
+it("ignores a save dialog result after the tab generation changes", async () => {
+  const dialog = deferred<string>();
+  const opened = deferred<void>();
+  mocks.save.mockImplementationOnce(() => {
+    opened.resolve();
+    return dialog.promise;
+  });
+  const { result } = renderHook(() => useProjectSave());
+  await act(async () => {
+    const save = result.current.saveProjectAs();
+    await opened.promise;
+    useAppStore.setState({ tabEpoch: 2, projectPath: "/tmp/next.3mf" });
+    dialog.resolve("/tmp/old.3mf");
+    await save;
+  });
+  expect(mocks.export3mf).not.toHaveBeenCalled();
+  expect(useAppStore.getState()).toMatchObject({ projectPath: "/tmp/next.3mf", saveBusy: false });
+});
+
+it("does not overwrite another tab's path or status when a save returns late", async () => {
+  const exported = deferred<string>();
+  const started = deferred<void>();
+  mocks.export3mf.mockImplementationOnce(() => {
+    started.resolve();
+    return exported.promise;
+  });
+  const { result } = renderHook(() => useProjectSave());
+  await act(async () => {
+    const save = result.current.saveProject();
+    await started.promise;
+    useAppStore.setState({ activeTabId: 2, tabEpoch: 2, projectPath: "/tmp/next.3mf", statusMessage: "Next tab" });
+    exported.resolve("Exported to /tmp/old.3mf");
+    await save;
+  });
+  expect(useAppStore.getState()).toMatchObject({
+    projectPath: "/tmp/next.3mf", statusMessage: "Next tab", saveBusy: false,
+  });
 });
