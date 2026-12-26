@@ -13,6 +13,7 @@ _FACE_CHUNK = 65_536
 # graph would still require repeated work at the size of a regular large leaf.
 _MAX_QUOTIENT_VERTICES = 240_000
 _MAX_QUOTIENT_EDGES = 360_000
+_SIDES = np.arange(3, dtype=np.int32)
 
 
 class DomeTopologyBudget(RuntimeError):
@@ -38,16 +39,83 @@ class _NativeTriangles:
         return self.vertices[self.faces[item]]
 
 
-def compact_topology(vertices, native_faces, scope):
+def _edge_order(faces, a):
+    # Keep native edge-key order so perimeter sums and rim fits are identical.
+    face, side = np.divmod(a, 3)
+    keys = native_edge_keys(faces[face, side], faces[face, (side + 1) % 3])
+    return np.argsort(keys, kind="stable")
+
+
+class _IndexedFaces:
+    def __init__(self, faces):
+        self.faces = faces.astype(np.uint32, copy=True)
+        a, b = native_manifold_edges(self.faces)
+        # One slot per directed triangle edge preserves parallel joins.
+        self.partner = np.full(self.faces.size, -1, dtype=np.int32)
+        self.partner[a], self.partner[b] = b, a
+        self.faces.flags.writeable = self.partner.flags.writeable = False
+
+    def _slots(self, ids):
+        native = (ids.astype(np.int32)[:, None] * 3 + _SIDES).ravel()
+        return native, self.partner[native]
+
+    def within(self, ids, scope):
+        native, partner = self._slots(ids)
+        a = np.flatnonzero(partner > native)
+        a = a[scope[partner[a] // 3]]
+        order = _edge_order(self.faces, native[a])
+        a = a[order]
+        b = partner[a]
+        return a, np.searchsorted(ids, b // 3) * 3 + b % 3
+
+    def outside(self, vertices, labels, ids, parent):
+        native, partner = self._slots(ids)
+        local = np.flatnonzero(partner >= 0)
+        local = local[labels[partner[local] // 3] != parent]
+        a, b = native[local], partner[local]
+        order = _edge_order(self.faces, np.minimum(a, b))
+        return _outside_seams(vertices, self.faces, labels, local[order], a[order], b[order])
+
+
+class DomeTopologyIndex:
+    """Retain one native edge index without retaining labels or candidates."""
+
+    def __init__(self):
+        self._indexed = None
+
+    def for_faces(self, faces, *, build=True):
+        cached = self._indexed
+        # Scene geometry is normally unchanged. Compare the native order
+        # exactly so an edited input cannot reuse stale manifold evidence.
+        if cached is None or not np.array_equal(cached.faces, faces):
+            if not build:
+                return None
+            cached = _IndexedFaces(faces)
+            self._indexed = cached
+        return cached
+
+
+def dome_topology_for(scene):
+    """Reuse native adjacency over queries and label edits in the same scene."""
+    cache = getattr(scene, "_dome_topology", None)
+    if cache is None:
+        cache = scene._dome_topology = DomeTopologyIndex()
+    return cache
+
+
+def compact_topology(vertices, native_faces, scope, *, indexed=None):
     faces = native_faces[scope]
     normals, doubled = _face_geometry(vertices, faces)
-    a, b = native_manifold_edges(faces)
+    if indexed is None:
+        a, b = native_manifold_edges(faces)
+    else:
+        a, b = indexed.within(np.flatnonzero(scope), scope)
     i, j = a // 3, b // 3
     edges = np.c_[faces[i, a % 3], faces[i, (a + 1) % 3]]
     cut = vertices[edges[:, 1]] - vertices[edges[:, 0]]
     lengths = np.linalg.norm(cut, axis=1)
     use = (doubled[i] > 0) & (doubled[j] > 0) & (lengths > 0)
-    if len(faces) < len(native_faces):
+    if indexed is None and len(faces) < len(native_faces):
         use &= ~_block_outside_edges(native_faces, scope, native_edge_keys(edges[:, 0], edges[:, 1]))
     i, j, edges, lengths = i[use], j[use], edges[use], lengths[use]
     fold = np.empty(len(i), dtype=float)
@@ -123,7 +191,10 @@ def foreign_seams(vertices, faces, labels, ids, parent):
     retained = count == 1
     own = first[retained]
     own_slots = ids[own // 3].astype(np.intp) * 3 + own % 3
-    outside = outside_slots[retained]
+    return _outside_seams(vertices, faces, labels, own, own_slots, outside_slots[retained])
+
+
+def _outside_seams(vertices, faces, labels, own, own_slots, outside):
     a = np.minimum(own_slots, outside)
     b = np.maximum(own_slots, outside)
     start = faces[a // 3, a % 3]

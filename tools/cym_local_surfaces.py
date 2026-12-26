@@ -77,10 +77,16 @@ def reviewable_views(scene, cameras):
 
 
 def _domes(scene, labels, names, parent, *, detail_version=None):
+    from cym_dome_topology import dome_topology_for
     from cym_domed_geometry import propose_domed_candidates
 
     rows, stats = propose_domed_candidates(
-        scene.v, scene.f, labels, parent=parent, repair_boundaries=detail_version == 3 and parent in names
+        scene.v,
+        scene.f,
+        labels,
+        parent=parent,
+        repair_boundaries=detail_version == 3 and parent in names,
+        topology_index=dome_topology_for(scene),
     )
     if parent in names:
         return rows, stats

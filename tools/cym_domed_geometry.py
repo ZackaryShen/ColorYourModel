@@ -8,6 +8,7 @@ import numpy as np
 from cym_dome_boundary import dome_boundary_repairs
 from cym_dome_topology import (
     DomeTopologyBudget,
+    _IndexedFaces,
     compact_topology,
     contracted_levels,
     foreign_seams,
@@ -33,6 +34,10 @@ _MAX_LARGE_PARENT_FACES = 800_000
 _MAX_LARGE_SEEDS = 240
 _MAX_SEEDS_PER_SCALE = 34
 _MAX_OPTIONS = 16
+# Below this size, scanning the small mesh costs less than retaining an index.
+_MIN_INDEX_FACES = 60_000
+# A tiny isolated scope may finish before a cold whole-mesh sort would.
+_MIN_COLD_INDEX_PARENT_FACES = 4_096
 _CREASE_LEVELS = (52, 48, 43, 39, 35, 32, 29, 26, 23, 20)
 _CONCAVITY_LEVELS = (43, 35, 29, 23)
 
@@ -55,6 +60,7 @@ class _Scope:
     ids: np.ndarray
     parent: int
     compact: bool = False
+    indexed: _IndexedFaces | None = None
 
     @cached_property
     def adjacent_diameters(self):
@@ -72,6 +78,8 @@ class _Scope:
     @cached_property
     def outside(self):
         """Indexed manifold connections supply evidence, never selectable faces."""
+        if self.indexed is not None:
+            return self.indexed.outside(self.v, self.labels, self.ids, self.parent)
         if self.compact:
             return foreign_seams(self.v, self.f, self.labels, self.ids, self.parent)
         a, b = native_manifold_edges(self.f)
@@ -406,8 +414,10 @@ def _repeat_counts(rows):
         facts["evidence"]["similarlyShapedNeighbors"] = peers
 
 
-def propose_domed_candidates(vertices, faces, labels, *, parent, repair_boundaries=False):
-    """Find raised caps; optional native boundary repairs preserve the legacy alternative order."""
+def propose_domed_candidates(
+    vertices, faces, labels, *, parent, repair_boundaries=False, topology_index=None
+):
+    """Find raised caps and optionally reuse a scene's native-edge index."""
     parent = _label(parent)
     if not parent:
         raise ValueError("Choose a positive parent for domed detail")
@@ -420,8 +430,14 @@ def propose_domed_candidates(vertices, faces, labels, *, parent, repair_boundari
         return [], {"status": "parent_face_budget_or_empty", "activeFaces": count}
     large = count > _MAX_PARENT_FACES
     ids = np.flatnonzero(own).astype(np.uint32)
-    scope = _Scope(v, f, labels, ids, parent, compact=large)
-    mesh = (compact_topology if large else _topology)(v, f, own)
+    indexed = None
+    if topology_index is not None and len(f) >= _MIN_INDEX_FACES and count < len(f):
+        indexed = topology_index.for_faces(f, build=count >= _MIN_COLD_INDEX_PARENT_FACES)
+    scope = _Scope(v, f, labels, ids, parent, compact=large, indexed=indexed)
+    if indexed is not None:
+        mesh = compact_topology(v, f, own, indexed=indexed)
+    else:
+        mesh = (compact_topology if large else _topology)(v, f, own)
     if mesh.area.sum() <= 0:
         return [], {"status": "no_positive_area", "activeFaces": count}
     center = np.average(mesh.centers, weights=mesh.area, axis=0)
