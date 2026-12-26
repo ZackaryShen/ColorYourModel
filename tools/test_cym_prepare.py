@@ -1,4 +1,5 @@
 import json
+import struct
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -40,6 +41,13 @@ class PrepareTests(unittest.TestCase):
                             faces=[[0, 1, 2]], labels=[1] if labels is None else labels)
                 if marker is not None:
                     mesh['partitionMode'] = marker
+                if case.get('binary_white'):
+                    raw = Path(cwd) / '0.white'
+                    raw.mkdir()
+                    (raw / 'v').write_bytes(struct.pack('<9f', 0, 0, 0, 1, 0, 0, 0, 1, 0))
+                    (raw / 'f').write_bytes(struct.pack('<3I', 0, 1, 2))
+                    (raw / 'labels').write_bytes(b''.join(struct.pack('<I', n) for n in mesh['labels']))
+                    mesh = dict(partitionMode=marker, formatVersion=1, vertexCount=3, faceCount=1)
                 (Path(cwd) / '0.json').write_text(json.dumps(mesh))
             elif test == _ASSEMBLY_LABELS:
                 Path(env['CYM_REFERENCE_GEOMETRY_OUTPUT']).write_text('[27]')
@@ -50,6 +58,32 @@ class PrepareTests(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, '1 passed; 0 failed', '')
 
         return patch('cym_prepare.subprocess.run', side_effect=export)
+
+    def test_white_buffers_are_neutral_and_hashed(self):
+        out = self.root / 'white-case'
+        with self.fake_native('white_only'):
+            proof = prepare(self.native, self.stl, out, white_only=True, binary_white=True)
+        self.assertEqual(proof['outputs'], {f'white/{key}': digest(out / 'white' / key)
+                                            for key in ('v', 'f', 'labels')})
+        self.assertEqual(proof['partitionMode'], 'white_only')
+        self.assertFalse((out / 'mesh.json').exists())
+
+    def test_white_mode_never_accepts_old_or_colored_output(self):
+        for i, (binary, label, mode) in enumerate(((True, [2], 'white_only'), (True, [], 'white_only'),
+                                                  (False, [2], 'white_only'), (False, [1], None),
+                                                  (True, [1], 'reference_partition'))):
+            out = self.root / f'bad-white-{i}'
+            with self.subTest(i=i), self.fake_native(mode, label), self.assertRaises((ValueError, RuntimeError)):
+                prepare(self.native, self.stl, out, white_only=True, binary_white=binary)
+            self.assertEqual(list(out.iterdir()), [])
+
+    def test_white_mode_incompatible_options(self):
+        for options in (dict(white_only=True, assembly=True), dict(white_only=True, reference_patches=True),
+                        dict(binary_white=True), dict(white_topology=True),
+                        dict(white_topology=True, white_only=True)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                prepare(self.native, self.stl, self.root / 'invalid', **options)
+        self.assertEqual(self.calls, [])
 
     def test_reference_patches_use_one_native_test_on_project_or_stl(self):
         for i, (source, plate, native_plate) in enumerate(((self.project, 3, 3), (self.stl, 0, None))):

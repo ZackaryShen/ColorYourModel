@@ -38,13 +38,18 @@ pub(super) fn for_paint(mut mesh: Expanded, budget: GeometryBudget) -> Expanded 
         };
         let mut faces = Vec::with_capacity(face_count);
         let mut slots = Vec::with_capacity(face_count);
-        for ((&face, &slot), cuts) in mesh.faces.iter().zip(&mesh.slots).zip(cuts) {
+        let mut source_faces = mesh.source_faces.as_ref().map(|_| Vec::with_capacity(face_count));
+        for (i, ((&face, &slot), cuts)) in mesh.faces.iter().zip(&mesh.slots).zip(cuts).enumerate() {
             let old_len = faces.len();
             split_face(&mesh.vertices, face, cuts, &mut faces);
             slots.resize(slots.len() + faces.len() - old_len, slot);
+            if let (Some(next), Some(previous)) = (&mut source_faces, &mesh.source_faces) {
+                next.resize(faces.len(), previous[i]);
+            }
         }
         mesh.faces = faces;
         mesh.slots = slots;
+        mesh.source_faces = source_faces;
     }
 }
 
@@ -134,5 +139,34 @@ fn split_face(
             let [ab, bc, ca] = cuts;
             output.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::threemf::{paint, subdivide};
+
+    #[test]
+    fn paint_refinement_preserves_traced_parents_and_normal_geometry() {
+        let v = [[0., 0., 0.], [8., 0., 0.], [8., 8., 0.], [0., 8., 0.]];
+        let f = [[0, 1, 2], [0, 2, 3]];
+        let trees = [Some(paint::decode("481").unwrap()), None];
+        let refined = for_paint(subdivide::expand_traced(&v, &f, &trees), GeometryBudget::new(2000));
+        let plain = for_paint(subdivide::expand(&v, &f, &trees), GeometryBudget::new(2000));
+        assert_eq!(refined.vertices, plain.vertices);
+        assert_eq!(refined.faces, plain.faces);
+        assert_eq!(refined.slots, plain.slots);
+        assert!(refined.faces.len() > 3);
+
+        let mut areas = [0.; 2];
+        let parents = refined.source_faces.unwrap();
+        assert_eq!(parents.len(), refined.faces.len());
+        for (face, parent) in refined.faces.iter().zip(parents) {
+            let [a, b, c] = face.map(|i| refined.vertices[i as usize]);
+            assert!([a, b, c].iter().all(|p| p[2] == 0. && if parent == 0 { p[1] <= p[0] } else { p[0] <= p[1] }));
+            areas[parent as usize] += ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) / 2.;
+        }
+        assert_eq!(areas, [32.; 2]);
     }
 }

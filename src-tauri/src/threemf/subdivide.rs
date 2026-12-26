@@ -22,6 +22,7 @@ pub struct Expanded {
     pub faces: Vec<[u32; 3]>,
     pub slots: Vec<u8>,
     pub(super) midpoints: HashMap<(u32, u32), u32>,
+    pub(super) source_faces: Option<Vec<u32>>,
 }
 
 /// Hard ceiling on tree nesting, matching [`super::paint`]'s decoder. Real
@@ -40,6 +41,24 @@ pub fn expand(
     base_faces: &[[u32; 3]],
     trees: &[Option<PaintNode>],
 ) -> Expanded {
+    expand_impl(base_vertices, base_faces, trees, false)
+}
+
+pub(super) fn expand_traced(
+    base_vertices: &[[f32; 3]],
+    base_faces: &[[u32; 3]],
+    trees: &[Option<PaintNode>],
+) -> Expanded {
+    expand_impl(base_vertices, base_faces, trees, true)
+}
+
+fn expand_impl(
+    base_vertices: &[[f32; 3]],
+    base_faces: &[[u32; 3]],
+    trees: &[Option<PaintNode>],
+    trace: bool,
+) -> Expanded {
+    let mut source_faces = trace.then(|| Vec::with_capacity(base_faces.len()));
     let mut builder = Builder {
         vertices: base_vertices.to_vec(),
         midpoints: HashMap::new(),
@@ -59,12 +78,16 @@ pub fn expand(
                 builder.slots.push(0);
             }
         }
+        if let Some(parents) = &mut source_faces {
+            parents.resize(builder.faces.len(), index as u32);
+        }
     }
     Expanded {
         vertices: builder.vertices,
         faces: builder.faces,
         slots: builder.slots,
         midpoints: builder.midpoints,
+        source_faces,
     }
 }
 

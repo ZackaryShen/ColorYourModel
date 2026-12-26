@@ -187,6 +187,29 @@ pub fn load_plate(
     Ok(plate)
 }
 
+/// Optional provenance for an imported plate's pre-paint, world-space triangles.
+#[derive(Default)]
+pub(crate) struct WhiteTopologyTrace {
+    pub(crate) vertices: Vec<[f32; 3]>,
+    pub(crate) faces: Vec<[u32; 3]>,
+    pub(crate) world_vertices: Vec<[f32; 3]>,
+    pub(crate) parents: Vec<u32>,
+    pub(crate) world_offset: [f64; 3],
+}
+
+#[cfg(test)]
+pub(crate) fn load_plate_with_white_topology(
+    path: &Path,
+    index: usize,
+    progress: &dyn Fn(f32, &str),
+) -> Result<(MeshModel, WhiteTopologyTrace), String> {
+    let mut reader = ProjectReader::open(path, progress)?;
+    let mut trace = WhiteTopologyTrace::default();
+    let plate = reader.load_with_trace(index, progress, Some(&mut trace))?;
+    progress(1.0, "3mf:done");
+    Ok((plate.mesh, trace))
+}
+
 pub fn open_active_plate(
     path: &Path,
     progress: &dyn Fn(f32, &str),
@@ -274,6 +297,7 @@ impl ProjectLayout {
             header_present,
             index,
             &group,
+            None,
         )?;
         progress(1.0, "3mf:done");
         Ok(plate)
@@ -422,6 +446,15 @@ impl ProjectReader {
         index: usize,
         progress: &dyn Fn(f32, &str),
     ) -> Result<ImportedPlate, String> {
+        self.load_with_trace(index, progress, None)
+    }
+
+    fn load_with_trace(
+        &mut self,
+        index: usize,
+        progress: &dyn Fn(f32, &str),
+        trace: Option<&mut WhiteTopologyTrace>,
+    ) -> Result<ImportedPlate, String> {
         let total = self.groups.len();
         let group = self
             .groups
@@ -453,6 +486,7 @@ impl ProjectReader {
             self.header_present,
             index,
             group,
+            trace,
         )
     }
 }
@@ -559,6 +593,7 @@ fn import_plate(
     engineering_header_present: bool,
     index: usize,
     group: &PlateGroup,
+    mut trace: Option<&mut WhiteTopologyTrace>,
 ) -> Result<ImportedPlate, String> {
     let plater_id = group.plater_id.unwrap_or(index as u32 + 1);
 
@@ -569,7 +604,11 @@ fn import_plate(
     // Each split adds at most one vertex per additional triangle.
     let vertex_bound = assembled.vertices.len() + (face_count - assembled.faces.len());
     budget.check(vertex_bound, face_count)?;
-    let mut expanded = subdivide::expand(&assembled.vertices, &assembled.faces, &trees);
+    let mut expanded = if trace.is_some() {
+        subdivide::expand_traced(&assembled.vertices, &assembled.faces, &trees)
+    } else {
+        subdivide::expand(&assembled.vertices, &assembled.faces, &trees)
+    };
     expanded.slots = resolve_face_slots(&expanded, &trees, &assembled.base_slots, context.palette);
     // Mixed paint trees can leave full-height unpainted neighbors between
     // finely subdivided patches. Refine before assigning any editor face IDs.
@@ -593,6 +632,10 @@ fn import_plate(
     } else {
         Vec::new()
     };
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.vertices = std::mem::take(&mut assembled.vertices);
+        trace.faces = std::mem::take(&mut assembled.faces);
+    }
     drop(assembled);
     drop(trees);
 
@@ -680,6 +723,7 @@ fn import_plate(
         }
     };
 
+    let mut placement_offset = [0.; 3];
     if restore.state == EngineeringState::Restored {
         if let Some(saved) = engineering_header.and_then(|header| {
             header
@@ -687,11 +731,28 @@ fn import_plate(
                 .iter()
                 .find(|plate| plate.plater_id == plater_id)
         }) {
+            placement_offset = saved.placement_offset;
             for vertex in &mut mesh.vertices {
                 for axis in 0..3 {
                     vertex[axis] -= saved.placement_offset[axis];
                 }
             }
+        }
+    }
+
+    if let Some(trace) = trace {
+        trace.world_vertices = expanded.vertices;
+        trace.world_offset = std::array::from_fn(|axis| {
+            f64::from(placement_offset[axis])
+                + origin.get(axis).copied().map_or(0., f64::from)
+        });
+        trace.parents = expanded.source_faces.ok_or("Missing white-topology face ancestry")?;
+        let mut covered = vec![false; trace.faces.len()];
+        for &parent in &trace.parents {
+            *covered.get_mut(parent as usize).ok_or("White-topology parent index is invalid")? = true;
+        }
+        if trace.parents.len() != mesh.faces.len() || covered.contains(&false) {
+            return Err("White-topology ancestry does not cover both meshes".into());
         }
     }
 

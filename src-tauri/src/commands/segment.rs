@@ -1005,38 +1005,149 @@ pub async fn fuse_segmentation(
 mod reset_tests {
     use super::*;
     use crate::mesh::model::{MeshModel, DEFAULT_FACE_COLOR};
+    use std::{
+        fs,
+        io::{BufWriter, Write},
+        path::{Path, PathBuf},
+    };
+
+    #[derive(Deserialize)]
+    struct BaselineCase {
+        input: PathBuf,
+        plate: Option<usize>,
+        #[serde(default)]
+        reference_patches: bool,
+        #[serde(default)]
+        white_only: bool,
+        #[serde(default)]
+        white_topology: bool,
+        #[serde(default)]
+        binary_white: bool,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct WhiteBaseline<'a> {
+        partition_mode: &'static str,
+        vertices: &'a [[f32; 3]],
+        faces: &'a [[u32; 3]],
+        labels: &'a [u32],
+    }
+
+    fn write_baseline_case(results: &Path, index: usize, payload: &impl Serialize) {
+        let dest = results.join(format!("{index}.json"));
+        let tmp = dest.with_extension("tmp");
+        let mut writer = BufWriter::new(fs::File::create(&tmp).unwrap());
+        serde_json::to_writer(&mut writer, payload).unwrap();
+        writer.flush().unwrap();
+        fs::rename(tmp, dest).unwrap();
+    }
+
+    fn write_native_words(path: &Path, words: impl Iterator<Item = [u8; 4]>) {
+        let mut writer = BufWriter::new(fs::File::create(path).unwrap());
+        for word in words {
+            writer.write_all(&word).unwrap();
+        }
+        writer.flush().unwrap();
+    }
+
+    fn write_white_baseline(results: &Path, index: usize, data: WhiteBaseline<'_>, binary: bool) {
+        if !binary {
+            write_baseline_case(results, index, &data);
+            return;
+        }
+        let folder = tempfile::tempdir_in(results).unwrap();
+        let dir = folder.path();
+        write_native_words(&dir.join("v"), data.vertices.iter().flatten().map(|v| v.to_le_bytes()));
+        write_native_words(&dir.join("f"), data.faces.iter().flatten().map(|v| v.to_le_bytes()));
+        write_native_words(&dir.join("labels"), data.labels.iter().map(|v| v.to_le_bytes()));
+        fs::rename(dir, results.join(format!("{index}.white"))).unwrap();
+        write_baseline_case(results, index, &serde_json::json!({
+            "partitionMode": data.partition_mode, "formatVersion": 1,
+            "vertexCount": data.vertices.len(), "faceCount": data.faces.len(),
+        }));
+    }
+
+    fn write_traced_white_baseline(
+        results: &Path,
+        index: usize,
+        mesh: MeshModel,
+        trace: crate::threemf::WhiteTopologyTrace,
+        binary: bool,
+    ) {
+        let folder = tempfile::tempdir_in(results).unwrap();
+        let dir = folder.path();
+        assert_eq!(mesh.vertices.len(), trace.world_vertices.len());
+        assert_eq!(mesh.faces.len(), trace.parents.len());
+        write_native_words(&dir.join("v"), mesh.vertices.iter().flatten().map(|v| v.to_le_bytes()));
+        write_native_words(&dir.join("f"), mesh.faces.iter().flatten().map(|v| v.to_le_bytes()));
+        write_native_words(&dir.join("parents"), trace.parents.iter().map(|v| v.to_le_bytes()));
+        let exact_translation = mesh.vertices.iter().zip(&trace.world_vertices).all(|(local, world)| {
+            (0..3).all(|axis| {
+                ((f64::from(local[axis]) + trace.world_offset[axis]) as f32).to_bits() == world[axis].to_bits()
+            })
+        });
+        let mut info = serde_json::json!({ "formatVersion": 1, "worldOffset": trace.world_offset });
+        if !exact_translation {
+            write_native_words(&dir.join("worldVertices"), trace.world_vertices.iter().flatten().map(|v| v.to_le_bytes()));
+            info["worldVertices"] = "worldVertices".into();
+        }
+        fs::write(dir.join("info.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+        fs::rename(dir, results.join(format!("{index}.native"))).unwrap();
+        let labels = vec![1; trace.faces.len()];
+        write_white_baseline(results, index, WhiteBaseline {
+            partition_mode: "white_topology",
+            vertices: &trace.vertices,
+            faces: &trace.faces,
+            labels: &labels,
+        }, binary);
+        println!("case {index}: {} source faces, {} native faces [white_topology]", trace.faces.len(), mesh.faces.len());
+    }
 
     #[test]
     #[ignore = "set CYM_FUSION_CASES and CYM_FUSION_RESULTS to run on real input files"]
     fn record_geometry_fusion_baseline() {
-        use std::{
-            fs,
-            io::{BufWriter, Write},
-            path::PathBuf,
-        };
-
-        #[derive(Deserialize)]
-        struct Case {
-            input: PathBuf,
-            plate: Option<usize>,
-            #[serde(default)]
-            reference_patches: bool,
-        }
-
         let manifest = std::env::var_os("CYM_FUSION_CASES").expect("set CYM_FUSION_CASES");
         let results =
             PathBuf::from(std::env::var_os("CYM_FUSION_RESULTS").expect("set CYM_FUSION_RESULTS"));
-        let cases: Vec<Case> = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+        let cases: Vec<BaselineCase> = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
         assert!(!cases.is_empty());
+        assert!(
+            cases.iter().all(|case| !(case.reference_patches && case.white_only)),
+            "white_only and reference_patches are mutually exclusive"
+        );
+        assert!(cases.iter().all(|case| !(case.white_topology || case.binary_white) || case.white_only),
+            "white_topology and binary_white require white_only");
         fs::create_dir_all(&results).unwrap();
         let progress = |_, _: &str| {};
 
         let mut layout: Option<crate::threemf::ProjectLayout> = None;
-        let truth_dir = std::env::var_os("CYM_FUSION_TRUTH").map(PathBuf::from);
+        let truth_dir = if cases.iter().any(|case| !case.white_only) {
+            std::env::var_os("CYM_FUSION_TRUTH").map(PathBuf::from)
+        } else {
+            None
+        };
         if let Some(dir) = &truth_dir {
             fs::create_dir_all(dir).unwrap();
         }
         for (index, case) in cases.into_iter().enumerate() {
+            if case.white_topology {
+                let (mesh, trace) = if let Some(plate) = case.plate {
+                    crate::threemf::load_plate_with_white_topology(&case.input, plate, &progress).unwrap()
+                } else {
+                    let mesh = crate::mesh::loader::load_stl(&case.input, &progress).unwrap();
+                    let trace = crate::threemf::WhiteTopologyTrace {
+                        vertices: mesh.vertices.clone(),
+                        faces: mesh.faces.clone(),
+                        world_vertices: mesh.vertices.clone(),
+                        parents: (0..mesh.faces.len() as u32).collect(),
+                        world_offset: [0.; 3],
+                    };
+                    (mesh, trace)
+                };
+                write_traced_white_baseline(&results, index, mesh, trace, case.binary_white);
+                continue;
+            }
             let mut mesh = match case.plate {
                 Some(plate) => {
                     if let Some(project) = layout.as_ref().filter(|p| p.applies_to(&case.input)) {
@@ -1059,6 +1170,23 @@ mod reset_tests {
                 }
                 None => crate::mesh::loader::load_stl(&case.input, &progress).unwrap(),
             };
+            if case.white_only {
+                mesh.segment_labels.resize(mesh.faces.len(), 1);
+                mesh.segment_labels.fill(1);
+                write_white_baseline(
+                    &results,
+                    index,
+                    WhiteBaseline {
+                        partition_mode: "white_only",
+                        vertices: &mesh.vertices,
+                        faces: &mesh.faces,
+                        labels: &mesh.segment_labels,
+                    },
+                    case.binary_white,
+                );
+                println!("case {index}: {} faces [white_only]", mesh.faces.len());
+                continue;
+            }
             // Keep evaluation-only data out of the geometry passed to the predictor.
             if let Some(dir) = &truth_dir {
                 let mut file =
@@ -1112,11 +1240,9 @@ mod reset_tests {
                     )
                 };
             assert_eq!(labels.len(), mesh.faces.len());
-            let dest = results.join(format!("{index}.json"));
-            let tmp = dest.with_extension("tmp");
-            let mut writer = BufWriter::new(fs::File::create(&tmp).unwrap());
-            serde_json::to_writer(
-                &mut writer,
+            write_baseline_case(
+                &results,
+                index,
                 &serde_json::json!({
                     "source": case.input,
                     "plateIndex": case.plate,
@@ -1129,9 +1255,7 @@ mod reset_tests {
                     "channelCounts": channels,
                     "computeMs": compute_ms,
                 }),
-            ).unwrap();
-            writer.flush().unwrap();
-            fs::rename(tmp, dest).unwrap();
+            );
             println!(
                 "case {index}: {} faces, {region_count} regions, {compute_ms} ms [{partition_mode}]",
                 mesh.faces.len(),
