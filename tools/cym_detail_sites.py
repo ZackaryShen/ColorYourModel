@@ -98,15 +98,72 @@ def _sites(ids, depth, regions, parents, normals):
             yield {"label": parent, "corePixels": len(points), **shoulder}
 
 
-def inspect_detail_sites(scene, view_id, *, label=None):
+def _curved_sites(ids, depth, parents, normals, label):
+    """Suggest where to look. A single depth image can never confirm a raised detail."""
+    from cym_relief import _background_fit, _predict
+
+    # Group rapid changes of normal at the same scale as the cap detector.
+    # A connected edge of the model is not a pattern on the surface.
+    inside = (ids >= 0) & (parents == label) & (normals[..., 2] > .15)
+    valid = ndimage.minimum_filter(inside, size=_WINDOW, mode="constant")
+    avg = ndimage.uniform_filter(normals, size=(_WINDOW, _WINDOW, 1), mode="constant")
+    peaks = valid & (1 - np.sum(avg**2, axis=2) > np.sin(np.radians(9)) ** 2)
+    radius = _MIN_SPAN // 2
+    expanded = ndimage.maximum_filter(peaks, size=_MIN_SPAN)
+    components, _ = ndimage.label(expanded, structure=np.ones((3, 3)))
+    sizes = np.bincount(components[peaks])
+    windows = ndimage.find_objects(components)
+    suggestions = []
+    # Bound robust fits even on a scan with many noisy facets.
+    for index in np.argsort(-sizes[1:], kind="stable")[:4 * _MAX_TARGETS] + 1:
+        core = int(sizes[index])
+        if core < 2 * _WINDOW**2:
+            break
+        y, x = windows[index - 1]
+        width, height = x.stop - x.start - 2 * radius, y.stop - y.start - 2 * radius
+        if min(width, height) < _MIN_SPAN or max(width, height) > min(ids.shape) / 3:
+            continue
+        # Leave the outer ~14% on each side for fitting a local quadratic support.
+        pad = max(2 * radius, round(max(width, height) * .18))
+        x0, x1 = x.start + radius - pad, x.stop - radius + pad
+        y0, y1 = y.start + radius - pad, y.stop - radius + pad
+        if (min(x0, y0) <= 0 or x1 >= ids.shape[1] or y1 >= ids.shape[0]
+                or min(x1 - x0, y1 - y0) < 24):
+            continue
+        roi = np.s_[y0:y1, x0:x1]
+        local = depth[roi].astype(np.float64)
+        if not np.isfinite(local).all() or (parents[roi] != label).any():
+            continue
+        v, u = np.mgrid[-1:1:complex(y1 - y0), -1:1:complex(x1 - x0)]
+        rim = np.maximum(abs(u), abs(v)) > .72
+        fit = _background_fit(u[rim], v[rim], local[rim])
+        if fit is None:
+            continue
+        surface, _, sigma, _ = fit
+        residual = (local - _predict(surface, u, v))[peaks[roi]]
+        low, high = np.quantile(residual, [.10, .90])
+        # Favor positive relief over sockets, deep creases and rough backing.
+        # Three pixels matches the local relief detector, three sigma rejects noise.
+        if high < max(3., 3 * sigma, -low):
+            continue
+        data = {"label": label, "corePixels": core, "box": [x0, y0, x1 - 1, y1 - 1], "feature": "relief"}
+        suggestions.append((high / max(1., sigma), data))
+    return [s for _, s in sorted(suggestions, key=lambda item: -item[0])]
+
+
+def inspect_detail_sites(scene, view_id, *, label=None, curved=False):
     if not isinstance(view_id, str) or not 1 <= len(view_id) <= 96:
         raise ValueError("Choose a current unfiltered view")
     if label is not None and (type(label) is not int or label not in scene.names):
         raise ValueError("Choose an existing named parent")
+    if curved and label is None:
+        raise ValueError("Choose a named parent for a curved surface")
     revision, labels, history, meta, frames, cameras, _ = _current_views(scene, [view_id])
     ids, depth, basis = _replay_raster(scene, cameras[0], frames[0])
     allowed = list(scene.names) if label is None else [label]
     regions, parents, normals = _stable_regions(scene, ids, depth, basis, labels, allowed)
     sites = list(_sites(ids, depth, regions, parents, normals))
+    if curved:
+        sites = _curved_sites(ids, depth, parents, normals, label) + sites
     _check_current(scene, [view_id], revision, labels, history, meta)
     return {"revision": revision, "view": view_id, "sites": sites[:_MAX_TARGETS]}

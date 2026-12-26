@@ -645,13 +645,14 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         return inspect(scene.regions, label, limit)
 
     @server.tool(annotations=READ)
-    def inspect_detail_sites(view_id: str, label: Index | None = None) -> dict:
+    def inspect_detail_sites(view_id: str, label: Index | None = None, curved: StrictBool = False) -> dict:
         """Find promising raised surfaces on a current unfiltered view. Use a site's
         label and box with plan_detail_views for a flat pad or plan_relief_views
-        for a curved motif. These are camera targets from this view. Empty results
+        for a curved motif. Use curved=true with one label for fine relief.
+        These are camera targets from this view. Empty results
         do not rule out details at another angle."""
         from cym_detail_sites import inspect_detail_sites as inspect
-        return inspect(scene, view_id, label=label)
+        return inspect(scene, view_id, label=label, curved=curved)
 
     @server.tool(annotations=READ)
     def plan_detail_views(label: Index, view_id: str, box: tuple[Index, Index, Index, Index]) -> dict:

@@ -109,7 +109,7 @@ def _az_el(camera):
     return [camera["azimuth"], (camera["elevation"] + 180) % 360 - 180]
 
 
-def _card(white, other, title, *, boxes=None):
+def _card(white, other, title, *, boxes=None, targets=()):
     canvas = Image.new("RGB", (2 * _TILE, (_TILE + 23) * len(white)), "#202c36")
     brush = ImageDraw.Draw(canvas)
     for i, pair in enumerate(zip(white, other, strict=True)):
@@ -122,6 +122,16 @@ def _card(white, other, title, *, boxes=None):
             if boxes is not None and j == 0:
                 box = [round(p * (_TILE - 1) / (SIZE - 1)) for p in boxes[i]]
                 ImageDraw.Draw(tile).rectangle(box, outline="#ed358a", width=3)
+            if j == 0:
+                for target in targets:
+                    if target["view"] != i + 1 or target.get("feature") != "relief":
+                        continue
+                    box = [round(p * (_TILE - 1) / (SIZE - 1)) for p in target["box"]]
+                    marker = ImageDraw.Draw(tile)
+                    marker.rectangle(box, outline="#9b1351", width=2)
+                    left, top = box[0], max(0, box[1] - 19)
+                    marker.rectangle((left, top, left + 29, top + 18), fill="#9b1351")
+                    marker.text((left + 3, top), f"T{target['target']}", fill="white", font=ImageFont.load_default(size=15))
             canvas.paste(tile, (x, y + 23))
     output = BytesIO()
     canvas.save(output, format="JPEG", quality=91, subsampling=0)
@@ -412,10 +422,13 @@ class LocalReview(Review):
         numbered, visible = [], []
         for i, (key, jpeg) in enumerate(zip(ids, named, strict=True), 1):
             if survey or surface is not None:
-                args = {} if surface is None else {"label": surface}
+                args = {} if surface is None else {"label": surface, "curved": True}
                 result, _ = await self.call("inspect_detail_sites", view_id=key, **args)
                 for site in result["sites"][:2]:
-                    self.targets.append({"view": i, "label": site["label"], "box": site["box"]})
+                    target = {"view": i, "label": site["label"], "box": site["box"]}
+                    if site.get("feature") == "relief":
+                        target["feature"] = "relief"
+                    self.targets.append(target)
             rows, _ = await self.call("region_atlas", view_id=key, limit=_ATLAS_LIMIT)
             if survey:
                 for row in rows:
@@ -453,7 +466,7 @@ class LocalReview(Review):
                 "visibleViews": [entry["view"] for entry in visible
                                  if any(row["label"] == surface for row in entry["positions"])],
             }
-        card = _card(white, numbered, "Named regions")
+        card = _card(white, numbered, "Named regions", targets=state["targets"])
         self.last_overview = self.scene.revision, ids, state, card, survey
         return state, card
 
@@ -600,14 +613,14 @@ class LocalReview(Review):
         state["applied"] = edited["splits"]
         return state, card
 
-    async def _plan(self, label, view, box, *, feature="plaque"):
+    async def _plan(self, label, view, box, *, feature="plaque", from_target=False):
         if type(label) is not int or label not in self.scene.names:
             raise ValueError("Choose a current named parent")
         if type(view) is not int or not 1 <= view <= len(self.seed_views):
             raise ValueError("Choose a numbered current white view")
         seed = self.seed_views[view - 1]
         local_request(feature, [box], label, [seed])
-        key = self.scene.revision, feature, label, seed, tuple(box)
+        key = self.scene.revision, feature, label, seed, tuple(box), from_target
         cached = self._reuse_overview()
         if key in self.failed_seeds and cached is not None:
             state, card = cached
@@ -621,6 +634,10 @@ class LocalReview(Review):
             else:
                 return await self._show_orbit(plan, label, feature, fallback=(seed, box))
         plan = await self._relief_plan(label, seed, box)
+        if from_target and feature == "relief" and plan.get("reason") == "no_confident_seed_relief":
+            wider = self._support_window(seed, label, box)
+            if wider is not None:
+                plan = await self._relief_plan(label, seed, wider)
         if plan["status"] == "ready":
             return await self._show_orbit(plan, label, "relief")
         cached = self._reuse_overview()
@@ -630,6 +647,21 @@ class LocalReview(Review):
         if len(self.failed_seeds) > 8:
             del self.failed_seeds[next(iter(self.failed_seeds))]
         return state, card
+
+    def _support_window(self, seed, label, box):
+        # Automatic targets reserve ~14% rim. Fit once more with ~30% on
+        # either side for broad strokes, without crossing another surface.
+        _, labels, _, _, frames, _, _ = _current_views(self.scene, [seed])
+        center = np.tile((np.array(box[:2]) + box[2:]) / 2, 2)
+        for scale in (1.75, 1.5, 1.25):
+            wider = np.rint(center + scale * (np.asarray(box) - center)).astype(int)
+            if min(wider) < 0 or max(wider) >= SIZE:
+                continue
+            x0, y0, x1, y1 = wider
+            ids = frames[0].ids[y0:y1 + 1, x0:x1 + 1]
+            if (ids >= 0).all() and (labels[ids] == label).all():
+                return wider.tolist()
+        return None
 
     async def _relief_plan(self, label, seed, box):
         # The overview is wide. Reframe a small operator box at most once at
@@ -769,7 +801,7 @@ class LocalReview(Review):
             target = decision["target"]
             if type(target) is not int or not 1 <= target <= len(self.targets):
                 raise ValueError("Use a listed camera target")
-            return await self._plan(**self.targets[target - 1])
+            return await self._plan(**self.targets[target - 1], from_target=True)
         if action in ("plaque_check", "relief_check"):
             return await self._orbit_check(decision, action.removesuffix("_check"))
         if action == "scan":
@@ -882,6 +914,14 @@ def _prompt(review, state, remaining):
         lines.append("These directions were already shown. Use a different surface, accept a supported proposal, or skip.")
     elif state.get("planningAbstained"):
         lines.append("Use a different visible surface or a clearly different box. Finish if no feature is supported.")
+    elif ("focus" in actions and state.get("surveyedSurface")
+          and any(t.get("feature") == "relief" for t in state["targets"])):
+        lines.append(
+            "Magenta T numbers on white views locate possible relief on smooth backing. "
+            "Use focus with the matching target number for a closer three-view inspection of a "
+            "distinct raised marking or ornament before checking unrelated surfaces. "
+            "The object can be upside down. Skip ordinary anatomy, seams and rough texture."
+        )
     elif state.get("surveyedSurface"):
         lines.append(
             "Use the two close-ups to judge this surface. If you see a complete curved ornament, "

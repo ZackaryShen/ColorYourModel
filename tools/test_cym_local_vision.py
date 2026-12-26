@@ -361,6 +361,31 @@ class LocalVisionTests(unittest.TestCase):
         self.assertGreater(np.mean(painted[heights >= .2 * heights.max()]), .70)
         self.assertLess(np.mean(heights[painted] <= .01 * heights.max()), .01)
 
+    def test_surface_target_can_only_focus_a_new_orbit_until_reviewed(self):
+        v, f, _ = _curved_surface("turned branch", grid=132)
+        self.fixture(v, f)
+        scene = Scene(self.mesh, prior=self.prior)
+        self.out.mkdir()
+
+        async def inspect():
+            review = LocalReview(scene, self.out)
+            state, _ = await review.overview(
+                cameras=[{"azimuth": 0, "elevation": 0, "zoom": .55}], surface=1
+            )
+            target = state["targets"][0]
+            self.assertEqual(target["feature"], "relief")
+            self.assertIn("focus", review.allowed(5))
+            self.assertNotIn("accept", review.allowed(5))
+            orbit, _ = await review.act(self.choice("focus", target=target["target"]))
+            self.assertEqual(orbit["stage"], "relief orbit")
+            self.assertEqual(len(orbit["boxes"]), 3)
+            self.assertIn("relief_check", review.allowed(4))
+            self.assertNotIn("accept", review.allowed(4))
+            self.assertEqual(scene.revision, 0)
+            np.testing.assert_array_equal(scene.regions.labels, 1)
+
+        asyncio.run(inspect())
+
     def test_rejected_plaque_checks_curved_orbit_once_without_creating_a_proposal(self):
         v, f, _ = _curved_surface("turned branch", grid=132)
         self.fixture(v, f)
