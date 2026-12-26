@@ -9,6 +9,81 @@ struct Geometry {
 }
 
 #[test]
+fn fusion_can_undo_to_the_named_groups_after_reopening() {
+    use crate::export::threemf::{write_project_3mf, ProjectPlate, ProjectWritePurpose};
+    use crate::threemf::{
+        load_plate,
+        paint_groups::{GroupLayer, PaintGroup, PaintGroups},
+    };
+
+    let mut mesh = MeshModel::new();
+    mesh.vertices = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    mesh.faces = vec![[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    mesh.compute_normals();
+    mesh.compute_bbox();
+    mesh.build_adjacency();
+    mesh.init_default_colors();
+    let original_labels = vec![1, 2, 3, 4];
+    mesh.segment_labels.clone_from(&original_labels);
+    mesh.segment_names.insert(1, "Mount".into());
+    mesh.segment_names.insert(2, "Cover".into());
+    let group = |name: &str, member| PaintGroup {
+        name: name.into(),
+        members: vec![1, member],
+    };
+    mesh.paint_groups = Some(PaintGroups::seal(&mesh, vec![group("Assembly", 2)]).unwrap());
+    mesh.paint_families = Some(PaintGroups::seal(&mesh, vec![group("Paint", 3)]).unwrap());
+    mesh.rebuild_segments();
+    let unpainted = mesh.face_colors.clone();
+    mesh.apply_paint(None, &[(0, [30, 120, 210, 255])]);
+    let colors = mesh.face_colors.clone();
+
+    let progress = |_, _: &str| {};
+    let (fused, _, _) = run_geometry_fusion(&mut mesh, 2, 0, 2., &[], progress).unwrap();
+    assert_ne!(fused.segment_labels, original_labels);
+    for layer in GroupLayer::ALL {
+        assert!(mesh.active_group_layer(layer).is_none());
+    }
+    assert_eq!(mesh.history.undo_depth(), 2);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("fused.3mf");
+    write_project_3mf(
+        &[ProjectPlate {
+            name: "Fused".into(),
+            mesh: &mesh,
+        }],
+        0,
+        &path,
+        None,
+        None,
+        ProjectWritePurpose::EngineeringSave,
+        &progress,
+    )
+    .unwrap();
+    let mut reopened = load_plate(&path, 0, &progress).unwrap().mesh;
+    assert_eq!(reopened.segment_labels, fused.segment_labels);
+    assert_eq!(reopened.face_colors, colors);
+    assert!(reopened.seek_edit(1).unwrap().labels_changed);
+    reopened.rebuild_segments();
+    assert_eq!(reopened.segment_labels, original_labels);
+    assert_eq!(reopened.segments[&1].name, "Mount");
+    assert_eq!(reopened.segments[&2].name, "Cover");
+    assert_eq!(reopened.segments[&2].paint_group.as_deref(), Some("Assembly"));
+    assert_eq!(reopened.segments[&3].paint_family.as_deref(), Some("Paint"));
+    assert_eq!(reopened.face_colors, colors);
+    assert!(!reopened.seek_edit(0).unwrap().labels_changed);
+    assert_eq!(reopened.segment_labels, original_labels);
+    assert_eq!(reopened.face_colors, unpainted);
+    assert!(reopened.seek_edit(2).unwrap().labels_changed);
+    reopened.rebuild_segments();
+    assert_eq!(reopened.segment_labels, fused.segment_labels);
+    assert_eq!(reopened.face_colors, colors);
+    for layer in GroupLayer::ALL {
+        assert!(reopened.active_group_layer(layer).is_none());
+    }
+}
+
+#[test]
 #[ignore = "use CYM_FUSION_RESULTS snapshots and a separate CYM_AUDIT_OUTPUT directory"]
 fn compare_geometry_partitions() {
     let src = PathBuf::from(env::var_os("CYM_FUSION_RESULTS").unwrap());

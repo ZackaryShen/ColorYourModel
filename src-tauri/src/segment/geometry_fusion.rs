@@ -1,5 +1,5 @@
 use super::{
-    dihedral::segment_by_dihedral_angle,
+    dihedral::dihedral_face_labels,
     fuse::{fuse_with_policy, FuseResult, MergePolicy},
     multiview::{detect_multiview_regions_with_progress, MultiViewParams},
     planar::{detect_planar_regions, PlanarParams},
@@ -86,8 +86,7 @@ fn run_with_policy(
     // diagnosis: planar=0, multiview=125 disconnected islands → 1 fused
     // region). Dihedral creases (leg–body, ear–head, tail–base) cut regardless
     // of colour/flatness, giving the edge vote real signal. Computed
-    // transiently: we read the per-face labels into region sets, then reset the
-    // mesh's labels so `fuse_region_sets` re-labels everything itself.
+    // as evidence: keep the current labels and names for the fused edit's undo.
     // The dihedral pipeline's own progress (0.05→0.95 over its four stages) is
     // remapped into the fuse's global 0.50→0.90 window under `fuse:fold_*`
     // keys, so the bar keeps moving through the heaviest single stage.
@@ -102,17 +101,13 @@ fn run_with_policy(
             };
             fold_emit(0.50 + 0.40 * f, key);
         });
-        let _segs = segment_by_dihedral_angle(mesh, dihedral_deg, &*fold_progress);
+        let labels = dihedral_face_labels(mesh, dihedral_deg, &*fold_progress);
         let mut map: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
-        for (i, &l) in mesh.segment_labels.iter().enumerate() {
+        for (i, l) in labels.into_iter().enumerate() {
             map.entry(l).or_default().push(i as u32);
         }
-        let sets: Vec<Vec<u32>> = map.into_values().collect();
-        let nfaces = mesh.segment_labels.len();
-        mesh.segment_labels = vec![0u32; nfaces];
-        mesh.segments.clear();
-        mesh.segment_names.clear();
-        sets
+        fold_progress(0.95, "dihedral:finalize");
+        map.into_values().collect()
     };
     let dihedral_ms = t_stage.elapsed().as_millis() as u64;
     t_stage = std::time::Instant::now();

@@ -71,6 +71,17 @@ pub fn segment_by_dihedral_angle(
     angle_threshold: f32,
     on_progress: &ProgressFn,
 ) -> Vec<Segment> {
+    mesh.segment_labels = dihedral_face_labels(mesh, angle_threshold, on_progress);
+    mesh.rebuild_segments();
+    on_progress(0.95, "dihedral:finalize");
+    mesh.sorted_segments()
+}
+
+pub(super) fn dihedral_face_labels(
+    mesh: &MeshModel,
+    angle_threshold: f32,
+    on_progress: &ProgressFn,
+) -> Vec<u32> {
     let n_faces = mesh.faces.len();
     let threshold_rad = angle_threshold.to_radians();
     seg_log(&format!("=== segment START: {} faces, threshold={}deg ===", n_faces, angle_threshold));
@@ -238,19 +249,8 @@ pub fn segment_by_dihedral_angle(
         labels[i] = new_id;
     }
 
-    // Metadata is built by `rebuild_segments` rather than assembled here: this
-    // used to be a third private copy of "what a Segment looks like" (the other
-    // two being postprocess::finalize_segments and rebuild_segments itself),
-    // which meant naming and colouring rules had to be changed in three places
-    // to stay consistent — and were not.
-    mesh.segment_labels = labels;
-    mesh.rebuild_segments();
-
-    let seg_count = mesh.segments.len();
-    seg_log(&format!("=== segment DONE: {} final regions ===", seg_count));
-    on_progress(0.95, "dihedral:finalize");
-
-    mesh.sorted_segments()
+    seg_log(&format!("=== segment DONE: {} final regions ===", compact_next));
+    labels
 }
 
 // ─── Phase 3: Normal-consistency merge ──────────────────────────

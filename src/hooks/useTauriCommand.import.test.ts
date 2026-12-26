@@ -160,3 +160,20 @@ it("selects a newly closed lasso region and enables undo right away", async () =
   await act(() => result.current.finalizeManualRegion([[0,0,0], [1,0,0], [0,1,0]], [0,0,0]));
   expect(useAppStore.getState()).toMatchObject({selectedSegment: 100001, canUndo: true, canRedo: false});
 });
+
+it("enables undo right after fusing a reopened project", async () => {
+  useAppStore.setState({
+    activeTabId: 1, tabEpoch: 1, importBusy: false, saveBusy: false,
+    isLoading: false, meshData: model, canUndo: false, canRedo: true,
+  });
+  const historyVersion = useAppStore.getState().historyVersion;
+  vi.mocked(invoke).mockResolvedValueOnce({
+    segmentLabels: [100001], faceColors: model.faceColors,
+    segments: [{ id: 100001, name: "Fused", faceCount: 1, color: null }],
+  });
+  const { result } = renderHook(() => useTauriCommand());
+  await act(() => result.current.fuseSegmentation());
+  expect(useAppStore.getState()).toMatchObject({
+    canUndo: true, canRedo: false, historyVersion: historyVersion + 1,
+  });
+});

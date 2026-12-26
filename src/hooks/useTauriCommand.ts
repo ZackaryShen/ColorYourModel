@@ -908,6 +908,7 @@ export function useTauriCommand() {
         eyeFaceIndices: eyeFaceIndices ?? [],
       });
       updateSegmentLabels(result.segmentLabels, result.segments, result.faceColors);
+      markHistoryDirty();
       setStatusMessage(t("cmd.fuse.done", result.segments.length));
       return result;
     } catch (e) {
