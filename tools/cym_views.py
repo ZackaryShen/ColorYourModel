@@ -389,7 +389,7 @@ class Views:
         counts = np.bincount(keys[ids[ids >= 0]], minlength=256)
         footprint = None
         if compare_key is not None:
-            inside = self._face_ids[keys == compare_key]
+            inside = self._face_ids[np.isin(keys, compare_key)]
             projected, _ = _rasterize(screen, self._f, inside, None)
             footprint = int(np.count_nonzero(projected >= 0))
         return (_image(ids, depth, self._normals, basis, keys, "labels", colors), counts, footprint)

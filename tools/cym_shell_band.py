@@ -153,7 +153,31 @@ def _area_iou(left, right, area):
     return float(area[left & right].sum() / area[left | right].sum())
 
 
-def _local_band(vertices, faces, areas, normals, centroids, edges, seed, hint):
+def _continuation(mask, secondary, areas, normals, outward, span, edges):
+    """Only cross an old label cut on the same smooth native cap."""
+    a, b, length = edges
+    seam = mask[a] & mask[b] & (secondary[a] != secondary[b])
+    flat = (normals @ outward) >= 0.89
+    smooth = np.sum(normals[a] * normals[b], axis=1) >= np.cos(np.deg2rad(_FOLD_DEGREES))
+    bridged = seam & smooth & flat[a] & flat[b]
+    extra = mask & secondary
+    if not extra.any() or not (secondary & ~mask).any():
+        return None
+    # A point contact or one stray triangle cannot join parts. Require a
+    # smooth contact at least as long as the thinnest band tested.
+    if bridged.sum() < 2 or length[bridged].sum() < span * min(_THICKNESS_TRIALS):
+        return None
+    if areas[extra].sum() >= areas[mask & ~secondary].sum():
+        return None
+    return dict(
+        crossedFaces=int(extra.sum()),
+        exteriorEdges=int(bridged.sum()),
+        exteriorLength=float(length[bridged].sum()),
+        areaAddedFromNeighbor=float(areas[extra].sum()),
+    )
+
+
+def _local_band(vertices, faces, areas, normals, centroids, edges, seed, hint, secondary=None):
     center = np.average(centroids, axis=0, weights=areas)
     points = centroids - center
     covariance = (points.T * areas) @ points / areas.sum()
@@ -252,10 +276,15 @@ def _local_band(vertices, faces, areas, normals, centroids, edges, seed, hint):
         return _abstain("unstable_or_incomplete_cap", **facts)
     if middle["crease_fraction"] < 0.22:
         return _abstain("insufficient_fold_evidence_for_the_separation", **facts)
+    if secondary is not None:
+        connection = _continuation(masks[1], secondary, areas, normals, outward, span, edges)
+        if connection is None:
+            return _abstain("no_continuous_native_cap", **facts)
+        facts["continuation"] = connection
     return np.flatnonzero(masks[1]), dict(status="candidate", **facts)
 
 
-def propose_shell_band(vertices, faces, face_ids, point, direction):
+def propose_shell_band(vertices, faces, face_ids, point, direction, *, neighbor_ids=None):
     """Return sorted native face IDs and JSON-ready evidence, without editing the mesh.
 
     `face_ids` are the allowed leaf. `point` is a world-space point on the proposed
@@ -294,6 +323,21 @@ def propose_shell_band(vertices, faces, face_ids, point, direction):
     if len(ids) < 10:
         return _abstain("too_few_nondegenerate_faces")
     ids = np.unique(ids).astype(np.intp)
+    if neighbor_ids is not None:
+        extra = np.asarray(neighbor_ids)
+        if (
+            extra.ndim != 1
+            or extra.dtype.kind not in "iu"
+            or not len(extra)
+            or extra.max() >= len(f)
+            or extra.min() < 0
+            or np.intersect1d(ids, extra).size
+        ):
+            raise ValueError("The neighboring region must be distinct and non-empty")
+        core, original = propose_shell_band(v, f, ids, point, hint)
+        if not len(core):
+            return _abstain("primary_band_not_stable")
+        ids = np.union1d(ids, extra.astype(np.intp))
     world = v.astype(float, copy=False)
     faces_in_leaf = f[ids]
     triangles = world[faces_in_leaf]
@@ -313,6 +357,11 @@ def propose_shell_band(vertices, faces, face_ids, point, direction):
     edges = _leaf_edges(world, f, ids)
     components = _components(len(ids), edges[0], edges[1])
     member = np.flatnonzero(components == components[seed])
+    secondary = None
+    if neighbor_ids is not None:
+        secondary = np.isin(ids[member], extra)
+        if secondary[np.searchsorted(member, seed)] or not secondary.any():
+            return _abstain("neighbor_not_on_picked_shell")
     if len(member) < 10:
         return _abstain("seed_native_component_is_too_small")
     own_triangles = triangles[member]
@@ -333,6 +382,13 @@ def propose_shell_band(vertices, faces, face_ids, point, direction):
         _component_edges(edges, member),
         int(np.searchsorted(member, seed)),
         hint,
+        secondary,
     )
     diagnostic.update(seed_face=int(ids[seed]), seed_distance=distance, component_faces=len(member))
-    return ids[member[result]].astype(np.uint32), diagnostic
+    selected = ids[member[result]].astype(np.uint32)
+    if neighbor_ids is not None and len(selected):
+        alignment = float(np.dot(original["outward"], diagnostic["outward"]))
+        if alignment < np.cos(np.deg2rad(_FOLD_DEGREES)) or not np.isin(core, selected).all():
+            return _abstain("neighbor_changes_primary_cap")
+        diagnostic["continuation"].update(coreFaces=len(core), axisAgreement=alignment)
+    return selected, diagnostic

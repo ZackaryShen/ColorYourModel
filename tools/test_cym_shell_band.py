@@ -42,6 +42,31 @@ def symmetric_prism():
 
 
 class ShellBandTest(unittest.TestCase):
+    def test_secondary_region_must_continue_the_same_native_surface(self):
+        v, f, expected = stepped_footprint()
+        # Artificial label boundary across a planar cap, unrelated to the actual step.
+        secondary = v[f].mean(axis=1)[:, 0] > 1.5
+        a, b = np.flatnonzero(~secondary), np.flatnonzero(secondary)
+        seed, outward = [-0.3, -0.3, 0], [0, 0, -1]
+        selected, report = propose_shell_band(v, f, a, seed, outward, neighbor_ids=b)
+        np.testing.assert_array_equal(selected, expected)
+        self.assertEqual(report["continuation"]["crossedFaces"], 8)
+        # The same silhouette without a shared native edge is a separate solid.
+        unrelated = f.copy()
+        unrelated[b] += len(v)
+        hit, report = propose_shell_band(np.vstack([v, v]), unrelated, a, seed, outward, neighbor_ids=b)
+        self.assertEqual(len(hit), 0)
+        self.assertEqual(report["reason"], "neighbor_not_on_picked_shell")
+        with self.assertRaises(ValueError):
+            propose_shell_band(v, f, a, seed, outward, neighbor_ids=np.r_[b, a[0]])
+
+    def test_cap_cannot_consume_a_whole_separate_named_inlay(self):
+        v, f, expected = stepped_footprint()
+        inlay = expected[:6]
+        parent = np.setdiff1d(np.arange(len(f)), inlay)
+        hit, _ = propose_shell_band(v, f, parent, [-0.3, -0.3, 0], [0, 0, -1], neighbor_ids=inlay)
+        self.assertEqual(len(hit), 0)
+
     def test_complete_cap_matches_known_triangles_and_inputs_are_read_only(self):
         v, f, expected = stepped_footprint()
         old_v, old_f = v.copy(), f.copy()

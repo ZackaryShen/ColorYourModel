@@ -10,10 +10,12 @@ from cym_semantics import outline
 from cym_views import SIZE
 
 
-def _query(scene, kind, parent, view_id, pixel):
+def _query(scene, kind, parent, view_id, pixel, neighbor=None):
     if type(parent) is not int or parent not in scene.names:
         raise ValueError("Choose a single named parent")
     query = dict(kind=kind, parent=parent)
+    if neighbor is not None:
+        query["neighbor"] = neighbor
     if kind == "bore":
         # Persist the policy in the operation so core-only previews still replay.
         query["extendMouth"] = True
@@ -42,6 +44,17 @@ def _compute(scene, query):
         raise ValueError("Missing named parent")
     scope = np.flatnonzero(labels == parent)
     kind = query["kind"]
+    neighbor = query.get("neighbor")
+    extra = None
+    if neighbor is not None:
+        if (
+            kind != "outer_band"
+            or type(neighbor) is not int
+            or neighbor == parent
+            or neighbor not in scene.names
+        ):
+            raise ValueError("Only an exterior band may continue into one other named leaf")
+        extra = np.flatnonzero(labels == neighbor)
     if kind == "bore":
         from cym_bores import inspect_bore
 
@@ -61,11 +74,11 @@ def _compute(scene, query):
         return result.face_ids, result.report
     if kind != "outer_band":
         raise ValueError("Unsupported surface detail")
-    if len(scope) > 125_000 or len(scene.f) > 5_000_000:
+    if len(scope) + (len(extra) if extra is not None else 0) > 125_000 or len(scene.f) > 5_000_000:
         return np.empty(0, np.uint32), dict(status="scope_budget")
     from cym_shell_band import propose_shell_band
 
-    return propose_shell_band(scene.v, scene.f, scope, query["point"], query["direction"])
+    return propose_shell_band(scene.v, scene.f, scope, query["point"], query["direction"], neighbor_ids=extra)
 
 
 def _proposal(scene, query):
@@ -136,6 +149,18 @@ def _independent(views):
 def _exposed(data):
     if data["query"]["kind"] != "outer_band":
         return True
+    if data["query"].get("neighbor") is not None:
+        if not data["proof"].get("continuation"):
+            return False
+        joint = []
+        for item in data["checks"]:
+            pixels = item.get("fromNeighbor")
+            total = item["pixels"][0]
+            if type(pixels) is not int or not 0 <= pixels <= total:
+                return False
+            joint.append(dict(direction=item["direction"], pixels=[total - pixels, pixels]))
+        if not _independent(joint):
+            return False
     # Match the single-part cap support floor, with all nearby parts present.
     front = data["checks"][0]
     size = front.get("footprint")
@@ -147,9 +172,9 @@ def _exposed(data):
     )
 
 
-def inspect_detail(scene, kind, parent, view_id=None, pixel=None):
+def inspect_detail(scene, kind, parent, view_id=None, pixel=None, neighbor=None):
     scene.detail_receipt = None
-    query = _query(scene, kind, parent, view_id, pixel)
+    query = _query(scene, kind, parent, view_id, pixel, neighbor)
     data, images = _review(scene, query)
     if data["ready"]:
         scene.detail_receipt = (scene.revision, data["proposal"], query)
@@ -175,6 +200,10 @@ def _review(scene, query):
     radius = float(np.linalg.norm(surfaces - focus, axis=1).max())
     keys = (scene.regions.labels == parent).astype(np.uint8)
     keys[ids] = 2
+    neighbor = query.get("neighbor")
+    if neighbor is not None:
+        keys[ids[scene.regions.labels[ids] == neighbor]] = 3
+    selected_keys = (2, 3) if neighbor is not None else 2
     images = []
     for direction in _directions(kind, proof):
         try:
@@ -183,8 +212,8 @@ def _review(scene, query):
                 focus,
                 radius,
                 keys,
-                {0: "#c9d0da", 1: "#5b7797", 2: "#ff982e"},
-                compare_key=2 if not images and kind == "outer_band" else None,
+                {0: "#c9d0da", 1: "#5b7797", 2: "#ff982e", 3: "#c146ad"},
+                compare_key=selected_keys if not images and kind == "outer_band" else None,
             )
         except ValueError as error:
             if "budget" not in str(error):
@@ -192,6 +221,9 @@ def _review(scene, query):
             data.update(reason="detail_raster_budget", checks=[], proposal=None)
             return data, []
         data["checks"].append(dict(direction=direction.tolist(), pixels=[int(counts[2]), int(counts[1])]))
+        if neighbor is not None:
+            data["checks"][-1]["pixels"][0] += int(counts[3])
+            data["checks"][-1]["fromNeighbor"] = int(counts[3])
         if footprint is not None:
             data["checks"][-1]["footprint"] = footprint
         images.append(jpeg)
@@ -229,7 +261,10 @@ def partition_detail(scene, *, query, proposal, name):
         or name_key(name) in {name_key(s) for s in scene.names.values()}
     ):
         raise ValueError("Use a distinct new detail name")
-    scene.names, label = outline(scene.regions, scene.names, [query["parent"]], name, ids.tolist())
+    parents = [query["parent"]]
+    if query.get("neighbor") is not None:
+        parents.append(query["neighbor"])
+    scene.names, label = outline(scene.regions, scene.names, parents, name, ids.tolist())
     return dict(label=label, parent=query["parent"], proposal=proposal)
 
 
@@ -264,6 +299,7 @@ def verify_review(args, data, result, views, camera=None):
         not data.get("proposal")
         or data.get("ready") is not True
         or parse_index(args["parent"]) != q["parent"]
+        or parse_index(args.get("neighbor")) != q.get("neighbor")
         or args["kind"] != q["kind"]
         or (view is not None and (view not in views or views[view][0] != data["revision"]))
         or not _matches_camera(args, q, camera)

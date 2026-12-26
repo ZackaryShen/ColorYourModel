@@ -17,6 +17,45 @@ from test_cym_shell_band import stepped_footprint
 
 
 class DetailReviewTests(unittest.TestCase):
+    def test_magenta_contribution_must_be_reviewed_in_two_views_and_replays(self):
+        s, expected = self.scene()
+        s.regions.labels[s.v[s.f].mean(axis=1)[:, 0] > 1.5] = 4
+        s.names[4] = "End"
+        original = s.regions.labels.copy()
+        key = s.render(0, -90)[1]["view_id"]
+        xy = (384, 384)
+        for invalid in (3, 5):
+            with self.assertRaises(ValueError):
+                inspect_detail(s, "outer_band", 3, key, xy, invalid)
+        with self.assertRaises(ValueError):
+            inspect_detail(s, "bore", 3, neighbor=4)
+        data, cards = inspect_detail(s, "outer_band", 3, key, xy, 4)
+        self.assertTrue(data["ready"], data)
+        self.assertEqual(data["faceCount"], len(expected))
+        args = dict(kind="outer_band", parent=3, view_id=key, pixel=xy, neighbor="4")
+        result = dict(content=[dict(type="image", data="encoded") for _ in cards])
+        camera = s.frames[key]["camera"]
+        views = {key: (0, camera["toward_camera"])}
+        verify_review(args, data, result, views, camera)
+        with self.assertRaises(ValueError):
+            verify_review(dict(args, neighbor="7"), data, result, views, camera)
+        other = deepcopy(data)
+        for item in other["checks"][1:]:
+            item["fromNeighbor"] = 0
+        with self.assertRaises(ValueError):
+            verify_review(args, other, result, views, camera)
+        out = accept_detail(s, data["proposal"], "Sole")
+        wanted = original.copy()
+        wanted[expected] = out["label"]
+        np.testing.assert_array_equal(s.regions.labels, wanted)
+        clone, _ = self.scene()
+        clone.regions.labels[:] = original
+        clone.names[4] = "End"
+        clone.modify("surface_detail", **s.steps[0]["parameters"])
+        np.testing.assert_array_equal(clone.regions.labels, wanted)
+        s.modify("undo")
+        np.testing.assert_array_equal(s.regions.labels, original)
+
     def scene(self, spec="band"):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

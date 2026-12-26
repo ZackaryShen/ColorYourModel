@@ -289,6 +289,10 @@ For a stepped elongated exterior such as a boot sole, determine the OUTWARD dire
 from actual solid geometry. It can point up, forward or sideways. Render an unfiltered
 view nearly normal to this plane, zoom, pick its broad flat center, check the parent ID,
 then inspect_surface_detail with kind outer_band. Try a better angle if justified.
+If the orange footprint stops abruptly inside an unbroken smooth cap, inspect actual
+neighboring labels on this SAME body. Repeat the inspection with the adjacent named
+leaf ID as neighbor BEFORE splitting. Check the magenta addition in all three views.
+Prefer the complete band only when it follows the same physical feature.
 Don't use a supporting floor or transfer evidence between bodies. Check orange masks
 in all three insets against blue parent and surrounding grey geometry. Split stable,
 useful details only. Use a new name that describes the actual surface. Inspect the
