@@ -107,6 +107,16 @@ class VisualReviewTests(unittest.TestCase):
         self.assertIn('"label":1,"ids":[1,2]', (self.out / "01.txt").read_text().splitlines()[-1])
         self.assertEqual(len((self.out / "decisions.jsonl").read_text().splitlines()), 4)
 
+    def test_configured_review_requires_a_native_observation_before_finish(self):
+        review = Review(
+            Scene(self.mesh, prior=self.prior),
+            self.out,
+            require_initial_inspection=True,
+        )
+        self.assertNotIn("finish", review.allowed(8))
+        review.history.append({"action": "panels"})
+        self.assertIn("finish", review.allowed(8))
+
     def test_collision_can_be_fixed_without_losing_oblique_proof(self):
         result = self.review(
             {"action": "panels", "ids": [1, 2], "label": 1},
