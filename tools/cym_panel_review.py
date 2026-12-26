@@ -58,6 +58,8 @@ def _options(scene, parent):
                 "alternatives",
                 "squareRimFraction",
                 "rawMedianAngle",
+                "surroundingBands",
+                "recessRatio",
             )
             if k in facts
         }

@@ -17,7 +17,8 @@ MAX_NATIVE_FACES = 2_000_000
 MAX_BATCH_LEAF_FACES = 150_000
 MAX_SCOPE_FACES = 75_000
 MAX_RAW_HYPOTHESES = 45
-MAX_PROPOSALS_PER_LEAF = 8
+_SURFACES_PER_LEAF = 8
+MAX_PROPOSALS_PER_LEAF = _SURFACES_PER_LEAF + 1
 MAX_PROPOSALS_PER_PLATE = 48
 MAX_SHEET_FACES = 45_000
 MAX_SHEET_TRIANGLE_VISITS = 4_000_000
@@ -699,6 +700,7 @@ def propose_panel_candidates(vertices, faces, labels, *, parent=None, named=None
     Bend regions share a family; facing masks remain separately selectable.
     """
     from cym_bend_geometry import bend_regions
+    from cym_floor_geometry import assembled_floors
 
     v, f, labels, parent = _inputs(vertices, faces, labels, parent)
     if not len(f):
@@ -814,7 +816,11 @@ def propose_panel_candidates(vertices, faces, labels, *, parent=None, named=None
         bends = [row for row in options if row[1]["family"].startswith("bend:")][:4]
         reserved = {id(row[1]) for row in bends}
         other = [row for row in options if id(row[1]) not in reserved]
-        output.extend(bends + other[: MAX_PROPOSALS_PER_LEAF - len(bends)])
+        selected = bends + other[: _SURFACES_PER_LEAF - len(bends)]
+        # Reserve the last slot for a matched pair. Keep earlier IDs stable for replay.
+        floors = assembled_floors(v, f, labels, leaf, ids, key)
+        selected.extend(itertools.islice(floors, 1))
+        output.extend(selected)
     output.sort(key=_rank)
     possible = len(output)
     if possible > MAX_PROPOSALS_PER_PLATE:
@@ -827,11 +833,12 @@ def propose_panel_candidates(vertices, faces, labels, *, parent=None, named=None
             count = counts.get(owner, 0)
             rounds[count].append(item)
             counts[owner] = count + 1
-        output = list(
-            itertools.islice(
-                itertools.chain.from_iterable(rounds), MAX_PROPOSALS_PER_PLATE
-            )
-        )
+        # Preserve one opportunity per leaf. Include the full prefix up to a
+        # paired floor before allocating space to other overlapping alternatives.
+        paired = {row["parent"] for _, row in output if row["family"] == "floor_pair"}
+        remaining = list(itertools.chain.from_iterable(rounds[1:]))
+        remaining.sort(key=lambda item: item[1]["parent"] not in paired)
+        output = (rounds[0] + remaining)[:MAX_PROPOSALS_PER_PLATE]
     return output, {
         "status": "ok",
         "seconds": perf_counter() - start,

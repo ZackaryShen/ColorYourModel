@@ -63,6 +63,10 @@ attachments. For a bent support spanning different roles, consider both bend_end
 pieces together and keep the middle in place. Reject simple undersides, inner walls,
 fillets, smooth decoration guesses and inner/outer skins of a single structural role.
 Check the surrounding object. A loop or a thin wall alone does not imply a useful part.
+A matched_floor_pair is a recessed bottom with two coaxial rims and external bands.
+Inspect it from outside the base using the suggested camera and two oblique views.
+Select the paired insert as one part if the assembled container supports that role.
+Keep ordinary vessels intact. Ignore the unobserved inside for naming.
 Use inspect_panel_cuts(label, view_ids, candidates) and split_panel_cuts with short role
 names. Compare overlapping alternatives separately. Slate is the part left behind.
 
