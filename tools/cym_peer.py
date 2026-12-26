@@ -1,11 +1,18 @@
 """Read a named peer preview and select its intersections on the native mesh."""
 
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
-
+from cym_patch import native_manifold_edges
 from cym_preview import load_named_preview
 from cym_regions import _integer, _label
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+
+_VIEW_COS = np.cos(np.deg2rad(20)) + 1e-12
+_COMPONENT_PIXELS = 9
+_MAX_COMPONENT_ROWS = 24
 
 
 def _named_ids(values, names, role, maximum):
@@ -119,19 +126,86 @@ def _pairs(current, peer, ids):
             for key, count in zip(values.tolist(), counts.tolist())}
 
 
+class _ComponentReview:
+    """Track pixel support separately for each native component of each label pair."""
+
+    def __init__(self, scene, faces, edges, parents):
+        current, peer = scene.regions.labels, scene.peer.labels
+        _, areas = scene.regions._geometry()
+        slots = np.full(len(scene.f), -1, dtype=np.int32)
+        slots[faces] = np.arange(len(faces), dtype=np.int32)
+        for parent in parents:
+            if not np.any((current == parent) & (slots < 0) & (areas > 0)):
+                raise ValueError(f'Parent label {parent} must retain positive-area faces')
+        a, b = edges
+        connected = ((slots[a] >= 0) & (slots[b] >= 0) & (current[a] == current[b])
+                     & (peer[a] == peer[b]) & (areas[a] > 0) & (areas[b] > 0))
+        a, b = slots[a[connected]], slots[b[connected]]
+        graph = coo_matrix((np.ones(len(a), dtype=np.uint8), (a, b)),
+                           shape=(len(faces), len(faces))).tocsr()
+        count, self.components = connected_components(graph, directed=False)
+        _, on_each = np.unique(self.components, return_index=True)
+        self.parents = current[faces[on_each]]
+        self.alternatives = peer[faces[on_each]]
+        self.counts = np.bincount(self.components, minlength=count)
+        self.confirmed = np.zeros(count, dtype=bool)
+        self.directions = {}
+        self.faces = faces
+
+    def observe(self, raster, direction, *, admitted):
+        hits = np.bincount(raster[raster >= 0], minlength=int(self.faces[-1]) + 1)
+        pixels = np.bincount(self.components, weights=hits[self.faces], minlength=len(self.counts))
+        if admitted:
+            for component in np.flatnonzero((pixels >= _COMPONENT_PIXELS) & ~self.confirmed):
+                seen = self.directions.setdefault(component, [])
+                if any(abs(direction @ old) <= _VIEW_COS for old in seen):
+                    self.confirmed[component] = True
+                    del self.directions[component]
+                elif not any(direction @ old > .99999 for old in seen):
+                    seen.append(direction)
+        pending = np.flatnonzero(~self.confirmed)
+        rows = [{'parent': int(self.parents[i]), 'alternative': int(self.alternatives[i]),
+                 'component': int(i) + 1, 'faces': int(self.counts[i]), 'visiblePixels': int(pixels[i])}
+                for i in pending[:_MAX_COMPONENT_ROWS]]
+        return {'needsAnotherView': rows, 'pendingComponents': len(pending),
+                    'componentCount': len(self.counts), 'viewCountsAsEvidence': admitted,
+                    'minPixelsPerView': _COMPONENT_PIXELS, 'ready': not len(pending)}
+
+
 class Inspection:
     """Compare on the active camera and authorize only intersections seen in 3D."""
 
-    def __init__(self, scene):
+    def __init__(self, scene, *, strict=False):
         self.scene = scene
+        self.strict = strict
         self._evidence = {}
+        self._components = OrderedDict()
+        self._native_edges = None
         self._revision = scene.revision
 
-    def _observations(self, parents, alternatives):
+    def _key(self, parents, alternatives):
         if self._revision != self.scene.revision:
             self._evidence.clear()
+            self._components.clear()
             self._revision = self.scene.revision
-        return self._evidence.setdefault((tuple(sorted(parents)), tuple(sorted(alternatives))), {})
+        return tuple(sorted(parents)), tuple(sorted(alternatives))
+
+    def _observations(self, parents, alternatives):
+        return self._evidence.setdefault(self._key(parents, alternatives), {})
+
+    def _strict_observe(self, view_id, frame, parents, alternatives, faces, direction):
+        key = self._key(parents, alternatives)
+        if key not in self._components:
+            if self._native_edges is None:
+                self._native_edges = tuple(slots // 3 for slots in native_manifold_edges(self.scene.f))
+            self._components[key] = _ComponentReview(self.scene, faces, self._native_edges, parents)
+            if len(self._components) > 8:
+                self._components.popitem(last=False)
+        self._components.move_to_end(key)
+        raster, _ = self.scene.views._get_frame(view_id)
+        return self._components[key].observe(
+            raster.ids, direction, admitted=frame.get('filtered') is False,
+        )
 
     def inspect(self, view_id, parents, alternatives=None):
         from cym_semantics import named_colors
@@ -152,10 +226,12 @@ class Inspection:
         mask[faces] = 1
         jpeg, visible = scene.views.render_variant(view_id, mask, {0: '#bfc6ce', 1: '#00d7ea'})
         shown = visible[mask[visible] != 0]
-        evidence = self._observations(parents, alternatives)
         direction = np.asarray(frame['camera']['toward_camera'])
+        if self.strict:
+            return dict(selectedFaces=len(faces), visibleFaces=len(shown), **self._strict_observe(
+                view_id, frame, parents, alternatives, faces, direction)), jpeg
+        evidence = self._observations(parents, alternatives)
         # Like joint fitting, parallel and opposing orthographic axes cannot confirm depth.
-        baseline = np.cos(np.deg2rad(20))
         pending = []
         observed = _pairs(scene.regions.labels, peer.labels, shown)
         for pair, count in _pairs(scene.regions.labels, peer.labels, faces).items():
@@ -163,17 +239,25 @@ class Inspection:
             if seen is None:
                 continue
             if pair in observed:
-                if any(abs(direction @ old) <= baseline + 1e-12 for old in seen):
+                if any(abs(direction @ old) <= _VIEW_COS for old in seen):
                     evidence[pair] = None  # At least two independent views.
                     continue
                 if not any(direction @ old > .99999 for old in seen):
                     seen.append(direction)
             pending.append({'parent': pair[0], 'alternative': pair[1], 'faces': count})
-        return dict(selectedFaces=len(faces), visibleFaces=len(shown),
-                    needsAnotherView=pending, ready=not pending), jpeg
+        return {'selectedFaces': len(faces), 'visibleFaces': len(shown),
+                    'needsAnotherView': pending, 'ready': not pending}, jpeg
 
     def apply(self, parents, alternatives, name):
-        evidence = self._observations(parents, alternatives)
-        if not evidence or any(views is not None for views in evidence.values()):
-            raise ValueError('Inspect each cyan intersection from two current angles 20-160 degrees apart')
+        if self.strict:
+            if len(parents) != 1 or name in self.scene.names.values():
+                raise ValueError('Choose one current parent and a new name for the peer detail')
+            state = self._components.get(self._key(parents, alternatives))
+            if state is None or not state.confirmed.all():
+                raise ValueError('Inspect each cyan component in two current unfiltered views '
+                                 '20-160 degrees apart with at least 9 visible pixels each')
+        else:
+            evidence = self._observations(parents, alternatives)
+            if not evidence or any(views is not None for views in evidence.values()):
+                raise ValueError('Inspect each cyan intersection from two current angles 20-160 degrees apart')
         return self.scene.modify('intersection', parents=parents, alternatives=alternatives, name=name)
