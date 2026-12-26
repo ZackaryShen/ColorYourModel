@@ -43,7 +43,11 @@ Each accepted item must be visible with its surrounding parent or backing in two
 actual candidate image and both white views. Candidate IDs are valid only on the current proposal.
 Use a new short role name in the same language as the existing names. Check the new named images
 after accepting. Undo an incorrect edit.
-Choose exactly one of the allowed actions as a JSON object with a brief visible reason.
+Return one JSON object from the current examples. Quote the keys and use a brief visible reason.
+Use the current check index, never the parent label or an index from earlier history. Start
+with inspect and only the index to let CYM frame the details. Add ids or views to refine.
+On acceptance use distinct names absent from occupiedNames. Read decision fields from the
+current proposal only. After an edit verify the named view and use the refreshed checks.
 {"action":"look","views":[[0,20],[90,35]],"why":"..."}
 {"action":"scan","label":3,"why":"Look for fittings on this named part"}
 {"action":"inspect","index":1,"why":"Check the listed candidates together"}
@@ -519,14 +523,35 @@ def validate(decision):
 
 
 def _prompt(review, state, remaining):
+    actions = review.allowed(remaining)
     data = {
         "checks": review._catalog(),
         "current": state,
         "history": review.history[-3:],
         "remaining": remaining,
-        "allowed": review.allowed(remaining),
+        "allowed": actions,
     }
-    return TASK + "\n" + json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    if "accept" in actions:
+        data["occupiedNames"] = list(review.scene.names.values())[-80:]
+        data["readyIDs"] = sorted(review.proposal[2])
+    lines = [
+        line
+        for line in TASK.splitlines()
+        if not line.startswith('{"action"') or json.loads(line)["action"] in actions
+    ]
+    if remaining == 1:
+        lines.append("Final review. Use finish now.")
+    elif "plaque_check" in actions:
+        lines.append("Verify the full orbit. Use plaque_check without boxes if the three boxes fit.")
+    elif "accept" in actions:
+        lines.append("For confirmed details use accept, with one id and one new name per ready item.")
+    elif not review.review and data["checks"] and "inspect" in actions:
+        lines.append(
+            "Check any remaining clear details. Example action for the first check is inspect with index 1."
+        )
+    return (
+        "\n".join(lines) + "\n" + json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    )
 
 
 def _hint(error, active):

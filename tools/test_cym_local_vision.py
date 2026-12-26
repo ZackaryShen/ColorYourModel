@@ -56,6 +56,12 @@ class LocalVisionTests(unittest.TestCase):
                 self.assertLessEqual(image.height, 1772)
             self.assertNotIn(str(self.mesh), prompt)
             data = json.loads(prompt.splitlines()[-1])
+            examples = [
+                json.loads(line)["action"]
+                for line in prompt.splitlines()[:-1]
+                if line.startswith('{"action"')
+            ]
+            self.assertEqual(set(examples), set(data["allowed"]))
             return json.dumps(decide(data))
 
         return asyncio.run(
@@ -97,12 +103,14 @@ class LocalVisionTests(unittest.TestCase):
         inside = self.sockets()
 
         def accept(data):
+            self.assertIn("Body", data["occupiedNames"])
             self.assertEqual(data["current"]["stage"], "proposal")
             rows = data["current"]["choices"]
             self.assertEqual(len(rows), 2)
             self.assertTrue(all(row["ready"] for row in rows), rows)
             return self.choice(
-                "accept", parts=[{"id": row["id"], "name": f"Port {i}"} for i, row in enumerate(rows, 1)]
+                "accept",
+                parts=[{"id": row["id"], "name": f"Port {i}"} for i, row in enumerate(rows, 1)],
             )
 
         def finish(data):
@@ -268,7 +276,10 @@ class LocalVisionTests(unittest.TestCase):
             for i, ids in enumerate(([0, 1], [1, 2], [2, 3], [4]), 1)
         ]
         options = _checks("fittings", {1: rows}, {1: 5})
-        self.assertEqual([[row["id"] for _, row in option.members] for option in options], [[1, 3], [2, 4]])
+        self.assertEqual(
+            [[row["id"] for _, row in option.members] for option in options],
+            [[1, 3], [2, 4]],
+        )
 
 
 if __name__ == "__main__":

@@ -751,10 +751,14 @@ async def _turns(review, decide, turns, *, prompt_for=_prompt, validate_decision
             before = scene.revision
             reply = decide(prompt, card)
             try:
+                step = "json"
                 choice = parse_reply(reply)
+                step = "schema"
                 action = validate_decision(choice)
+                step = "availability"
                 if action not in review.allowed(remaining):
                     raise ValueError("Action unavailable at this step")
+                step = action
                 if action == "finish":
                     await review.call("submit_preview", revision=scene.revision, rationale=choice["why"])
                 else:
@@ -766,6 +770,7 @@ async def _turns(review, decide, turns, *, prompt_for=_prompt, validate_decision
                     raise
                 errors += 1
                 log["rejected"] = type(error).__name__
+                log["during"] = step
                 if review.review is None and state.get("choices"):
                     state, card = await review.overview()
                 state["previousAttempt"] = error_hint(error, review.review[0] if review.review else None)
