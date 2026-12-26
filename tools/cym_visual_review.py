@@ -34,9 +34,9 @@ Keep the prior names for the remainder. Evidence for a functional contact surfac
 * a reverse carrying a distinct mechanism or mounting members.
 Where all three are visible, use the face AWAY from the mechanism as a separate
 selection. Keep its sidewalls with the existing backing. A workingFace row measures the clear side and spaced attachments behind it.
-If that flag is missing, keep a single skin intact. Up in the image does NOT mean up in the object. Do not invent
-specific colors. A plain seat or plain wall, a flat base or the inside of a container
-with no other function does not qualify. A square rim alone does not count.
+This workingFace rule only applies to a single skin. Up in the image does NOT mean up in the object.
+Do not invent specific colors. A plain seat, plain wall, or single flat base does not qualify by itself.
+A square rim alone does not count.
 Prioritize checkTogether over checkSeparately. The two bend_end targets on a single
 continuous support can be separate uprights, feet, legs or arms as defined by load path.
 The bendReference field gives a 3D landmark. "near" aligns along the span with that
@@ -53,8 +53,9 @@ outside a recognized row use pieces. Keep shafts,
 incidental small fasteners and concentric bearing layers together.
 Choose checks from the listed catalog. Prefer repeated independent controls and moving
 parts over speculative panel skins. For a long row inspect the remaining pieces after a split. A matched_floor_pair captures both surfaces of a recessed bottom supported by
-separate collars. This is a different check from a contact surface. It does not require
-traction or a mechanism. Check the setback and assembly, and leave the walls intact.
+separate collars. Both an inner and outer surface on a container are selected together,
+including the plain inside floor. Check the measured setback, exterior and enclosing
+bands. Keep this paired selection if distinct, without requiring a mechanism or seam.
 For checkSeparately inspect each listed candidate alone. Use the default inspection cameras first.
 Use ONLY the decision IDs on the active preview to apply, revisit one if necessary.
 Slate is the remainder of its part. Other surfaces are pale gray.
@@ -172,6 +173,7 @@ class Review:
         self.review = None
         self.calls = []
         self.history = []
+        self.inspected_rows = set()
         self.check = None
         self.edits = 0
         from cym_partition_metrics import _areas
@@ -279,6 +281,7 @@ class Review:
             "names": model["names"],
             "repeats": repeats,
             "rows": series,
+            "pendingRows": self.pending_rows(),
         }
         self.panels = {
             (p["label"], tuple(r["id"] for r in p["checkTogether"]))
@@ -297,6 +300,10 @@ class Review:
         _, named = await self.render(views, "named", zooms=zooms)
         return {"stage": "Named overview", "views": views}, _card(named)
 
+    def pending_rows(self):
+        # Indices change when another row is split. The native sequence ID stays stable.
+        return [i for i, row in self.rows.items() if row["rowId"] not in self.inspected_rows]
+
     async def inspect_row(self, index):
         if type(index) is not int or index not in self.rows:
             raise ValueError("Choose a listed row on this revision")
@@ -310,6 +317,8 @@ class Review:
         data, images = await self.call(
             "inspect_piece_rows", label=row["parent"], row=row["rowId"], view_ids=ids
         )
+        self.inspected_rows.add(row["rowId"])
+        self.catalog["pendingRows"] = self.pending_rows()
         if not data["ready"]:
             state, card = await self.overview()
             state["unavailable"] = {"row": index, "reason": data["reason"]}
@@ -434,9 +443,10 @@ class Review:
             return ["finish"]
         actions = ["skip"] if self.review else ["finish"]
         # The overview cannot show whether a ranked surface and the named leaf coincide.
-        if remaining >= 3 and self.panels and not self.review and not any(
+        opening_check = self.panels and not any(
             item["action"] in ("panels", "pieces", "row") for item in self.history
-        ):
+        )
+        if remaining >= 3 and not self.review and (opening_check or self.pending_rows()):
             actions.remove("finish")
         if remaining >= 2 and self.edits:
             actions.append("undo")
@@ -528,7 +538,23 @@ def _prompt(review, state, remaining):
     text = TASK + "\n" + json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     if remaining == 1:
         return text + "\nFinal turn. Only applied edits are saved. Check the named view and finish now."
+    if not review.review and remaining >= 3 and review.pending_rows():
+        index = review.pending_rows()[0]
+        return (
+            text
+            + "\nCheck the named result for mistakes. Undo an incorrect edit. Otherwise review the next "
+            + "pending row using its current index. Inspect each series once while time permits. "
+            + "You may skip any after inspection, including incidental hardware. "
+            + f'{{"action":"row","index":{index},"why":"Check unreviewed members"}}'
+        )
     if "applied" in state:
+        if any(item.get("method") == "matched_floor_pair" for item in state.get("acceptedEvidence", ())):
+            return (
+                text
+                + "\nCheck both sides of the now applied paired floor. The plain interior belongs to this "
+                + "pair by design. Use acceptedEvidence for the measured setback and bands. Undo if faces "
+                + "are misplaced or the selection crosses the wall."
+            )
         return (
             text
             + "\nThe change was applied. Check the new named views. Do not reapply. Finish if correct, undo if wrong, or choose a different inspection."

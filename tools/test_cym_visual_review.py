@@ -222,6 +222,26 @@ class VisualReviewTests(unittest.TestCase):
 
 
 class OrderedReviewTests(unittest.TestCase):
+    def test_inspect_once_and_skip_a_row_without_authorizing_an_edit(self):
+        from test_cym_piece_row_review import piece_row_fixture
+
+        with TemporaryDirectory() as tmp:
+            mesh, prior = piece_row_fixture(tmp)
+            out = Path(tmp) / "out"
+            choices = iter(["finish", "row", "skip", "finish"])
+
+            def decide(prompt, frame):
+                action = next(choices)
+                if action == "row":
+                    self.assertIn('"pendingRows":[1]', prompt)
+                    return '{"action":"row","index":1,"why":"Check the repeated members"}'
+                return json.dumps({"action": action, "why": "No independent detail needed"})
+
+            result = asyncio.run(explore(mesh, prior, out, "example/test", decide, turns=7))
+            self.assertEqual(result["revision"], 0)
+            self.assertEqual(result["errors"], 1)
+            self.assertIn('"pendingRows":[]', (out / "04.txt").read_text())
+
     def test_number_a_whole_row_only_after_review(self):
         from test_cym_piece_row_review import piece_row_fixture
 
