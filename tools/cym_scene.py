@@ -296,6 +296,10 @@ class Scene:
                 from cym_detail_review import partition_detail
                 result = partition_detail(self, **params)
                 params = deepcopy(params)
+            elif operation == 'contact_seam':
+                from cym_contact_review import apply_contact_seam
+                result = apply_contact_seam(self, **params)
+                params = deepcopy(params)
             elif operation == 'paint_groups':
                 from cym_paint_groups import validate_groups
                 self.paint_groups = validate_groups(params['groups'], self.names)

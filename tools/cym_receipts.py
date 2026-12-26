@@ -6,7 +6,7 @@ import json
 
 CHANGES = {'set_paint_groups', 'split_silhouettes', 'split_contact', 'split_profile', 'split_terraces', 'split_color_cuts',
            'split_surface_detail', 'split_named_pieces', 'split_piece_row', 'split_panel_cuts', 'extend_tube',
-           'assign_gap',
+           'assign_gap', 'split_contact_seam',
            'apply_boundary', 'fill_enclosed', 'apply_relief', 'use_intersection', 'absorb_gaps', 'rename_regions', 'partition_surface', 'outline_detail',
            'refine_region', 'claim_regions', 'propose_parts',
            'propose_rim_band', 'propose_motorcycle', 'propose_split',

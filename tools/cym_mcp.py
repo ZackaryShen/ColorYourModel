@@ -839,6 +839,30 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
             return accept_detail(scene, proposal, name)
 
         @server.tool(annotations=READ, structured_output=False)
+        def inspect_contact_seam(parents: list[Index],
+                                 positive: dict[str, list[tuple[Index, Index]]],
+                                 negative: dict[str, list[tuple[Index, Index]]]):
+            """Inspect a fused part bounded by one or two closed concave seams.
+            Use 2–4 current whole-context views, 30–150 degrees apart. Zoom and
+            focus are allowed. Use matching {view_id:[[x,y],...]} for both sets.
+            Spread positive points over the target on both sides, negative points
+            on physically touching neighbors outside EVERY seam, 1–16 each per view.
+            Allow only 1–4 labels the target could occupy. Check orange vs blue in
+            every returned image. No edit occurs. Redraw picks for a cut-off tip,
+            spill or missed ring. Skip guesses on smooth or overlapping surfaces."""
+            from cym_contact_review import inspect_contact_seam as inspect
+            data, images = inspect(scene, parents, positive, negative)
+            return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
+
+        @server.tool(annotations=EDIT)
+        def split_contact_seam(proposal: str, name: str) -> dict:
+            """Accept the last visible orange contact selection under a new name.
+            The cut must still pass its measured OpenSCAD volumes and closed
+            native edge loops. Check a third angle and undo any spill."""
+            from cym_contact_review import accept_contact_seam
+            return accept_contact_seam(scene, proposal, name)
+
+        @server.tool(annotations=READ, structured_output=False)
         def inspect_silhouette_samples(observations: dict[str, list[tuple[Index, Index]]]):
             """Check picks across 2–4 current views BEFORE drawing split_silhouettes.
             Observations use the same pixels as the split. Pink marks source picks.

@@ -267,16 +267,26 @@ paintable surfaces. Prioritize real cuffs, footwear soles and straps, hands grip
 touching a prop, holes, armor inserts, hair and clothing trim. Only use features present.
 Trace continuity around each contact before choosing the physical boundary. A hand can
 be lower than a knee. Do not transfer labels from a nearby limb or another subject.
-For two or three useful refinements, isolate only the parent to keep neighboring parts
-out. Zoom in on the COMPLETE target from two complementary angles. Call
+Before decorative details trace BOTH arms from shoulder through elbow and sleeve end
+to the fingers. At every hand-object contact check if the hand has been absorbed
+by the object. Follow both legs through ankle, exposed skin and shoe in the same way.
+For fused contacts with a crease use inspect_contact_seam first. Rotate two unfiltered
+solid close-ups 40-120 degrees apart around the joint. Keep both sides of the seam in
+view. Use pick_surface on both images. Spread positive picks through the target, e.g.
+back of hand, thumb and fingers. Put negatives just outside each junction, e.g. sleeve
+lining AND touching object. Include any labels the target crosses in parents. If a pick
+misses, change angle and check the seam, not just the label. Verify orange coverage.
+Accept with split_contact_seam only when no neighboring surface or cuff is absorbed.
+For a second ring repeat from fresh views with both ends excluded. If no closed seam,
+use silhouettes for useful bounded shapes. Zoom in on the COMPLETE target. Call
 inspect_silhouette_samples before split_silhouettes. Check parent IDs and projected
 triangle bounds from BOTH views. Enclose each verified triangle completely even where
 another piece occludes it. If a projection is implausible, check the original pick or
 replace the view. Never pad the whole outline to force a split. Check the new leaf and
 residual in unfiltered named and solid views, including a new direction. Undo spills,
 missing bands or holes. Keep physical names on the residual. Never turn a visible
-fragment into a claim about an entire hidden part. Use only split_silhouettes,
-rename_regions and undo for edits. Preserve all sound selections. Inspect final labels,
+fragment into a claim about an entire hidden part. Use only split_contact_seam,
+split_silhouettes, rename_regions and undo for edits. Preserve all sound selections. Inspect final labels,
 submit even when no split is justified, and state remaining uncertainty in Chinese."""
 
 

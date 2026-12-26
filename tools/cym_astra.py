@@ -132,7 +132,8 @@ edit. Fix omissions or accidental joins and check again. Submit the final revisi
 once with submit_preview. State uncertainty. Never use shell, files, web or other tools."""
 
 
-_OPENSCAD_TOOLS = frozenset({"split_silhouettes", "split_contact", "split_profile", "propose_rim_band"})
+_OPENSCAD_TOOLS = frozenset({"split_silhouettes", "split_contact", "split_profile", "propose_rim_band",
+                             "inspect_contact_seam", "split_contact_seam"})
 _NODE_FRAME = re.compile(r"node:(?:fs|internal/[a-zA-Z0-9_/]+):[0-9]+")
 _NODE_DENIAL = re.compile(
     r"""^Error: (EPERM|EACCES): (?:operation not permitted|permission denied), """

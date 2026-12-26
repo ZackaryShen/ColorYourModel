@@ -46,7 +46,9 @@ def scad(steps, *, allow_empty=False):
     lines = ['// CYM search volumes only. Set part to zero to show all.', 'part = 1;']
     count = 0
     for step in stack[start:]:
-        if step['operation'] != 'contact' or step['parameters'].get('kind') != 'silhouettes':
+        if step['operation'] != 'contact_seam' and (
+            step['operation'] != 'contact' or step['parameters'].get('kind') != 'silhouettes'
+        ):
             continue
         cuts = step['parameters']['cutters']
         if not 2 <= len(cuts) <= 4:

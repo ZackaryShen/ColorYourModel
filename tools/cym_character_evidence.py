@@ -120,6 +120,7 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
     panel_receipt, panel_edits = None, []
     tube_receipt, tube_edits = None, []
     detail_receipt, detail_edits, detail_cameras = None, [], {}
+    seam_receipt, seam_edits = None, []
     reviewed_color = required_color_review is None
     measured = inspected = compared = submitted = False
     for expected, event in zip_longest(trace['calls'], _event_calls(path)):
@@ -128,6 +129,8 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
         call, result = event
         if reason := required_backend_failure(call, result):
             raise ValueError(reason)
+        if call['tool'] == 'inspect_contact_seam':
+            seam_receipt = None
         if call['status'] != 'completed':
             continue
         tool, args = call['tool'], call['arguments']
@@ -146,6 +149,14 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             from cym_relief_review import verify_edit
             terrace_edits.append(verify_edit(terrace_receipt, args, data))
             terrace_receipt = None
+        elif tool == 'inspect_contact_seam' and data.get('ready') is True:
+            from cym_contact_review import verify_review
+            seam_receipt = verify_review(args, data, result, current_views, row_camera_args)
+            measured = True
+        elif tool == 'split_contact_seam':
+            from cym_contact_review import verify_edit
+            seam_edits.append(verify_edit(seam_receipt, args, data))
+            seam_receipt = None
         elif tool == 'inspect_surface_detail':
             detail_receipt = None
             if data.get('ready') is True:
@@ -292,6 +303,8 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
         raise ValueError('Replayed tube extensions differ from the inspected regions')
     if detail_edits != [step for step in preview.get('steps', []) if step['operation'] == 'surface_detail']:
         raise ValueError('Replayed detail steps differ from the inspected surface')
+    if seam_edits != [step for step in preview.get('steps', []) if step['operation'] == 'contact_seam']:
+        raise ValueError('Replayed contact seams differ from the inspected selections')
     if organize_only and edits != preview['steps']:
         raise ValueError('Recorded paint group commands differ from replay steps')
     if organize_only or preview.get('paintGroups'):

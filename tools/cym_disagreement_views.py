@@ -76,10 +76,14 @@ def _cameras(target, model_span, *, primary, has_second):
         yield dict(azimuth=azimuth, elevation=elevation, zoom=zoom, focus=focus.tolist())
 
 
-def _raster_faces(screen, faces, face_ids, *, viewport=SIZE):
+def _raster_faces(screen, faces, face_ids, *, viewport=SIZE, sample_region=None):
     """Keep in-frame triangles and cap the rasterizer's bounding-box work."""
     offered = []
     tests = 0
+    if sample_region is not None:
+        if sample_region.shape != (viewport, viewport) or sample_region.dtype != bool:
+            raise ValueError("Expected a viewport-sized sample mask")
+        table = np.pad(sample_region, ((1, 0), (1, 0))).cumsum(0).cumsum(1)
     for start in range(0, len(faces), _FACE_BLOCK):
         block = slice(start, start + _FACE_BLOCK)
         xy = screen[faces[block], :2]
@@ -87,6 +91,13 @@ def _raster_faces(screen, faces, face_ids, *, viewport=SIZE):
         hi = np.clip(np.floor(xy.max(axis=1) - .5) + 1, 0, viewport).astype(np.int32)
         width, height = np.maximum(0, hi - lo).T
         counts = width * height
+        if sample_region is not None:
+            # Drop only boxes missing the entire query. Keep the full depth
+            # stack at each requested pixel and charge all retained boxes.
+            x0, y0 = lo.T
+            x1, y1 = hi.T
+            hits = table[y1, x1] - table[y1, x0] - table[y0, x1] + table[y0, x0]
+            counts[hits == 0] = 0
         tests += int(counts.sum(dtype=np.int64))
         if tests > _MAX_PIXEL_TESTS:
             return None
