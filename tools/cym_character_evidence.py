@@ -102,6 +102,7 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
     current_views, terrace_receipt, terrace_edits = {}, None, []
     color_receipt, color_edits = None, []
     piece_receipt, piece_edits = None, []
+    row_receipt, row_edits = None, []
     panel_receipt, panel_edits = None, []
     tube_receipt, tube_edits = None, []
     detail_receipt, detail_edits, detail_cameras = None, [], {}
@@ -167,6 +168,16 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             from cym_island_review import verify_edit
             piece_edits.append(verify_edit(piece_receipt, args, data))
             piece_receipt = None
+        elif tool == 'inspect_piece_rows':
+            row_receipt = None
+            if data.get('proposal') and image:
+                from cym_piece_row_review import verify_review
+                row_receipt = verify_review(current_views, args, data, result)
+                measured = True
+        elif tool == 'split_piece_row':
+            from cym_piece_row_review import verify_edit
+            row_edits.append(verify_edit(row_receipt, args, data))
+            row_receipt = None
         elif tool == 'inspect_color_cuts':
             color_receipt = None
             if data.get('proposal') and image:
@@ -234,6 +245,8 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
         raise ValueError('Replayed reference cuts differ from the visible proposals')
     if piece_edits != [step for step in preview.get('steps', []) if step['operation'] == 'island_split']:
         raise ValueError('Replayed pieces differ from the inspected native components')
+    if row_edits != [step for step in preview.get('steps', []) if step['operation'] == 'piece_row_split']:
+        raise ValueError('Replayed piece rows differ from the inspected spatial order')
     if panel_edits != [step for step in preview.get('steps', []) if step['operation'] == 'panel_cuts']:
         raise ValueError('Replayed panel cuts differ from the inspected surfaces')
     if tube_edits != [step for step in preview.get('steps', []) if step['operation'] == 'tube_extension']:

@@ -1,0 +1,248 @@
+"""Audit exact native ordered-row selection, numbering, replay and undo."""
+
+import asyncio
+import json
+import unittest
+from base64 import b64encode
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from cym_character_evidence import audit_events
+from cym_mcp import create_server
+from cym_piece_row_review import (
+    accept_piece_row,
+    inspect_piece_rows,
+    partition_piece_row,
+    verify_edit,
+    verify_review,
+)
+from cym_receipts import VERSION
+from cym_scene import Scene, mesh_fingerprint
+from test_cym_piece_rows import _box, _join
+
+
+def piece_row_fixture(path, *, count=12, remainder=False):
+    """Write a native prior for independent row and MCP integration tests."""
+    path = Path(path)
+    positions = [(n - (count - 1) / 2) * 1.0 for n in range(count)]
+    parts = [(*_box([position, 0.0, 0.0], [0.28, 1.35, 0.25]), 7) for position in positions]
+    if remainder:
+        parts.append((*_box([0.0, 9.0, 0.0], [3.0, 2.0, 0.75]), 7))
+    vertices, faces, labels = _join(parts)
+    vertices = vertices.astype("<f4")
+    faces = faces.astype("<u4")
+    base = np.ones(len(faces), dtype="<u4")
+    mesh, prior = path / "mesh.json", path / "prior.json"
+    mesh.write_text(
+        json.dumps({"vertices": vertices.tolist(), "faces": faces.tolist(), "labels": base.tolist()}),
+        encoding="utf-8",
+    )
+    prior.write_text(
+        json.dumps(
+            {
+                "meshSha256": mesh_fingerprint(vertices, faces, base),
+                "labels": labels.tolist(),
+                "names": {"7": "Series"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return mesh, prior
+
+
+class PieceRowReviewTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.mesh, self.prior = piece_row_fixture(directory.name)
+        self.directory = Path(directory.name)
+        self.scene = self.fresh()
+
+    def fresh(self):
+        return Scene(self.mesh, prior=self.prior)
+
+    def read(self, scene=None):
+        scene = scene if scene is not None else self.scene
+        report, images = inspect_piece_rows(scene, 7)
+        self.assertFalse(images)
+        self.assertEqual(len(report["rows"]), 1)
+        return report["rows"][0]
+
+    def inspect(self, scene=None, cameras=None):
+        scene = scene if scene is not None else self.scene
+        row = self.read(scene)
+        cameras = row["cameras"] if cameras is None else cameras
+        self.assertEqual(len(cameras), 2)
+        views = [
+            scene.render(
+                cam["azimuth"], cam["elevation"], focus=cam["focus"], zoom=cam["zoom"], mode="labels"
+            )[1]["view_id"]
+            for cam in cameras
+        ]
+        report, jpegs = inspect_piece_rows(scene, 7, row["rowId"], views)
+        observed = {
+            key: (scene.revision, np.array(scene.frames[key]["camera"]["toward_camera"])) for key in views
+        }
+        return report, jpegs, observed
+
+    def test_full_row_keeps_one_original_piece_and_numbers_the_other_eleven(self):
+        report, images, observed = self.inspect()
+        self.assertTrue(report["ready"])
+        self.assertEqual(len(images), 2)
+        self.assertFalse(report["hasRemainder"])
+        self.assertEqual(len(report["pieces"]), 12)
+        accept = {"proposal": report["proposal"], "prefix": "Rail"}
+        answer = accept_piece_row(self.scene, **accept)
+        self.assertEqual(answer["keptPiece"], report["pieces"][-1]["pieceId"])
+        self.assertEqual(len(answer["splits"]), 12)
+        self.assertEqual(answer["changedFaces"], 11 * 12)
+        self.assertEqual(self.scene.names[7], "Series")
+        self.assertEqual(answer["splits"][-1]["name"], "Series")
+        self.assertEqual(np.count_nonzero(self.scene.regions.labels == 7), 12)
+        self.assertEqual(set(self.scene.names.values()), {"Series", *(f"Rail {i}" for i in range(1, 12))})
+        replay = self.fresh()
+        step = self.scene.steps[-1]
+        replay.modify(step["operation"], **step["parameters"])
+        np.testing.assert_array_equal(self.scene.regions.labels, replay.regions.labels)
+        self.assertEqual(self.scene.names, replay.names)
+        review_args = {"label": 7, "row": report["rowId"], "view_ids": report["views"]}
+        raw = {"content": [{"type": "image", "data": b64encode(body).decode()} for body in images]}
+        receipt = verify_review(observed, review_args, report, raw)
+        self.assertEqual(verify_edit(receipt, accept, answer), step)
+        self.scene.modify("undo")
+        self.assertEqual(self.scene.names, {7: "Series"})
+        self.assertTrue(np.all(self.scene.regions.labels == 7))
+
+    def test_the_reviewed_piece_id_can_keep_the_parent_label(self):
+        report, _, _ = self.inspect()
+        keep = report["pieces"][2]["pieceId"]
+        with self.assertRaises(ValueError):
+            accept_piece_row(self.scene, report["proposal"], " ", keep)
+        with self.assertRaises(ValueError):
+            accept_piece_row(self.scene, report["proposal"], "Rail", 99)
+        out = accept_piece_row(self.scene, report["proposal"], "Rail", keep)
+        self.assertEqual(out["keptPiece"], keep)
+        self.assertEqual(self.scene.names[7], "Series")
+        self.assertEqual(out["splits"][2]["name"], "Series")
+        self.assertNotIn("Rail 3", self.scene.names.values())
+
+    def test_remainder_keeps_its_label_and_requires_visibility(self):
+        full = self.directory / "partial"
+        full.mkdir()
+        mesh, prior = piece_row_fixture(full, count=5, remainder=True)
+        scene = Scene(mesh, prior=prior)
+        narrow = [
+            {"azimuth": az, "elevation": 45.0, "focus": [0.0, 0.0, 0.0], "zoom": 2.0} for az in (10.0, 65.0)
+        ]
+        report, _, _ = self.inspect(scene, narrow)
+        self.assertTrue(report["hasRemainder"])
+        self.assertFalse(report["ready"])
+        self.assertFalse(report["proposal"])
+        with self.assertRaises(ValueError):
+            accept_piece_row(scene, "f" * 64, "Rail")
+        wide = [
+            {"azimuth": az, "elevation": 55.0, "focus": [0.0, 4.0, 0.0], "zoom": 0.68} for az in (10.0, 65.0)
+        ]
+        report, _, _ = self.inspect(scene, wide)
+        self.assertTrue(report["ready"], report["remainderVisiblePixels"])
+        with self.assertRaises(ValueError):
+            accept_piece_row(scene, report["proposal"], "Rail", report["pieces"][0]["pieceId"])
+        result = accept_piece_row(scene, report["proposal"], "Rail")
+        self.assertIsNone(result["keptPiece"])
+        self.assertEqual(result["remainderFaces"], 12)
+        self.assertEqual(scene.names[7], "Series")
+        self.assertEqual(np.count_nonzero(scene.regions.labels == 7), 12)
+
+    def test_replay_and_audit_reject_reordered_members_and_tampered_cameras(self):
+        report, images, views = self.inspect()
+        args = {"label": 7, "row": report["rowId"], "view_ids": report["views"]}
+        raw = {"content": [{"type": "image", "data": b64encode(body).decode()} for body in images]}
+        for key, value in (
+            ("pieces", list(reversed(report["pieces"]))),
+            ("remainderVisiblePixels", [True, True]),
+            ("rowId", "row-" + "0" * 20),
+        ):
+            with self.assertRaises(ValueError):
+                verify_review(views, args, dict(report, **{key: value}), raw)
+        reply = accept_piece_row(self.scene, report["proposal"], "Rail")
+        with self.assertRaises(ValueError):
+            verify_edit(
+                report,
+                {"proposal": report["proposal"], "prefix": "Rail"},
+                dict(reply, splits=list(reversed(reply["splits"]))),
+            )
+        for key in ("cameras", "image_hashes"):
+            params = deepcopy(self.scene.steps[-1]["parameters"])
+            if key == "cameras":
+                params[key][0][0] += 4.0
+            else:
+                params[key][0] = "0" * 64
+            with self.assertRaises(ValueError):
+                partition_piece_row(self.fresh(), **params)
+
+    def test_registered_mcp_receipt_and_followup_grouping(self):
+        saved = self.directory / "structure.json"
+        self.scene.output = saved
+        server = create_server(self.scene, edit_receipts=True)
+        readonly = create_server(self.scene, organize_only=True)
+        names = {tool.name for tool in asyncio.run(readonly.list_tools())}
+        self.assertFalse({"inspect_piece_rows", "split_piece_row"} & names)
+
+        calls, events = [], []
+
+        def call(tool, **args):
+            blocks = asyncio.run(server.call_tool(tool, args))
+            record = {"server": "cym", "tool": tool, "arguments": args, "status": "completed"}
+            result = {"content": [block.model_dump(by_alias=True) for block in blocks]}
+            calls.append(record)
+            events.append(
+                {"type": "item.completed", "item": {"type": "mcp_tool_call", "result": result, **record}}
+            )
+            return json.loads(blocks[0].text)
+
+        candidate = call("inspect_piece_rows", label=7)["rows"][0]
+        views = [call("rotate_model", **cam, mode="labels")["view_id"] for cam in candidate["cameras"]]
+        report = call("inspect_piece_rows", label=7, row=candidate["rowId"], view_ids=views)
+        self.assertTrue(report["ready"])
+        result = call("split_piece_row", proposal=report["proposal"], prefix="Rail")
+        self.assertEqual(len(result["splits"]), 12)
+        self.assertIn("editSha256", result)
+        self.assertEqual(self.scene.steps[0]["operation"], "piece_row_split")
+        call("rotate_model", **candidate["cameras"][0], mode="named")
+        submitted = call("submit_preview", revision=1, rationale="All twelve pieces were visible")
+        event_path = self.directory / "events.jsonl"
+        event_path.write_text("\n".join(json.dumps(event) for event in events), encoding="utf-8")
+        preview = json.loads(saved.read_text(encoding="utf-8"))
+        audit_events(
+            event_path,
+            {"calls": calls},
+            preview,
+            0,
+            receipts=VERSION,
+            preview_digest=submitted["previewSha256"],
+        )
+
+        output = self.directory / "grouping.json"
+        grouping = Scene(self.mesh, prior=saved, keep_parts=self.prior, output=output)
+        self.assertEqual(grouping.names, self.scene.names)
+        self.assertEqual(grouping.kept_parts, [{"name": "Series", "members": sorted(self.scene.names)}])
+        readonly = create_server(grouping, organize_only=True)
+
+        def group_call(tool, **args):
+            return asyncio.run(readonly.call_tool(tool, args))
+
+        group_call("set_paint_groups", groups={"Series": sorted(grouping.names)})
+        for azimuth in (20, 65):
+            group_call("rotate_model", azimuth=azimuth, elevation=35, mode="grouped")
+        group_call("submit_preview", revision=1, rationale="Verified the whole series in two grouped views")
+        grouped = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(grouped["labels"], preview["labels"])
+        self.assertEqual(grouped["names"], preview["names"])
+        self.assertEqual(grouped["paintGroups"], grouping.kept_parts)
+
+        outside = self.directory / "outside.json"
+        outside.write_text(json.dumps(dict(preview, names={**preview["names"], "7": "Different name"})))
+        with self.assertRaisesRegex(ValueError, "removed or renamed"):
+            Scene(self.mesh, prior=outside, keep_parts=self.prior)

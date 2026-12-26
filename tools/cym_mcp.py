@@ -613,6 +613,26 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         from cym_island_review import accept_named_pieces
         return accept_named_pieces(scene, proposal, groups)
 
+    @server.tool(annotations=READ, structured_output=False)
+    def inspect_piece_rows(label: Index | None = None, row: str | None = None,
+                           view_ids: list[str] | None = None):
+        """Find ordered rows of separate, similar native pieces, optionally within one parent.
+        To review one row, supply its row ID, parent label and two to four current unfiltered
+        views. The overlay shows the spatial order. Check every piece and any remaining part
+        from two directions before assigning numbered names."""
+        from cym_piece_row_review import inspect_piece_rows as inspect
+        data, images = inspect(scene, label, row, view_ids)
+        return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
+
+    @server.tool(annotations=EDIT)
+    def split_piece_row(proposal: str, prefix: str, keep: Index | None = None) -> dict:
+        """Name the new pieces 'String 1', 'String 2', etc. in the reviewed spatial order.
+        Existing non-row faces keep the original label and name. If the whole named part
+        is the row, the last piece keeps the original label and name by default. Set keep to
+        a listed pieceId to retain them on a different piece. Undo is available."""
+        from cym_piece_row_review import accept_piece_row
+        return accept_piece_row(scene, proposal, prefix, keep)
+
     @server.tool(annotations=EDIT)
     def split_silhouettes(parents: list[Index], name: str,
                           outlines: dict[str, list[tuple[float, float]]],
