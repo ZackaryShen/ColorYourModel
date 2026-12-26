@@ -129,4 +129,8 @@ npm ci
 
 在模型进程之外运行 `python tools/score_cym_astra.py frozen.json jobs scored.json --edits verified-edits.json`。每个用例放在 `jobs/<name>`。输入沿用 `score_reference_partition.py` 的清单、参考图路径和 SHA-256。采用额外细分时，提前冻结 proposalMesh 和 proposalMeshSha256，必须和 geometry 逐顶点、逐面一致。评估始终用 geometry 计算纯几何对照。
 
-脚本将每个请求的 trace.json 与 events.jsonl 的原始 MCP 返回逐一比对，检查输入摘要、参考图、非空视角、有效测量和最终预览版本。独立改参记录需包含 sourceMesh、sourceEvidence、savedProject 和各自的 Sha256 后缀字段。未提供时保持待测。手修必须为同一操作者、平衡先后、两路逐区 IoU 均达 0.90 的实测。补齐本次 manualRepair 后用原评分器计算完整总分，按未舍入 total 与 90 比较。通用 passed 字段使用项目原有的 80 分门槛。
+脚本将每个请求的 trace.json 与 events.jsonl 的原始 MCP 返回逐一比对，检查输入摘要、参考图、非空视角、有效测量和最终预览版本。独立改参记录需包含 sourceMesh、sourceEvidence、savedProject 和各自的 Sha256 后缀字段。未提供时保持待测。手修必须为同一操作者、平衡先后、两路逐区 IoU 均达 0.90 的实测。
+
+手修送验时调用 `cym_repair.check_final(areas, truth, labels)`，三个数组均按同一冻结 ROI 取值。除逐区 IoU 达标外，范围内须无未确认面（标签 0）。首次预览仍允许保留待确认区。
+
+补齐本次 manualRepair 后运行 `python tools/cym_repair.py completed-manifest.json`。该入口复用原评分公式，并复查同一操作者和终态标签。任一路未完成时，总分和 `target90` 保持为空。完整验收按未舍入 total 与 90 比较，通用 `passed` 字段使用项目原有的 80 分门槛。
