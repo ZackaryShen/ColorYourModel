@@ -14,6 +14,7 @@ from cym_character_run import (_audit_stage, _check_files, _file, _read,
                                _snapshot_references, _write_manifest)
 from cym_export import check_editor_budget, export_preview
 from cym_export_constraints import scad
+from cym_fusion_peer import FUSION_REVIEW, prepare_vote, verify_refinement, vote_summary
 from cym_prepare import prepare
 from cym_scene import Scene, load_mesh
 from cym_relief_review import relief_candidates
@@ -418,7 +419,7 @@ def _resume_stages(folder, manifest):
         if item['status'] != 'verified':
             break
         name = item['stage']
-        if name in rows or name not in ('base', 'connections', 'gaps', 'relief', 'details', 'structure',
+        if name in rows or name not in ('base', 'connections', 'gaps', 'fusion', 'relief', 'details', 'structure',
                                         'local', 'assembly', 'family'):
             raise ValueError('Invalid stage history')
         rows[name] = item
@@ -431,10 +432,10 @@ def _resume_stage(folder, path, row, expected):
     if stage.is_symlink() or row['output'] != _file(stage / 'preview.json'):
         raise ValueError('Changed source preview in the earlier run')
     actual = row['inputs']
-    for key in ('model', 'editReceipts', 'prompt', 'organizeOnly', 'groupLayer'):
+    for key in ('model', 'editReceipts', 'prompt', 'organizeOnly', 'groupLayer', 'fusionReview'):
         if expected.get(key) != actual.get(key):
             raise ValueError(f'Cannot resume with changed {key}')
-    for key in ('prior', 'keepParts'):
+    for key in ('prior', 'keepParts', 'peer'):
         if expected.get(key, {}).get('sha256') != actual.get(key, {}).get('sha256'):
             raise ValueError(f'Cannot resume with changed {key} preview')
     if [i['sha256'] for i in expected['inputs']] != [i['sha256'] for i in actual['inputs']]:
@@ -452,7 +453,8 @@ def _resume_stage(folder, path, row, expected):
 
 def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=None,
                timeout=1200, relief=True, review_colors=False, review_structure=False,
-               review_connections=False, review_gaps=False, review_local=False, resume_from=None, runner=run):
+               review_connections=False, review_gaps=False, review_fusion=False,
+               review_local=False, resume_from=None, runner=run):
     """Run the fixed stages once each. Never publish an unverified or one-sided result."""
     source = Path(source).resolve(strict=True)
     directory = Path(directory).resolve()
@@ -471,6 +473,8 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
         raise ValueError('Choose up to five references')
     if review_colors and not references:
         raise ValueError('Supply at least one --reference for --review-colors')
+    if review_fusion and not native:
+        raise ValueError('Supply --native for --review-fusion')
     inputs = _inputs(source)
     if prior:
         initial = Scene(source, prior=prior)
@@ -506,17 +510,21 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
         submitted = _inputs(mesh) + [_file(p) for p in images]
         watched.extend(submitted)
         manifest['modelInputs'] = submitted
+        if review_fusion:
+            peer = prepare_vote(native, mesh, directory / 'geometry')
+            manifest['geometry'] = dict(peer=_file(peer), metrics=_file(peer.with_name('metrics.json')))
+            watched.extend(manifest['geometry'].values())
         manifest['status'] = 'exploring'
         if previous:
             manifest['resumeFrom'] = _file(previous / 'batch.json')
         cached = _resume_stages(previous, manifest)
 
-        def stage(name, base=None, *, keep_parts=None):
+        def stage(name, base=None, *, keep_parts=None, peer=None):
             _check_files(watched)
             path = directory / name
             grouping = name in ('assembly', 'family')
             task = {'base': ADAPTIVE, 'relief': RELIEF, 'structure': STRUCTURE_REVIEW,
-                    'local': LOCAL_REVIEW, 'gaps': GAP_REVIEW}.get(name, '')
+                    'local': LOCAL_REVIEW, 'gaps': GAP_REVIEW, 'fusion': FUSION_REVIEW}.get(name, '')
             if name == 'connections':
                 task = CONNECTION_REVIEW + json.dumps(manifest['connectionCheck']['receivers'])
             if name == 'details':
@@ -526,6 +534,10 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
                                               keep_parts=keep_parts, with_references=bool(images)))
             if base:
                 expected['prior'] = _file(base)
+            options = {}
+            if peer:
+                expected.update(peer=_file(peer), fusionReview=True)
+                options.update(peer=peer, defer_renames=True, fusion_review=True)
             if keep_parts:
                 expected['keepParts'] = _file(keep_parts)
             if grouping:
@@ -540,12 +552,12 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
                     row.update(inputs=expected, replayedFrom=cached[name]['output'])
                 else:
                     trace = runner(mesh, images, path, task, prior=base, timeout=timeout,
-                                   organize_only=grouping, families=name == 'family', keep_parts=keep_parts)
+                                   organize_only=grouping, families=name == 'family', keep_parts=keep_parts, **options)
                 _check_files(watched)
-                scene = Scene(mesh, images, prior=base, keep_parts=keep_parts)
+                scene = Scene(mesh, images, prior=base, peer=peer, keep_parts=keep_parts)
                 initial_names = scene.names.copy()
                 color_check = manifest.get('colorCheck') if name == 'details' else None
-                output = _audit_stage(path, scene, trace, len(images), expected, compare=False,
+                output = _audit_stage(path, scene, trace, len(images), expected, compare=peer is not None,
                                       required_color_review=color_check)
                 doc = _read(path / 'preview.json')
                 if grouping and any(step['operation'] not in ('undo', 'paint_groups') for step in doc['steps']):
@@ -554,6 +566,8 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
                     _verify_connections(initial_names, scene, doc, trace, manifest['connectionCheck'])
                 if name == 'gaps':
                     _verify_gaps(initial_names, scene, doc, trace)
+                if name == 'fusion':
+                    row['refinedParents'] = len(verify_refinement(scene, base, doc))
                 if name == 'relief':
                     _verify_relief(Scene(mesh, prior=base), doc)
                 if name == 'details':
@@ -592,10 +606,17 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
             if check['adjacent']:
                 prior = stage('gaps', prior)
         keep_parts = None
+        if review_fusion:
+            check = manifest['fusionCheck'] = vote_summary(Scene(mesh, prior=prior, peer=peer))
+            if check['candidates']:
+                refined = stage('fusion', prior, peer=peer)
+                if manifest['stages'][-1]['refinedParents']:
+                    keep_parts = prior
+                prior = refined
         if relief:
             manifest['relief'] = _relief_candidates(mesh, prior)
             if manifest['relief']['candidates']:
-                keep_parts, prior = prior, stage('relief', prior)
+                keep_parts, prior = keep_parts or prior, stage('relief', prior)
         if review_colors:
             manifest['colorCheck'] = _color_check(mesh, prior, images)
             if manifest['colorCheck']['index'] is not None:
@@ -646,6 +667,8 @@ def main():
                      help='Check continuous tube ends before grouping or splitting the original parts')
     cli.add_argument('--review-gaps', action='store_true',
                      help='Check contiguous unclaimed surfaces against neighboring parts before splitting')
+    cli.add_argument('--review-fusion', action='store_true',
+                     help='Review native geometry votes as optional child selections. Requires --native.')
     cli.add_argument('--review-structure', action='store_true',
                      help='Review folded supports, working faces and individual repeated parts')
     cli.add_argument('--review-local', action='store_true',

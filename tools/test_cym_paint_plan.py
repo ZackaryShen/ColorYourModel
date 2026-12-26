@@ -37,18 +37,22 @@ class PaintPlanTests(unittest.TestCase):
         self.history = []
         self.corrupt = ''
 
-    def explore(self, mesh, images, path, task, *, prior, timeout, organize_only, families, keep_parts):
+    def explore(self, mesh, images, path, task, *, prior, timeout, organize_only, families, keep_parts,
+                peer=None, defer_renames=False, fusion_review=False):
         self.history.append((path.name, prior))
         path.mkdir()
-        scene = Scene(mesh, images, path / 'preview.json', prior=prior, keep_parts=keep_parts)
+        scene = Scene(mesh, images, path / 'preview.json', prior=prior, peer=peer, keep_parts=keep_parts)
         self.assertEqual(set(scene.base.tolist()), {1})
-        server = create_server(scene, organize_only=organize_only, edit_receipts=True)
+        server = create_server(scene, organize_only=organize_only, edit_receipts=True,
+                               defer_renames=defer_renames, fusion_review=fusion_review)
         meta = dict(model='gpt-6.3-astra', editReceipts=VERSION,
                     prompt=prompt_for(task, organize_only=organize_only, families=families,
                                       keep_parts=keep_parts, with_references=bool(images)),
                     inputs=[_file(mesh / k) for k in ('v', 'f', 'labels')] + [_file(p) for p in images])
         if prior:
             meta['prior'] = _file(prior)
+        if peer:
+            meta.update(peer=_file(peer), deferRenames=defer_renames, fusionReview=fusion_review)
         if keep_parts:
             meta['keepParts'] = _file(keep_parts)
         if organize_only:
@@ -56,7 +60,7 @@ class PaintPlanTests(unittest.TestCase):
         events = []
         calls = []
 
-        async def request(name, **args):
+        async def request(name, /, **args):
             blocks = await server.call_tool(name, args)
             call = dict(tool=name, arguments=args, server='cym', status='completed')
             calls.append(call)
@@ -68,7 +72,20 @@ class PaintPlanTests(unittest.TestCase):
         async def act():
             for index in range(len(images)):
                 await request('reference_image', index=index)
-            if path.name == 'details':
+            if path.name == 'fusion':
+                permitted = {tool.name for tool in await server.list_tools()}
+                self.assertFalse({'rename_regions', 'apply_boundary', 'claim_regions'} & permitted)
+                for a in (20, 130):
+                    view = await request('rotate_model', azimuth=a, elevation=40)
+                    await request('inspect_peer', view_id=view['view_id'], parents=[1], alternatives=[29])
+                if self.corrupt == 'merge':
+                    with self.assertRaisesRegex(Exception, 'fresh child'):
+                        await request('use_intersection', parents=[1], alternatives=[29], name='Handle')
+                if self.corrupt == 'peer':
+                    peer.write_text('{}')
+                if self.corrupt != 'abstain':
+                    await request('use_intersection', parents=[1], alternatives=[29], name='Cap')
+            elif path.name == 'details':
                 ids = [(await request('rotate_model', azimuth=a, elevation=45))['view_id']
                        for a in (15, 130)]
                 if self.corrupt != 'skipped':
@@ -123,7 +140,7 @@ class PaintPlanTests(unittest.TestCase):
                 await request('propose_parts')
                 await request('claim_regions', groups={'Foot': [1], 'Panel': [2], 'Handle': [3]})
             await request('inspect_regions')
-            for azimuth in [20, 21 if path.name == 'gaps' and self.corrupt == 'one-side' else 120]:
+            for azimuth in [20, 21 if path.name in ('gaps', 'fusion') and self.corrupt == 'one-side' else 120]:
                 await request('rotate_model', azimuth=azimuth, elevation=35,
                               mode='grouped' if organize_only else 'named')
             await request('submit_preview', revision=scene.revision, rationale='Checked')
@@ -262,6 +279,60 @@ class PaintPlanTests(unittest.TestCase):
             result = paint_plan(self.mesh, self.dest, review_connections=True, runner=self.explore)
         self.assertEqual(result['connectionCheck']['receivers'], [])
         self.assertEqual([s['stage'] for s in result['stages']], ['base', 'assembly', 'family'])
+
+    def fusion_plan(self, dest, *, split=True, previous=None, variant='Patch'):
+        def vote(native, mesh, directory):
+            directory.mkdir()
+            ids = [1] * 36
+            if split:
+                ids[2:4] = [29, 29]
+            path = directory / 'preview.json'
+            _write(path, dict(meshSha256=Scene(mesh).fingerprint, labels=ids,
+                              names={i: f'{variant} {i}' for i in set(ids)}))
+            _write(directory / 'metrics.json', dict(regionCount=len(set(ids))))
+            return path
+
+        def save(native, mesh, assembly, target, **kwargs):
+            target.write_bytes(b'checked')
+
+        with patch('cym_solid.solid_profile'), patch('cym_paint_plan._probe_writer'), \
+                patch('cym_paint_plan.prepare_vote', vote), patch('cym_paint_plan.export_preview', save):
+            return paint_plan(self.mesh, dest, native=Path(__file__), review_fusion=True,
+                              relief=False, runner=self.explore, resume_from=previous)
+
+    def test_fusion_requires_native_and_skips_single_vote(self):
+        with self.assertRaisesRegex(ValueError, '--native'):
+            paint_plan(self.mesh, self.dest, review_fusion=True, runner=self.explore)
+        self.assertFalse(self.history)
+        result = self.fusion_plan(self.dest, split=False)
+        self.assertEqual(result['fusionCheck']['candidates'], 0)
+        self.assertEqual([s['stage'] for s in result['stages']], ['base', 'assembly', 'family'])
+
+    def test_fusion_preserves_parent_and_requires_exact_peer_for_replay(self):
+        self.corrupt = 'merge'
+        result = self.fusion_plan(self.dest)
+        self.assertEqual(result['fusionCheck']['candidates'], 1)
+        self.assertEqual([r['leaves'] for r in result['stages']], [3, 4, 4, 4])
+        self.assertEqual(result['stages'][1]['refinedParents'], 1)
+        self.assertEqual(result['stages'][2]['groups'], 1)
+        self.history.clear()
+        repeated = self.fusion_plan(self.root / 'repeat', previous=self.dest)
+        self.assertTrue(all(row['replayed'] for row in repeated['stages']))
+        with self.assertRaisesRegex(ValueError, 'changed peer'):
+            self.fusion_plan(self.root / 'replacement', previous=self.dest, variant='Changed')
+        self.assertFalse(self.history)
+
+    def test_fusion_no_edit_and_reject_unverified_results(self):
+        self.corrupt = 'abstain'
+        result = self.fusion_plan(self.dest)
+        self.assertEqual(result['stages'][1]['refinedParents'], 0)
+        self.assertNotIn('keepParts', result['stages'][2]['inputs'])
+        for self.corrupt in ('one-side', 'peer'):
+            output = self.root / self.corrupt
+            with self.assertRaises((ValueError, RuntimeError)):
+                self.fusion_plan(output)
+            self.assertFalse((output / 'preview.3mf').exists())
+            self.assertEqual(self.history[-1][0], 'fusion')
 
     def test_optional_structure_review_keeps_original_selection_and_replays(self):
         candidate = (np.array([2, 3], dtype=np.uint32), dict(parent=1, method='crease_island'))

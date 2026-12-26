@@ -9,6 +9,57 @@ import numpy as np
 from cym_native import _file, fuse_white
 from cym_scene import load_mesh, mesh_fingerprint
 
+FUSION_REVIEW = """You are checking for missing independently paintable children of existing parts.
+The peer is a separate CYM vote from planes, creases and multiple views on the same mesh.
+Its numbers carry no semantics or color. The original whole parts will stay selectable.
+Inspect regions and rotate the full named object. Call rank_disagreements in area and crossing
+order. Inspect at least one plausible named parent with inspect_peer on a current view.
+For likely missed inserts, functional faces, lids, separate fittings or bases, locate_disagreement,
+rotate_model and inspect_peer with alternatives. Look at the actual shape and remainder. A clear,
+bounded work surface may be a child even if physically attached. Reject arbitrary facets, fillets,
+shadow, ordinary sides of a box and guesses about materials. Never apply an entire vote blindly.
+For a convincing cut use use_intersection on ONE named parent with a fresh unique child name.
+First inspect the exact cyan alternatives in the same revision from unfiltered directions
+20-160 degrees apart. Every connected piece must be visible. Recheck and undo spills.
+Also call inspect_piece_rows. Where a row comprises independently usable or removable members,
+prefer split_piece_row over partial peer surfaces. Check every lane with plan_piece_row_views
+(extended=true if needed), rotate_model and inspect_piece_rows. A repeated pattern alone is
+insufficient. Keep printed lettering, welded trim and surface texture together. For other
+complete pieces use inspect_named_pieces and split_named_pieces. Preserve each old name.
+After your last edit, inspect_regions and render two NEW whole unfiltered mode=named views
+at least 30 degrees apart without focus or zoom. Submit even if no edit was justified.
+Explain the useful new selections and any unresolved boundaries."""
+
+
+def vote_summary(scene):
+    """Budget a comparison only for parents containing two resolvable voted patches."""
+    from cym_views import MARGIN, SIZE
+
+    current, votes = scene.regions.labels, scene.peer.labels
+    inside = (votes > 0) & np.isin(current, list(scene.names), kind='sort')
+    pairs = (current[inside].astype(np.uint64) << 32) | votes[inside]
+    keys, inverse = np.unique(pairs, return_inverse=True)
+    _, areas = scene.regions._geometry()
+    area = np.bincount(inverse.ravel(), weights=areas[inside])
+    # Same nine-pixel floor as the view check, at a conservative whole-object scale.
+    diagonal = np.linalg.norm(np.ptp(scene.v.astype(np.float64), axis=0))
+    minimum = 9 * (diagonal / (SIZE - 2 * MARGIN)) ** 2
+    valid = (area > 0) & (area >= minimum)
+    _, counts = np.unique(keys[valid] >> 32, return_counts=True)
+    return dict(resolvableOverlaps=int(valid.sum()), candidates=int((counts > 1).sum()))
+
+
+def verify_refinement(scene, parent, preview):
+    from cym_paint_groups import preserved_parts
+
+    for step in preview['steps']:
+        if step['operation'] not in ('intersection', 'piece_row_split', 'island_split', 'undo'):
+            raise ValueError('Unexpected edit during fusion review')
+        if step['operation'] == 'intersection' and len(step['parameters']['parents']) != 1:
+            raise ValueError('Fusion must refine a single named part')
+    return preserved_parts(scene, parent)[0]
+
+
 # SeedPanel defaults used by run_geometry_fusion, without any eye or author annotations.
 _SETTINGS = {
     "cutThreshold": 2,

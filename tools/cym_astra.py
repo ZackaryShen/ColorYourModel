@@ -241,7 +241,9 @@ def prompt_for(task, *, organize_only=False, families=False, keep_parts=None, wi
 
 
 def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=None, peer=None,
-        defer_renames=False, organize_only=False, families=False, keep_parts=None):
+        defer_renames=False, organize_only=False, families=False, keep_parts=None, fusion_review=False):
+    if fusion_review and not (peer and defer_renames):
+        raise ValueError('Fusion review requires a peer and fixed names')
     if keep_parts and (not organize_only or families):
         raise ValueError('Only --organize can preserve physical parts')
     organize_only = organize_only or families
@@ -264,6 +266,8 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
         args.extend(['--peer', str(peer.resolve(strict=True))])
     if defer_renames:
         args.append('--defer-renames')
+    if fusion_review:
+        args.append('--fusion-review')
     if organize_only:
         from cym_scene import Scene
         original = Scene(mesh, prior=prior, keep_parts=keep_parts)
@@ -296,6 +300,8 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
         meta['peer'] = dict(file=str(peer.resolve()), sha256=digest(peer))
     if defer_renames:
         meta['deferRenames'] = True
+    if fusion_review:
+        meta['fusionReview'] = True
     (directory/'request.json').write_text(json.dumps(meta, indent=2))
     started = time.monotonic()
     timed_out = False

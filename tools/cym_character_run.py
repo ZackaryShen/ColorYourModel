@@ -81,6 +81,9 @@ def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare, r
             raise ValueError(f'Request provenance mismatch: {field}')
     if request.get('deferRenames', False) is not compare:
         raise ValueError('Request mode mismatch: deferRenames')
+    fusion = inputs.get('fusionReview', False)
+    if request.get('fusionReview', False) is not fusion or (fusion and not compare):
+        raise ValueError('Request mode mismatch: fusionReview')
     if _read(directory / 'trace.json') != trace:
         raise ValueError('Returned trace differs from the saved trace')
 
@@ -111,8 +114,12 @@ def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare, r
         raise ValueError('Preview changed during local verification')
     if compare and any(step['operation'] == 'rename' for step in preview['steps']):
         raise ValueError('Compare stage must defer standalone rename steps')
-    for step in preview['steps']:
-        scene.modify(step['operation'], **step['parameters'])
+    if fusion:
+        from cym_peer_evidence import verify_peer_evidence
+        verify_peer_evidence(scene, directory, trace, preview)
+    else:
+        for step in preview['steps']:
+            scene.modify(step['operation'], **step['parameters'])
     if (scene.revision != preview['revision'] or not np.array_equal(scene.regions.labels, labels)
             or scene.paint_groups != groups or scene.names != {key: item['name'] for key, item in names.items()}):
         raise ValueError('Replayed preview differs in revision, native-face labels, paint groups or names')
