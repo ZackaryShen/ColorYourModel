@@ -32,6 +32,21 @@ materials or colors. Only use split_terraces, rename_regions and undo for edits.
 Abstain if no supported raised pattern. Review and submit the actual current revision."""
 
 
+CONNECTION_REVIEW = """Check the listed receiver labels on this white model for a support cut short.
+Use describe_model, inspect_regions and opposed whole named views to understand the
+object and its orientation. Inspect the indicated tube ends using inspect_tube_extensions
+with the label alone, then use the candidate string and 2–4 new views of the junction.
+Focus on centerWorld. Look across the tube, first from one side and then 40–60 degrees
+around it. Keep the donor, extension and receiver visible together. Never clip or hide.
+The orange proposal belongs on the blue support only if its cross-section continues
+through a smooth seam to the first actual junction. A sleeve, intentional band, collar,
+decorative seam or separate insert must stay distinct. Check reference images for conflicts.
+Only extend_tube and undo are allowed edits. Check each listed receiver even if you
+decline to edit. After an edit inspect fresh opposite named views. Undo spills. Preserve
+every original name. Submit the current revision once and describe ambiguous boundaries.
+Candidate receiver labels: """
+
+
 STRUCTURE_REVIEW = """Review an independent first pass for useful selections within named parts.
 Start with describe_model, inspect_regions and two different whole views. Check physical
 orientation and attachment points. The print may be inverted or exploded. Use
@@ -167,6 +182,43 @@ def _verify_relief(scene, preview):
             raise ValueError('Relief review must preserve existing leaf names')
 
 
+def _connection_check(mesh, prior):
+    from cym_patch import native_manifold_edges
+    from cym_tube_geometry import _MAX_SCENE_FACES, _MAX_SCENE_VERTICES
+    from cym_tube_review import inspect_tube_extensions
+
+    scene = Scene(mesh, prior=prior)
+    if len(scene.f) > _MAX_SCENE_FACES or len(scene.v) > _MAX_SCENE_VERTICES:
+        return dict(status='native_face_budget', receivers=[], inspected=0)
+    a, b = native_manifold_edges(scene.f)
+    labels = scene.regions.labels
+    x, y = labels[a // 3], labels[b // 3]
+    split = x != y
+    # No tube can end at a named neighbour without a closed loop of shared edges.
+    keys, counts = np.unique(np.concatenate((x[split], y[split])), return_counts=True)
+    eligible = [int(k) for k, n in zip(keys, counts, strict=True) if k in scene.names and n >= 3]
+    # The scoped solver rechecks the whole mesh for nonmanifold edges on each call.
+    budget = min(32, 1_500_000 // max(len(scene.f), 1))
+    receivers = []
+    for k in eligible[:budget]:
+        menu, _ = inspect_tube_extensions(scene, k)
+        if menu['candidates']:
+            receivers.append(k)
+    return dict(status='partial' if len(eligible) > budget else 'ok',
+                inspected=min(len(eligible), budget), receivers=receivers)
+
+
+def _verify_connections(original_names, scene, preview, trace, check):
+    from cym_mcp import parse_index
+    if original_names != scene.names or any(step['operation'] not in ('tube_extension', 'undo')
+                                            for step in preview['steps']):
+        raise ValueError('Only unchanged named parts and reviewed support extensions are allowed')
+    inspected = {parse_index(call['arguments'].get('label')) for call in trace['calls']
+                 if call['tool'] == 'inspect_tube_extensions' and call['status'] == 'completed'}
+    if not inspected.issuperset(check['receivers']):
+        raise ValueError('Inspect every proposed support junction before submitting')
+
+
 def _structure_check(mesh, prior):
     from cym_island_review import piece_summary
     from cym_panel_review import panel_summary
@@ -202,7 +254,7 @@ def _resume_stages(folder, manifest):
         if item['status'] != 'verified':
             break
         name = item['stage']
-        if name in rows or name not in ('base', 'relief', 'details', 'structure', 'assembly', 'family'):
+        if name in rows or name not in ('base', 'connections', 'relief', 'details', 'structure', 'assembly', 'family'):
             raise ValueError('Invalid stage history')
         rows[name] = item
     return rows
@@ -234,7 +286,8 @@ def _resume_stage(folder, path, row, expected):
 
 
 def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=None,
-               timeout=1200, relief=True, review_colors=False, review_structure=False, resume_from=None, runner=run):
+               timeout=1200, relief=True, review_colors=False, review_structure=False,
+               review_connections=False, resume_from=None, runner=run):
     """Run the fixed stages once each. Never publish an unverified or one-sided result."""
     source = Path(source).resolve(strict=True)
     directory = Path(directory).resolve()
@@ -298,6 +351,8 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
             path = directory / name
             grouping = name in ('assembly', 'family')
             task = {'base': ADAPTIVE, 'relief': RELIEF, 'structure': STRUCTURE_REVIEW}.get(name, '')
+            if name == 'connections':
+                task = CONNECTION_REVIEW + json.dumps(manifest['connectionCheck']['receivers'])
             if name == 'details':
                 task = COLOR_REVIEW + f" Suggested zero-based reference index {manifest['colorCheck']['index']}."
             expected = dict(inputs=submitted, model='gpt-6.3-astra', editReceipts=VERSION,
@@ -329,6 +384,8 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
                 doc = _read(path / 'preview.json')
                 if grouping and any(step['operation'] not in ('undo', 'paint_groups') for step in doc['steps']):
                     raise ValueError('Grouping changed the immutable leaves')
+                if name == 'connections':
+                    _verify_connections(initial_names, scene, doc, trace, manifest['connectionCheck'])
                 if name == 'relief':
                     _verify_relief(Scene(mesh, prior=base), doc)
                 if name == 'details':
@@ -355,6 +412,11 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
             from cym_solid import solid_profile
             solid_profile([[0, 0], [1, 0], [0, 1]], 0, 1)
             prior = stage('base')
+        # Correct shared seams before locking the whole-part ancestry of any later splits.
+        if review_connections:
+            check = manifest['connectionCheck'] = _connection_check(mesh, prior)
+            if check['receivers']:
+                prior = stage('connections', prior)
         keep_parts = None
         if relief:
             manifest['relief'] = _relief_candidates(mesh, prior)
@@ -401,6 +463,8 @@ def main():
     cli.add_argument('--no-relief', dest='relief', action='store_false', help='Keep existing detail boundaries')
     cli.add_argument('--review-colors', action='store_true',
                      help='Review stable color and fold splits on the first supported reference')
+    cli.add_argument('--review-connections', action='store_true',
+                     help='Check continuous tube ends before grouping or splitting the original parts')
     cli.add_argument('--review-structure', action='store_true',
                      help='Review folded supports, working faces and individual repeated parts')
     print(json.dumps(paint_plan(**vars(cli.parse_args())), ensure_ascii=False, indent=2))

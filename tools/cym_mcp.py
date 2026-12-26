@@ -579,6 +579,24 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         return accept_panels(scene, proposal, names)
 
     @server.tool(annotations=READ, structured_output=False)
+    def inspect_tube_extensions(label: Index, view_ids: list[str] | None = None, candidate: str | None = None):
+        """Check whether a named tube ends too early on a smooth support.
+        Start with the receiving label alone. To inspect a listed candidate ID, pass
+        2–4 current unfiltered views at least 30° apart. Zoom around the seam. Check
+        the extension, old support and remainder together. Decline decorative bands,
+        intentional joints, ambiguous attachments or weak visibility."""
+        from cym_tube_review import inspect_tube_extensions as inspect
+        data, images = inspect(scene, label, view_ids, candidate)
+        return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
+
+    @server.tool(annotations=EDIT)
+    def extend_tube(proposal: str) -> dict:
+        """Move the reviewed end into the existing tube selection. Preserve both
+        names. Check the resulting seam from both sides and undo any spill."""
+        from cym_tube_review import accept_tube_extension
+        return accept_tube_extension(scene, proposal)
+
+    @server.tool(annotations=READ, structured_output=False)
     def inspect_named_pieces(label: Index, view_ids: list[str]):
         """Show up to 64 disconnected pieces of one named selection, with numbered
         overlays. Use 2–4 current unfiltered views 30° apart. Choose clear functions

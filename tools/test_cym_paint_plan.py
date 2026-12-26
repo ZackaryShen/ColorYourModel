@@ -75,6 +75,15 @@ class PaintPlanTests(unittest.TestCase):
                     check = await request('inspect_color_cuts', index=0, view_ids=ids)
                     if self.corrupt != 'declined':
                         await request('split_color_cuts', index=0, proposal=check['proposal'], candidates=[1])
+            elif path.name == 'connections':
+                if self.corrupt != 'skip-support':
+                    menu = await request('inspect_tube_extensions', label=7)
+                    views = [(await request('rotate_model', azimuth=a, elevation=e, zoom=z, focus=c))['view_id']
+                             for a, e, z, c in self.junction_views]
+                    check = await request('inspect_tube_extensions', label=7, view_ids=views,
+                                          candidate=menu['candidates'][0]['candidate'])
+                    self.assertTrue(check['ready'])
+                    await request('extend_tube', proposal=check['proposal'])
             elif path.name == 'structure':
                 if self.corrupt != 'skip-menu':
                     await request('inspect_panel_cuts')
@@ -88,6 +97,8 @@ class PaintPlanTests(unittest.TestCase):
                     await request('split_panel_cuts', proposal=check['proposal'], names={'Top': 1})
             elif organize_only and keep_parts:
                 self.assertEqual(scene.kept_parts, [dict(name='Foot', members=[1, 4])])
+            elif organize_only and 11 in scene.names:
+                await request('set_paint_groups', groups={})
             elif organize_only:
                 await request('set_paint_groups', groups={'Pair': [1, 3] if families else [1, 2]})
             else:
@@ -148,6 +159,36 @@ class PaintPlanTests(unittest.TestCase):
             self.corrupt = 'skipped'
             with self.assertRaisesRegex(ValueError, 'Inspect the preflight'):
                 paint_plan(self.mesh, self.root / 'missing', **options)
+
+    def test_early_support_transfer_and_replay_preserve_both_names(self):
+        from test_cym_tube_review import tube_review_fixture
+        source, prior, moved, self.junction_views = tube_review_fixture(self.root)
+        original = Scene(source, prior=prior)
+        mesh = self.root / 'stem'
+        mesh.mkdir()
+        for filename, values in [('f', original.f), ('v', original.v), ('labels', original.base)]:
+            values.tofile(mesh / filename)
+        options = dict(review_connections=True, prior=prior, runner=self.explore, relief=False)
+        result = paint_plan(mesh, self.dest, **options)
+        self.assertEqual(result['connectionCheck']['receivers'], [7])
+        self.assertEqual([s['stage'] for s in result['stages']], ['connections', 'assembly', 'family'])
+        expected = original.regions.labels.copy()
+        expected[moved] = 7
+        for stage in ('connections', 'assembly', 'family'):
+            after = Scene(mesh, prior=self.dest / stage / 'preview.json')
+            np.testing.assert_array_equal(after.regions.labels, expected)
+            self.assertEqual(after.names, original.names)
+        replay = paint_plan(mesh, self.root / 'resume', resume_from=self.dest, **options)
+        self.assertTrue(all(s['replayed'] for s in replay['stages']))
+        self.corrupt = 'skip-support'
+        with self.assertRaisesRegex(ValueError, 'support junction'):
+            paint_plan(mesh, self.root / 'skipped', **options)
+
+    def test_no_connections_needs_no_extra_model_call(self):
+        with patch('cym_solid.solid_profile'):
+            result = paint_plan(self.mesh, self.dest, review_connections=True, runner=self.explore)
+        self.assertEqual(result['connectionCheck']['receivers'], [])
+        self.assertEqual([s['stage'] for s in result['stages']], ['base', 'assembly', 'family'])
 
     def test_optional_structure_review_keeps_original_selection_and_replays(self):
         candidate = (np.array([2, 3], dtype=np.uint32), dict(parent=1, method='crease_island'))

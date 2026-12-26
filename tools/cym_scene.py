@@ -270,6 +270,10 @@ class Scene:
                 from cym_panel_review import partition_panels
                 result = partition_panels(self, **params)
                 params = deepcopy(params)
+            elif operation == 'tube_extension':
+                from cym_tube_review import apply_tube_extension
+                result = apply_tube_extension(self, **params)
+                params = deepcopy(params)
             elif operation == 'surface_detail':
                 from cym_detail_review import partition_detail
                 result = partition_detail(self, **params)

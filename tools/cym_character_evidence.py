@@ -103,6 +103,7 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
     color_receipt, color_edits = None, []
     piece_receipt, piece_edits = None, []
     panel_receipt, panel_edits = None, []
+    tube_receipt, tube_edits = None, []
     detail_receipt, detail_edits, detail_cameras = None, [], {}
     reviewed_color = required_color_review is None
     measured = inspected = compared = submitted = False
@@ -147,6 +148,16 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             from cym_panel_review import verify_edit
             panel_edits.append(verify_edit(panel_receipt, args, data))
             panel_receipt = None
+        elif tool == 'inspect_tube_extensions':
+            tube_receipt = None
+            if data.get('proposal') and image:
+                from cym_tube_review import verify_review
+                tube_receipt = verify_review(current_views, args, data, result)
+                measured = True
+        elif tool == 'extend_tube':
+            from cym_tube_review import verify_edit
+            tube_edits.append(verify_edit(tube_receipt, args, data))
+            tube_receipt = None
         elif tool == 'inspect_named_pieces':
             piece_receipt = None
             if data.get('proposal') and image:
@@ -225,6 +236,8 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
         raise ValueError('Replayed pieces differ from the inspected native components')
     if panel_edits != [step for step in preview.get('steps', []) if step['operation'] == 'panel_cuts']:
         raise ValueError('Replayed panel cuts differ from the inspected surfaces')
+    if tube_edits != [step for step in preview.get('steps', []) if step['operation'] == 'tube_extension']:
+        raise ValueError('Replayed tube extensions differ from the inspected regions')
     if detail_edits != [step for step in preview.get('steps', []) if step['operation'] == 'surface_detail']:
         raise ValueError('Replayed detail steps differ from the inspected surface')
     if organize_only and edits != preview['steps']:
