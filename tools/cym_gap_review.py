@@ -160,7 +160,7 @@ def _sample(scene, candidate, cameras, *, frames=None):
         raise ValueError("Unknown or stale native gap candidate")
     ids, facts = selected
     # Competition is advisory. Keep fold analysis off the replay and authorization path.
-    geometry = {} if frames is None else dict(vertices=scene.v, faces=scene.f, labels=labels, ids=ids)
+    geometry = {} if frames is None else {"vertices": scene.v, "faces": scene.f, "labels": labels, "ids": ids}
     summary = _summary(candidate, facts, names, _source_totals(scene, labels, [facts["parent"]]), **geometry)
     neighbors = summary["neighbors"]
     overlay, seam, colors, target_ids = _overlay(scene, labels, ids, neighbors)
