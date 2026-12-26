@@ -12,6 +12,7 @@ from cym_astra import digest
 from cym_character import character_task
 from cym_character_run import run_batch
 from cym_scene import Scene
+from test_cym_astra import _NODE_REASON, node_result, tool_item
 from test_cym_regions import cube
 
 
@@ -250,6 +251,27 @@ class CharacterBatchTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, 'trace calls differ'):
             self.run_batch(['base'], runner=runner)
+
+    def test_stage_audit_rejects_backend_failure_in_archived_or_mislabeled_tool_result(self):
+        for status in ("failed", "completed"):
+            with self.subTest(status=status):
+                destination = self.root / f'audit-{status}'
+
+                def runner(mesh, refs, folder, task, **kwargs):
+                    trace = self.fake_runner(mesh, refs, folder, task, **kwargs)
+                    item = tool_item("split_silhouettes", status, node_result())
+                    events = self.events(folder)
+                    events.insert(-1, {"type": "item.completed", "item": item})
+                    self.write_events(folder, events)
+                    trace["calls"].insert(-1, {k: item[k] for k in ("server", "tool", "arguments", "status")})
+                    self.write(folder / 'trace.json', trace)
+                    return trace
+
+                with self.assertRaisesRegex(RuntimeError, "OpenSCAD backend blocked by Node filesystem access"):
+                    run_batch(self.mesh, destination, ['base'], runner=runner)
+                manifest = json.loads((destination / 'batch.json').read_text())
+                self.assertEqual(manifest["status"], "failed")
+                self.assertEqual(manifest["stages"][0]["error"], _NODE_REASON)
 
     def test_audit_rejects_a_second_direction_with_an_empty_model_view(self):
         def runner(mesh, refs, folder, task, **kwargs):

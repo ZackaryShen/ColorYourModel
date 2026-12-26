@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -129,6 +130,63 @@ edit. Fix omissions or accidental joins and check again. Submit the final revisi
 once with submit_preview. State uncertainty. Never use shell, files, web or other tools."""
 
 
+_OPENSCAD_TOOLS = frozenset({"split_silhouettes", "split_contact", "split_profile", "propose_rim_band"})
+_NODE_FRAME = re.compile(r"node:(?:fs|internal/[a-zA-Z0-9_/]+):[0-9]+")
+_NODE_DENIAL = re.compile(
+    r"""^Error: (EPERM|EACCES): (?:operation not permitted|permission denied), """
+    r"""(lstat|stat|realpath|open|access) ['"]""",
+    re.MULTILINE,
+)
+_MISSING_OPENSCAD = frozenset({
+    "Install Node and run npm ci for OpenSCAD solids",
+    "Install Node and run npm ci for OpenSCAD fitting",
+})
+
+
+def required_backend_failure(call, result):
+    """Identify known dependency failures in native CYM tool error envelopes only."""
+    tool = call.get("tool")
+    if (
+        call.get("server") != "cym"
+        or call.get("status") not in ("completed", "failed")
+        or not isinstance(tool, str)
+        or tool not in _OPENSCAD_TOOLS
+        or not isinstance(result, dict)
+        or result.get("structured_content") is not None
+    ):
+        return None
+    blocks = result.get("content")
+    if (
+        not isinstance(blocks, list) or len(blocks) != 1
+        or not isinstance(blocks[0], dict) or blocks[0].get("type") != "text"
+        or not isinstance(blocks[0].get("text"), str)
+    ):
+        return None
+    text = blocks[0]["text"]
+    prefix = f"Error executing tool {tool}: "
+    if not text.startswith(prefix):
+        return None
+    error = text[len(prefix):].strip()
+    if error in _MISSING_OPENSCAD:
+        return "Node/OpenSCAD dependencies are unavailable"
+    renderer = "OpenSCAD solid render failed: "
+    if not error.startswith(renderer):
+        return None
+    backend = error[len(renderer):]
+    if not _NODE_FRAME.fullmatch(backend.splitlines()[0] if backend else ""):
+        return None
+    denial = _NODE_DENIAL.search(backend)
+    if denial is not None:
+        code, syscall = denial.groups()
+        # The exception summary and Node's machine fields must agree.
+        if (
+            re.search(rf"""^\s*code: ['"]{code}['"],?\s*$""", backend, re.MULTILINE)
+            and re.search(rf"""^\s*syscall: ['"]{syscall}['"],?\s*$""", backend, re.MULTILINE)
+        ):
+            return f"OpenSCAD backend blocked by Node filesystem access ({code} {syscall})"
+    return None
+
+
 def digest(path):
     with path.open('rb') as src:
         return hashlib.file_digest(src, 'sha256').hexdigest()
@@ -239,6 +297,7 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
         except subprocess.TimeoutExpired:
             code, timed_out = -1, True
     calls = []
+    environment_failure = None
     with (directory/'events.jsonl').open() as stream:
         for line in stream:
             try:
@@ -248,9 +307,16 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
                 break
             item = event.get('item', {})
             if event['type'] == 'item.completed' and item.get('type') == 'mcp_tool_call':
-                calls.append({k: item.get(k) for k in ('server', 'tool', 'arguments', 'status')})
+                call = {k: item.get(k) for k in ('server', 'tool', 'arguments', 'status')}
+                calls.append(call)
+                if environment_failure is None:
+                    environment_failure = required_backend_failure(call, item.get('result'))
     result = dict(returncode=code, timedOut=timed_out, elapsed=time.monotonic()-started, calls=calls)
+    if environment_failure is not None:
+        result['environmentFailure'] = environment_failure
     (directory/'trace.json').write_text(json.dumps(result, indent=2))
+    if environment_failure is not None:
+        raise RuntimeError(environment_failure)
     submissions = [c for c in calls if c['tool'] == 'submit_preview' and c['status'] == 'completed']
     if code or len(submissions) != 1 or not (directory/'preview.json').exists():
         raise RuntimeError(f'No completed preview, see {directory}')

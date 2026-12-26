@@ -1,9 +1,10 @@
 """Verify exploration from MCP results without copying its images into the batch manifest."""
 
-from itertools import zip_longest
 import json
+from itertools import zip_longest
 
 import numpy as np
+from cym_astra import required_backend_failure
 
 
 def _event_calls(path):
@@ -13,6 +14,18 @@ def _event_calls(path):
             if event.get('type') == 'item.completed' and event['item']['type'] == 'mcp_tool_call':
                 item = event['item']
                 yield {key: item.get(key) for key in ('server', 'tool', 'arguments', 'status')}, item.get('result')
+
+
+def backend_failure_in_events(path):
+    """Read the backend reason when trace counters cannot certify the stage."""
+    try:
+        for call, result in _event_calls(path):
+            if reason := required_backend_failure(call, result):
+                return reason
+    except (OSError, ValueError, KeyError, TypeError):
+        # Preserve the original audit error if the raw artifact cannot be read.
+        pass
+    return None
 
 
 def _result(result):
@@ -112,6 +125,8 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
         if event is None or event[0] != expected:
             raise ValueError('Saved trace calls differ from raw CYM MCP events')
         call, result = event
+        if reason := required_backend_failure(call, result):
+            raise ValueError(reason)
         if call['status'] != 'completed':
             continue
         tool, args = call['tool'], call['arguments']

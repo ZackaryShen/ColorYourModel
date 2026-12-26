@@ -11,7 +11,7 @@ import numpy as np
 
 from cym_astra import digest, run
 from cym_character import STAGES, character_task
-from cym_character_evidence import audit_events
+from cym_character_evidence import audit_events, backend_failure_in_events
 from cym_peer import Peer
 from cym_preview import unique_fields, read_layers
 from cym_scene import Scene
@@ -93,7 +93,12 @@ def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare, r
             raise ValueError(f'Output digest mismatch: {field}')
     if trace.get('timedOut'):
         raise ValueError('Stage timed out')
-    audit_trace(trace, preview, reference_count)
+    try:
+        audit_trace(trace, preview, reference_count)
+    except ValueError:
+        if reason := backend_failure_in_events(directory / 'events.jsonl'):
+            raise ValueError(reason) from None
+        raise
     organizing = inputs.get('organizeOnly', False)
     if request.get('organizeOnly', False) is not organizing:
         raise ValueError('Request mode mismatch: organizeOnly')
