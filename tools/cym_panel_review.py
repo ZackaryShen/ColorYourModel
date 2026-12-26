@@ -29,10 +29,152 @@ from cym_views import SIZE, _image
 _MAX_SHOWN = 6
 
 
-def _generate(v, f, labels, *, parent, named):
-    from cym_panel_geometry import propose_panel_candidates
+# A clipped global legacy list may need scoped lookups to recover exact IDs.
+_MAX_FASCIA_LOOKUPS = 8
+_MAX_FASCIA_LOOKUP_FACES = 100_000
+_FASCIA_FIELDS = (
+    "fasciaMethod",
+    "fasciaEvidence",
+    "fasciaNew",
+    "suggestedViews",
+    "fasciaFamily",
+    "oppositeId",
+    "reviewSeparately",
+    "physicalJoinVerified",
+)
 
-    return propose_panel_candidates(v, f, labels, parent=parent, named=named)
+
+def _number_legacy(options):
+    groups = {}
+    for ids, facts in options:
+        group = groups.setdefault(facts["parent"], [])
+        group.append((ids, dict(facts, id=len(group) + 1)))
+    return groups
+
+
+def _mask_key(ids):
+    return np.ascontiguousarray(ids, dtype="<u4").tobytes()
+
+
+def _merge_fascia(legacy, matches):
+    """Keep the first original ID for exact native masks and append genuinely new ones."""
+    by_mask = {}
+    for ids, facts in legacy:
+        by_mask.setdefault(_mask_key(ids), (ids, facts))
+    by_id = {}
+    next_id = len(legacy) + 1
+    for ids, facts in matches:
+        key = _mask_key(ids)
+        origin = by_mask.get(key)
+        if origin is None:
+            origin = ids, dict(facts, id=next_id, fasciaNew=True)
+            by_mask[key] = origin
+            next_id += 1
+        else:
+            origin[1].setdefault("fasciaNew", False)
+        by_id[facts["id"]] = origin
+        origin[1].update(
+            fasciaMethod=facts["method"],
+            fasciaEvidence=facts["geometryEvidence"],
+            suggestedViews=[
+                dict(zip(("azimuth", "elevation", "zoom", "focus"), camera, strict=True))
+                for camera in facts["suggestedViews"]
+            ],
+        )
+    for _, facts in matches:
+        if "oppositeId" not in facts:
+            continue
+        by_id[facts["id"]][1].update(
+            fasciaFamily=facts["family"],
+            oppositeId=by_id[facts["oppositeId"]][1]["id"],
+            reviewSeparately=True,
+            physicalJoinVerified=False,
+        )
+    return list({facts["id"]: (ids, facts) for ids, facts in by_id.values()}.values())
+
+
+def _global_fascia(legacy, matches, limit):
+    # Promote the new evidence without emitting one side of a pair on its own.
+    groups = {}
+    for ids, facts in matches:
+        key = facts["parent"], facts.get("fasciaFamily", facts["id"])
+        groups.setdefault(key, []).append((ids, facts))
+    selected, annotated = [], set()
+    for group in groups.values():
+        annotated.update((facts["parent"], facts["id"]) for _, facts in group)
+        if len(selected) + len(group) <= limit:
+            selected.extend(group)
+    selected.extend((ids, facts) for ids, facts in legacy if (facts["parent"], facts["id"]) not in annotated)
+    return selected[:limit]
+
+
+def _generate(v, f, labels, *, parent, named):
+    from cym_fascia_geometry import propose_fascia_candidates
+    from cym_panel_geometry import (
+        MAX_BATCH_LEAF_FACES,
+        MAX_PROPOSALS_PER_LEAF,
+        MAX_PROPOSALS_PER_PLATE,
+        MAX_SCOPE_FACES,
+        propose_panel_candidates,
+    )
+
+    legacy, stats = propose_panel_candidates(v, f, labels, parent=parent, named=named)
+    if not named:
+        return legacy, stats
+    fascia, fascia_stats = propose_fascia_candidates(v, f, labels, parent=parent, named=named)
+    if not fascia:
+        return legacy, stats
+    base = _number_legacy(legacy)
+    by_parent = {}
+    for ids, facts in fascia:
+        by_parent.setdefault(facts["parent"], []).append((ids, facts))
+    annotated = []
+    omitted = lookups = lookup_faces = 0
+    legacy_before_cap = stats.get("candidatesBeforeCap", len(legacy))
+    clipped = legacy_before_cap > len(legacy)
+    may_have_skipped = stats.get("budgetedLeaves", 0) > 0
+    scanned = stats.get("scannedFaces", MAX_BATCH_LEAF_FACES)
+    for label, rows in by_parent.items():
+        old = base.get(label, [])
+        incomplete = parent is None and clipped and len(old) < MAX_PROPOSALS_PER_LEAF
+        size = 0
+        if parent is None and (incomplete or may_have_skipped and not old):
+            size = int(np.count_nonzero(labels == label))
+            incomplete |= size <= MAX_SCOPE_FACES and scanned + size > MAX_BATCH_LEAF_FACES
+        if incomplete:
+            if lookups >= _MAX_FASCIA_LOOKUPS or lookup_faces + size > _MAX_FASCIA_LOOKUP_FACES:
+                omitted += 1
+                continue
+            lookups += 1
+            lookup_faces += size
+            scoped, _ = propose_panel_candidates(v, f, labels, parent=label, named=named)
+            full = _number_legacy(scoped).get(label, [])
+            # Avoid promoting an ambiguous ID if a legacy global mask was reordered.
+            if len(full) < len(old) or any(
+                not np.array_equal(left, right) for (left, _), (right, _) in zip(old, full)
+            ):
+                omitted += 1
+                continue
+            old = full
+        annotated.extend(_merge_fascia(old, rows))
+    if parent is None:
+        # Respect the original priority between different legacy parents.
+        ordered = {label: iter(rows) for label, rows in base.items()}
+        numbered = [next(ordered[facts["parent"]]) for _, facts in legacy]
+        result = _global_fascia(numbered, annotated, MAX_PROPOSALS_PER_PLATE)
+    else:
+        rows = {facts["id"]: (ids, facts) for ids, facts in base.get(parent, ())}
+        rows.update((facts["id"], (ids, facts)) for ids, facts in annotated)
+        result = list(rows.values())
+    return result, {
+        **stats,
+        "candidatesBeforeCap": legacy_before_cap + sum(facts["fasciaNew"] for _, facts in annotated),
+        "candidates": len(result),
+        "fasciaCandidates": sum("fasciaMethod" in facts for _, facts in result),
+        "fasciaStatus": fascia_stats["status"],
+        "fasciaScopedLookups": lookups,
+        "fasciaBudgetedParents": omitted,
+    }
 
 
 def _options(scene, parent, feature=None):
@@ -75,6 +217,7 @@ def _options(scene, parent, feature=None):
                 "rawMedianAngle",
                 "surroundingBands",
                 "recessRatio",
+                *_FASCIA_FIELDS,
             )
             if k in facts
         }
@@ -92,9 +235,10 @@ def _options(scene, parent, feature=None):
                 round(float(np.degrees(np.arctan2(x, -y)) % 360), 1),
                 round(float(np.degrees(np.arcsin(np.clip(z, -1, 1)))), 1),
             ]
-        row.update(id=len(group) + 1, faceCount=len(ids))
+        row.update(id=facts.get("id", len(group) + 1), faceCount=len(ids))
         group.append((ids, row))
     for label, group in by_parent.items():
+        group.sort(key=lambda item: item[1]["id"])
         families = {}
         for ids, row in group:
             if row["method"] == "bend_end":
@@ -148,19 +292,27 @@ def panel_summary(scene, parent=None, *, feature=None):
     return {"revision": scene.revision, "parents": parents, "diagnostics": stats, **query}
 
 
-def _overlay(scene, parent, candidates, rows):
+def _overlay(scene, parent, candidates, rows, *, legacy_fascia=False):
+    known = {row["id"] for _, row in rows}
     if candidates is not None and (
         not isinstance(candidates, list)
         or not 1 <= len(candidates) <= _MAX_SHOWN
-        or any(type(i) is not int or not 1 <= i <= len(rows) for i in candidates)
+        or any(type(i) is not int or i not in known for i in candidates)
         or len(set(candidates)) != len(candidates)
     ):
         raise ValueError("Choose distinct panel candidate numbers for this part")
     # Keys 0, 1 and 2+ distinguish the rest of the object, the remainder and each cut.
     overlay = (scene.regions.labels == parent).astype(np.uint8)
     selected = []
+    exclusive = set()
     for indices, row in rows:
         if candidates is not None and row["id"] not in candidates:
+            continue
+        if legacy_fascia and row.get("fasciaNew"):
+            raise ValueError("A new fascia candidate requires geometry evidence")
+        if row["id"] in exclusive:
+            if candidates is not None:
+                raise ValueError("Review opposite fascia sides separately")
             continue
         if not np.all(overlay[indices] == 1) or len(indices) >= np.count_nonzero(
             overlay == 1
@@ -172,6 +324,8 @@ def _overlay(scene, parent, candidates, rows):
             continue
         overlay[indices] = len(selected) + 2
         selected.append(dict(row, color=_group_color(len(selected)), visiblePixels=[]))
+        if not legacy_fascia and "oppositeId" in row:
+            exclusive.add(row["oppositeId"])
         if len(selected) == _MAX_SHOWN:
             break
     if not selected:
@@ -188,7 +342,43 @@ def _camera_directions(cameras):
     return directions
 
 
-def _proof(scene, parent, overlay, cameras, rows, query):
+def _fascia_digest(rows):
+    """Bind optional geometry proof while preserving the legacy raster digest."""
+    evidence = []
+    offered = {row["id"] for row in rows}
+    for row in rows:
+        if "fasciaMethod" not in row:
+            continue
+        method = row["fasciaMethod"]
+        if (
+            method not in ("recessed_fascia", "paired_rim_skin")
+            or type(row.get("fasciaNew")) is not bool
+            or not isinstance(row.get("fasciaEvidence"), dict)
+            or not row["fasciaEvidence"]
+        ):
+            raise ValueError("Invalid fascia geometry evidence")
+        if method == "paired_rim_skin":
+            opposite = row.get("oppositeId")
+            if (
+                type(opposite) is not int
+                or opposite <= 0
+                or opposite in offered
+                or not isinstance(row.get("fasciaFamily"), str)
+                or not row["fasciaFamily"]
+                or row.get("reviewSeparately") is not True
+                or row.get("physicalJoinVerified") is not False
+            ):
+                raise ValueError("Invalid or simultaneous opposite fascia sides")
+        fields = {"id": row["id"], "faceCount": row["faceCount"]}
+        fields.update({key: row[key] for key in _FASCIA_FIELDS if key in row})
+        evidence.append(fields)
+    if evidence:
+        encoded = json.dumps(evidence, sort_keys=True, allow_nan=False, separators=(",", ":"))
+        return sha256(encoded.encode()).hexdigest()
+    return None
+
+
+def _proof(scene, parent, overlay, cameras, rows, query, fascia_digest):
     keys = [(r["id"], r["faceCount"], r["visiblePixels"]) for r in rows]
     fields = [
         scene.fingerprint,
@@ -200,6 +390,8 @@ def _proof(scene, parent, overlay, cameras, rows, query):
     ]
     if query:
         fields.append(query)
+    if fascia_digest is not None:
+        fields.append({"fasciaSha256": fascia_digest})
     h = sha256(
         json.dumps(
             fields, ensure_ascii=False, allow_nan=False, separators=(",", ":")
@@ -219,7 +411,7 @@ def _supported(samples, directions):
     return _separated(views)
 
 
-def _sample(scene, parent, candidates, cameras, frames=None, *, query):
+def _sample(scene, parent, candidates, cameras, frames=None, *, query, legacy_fascia=False):
     directions = _camera_directions(cameras)
     if parent not in scene.names and query.get("feature") != "domes":
         raise ValueError("Choose an existing named part")
@@ -230,7 +422,7 @@ def _sample(scene, parent, candidates, cameras, frames=None, *, query):
         )
     else:
         options = _options(scene, parent, query.get("feature"))[0].get(parent, [])
-    overlay, rows = _overlay(scene, parent, candidates, options)
+    overlay, rows = _overlay(scene, parent, candidates, options, legacy_fascia=legacy_fascia)
     display = overlay
     if parent not in scene.names:
         display = overlay.copy()
@@ -261,7 +453,8 @@ def _sample(scene, parent, candidates, cameras, frames=None, *, query):
             )
     for row in rows:
         row["ready"] = _supported(row["visiblePixels"], directions)
-    return _proof(scene, parent, overlay, cameras, rows, query), overlay, rows, images
+    fascia_digest = None if legacy_fascia else _fascia_digest(rows)
+    return _proof(scene, parent, overlay, cameras, rows, query, fascia_digest), overlay, rows, images
 
 
 def inspect_panels(scene, label=None, view_ids=None, candidates=None, *, feature=None, boxes=None):
@@ -288,6 +481,8 @@ def inspect_panels(scene, label=None, view_ids=None, candidates=None, *, feature
         "images": [sha256(i).hexdigest() for i in images],
         **query,
     }
+    if (fascia_digest := _fascia_digest(rows)) is not None:
+        report["fasciaSha256"] = fascia_digest
     scene._panel_review = report
     return report, images
 
@@ -316,7 +511,11 @@ def _params(receipt, proposal, names):
         raise ValueError("Inspect panels in current views first")
     rows = receipt["candidates"]
     _names(names, {r["id"] for r in rows if r["ready"]})
+    fascia_digest = _fascia_digest(rows)
+    if fascia_digest != receipt.get("fasciaSha256"):
+        raise ValueError("Panel receipt has different fascia geometry evidence")
     return {
+        **({"fascia_digest": fascia_digest} if fascia_digest is not None else {}),
         "parent": receipt["parent"],
         "cameras": receipt["cameras"],
         "proposal": proposal,
@@ -331,11 +530,20 @@ def accept_panels(scene, proposal, names):
     return scene.modify("panel_cuts", **params)
 
 
-def partition_panels(scene, *, parent, candidates, cameras, proposal, names, feature=None, boxes=None):
+def partition_panels(
+    scene, *, parent, candidates, cameras, proposal, names, feature=None, boxes=None, fascia_digest=None
+):
     """Recompute occlusion and geometry even when replay has no frame history."""
     query = local_request(feature, boxes, parent, cameras)
-    digest, overlay, rows, _ = _sample(scene, parent, candidates, cameras, query=query)
-    if digest != proposal:
+    digest, overlay, rows, _ = _sample(
+        scene,
+        parent,
+        candidates,
+        cameras,
+        query=query,
+        legacy_fascia=fascia_digest is None,
+    )
+    if digest != proposal or (fascia_digest is not None and fascia_digest != _fascia_digest(rows)):
         raise ValueError("Stale or tampered panel proposal")
     chosen = _names(names, {r["id"] for r in rows if r["ready"]})
     labels = scene.regions.labels
@@ -375,8 +583,6 @@ def verify_review(views, args, data, result, *, camera_arguments=None):
     requested = local_request(args.get("feature"), boxes, parse_index(args.get("label")), ids)
     if requested != local_request(data.get("feature"), data.get("boxes"), data.get("parent"), ids):
         raise ValueError("Panel request differs from the reviewed feature")
-    if requested:
-        _verify_recorded_cameras(ids, data["cameras"], camera_arguments)
     images = [
         sha256(b64decode(b["data"], validate=True)).hexdigest()
         for b in result.get("content", ())
@@ -406,6 +612,11 @@ def verify_review(views, args, data, result, *, camera_arguments=None):
         and offered != sorted(map(parse_index, args["candidates"]))
     ):
         raise ValueError("Panel review shows different candidates")
+    fascia_digest = _fascia_digest(rows)
+    if fascia_digest != data.get("fasciaSha256"):
+        raise ValueError("Panel review has different fascia geometry evidence")
+    if requested or fascia_digest is not None:
+        _verify_recorded_cameras(ids, data["cameras"], camera_arguments)
     for row in rows:
         samples = row.get("visiblePixels")
         if (
