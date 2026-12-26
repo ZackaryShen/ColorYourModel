@@ -120,6 +120,17 @@ class IslandTests(unittest.TestCase):
         np.testing.assert_array_equal(regions.labels, labels)
         json.dumps(result, allow_nan=False)
 
+    def test_a_row_of_small_equal_pieces_is_flagged_as_a_whole(self):
+        vertices = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]])
+        faces = np.array([[0, 1, 2], [2, 1, 3], [1, 0, 3], [0, 2, 3]])
+        regions = Regions(np.vstack([vertices + [2*i, 0, 0] for i in range(24)]),
+                          np.vstack([faces + 4*i for i in range(24)]), [8]*96)
+        result = inspect_named_islands(regions, {8: 'Controls'})
+        row, = result['regions']
+        self.assertAlmostEqual(row['secondary_area_fraction'], 1/24)
+        self.assertAlmostEqual(row['remaining_area_fraction'], 23/24)
+        self.assertEqual(row['small_islands']['island_count'], 0)
+
     def test_named_inspection_bounded_to_first_64_names(self):
         labels = list(range(2, 67))
         vertices = [[0, 0, 0], [0, 1, 0], [0, 0, 1]]

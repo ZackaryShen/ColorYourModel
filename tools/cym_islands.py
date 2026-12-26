@@ -95,8 +95,8 @@ def inspect_islands(regions: Regions, label: int, limit: int = 6) -> dict:
 def inspect_named_islands(regions: Regions, names: dict[int, str]) -> dict:
     """Flag named labels with large secondary islands or small residual components.
 
-    The at-least-10% secondary area and at-most-three-face residual thresholds
-    are review hints. Inspect up to 64 names in mapping order using one graph.
+    Inspect up to 64 names together. A long row can occupy significant area
+    even when every element falls below the individual 10% threshold.
     """
     selected = dict(islice(names.items(), _MAX_NAMED_LABELS))
     mask = np.isin(regions.labels, np.array(list(selected), dtype=np.uint32))
@@ -115,12 +115,14 @@ def inspect_named_islands(regions: Regions, names: dict[int, str]) -> dict:
             label = int(owners[group[0]])
             area = float(areas[group].sum())
             secondary = float(areas[group[1]]) / area if area else 0.
+            remainder = float(areas[group[1:]].sum()) / area if area else 0.
             residual = group[1:][sizes[group[1:]] <= _SMALL_ISLAND_MAX_FACES]
-            if secondary < _SECONDARY_AREA_THRESHOLD and not len(residual):
+            if remainder < _SECONDARY_AREA_THRESHOLD and not len(residual):
                 continue
             rows.append(dict(label=label, name=selected[label], island_count=len(group),
                              face_count=int(sizes[group].sum()), area=area,
                              secondary_area_fraction=secondary,
+                             remaining_area_fraction=remainder,
                              small_islands=dict(island_count=len(residual),
                                                 face_count=int(sizes[residual].sum()),
                                                 area=float(areas[residual].sum()))))
