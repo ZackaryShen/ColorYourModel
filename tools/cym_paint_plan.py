@@ -75,6 +75,14 @@ names. Compare overlapping alternatives separately. Slate is the part left behin
 
 Next look for repeated independent instances. An ordered row of user-operated surfaces,
 moving parts, controls, strings, keys or prominent trim can deserve individual selection.
+When the island inventory includes three or more pieces in a part, run inspect_piece_rows
+without arguments. A row supplies the spatial order. Inspect useful rows first. For each
+row render its suggested cameras using rotate_model with the exact azimuth, elevation,
+focus and zoom. Call inspect_piece_rows(label, row, view_ids) with its parent, rowId and
+fresh views. Check that each member really is a full separate instance. When ready, use
+split_piece_row(proposal, prefix) to number the whole row in one action. Give different
+rows distinct prefixes. Keep the original ID and name for the residual piece. Refresh
+the list after a split before using another row ID. Prefer this over manual batches.
 Keep incidental hardware, small attachments, shaft segments, mating ends and bearing
 layers together. Avoid disassembling every subpart of a unit. Check up to five candidate
 sets with inspect_named_pieces and use split_named_pieces for whole supported instances.
@@ -84,7 +92,7 @@ up to eight at a time and re-inspect the remainder on the new revision.
 All splits require a fresh preview from two to four unfiltered views at least 30 degrees
 apart with both cut and remainder visible. Use the camera hints, close views and opposite
 obliques. Keep each original ID and name. Match its language. Use only split_panel_cuts,
-split_named_pieces and undo for edits. Check the result in fresh named views from both
+split_named_pieces, split_piece_row and undo for edits. Check the result in fresh named views from both
 sides. Undo mistakes. Submit the current revision once even when abstaining. Mention
 ambiguous or missing details. Avoid guessing materials or colors."""
 
@@ -238,7 +246,8 @@ def _structure_check(mesh, prior):
 
 def _verify_structure(scene, prior, preview, trace, check):
     from cym_paint_groups import preserved_parts
-    if any(step['operation'] not in ('panel_cuts', 'island_split', 'undo') for step in preview['steps']):
+    if any(step['operation'] not in ('panel_cuts', 'island_split', 'piece_row_split', 'undo')
+           for step in preview['steps']):
         raise ValueError('Unexpected edit during structure review')
     for kind, tool in [('panels', 'inspect_panel_cuts'), ('pieces', 'inspect_islands')]:
         if check[kind]['candidates'] and not any(

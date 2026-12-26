@@ -207,6 +207,38 @@ class VisualReviewTests(unittest.TestCase):
             self.assertEqual(_review_zoom(Scene(self.mesh).views, 15, 15), 0.5)
 
 
+class OrderedReviewTests(unittest.TestCase):
+    def test_number_a_whole_row_only_after_review(self):
+        from test_cym_piece_row_review import piece_row_fixture
+
+        with TemporaryDirectory() as tmp:
+            mesh, prior = piece_row_fixture(tmp)
+            out = Path(tmp) / "out"
+            choices = iter(
+                [
+                    {"action": "number", "prefix": "Key"},
+                    {"action": "row", "index": 1},
+                    {"action": "apply", "parts": [{"name": "Lost", "ids": [1]}]},
+                    {"action": "number", "prefix": "Key"},
+                    {"action": "finish"},
+                ]
+            )
+
+            def decide(prompt, frame):
+                action = next(choices)
+                if action["action"] == "row":
+                    self.assertIn('"count":12', prompt)
+                if action["action"] == "apply":
+                    self.assertIn('"stage":"row"', prompt)
+                return json.dumps({**action, "why": "Separated keys in visible order"})
+
+            result = asyncio.run(explore(mesh, prior, out, "example/test", decide, turns=5))
+            self.assertEqual(result["errors"], 2)
+            doc = json.loads((out / "preview.json").read_text())
+            self.assertEqual(len(doc["names"]), 12)
+            self.assertEqual([s["operation"] for s in doc["steps"]], ["piece_row_split"])
+
+
 class PiReviewerTests(unittest.TestCase):
     @staticmethod
     def event(**overrides):

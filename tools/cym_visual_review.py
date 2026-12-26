@@ -41,7 +41,11 @@ Prioritize checkTogether over checkSeparately. The two bend_end targets on a sin
 continuous support can be separate uprights, feet, legs or arms as defined by load path.
 Keep the middle span as the original role and assign one role name to each end.
 Once you decide on functional sections, leave the inner and outer skins alone.
-For a series of independently operable or decorative parts use pieces. Keep shafts,
+For repeated independent controls and prominent trim, inspect rows first. Use row
+with the index at THIS revision. Check every numbered member in both views. If all
+belong to that role, number the entire row with one new singular prefix. When no
+remainder exists, the last piece keeps its original label and name. For a series
+outside a recognized row use pieces. Keep shafts,
 incidental small fasteners and concentric bearing layers together.
 Choose checks from the listed catalog. Prefer repeated independent controls and moving
 parts over speculative panel skins. For a long row inspect the remaining pieces after a split. A matched_floor_pair captures both surfaces of a recessed bottom supported by
@@ -54,6 +58,8 @@ short "why" summarizing the visible evidence. Available actions:
 {"action":"look","views":[[0,15],[90,30]],"why":"..."}
 {"action":"panels","label":3,"ids":[1],"why":"..."}
 {"action":"pieces","label":2,"why":"..."}
+{"action":"row","index":1,"why":"..."}
+{"action":"number","prefix":"Key","why":"..."}
 {"action":"apply","parts":[{"name":"Support","ids":[1]}],"why":"..."}
 {"action":"skip","why":"..."}
 {"action":"undo","why":"..."}
@@ -65,7 +71,7 @@ First inspect a preview. Only apply IDs marked ready on THIS preview. Panels req
 one new short role name per ID. Group pieces as whole instances and leave one behind. Apply up to eight new names at once.
 Free views pair the white geometry on the left with the named partition on the right at each requested angle.
 Use NEW distinct names, never reuse a name in catalog.names. Preserve the original language. Review actual rendered results. Finish when done or
-uncertain. A colored proposal is temporary. Only apply changes a selection. Choose
+uncertain. A colored proposal is temporary. Only apply and number commit selections. Choose
 skip to reject a displayed proposal. State limitations in why. Never invent a label or ID."""
 DEFAULT_VIEWS = [[24, 28], [148, 16], [224, -38], [340, -68]]
 
@@ -244,7 +250,30 @@ class Review:
             and r["face_count"] <= _MAX_PARENT_FACES
             and r["secondary_area_fraction"] > 0
         ]
-        self.catalog = {"rankedChecks": priorities[:6], "names": model["names"], "repeats": repeats}
+        self.rows = {}
+        series = []
+        if any(count >= 3 for _, count in repeats):
+            menu, _ = await self.call("inspect_piece_rows")
+            for row in menu["rows"]:
+                if not 2 <= len(row["cameras"]) <= 4:
+                    continue
+                index = len(series) + 1
+                self.rows[index] = row
+                series.append(
+                    {
+                        "index": index,
+                        "label": row["parent"],
+                        "count": len(row["pieces"]),
+                        "spacing": row["spacing"],
+                        "remainderFaces": row["remainderFaces"],
+                    }
+                )
+        self.catalog = {
+            "rankedChecks": priorities[:6],
+            "names": model["names"],
+            "repeats": repeats,
+            "rows": series,
+        }
         self.panels = {
             (p["label"], tuple(r["id"] for r in p["checkTogether"]))
             for p in priorities[:6]
@@ -261,6 +290,43 @@ class Review:
             zooms = [_review_zoom(self.scene.views, az, el) for az, el in _angles(views)]
         _, named = await self.render(views, "named", zooms=zooms)
         return {"stage": "Named overview", "views": views}, _card(named)
+
+    async def inspect_row(self, index):
+        if type(index) is not int or index not in self.rows:
+            raise ValueError("Choose a listed row on this revision")
+        self.review = None
+        row = self.rows[index]
+        ids, views = [], []
+        for camera in row["cameras"]:
+            view, _ = await self.call("rotate_model", mode="solid", **camera)
+            ids.append(view["view_id"])
+            views.append([camera["azimuth"], camera["elevation"]])
+        data, images = await self.call(
+            "inspect_piece_rows", label=row["parent"], row=row["rowId"], view_ids=ids
+        )
+        if not data["ready"]:
+            state, card = await self.overview()
+            state["unavailable"] = {"row": index, "reason": data["reason"]}
+            return state, card
+        self.review = ("row", data["proposal"], None)
+        return {
+            "stage": "row",
+            "index": index,
+            "label": data["parent"],
+            "views": views,
+            "count": len(data["pieces"]),
+            "ready": True,
+            "hasRemainder": data["hasRemainder"],
+        }, _card(images)
+
+    async def number(self, prefix):
+        if not self.review or self.review[0] != "row" or not isinstance(prefix, str):
+            raise ValueError("Inspect a complete spatial row before numbering")
+        result, _ = await self.call("split_piece_row", proposal=self.review[1], prefix=prefix)
+        self.edits += 1
+        state, card = await self.overview()
+        state["applied"] = [entry["name"] for entry in result["splits"]]
+        return state, card
 
     async def inspect(self, decision):
         label = decision["label"]
@@ -305,7 +371,12 @@ class Review:
         return {"stage": kind, "label": label, "views": views, "choices": [_public(r) for r in rows]}, card
 
     async def apply(self, parts):
-        if not self.review or not isinstance(parts, list) or not 1 <= len(parts) <= 8:
+        if (
+            not self.review
+            or self.review[0] == "row"
+            or not isinstance(parts, list)
+            or not 1 <= len(parts) <= 8
+        ):
             raise ValueError("Inspect a fresh proposal before applying")
         kind, token, ready = self.review
         used = set()
@@ -349,13 +420,15 @@ class Review:
         if remaining >= 2 and self.edits:
             actions.append("undo")
         if remaining >= 2 and self.review:
-            actions.append("apply")
+            actions.append("number" if self.review[0] == "row" else "apply")
         if remaining >= 3:
             actions.append("look")
             if self.panels:
                 actions.append("panels")
             if self.repeats:
                 actions.append("pieces")
+            if self.rows:
+                actions.append("row")
         return actions
 
     async def act(self, decision):
@@ -371,6 +444,10 @@ class Review:
             )
         if a in ("panels", "pieces"):
             return await self.inspect(decision)
+        if a == "row":
+            return await self.inspect_row(decision["index"])
+        if a == "number":
+            return await self.number(decision["prefix"])
         if a == "apply":
             return await self.apply(decision["parts"])
         if a == "skip":
@@ -396,6 +473,8 @@ def validate(decision):
         "look": {"views"},
         "panels": {"label", "ids"},
         "pieces": {"label"},
+        "row": {"index"},
+        "number": {"prefix"},
         "apply": {"parts"},
         "skip": set(),
         "undo": set(),
@@ -433,10 +512,20 @@ def _prompt(review, state, remaining):
             text
             + "\nThe change was applied. Check the new named views. Do not reapply. Finish if correct, undo if wrong, or choose a different inspection."
         )
+    if "number" in actions:
+        return (
+            text
+            + "\nThis entire row is ready. Use number with a unique prefix, or skip if it spans unrelated parts."
+        )
     if "apply" in actions:
         return (
             text
             + "\nThis proposal has NOT been applied. Apply only ready IDs with distinct NEW names, inspect a different proposal or skip to discard it."
+        )
+    if review.rows and remaining >= 3:
+        return (
+            text
+            + "\nInspect useful rows of repeated controls, moving parts or prominent trim before finishing."
         )
     if review.repeats and remaining >= 3:
         return (
