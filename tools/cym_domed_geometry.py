@@ -5,6 +5,7 @@ from functools import cached_property
 from hashlib import blake2s
 
 import numpy as np
+from cym_dome_boundary import dome_boundary_repairs
 from cym_dome_topology import (
     DomeTopologyBudget,
     compact_topology,
@@ -405,8 +406,8 @@ def _repeat_counts(rows):
         facts["evidence"]["similarlyShapedNeighbors"] = peers
 
 
-def propose_domed_candidates(vertices, faces, labels, *, parent):
-    """Find round raised selections by native region competition and basal-ring evidence."""
+def propose_domed_candidates(vertices, faces, labels, *, parent, repair_boundaries=False):
+    """Find raised caps; optional native boundary repairs preserve the legacy alternative order."""
     parent = _label(parent)
     if not parent:
         raise ValueError("Choose a positive parent for domed detail")
@@ -455,6 +456,22 @@ def propose_domed_candidates(vertices, faces, labels, *, parent):
         ranked.append((native, facts))
         if len(ranked) >= _MAX_OPTIONS:
             break
+    if repair_boundaries:
+        for index, (native, facts) in enumerate(ranked):
+            keep = np.zeros(len(ids), dtype=bool)
+            keep[np.searchsorted(ids, native)] = True
+            filled, trimmed = dome_boundary_repairs(mesh, keep, facts)
+            if not len(filled) and not len(trimmed):
+                continue
+            keep[filled] = True
+            keep[trimmed] = False
+            repaired = _dome(scope, mesh, keep, angle)
+            if repaired is not None:
+                repaired[1]["evidence"]["boundaryRepair"] = {
+                    "filledInteriorTriangles": len(filled),
+                    "trimmedNeedleTriangles": len(trimmed),
+                }
+                ranked[index] = repaired
     _repeat_counts(ranked)
     for rank, (_, facts) in enumerate(ranked, 1):
         facts["id"] = rank

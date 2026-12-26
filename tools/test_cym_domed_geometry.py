@@ -7,7 +7,10 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import numpy as np
+from cym_dome_boundary import dome_boundary_repairs
 from cym_domed_geometry import propose_domed_candidates, validate_domed_constraint
+from cym_fit_geometry import _topology
+from cym_patch import native_manifold_edges
 from scipy.spatial.transform import Rotation
 
 
@@ -95,6 +98,33 @@ def _subdivide(vertices, faces, labels):
     return np.array(points), np.asarray(output, dtype=np.uint32), np.repeat(labels, 4)
 
 
+def _needle_cap(extension):
+    height = 0.66
+    radius = (1 + height * height) / (2 * height)
+    origin = height - radius
+    profile = [(-1.35, 0.0), (-1.35, 8.0), (0.0, 8.0), (0.0, 1.0)]
+    for z in np.linspace(0, height, 7)[1:-1]:
+        profile.append((z, np.sqrt(radius**2 - (z - origin) ** 2)))
+    profile.append((height, 0.0))
+    vertices, faces, bands = _radial_shell(profile, count=72)
+    cap = bands >= 3
+    a, b = native_manifold_edges(faces)
+    boundary = np.flatnonzero(cap[a // 3] != cap[b // 3])[0]
+    contact = a[boundary] if cap[a[boundary] // 3] else b[boundary]
+    host = b[boundary] // 3 if cap[a[boundary] // 3] else a[boundary] // 3
+    edge = set(faces[contact // 3, [contact % 3, (contact + 1) % 3]])
+    triangle = faces[host]
+    start = next(i for i in range(3) if {triangle[i], triangle[(i + 1) % 3]} == edge)
+    left, right, outside = np.roll(triangle, -start)
+    midpoint = (vertices[left] + vertices[right]) / 2
+    insert = (1 - extension) * midpoint + extension * vertices[outside]
+    tip = len(vertices)
+    vertices = np.vstack((vertices, insert))
+    faces[host] = [left, right, tip]
+    faces = np.vstack((faces, [[right, outside, tip], [outside, left, tip]])).astype(np.uint32)
+    return vertices, faces, np.r_[cap, False, False], host
+
+
 class DomedGeometryTests(TestCase):
     def test_spherical_protrusion_is_native_and_has_a_sealed_rim(self):
         v, f, bands = _spherical_cap()
@@ -108,6 +138,51 @@ class DomedGeometryTests(TestCase):
         self.assertTrue(validate_domed_constraint(v, f, selected, facts))
         self.assertEqual(len(facts["cameras"]), 2)
 
+    def test_opt_in_fills_one_closed_triangle_without_rewriting_the_legacy_mask(self):
+        v, f, bands = _spherical_cap()
+        labels = np.full(len(f), 5, dtype=np.uint32)
+        clean = bands >= 3
+        hole = int(np.flatnonzero(bands == 5)[9])
+        flawed = clean.copy()
+        flawed[hole] = False
+
+        def seeds(*args, **kwargs):
+            yield flawed
+
+        with patch("cym_domed_geometry._competitive_seeds", side_effect=seeds):
+            ((legacy, old),), old_stats = propose_domed_candidates(v, f, labels, parent=5)
+            ((healed, new),), new_stats = propose_domed_candidates(
+                v, f, labels, parent=5, repair_boundaries=True
+            )
+        self.assertEqual(old_stats, new_stats)
+        self.assertEqual(old["id"], new["id"])
+        self.assertNotIn("boundaryRepair", old["evidence"])
+        self.assertEqual(
+            new["evidence"]["boundaryRepair"],
+            {
+                "filledInteriorTriangles": 1,
+                "trimmedNeedleTriangles": 0,
+            },
+        )
+        np.testing.assert_array_equal(legacy, np.flatnonzero(flawed))
+        np.testing.assert_array_equal(healed, np.flatnonzero(clean))
+        self.assertTrue(validate_domed_constraint(v, f, healed, new))
+        self.assertTrue(validate_domed_constraint(v, f, legacy, old))
+
+    def test_one_edge_is_insufficient_to_trim_a_small_plausible_face(self):
+        for extension, should_trim in ((0.018, False), (0.20, True)):
+            with self.subTest(relative_extension=extension):
+                v, f, cap, tip = _needle_cap(extension)
+                labels = np.full(len(f), 4, dtype=np.uint32)
+                ((native, facts),) = propose_domed_candidates(v, f, labels, parent=4)[0]
+                np.testing.assert_array_equal(native, np.flatnonzero(cap))
+                mesh = _topology(v, f, labels == 4)
+                flawed = cap.copy()
+                flawed[tip] = True
+                filled, trimmed = dome_boundary_repairs(mesh, flawed, facts)
+                self.assertFalse(len(filled))
+                self.assertEqual(trimmed.tolist(), [tip] if should_trim else [])
+
     def test_a_flat_topped_rivet_can_use_the_circular_profile_witness(self):
         v, f, bands = _rounded_head()
         rows, _ = propose_domed_candidates(v, f, np.full(len(f), 8), parent=8)
@@ -119,8 +194,11 @@ class DomedGeometryTests(TestCase):
         for case in (_spherical_cap(inward=True), _gradually_raised_skin(), _spherical_cap(square=True)):
             with self.subTest(faces=len(case[1])):
                 v, f, _ = case
-                result, _ = propose_domed_candidates(v, f, np.full(len(f), 12), parent=12)
-                self.assertFalse(result)
+                for repair in (False, True):
+                    result, _ = propose_domed_candidates(
+                        v, f, np.full(len(f), 12), parent=12, repair_boundaries=repair
+                    )
+                    self.assertFalse(result)
 
     def test_exterior_label_can_close_the_rim_without_lending_faces(self):
         v, f, bands = _spherical_cap()
@@ -148,6 +226,11 @@ class DomedGeometryTests(TestCase):
         self.assertEqual(facts["evidence"]["adjacentParents"], [3])
         self.assertTrue(facts["evidence"]["entireBaseBordersAdjacentParent"])
         self.assertEqual(facts["evidence"]["otherParentContactFraction"], 1.0)
+        ((repaired, repaired_facts),), _ = propose_domed_candidates(
+            v, f, labels, parent=19, repair_boundaries=True
+        )
+        np.testing.assert_array_equal(repaired, ids)
+        self.assertEqual(repaired_facts, facts)
         json.dumps(facts, allow_nan=False)
 
     def test_rotate_scale_and_subdivide_keep_the_same_native_dome(self):
