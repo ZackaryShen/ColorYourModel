@@ -194,7 +194,7 @@ class FusionReview:
     call = Review.call
     suggested = Review.suggested
 
-    def __init__(self, scene, directory):
+    def __init__(self, scene, directory, *, user_confirmed=False):
         self.scene = scene
         self.directory = directory
         self.server = create_server(
@@ -206,6 +206,8 @@ class FusionReview:
         self.catalog_revision = None
         self.peer_cards = {}
         self.skipped = set()
+        self.inspect_count = 0
+        self.explicit_confirmation = bool(user_confirmed)
 
     async def _catalog(self):
         if self.catalog_revision == self.scene.revision:
@@ -318,7 +320,11 @@ class FusionReview:
         }, _card(vote, named=named, left_title="Geometry vote")
 
     def allowed(self, remaining):
-        allowed = {"finish"} if self.review is None else set()
+        allowed = (
+            {"finish"}
+            if self.review is None and (self.inspect_count or self.explicit_confirmation)
+            else set()
+        )
         if self.scene.history and remaining >= 2:
             allowed.add("undo")
         if remaining >= 2:
@@ -372,6 +378,7 @@ class FusionReview:
             )
             seen.append((camera, report, images[0], named))
         self.review = ("peer", self.scene.revision, report["ready"], pair, index)
+        self.inspect_count += 1
         return {
             "stage": "Cyan intersection",
             "index": index,
@@ -438,6 +445,7 @@ class FusionReview:
                 )
         proposal = report.get("proposal") if report["ready"] else None
         self.review = (action, self.scene.revision, bool(proposal), proposal, number)
+        self.inspect_count += 1
         return {
             "stage": action,
             "label": args["label"],
@@ -542,7 +550,9 @@ def _hint(error, active):
     )
 
 
-async def explore_fusion(mesh, prior, peer, directory, model, decide, *, turns=18):
+async def explore_fusion(
+    mesh, prior, peer, directory, model, decide, *, turns=18, user_confirmed=False
+):
     """Publish only after the actual CYM trace and peer refinement replay successfully."""
     if type(turns) is not int or not 2 <= turns <= 32:
         raise ValueError("Expected 2 to 32 turns")
@@ -571,7 +581,7 @@ async def explore_fusion(mesh, prior, peer, directory, model, decide, *, turns=1
             raise ValueError("Use an ungrouped native prior")
         _save(directory / "request.json", meta)
         started = monotonic()
-        review = FusionReview(scene, directory)
+        review = FusionReview(scene, directory, user_confirmed=user_confirmed)
         result = await _turns(
             review,
             decide,

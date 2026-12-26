@@ -29,7 +29,7 @@ class FusionVisionTests(unittest.TestCase):
         self.root = Path(folder.name)
         self.output = self.root / "review"
 
-    def _drive(self, *choices, inputs=None):
+    def _drive(self, *choices, inputs=None, user_confirmed=False):
         remaining = iter(choices)
 
         def decide(prompt, jpeg):
@@ -46,7 +46,12 @@ class FusionVisionTests(unittest.TestCase):
             )
         return asyncio.run(
             explore_fusion(
-                *inputs, self.output, "offline/vision", decide, turns=len(choices) + 2
+                *inputs,
+                self.output,
+                "offline/vision",
+                decide,
+                turns=len(choices) + 2,
+                user_confirmed=user_confirmed,
             )
         )
 
@@ -66,7 +71,7 @@ class FusionVisionTests(unittest.TestCase):
             ),
         )
 
-    def test_intersection_requires_actual_inspection_and_final_named_revision(self):
+    def test_u30_intersection_requires_actual_inspection_and_final_named_revision(self):
         self._positive()
 
         def inspect(context):
@@ -123,6 +128,26 @@ class FusionVisionTests(unittest.TestCase):
         self.assertTrue(
             all(set(view) == {"azimuth", "elevation", "mode"} for view in final_views)
         )
+
+    def test_u01_finish_requires_one_real_inspection_before_submit(self):
+        self._positive()
+
+        def inspect(context):
+            self.assertIn("pieces", context["actions"])
+            return _reply("pieces", label=1, views=_POSES)
+
+        def skip(context):
+            self.assertTrue(context["shown"]["pieces"])
+            return _reply("skip")
+
+        result = self._drive(_reply("finish"), inspect, skip, _reply("finish"))
+        self.assertEqual((result["errors"], result["revision"]), (1, 0))
+        self.assertEqual(self._preview()["steps"], [])
+
+    def test_explicit_user_confirmation_allows_finish_without_inspection(self):
+        self._positive()
+        result = self._drive(_reply("finish"), user_confirmed=True)
+        self.assertEqual((result["errors"], result["revision"]), (0, 0))
 
     def test_hidden_component_stays_pending_after_an_unfiltered_retry(self):
         _scene(
@@ -193,7 +218,7 @@ class FusionVisionTests(unittest.TestCase):
             {"Series", *(f"Key {i}" for i in range(1, 7))},
         )
 
-    def test_whole_piece_receipt_and_undo_keep_original_labels(self):
+    def test_b16_whole_piece_receipt_and_undo_keep_original_labels(self):
         self._positive()
 
         def split(context):
@@ -226,7 +251,11 @@ class FusionVisionTests(unittest.TestCase):
             ),
             self.assertRaisesRegex(ValueError, "audit test"),
         ):
-            self._drive(_reply("finish"))
+            self._drive(
+                _reply("pieces", label=1, views=_POSES),
+                _reply("skip"),
+                _reply("finish"),
+            )
         self.assertTrue((self.output / "trace.json").is_file())
         self.assertFalse((self.output / "preview.json").exists())
         self.assertFalse((self.output / "verified.json").exists())
