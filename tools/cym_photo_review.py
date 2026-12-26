@@ -5,6 +5,7 @@ from io import BytesIO
 import numpy as np
 from PIL import Image, ImageOps
 
+from cym_contour_refine import refine_contours
 from cym_photo_evidence import observe_camera, summarize_regions
 from cym_reference_colors import extract_colors
 from cym_reference_fit import fit_reference, project_fit, render_fit
@@ -91,6 +92,19 @@ def analyze_reference(scene, index):
         data.update(silhouette=fit['status'], outlineIoU=[round(c['iou'], 4) for c in fit['candidates']])
     else:
         rank = rank_cameras(v, f, image, fit)
+    if rank['status'] == 'ambiguous' and rank['reason'] in {
+            'inner_landmarks_do_not_support_a_pose', 'inner_landmarks_tied'}:
+        # Alpha alone cannot tell the front from the back. Fit only the rim,
+        # then remeasure the independent depth and normal boundaries inside it.
+        trial = refine_contours(v, f, image, fit)
+        report = trial['contourRefinement']
+        data['refinement'] = dict(reason=report['reason'], originalDecision=rank['reason'],
+                                  refinedCandidates=report.get('refinedCandidates', 0))
+        if report['reason'] == 'refined' and data['refinement']['refinedCandidates'] > 0:
+            rank = rank_cameras(v, f, image, trial)
+            fit = trial
+            data['refinement']['originalOutlineIoU'] = data['outlineIoU']
+            data['outlineIoU'] = [round(c['iou'], 4) for c in fit['candidates']]
     if rank['status'] != 'ok' or rank['winner'] is None:
         return Review(dict(data, reason=rank['reason']))
     candidate = fit['candidates'][rank['winner']]

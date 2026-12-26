@@ -73,6 +73,35 @@ class PhotoReviewTests(unittest.TestCase):
         self.assertIsNone(review.face_colors)
         self.assertIsNone(review.image)
 
+    def test_refitted_outline_cannot_break_an_internal_tie_on_its_own(self):
+        tied = dict(status='ambiguous', winner=None, reason='inner_landmarks_tied')
+        refined = dict(self.fit, contourRefinement=dict(reason='refined', refinedCandidates=2))
+        with patch('cym_photo_review.fit_reference', return_value=self.fit), \
+             patch('cym_photo_review.rank_cameras', return_value=tied) as rank, \
+             patch('cym_photo_review.refine_contours', return_value=refined) as refine:
+            review = analyze_reference(self.s, 0)
+            self.assertEqual(rank.call_count, 2)
+            self.assertIs(rank.call_args.args[-1], refined)
+            self.assertEqual(refine.call_count, 1)
+            self.assertEqual(review.data['status'], 'abstain')
+            self.assertEqual(review.data['reason'], tied['reason'])
+            self.assertIsNone(review.face_colors)
+
+    def test_rerank_selects_the_second_pose_only_after_interior_support(self):
+        rejected = dict(status='ambiguous', winner=None, reason='inner_landmarks_do_not_support_a_pose')
+        trusted = dict(status='ok', winner=1, reason='distinct_inner_geometry_matches_reference')
+        refined = dict(self.fit, contourRefinement=dict(reason='refined', refinedCandidates=2))
+        with patch('cym_photo_review.fit_reference', return_value=self.fit), \
+             patch('cym_photo_review.rank_cameras', side_effect=[rejected, trusted, trusted]), \
+             patch('cym_photo_review.refine_contours', return_value=refined) as refine:
+            review = analyze_reference(self.s, 0)
+            control = analyze_reference(self.s, 0)
+            self.assertEqual(refine.call_count, 1)
+            self.assertEqual(review.data['chosen'], 2)
+            self.assertEqual(review.data['refinement']['originalDecision'], rejected['reason'])
+            self.assertNotIn('refinement', control.data)
+            np.testing.assert_array_equal(review.face_colors, control.face_colors)
+
     def test_opaque_reference_stays_available_to_the_model(self):
         Image.new('RGB', (80, 80), (120, 100, 95)).save(self.s.references[0])
         review = analyze_reference(self.s, 0)
