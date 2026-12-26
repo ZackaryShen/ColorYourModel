@@ -270,6 +270,10 @@ class Scene:
                 from cym_piece_row_review import partition_piece_row
                 result = partition_piece_row(self, **params)
                 params = deepcopy(params)
+            elif operation == 'gap_assign':
+                from cym_gap_review import apply_gap_assignment
+                result = apply_gap_assignment(self, **params)
+                params = deepcopy(params)
             elif operation == 'panel_cuts':
                 from cym_panel_review import partition_panels
                 result = partition_panels(self, **params)

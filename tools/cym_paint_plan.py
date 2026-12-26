@@ -20,6 +20,19 @@ from cym_relief_review import relief_candidates
 from cym_topology import read_topology
 
 
+GAP_REVIEW = """Review missing surfaces in the existing named preview. Call inspect_gaps()
+and inspect_unassigned. Rotate the whole object in named and gaps mode to understand
+the pose and physical boundaries. Focus on the largest islands with named neighbors.
+For each plausible island call rotate_model with its suggestedViews (unfiltered),
+then inspect_gaps(candidate, view_ids) with 2–4 current views. Change angle if occluded.
+The color overlay shows contact, not part identity. Check the whole island. A long seam
+can be a cuff, collar, joint or neighboring part. Do not assign by majority contact or
+nearest name. Compare the shape on both sides of each seam in multiple views.
+Only use assign_gap(proposal, target) if one readyTarget clearly continues the same part
+throughout. Leave ambiguous, occluded or mixed islands unclaimed. No other changes except
+undo. Refresh the menu and cameras after every edit. Check for spills in two final
+unfiltered named views at least 30 degrees apart. Explain any remaining ambiguity."""
+
 RELIEF = """The named starting point is a coarse first pass. Inspect closed thin objects for true
 raised decoration. Use inspect_regions for scale and location, then use inspect_terraces
 with two to four actual unfiltered views, 30+ degrees apart, showing the raised face.
@@ -328,6 +341,21 @@ def _verify_connections(original_names, scene, preview, trace, check):
         raise ValueError('Inspect every proposed support junction before submitting')
 
 
+def _gap_check(mesh, prior):
+    from cym_gap_review import inspect_gaps
+    menu, _ = inspect_gaps(Scene(mesh, prior=prior))
+    return dict(menu['diagnostics'], adjacent=sum(bool(row['neighbors']) for row in menu['candidates']))
+
+
+def _verify_gaps(initial_names, scene, preview, trace):
+    if (scene.names != initial_names
+            or any(step['operation'] not in ('gap_assign', 'undo') for step in preview['steps'])):
+        raise ValueError('Only reviewed islands may move to existing named neighbors')
+    if not any(call['tool'] == 'inspect_gaps' and call['status'] == 'completed'
+               and call['arguments'].get('candidate') is None for call in trace['calls']):
+        raise ValueError('Inspect the residual island menu before submitting')
+
+
 def _structure_check(mesh, prior):
     from cym_island_review import piece_summary
     from cym_panel_review import panel_summary
@@ -378,7 +406,7 @@ def _resume_stages(folder, manifest):
         if item['status'] != 'verified':
             break
         name = item['stage']
-        if name in rows or name not in ('base', 'connections', 'relief', 'details', 'structure',
+        if name in rows or name not in ('base', 'connections', 'gaps', 'relief', 'details', 'structure',
                                         'local', 'assembly', 'family'):
             raise ValueError('Invalid stage history')
         rows[name] = item
@@ -412,7 +440,7 @@ def _resume_stage(folder, path, row, expected):
 
 def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=None,
                timeout=1200, relief=True, review_colors=False, review_structure=False,
-               review_connections=False, review_local=False, resume_from=None, runner=run):
+               review_connections=False, review_gaps=False, review_local=False, resume_from=None, runner=run):
     """Run the fixed stages once each. Never publish an unverified or one-sided result."""
     source = Path(source).resolve(strict=True)
     directory = Path(directory).resolve()
@@ -476,7 +504,7 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
             path = directory / name
             grouping = name in ('assembly', 'family')
             task = {'base': ADAPTIVE, 'relief': RELIEF, 'structure': STRUCTURE_REVIEW,
-                    'local': LOCAL_REVIEW}.get(name, '')
+                    'local': LOCAL_REVIEW, 'gaps': GAP_REVIEW}.get(name, '')
             if name == 'connections':
                 task = CONNECTION_REVIEW + json.dumps(manifest['connectionCheck']['receivers'])
             if name == 'details':
@@ -512,6 +540,8 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
                     raise ValueError('Grouping changed the immutable leaves')
                 if name == 'connections':
                     _verify_connections(initial_names, scene, doc, trace, manifest['connectionCheck'])
+                if name == 'gaps':
+                    _verify_gaps(initial_names, scene, doc, trace)
                 if name == 'relief':
                     _verify_relief(Scene(mesh, prior=base), doc)
                 if name == 'details':
@@ -545,6 +575,10 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
             check = manifest['connectionCheck'] = _connection_check(mesh, prior)
             if check['receivers']:
                 prior = stage('connections', prior)
+        if review_gaps:
+            check = manifest['gapCheck'] = _gap_check(mesh, prior)
+            if check['adjacent']:
+                prior = stage('gaps', prior)
         keep_parts = None
         if relief:
             manifest['relief'] = _relief_candidates(mesh, prior)
@@ -598,6 +632,8 @@ def main():
                      help='Review stable color and fold splits on the first supported reference')
     cli.add_argument('--review-connections', action='store_true',
                      help='Check continuous tube ends before grouping or splitting the original parts')
+    cli.add_argument('--review-gaps', action='store_true',
+                     help='Check contiguous unclaimed surfaces against neighboring parts before splitting')
     cli.add_argument('--review-structure', action='store_true',
                      help='Review folded supports, working faces and individual repeated parts')
     cli.add_argument('--review-local', action='store_true',

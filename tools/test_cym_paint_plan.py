@@ -84,6 +84,17 @@ class PaintPlanTests(unittest.TestCase):
                                           candidate=menu['candidates'][0]['candidate'])
                     self.assertTrue(check['ready'])
                     await request('extend_tube', proposal=check['proposal'])
+            elif path.name == 'gaps':
+                await request('inspect_unassigned')
+                if self.corrupt != 'skip-menu':
+                    menu = await request('inspect_gaps')
+                    item = menu['candidates'][0]
+                    ids = [(await request('rotate_model', azimuth=a, elevation=60, mode='gaps'))['view_id']
+                           for a in (0, 115)]
+                    check = await request('inspect_gaps', candidate=item['candidate'], view_ids=ids)
+                    self.assertIn(6, check['readyTargets'])
+                    if self.corrupt != 'abstain':
+                        await request('assign_gap', proposal=check['proposal'], target=6)
             elif path.name == 'local':
                 if self.corrupt != 'skip-menu':
                     await request('inspect_panel_cuts', label=1, feature='fittings')
@@ -110,7 +121,7 @@ class PaintPlanTests(unittest.TestCase):
                 await request('propose_parts')
                 await request('claim_regions', groups={'Foot': [1], 'Panel': [2], 'Handle': [3]})
             await request('inspect_regions')
-            for azimuth in [20, 120]:
+            for azimuth in [20, 21 if path.name == 'gaps' and self.corrupt == 'one-side' else 120]:
                 await request('rotate_model', azimuth=azimuth, elevation=35,
                               mode='grouped' if organize_only else 'named')
             await request('submit_preview', revision=scene.revision, rationale='Checked')
@@ -141,6 +152,44 @@ class PaintPlanTests(unittest.TestCase):
     def run_plan(self, dest=None):
         with patch('cym_solid.solid_profile'):
             return paint_plan(self.mesh, dest or self.dest, runner=self.explore)
+
+    def test_gap_review_has_evidence_and_starts_both_groupings_from_checked_leaves(self):
+        from test_cym_gap_geometry import _fixture
+        v, f, labels = _fixture()
+        labels[labels == 9] = 11
+        mesh, prior = self.root / 'islands', self.root / 'named.json'
+        mesh.mkdir()
+        v.astype('<f4').tofile(mesh / 'v')
+        f.astype('<u4').tofile(mesh / 'f')
+        np.ones(len(f), dtype='<u4').tofile(mesh / 'labels')
+        _write(prior, dict(meshSha256=Scene(mesh).fingerprint, labels=labels.tolist(),
+                           names={6: 'Top', 11: 'Side'}))
+        options = dict(review_gaps=True, prior=prior, runner=self.explore, relief=False)
+        result = paint_plan(mesh, self.dest, **options)
+        self.assertEqual([s['stage'] for s in result['stages']], ['gaps', 'assembly', 'family'])
+        self.assertEqual(result['gapCheck']['adjacent'], 1)
+        expected = labels.copy()
+        expected[:2] = 6
+        for stage in ('gaps', 'assembly', 'family'):
+            after = Scene(mesh, prior=self.dest / stage / 'preview.json')
+            np.testing.assert_array_equal(after.regions.labels, expected)
+            self.assertEqual(after.names, {6: 'Top', 11: 'Side'})
+        replay = paint_plan(mesh, self.root / 'replay', resume_from=self.dest, **options)
+        self.assertTrue(all(stage['replayed'] for stage in replay['stages']))
+        self.corrupt = 'abstain'
+        paint_plan(mesh, self.root / 'abstain', **options)
+        unmodified = Scene(mesh, prior=self.root / 'abstain' / 'family' / 'preview.json')
+        np.testing.assert_array_equal(unmodified.regions.labels, labels)
+        for problem, message in [('skip-menu', 'island menu'), ('one-side', 'unfiltered named')]:
+            self.corrupt = problem
+            with self.assertRaisesRegex(ValueError, message):
+                paint_plan(mesh, self.root / problem, **options)
+
+    def test_gap_review_does_not_call_a_model_for_an_already_named_mesh(self):
+        with patch('cym_solid.solid_profile'):
+            result = paint_plan(self.mesh, self.dest, review_gaps=True, runner=self.explore, relief=False)
+        self.assertEqual(result['gapCheck']['adjacent'], 0)
+        self.assertEqual([stage['stage'] for stage in result['stages']], ['base', 'assembly', 'family'])
 
     def test_local_review_can_keep_a_white_model_intact_and_resume(self):
         options = dict(runner=self.explore, relief=False, review_local=True)
@@ -307,9 +356,10 @@ class PaintPlanTests(unittest.TestCase):
 
     def test_cli_passes_repeatable_references(self):
         with patch('sys.argv', ['cym_paint_plan', 'in.json', 'out', '--reference', 'a.png',
-                                '--reference', 'b.png', '--review-structure']), patch('cym_paint_plan.paint_plan',
+                                '--reference', 'b.png', '--review-structure', '--review-gaps']), patch('cym_paint_plan.paint_plan',
                                                                return_value={}) as execute:
             with patch('builtins.print'):
                 main()
         self.assertEqual(execute.call_args.kwargs['references'], [Path('a.png'), Path('b.png')])
         self.assertTrue(execute.call_args.kwargs['review_structure'])
+        self.assertTrue(execute.call_args.kwargs['review_gaps'])

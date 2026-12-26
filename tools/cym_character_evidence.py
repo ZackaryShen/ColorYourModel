@@ -116,6 +116,7 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
     color_receipt, color_edits = None, []
     piece_receipt, piece_edits = None, []
     row_receipt, row_edits, row_camera_args = None, [], {}
+    gap_receipt, gap_edits, gap_checks = None, [], []
     panel_receipt, panel_edits = None, []
     tube_receipt, tube_edits = None, []
     detail_receipt, detail_edits, detail_cameras = None, [], {}
@@ -134,6 +135,8 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
         if tool in CHANGES:
             revision += 1
             check_edit(preview['steps'], revision, tool, args, data, required=receipts is not None)
+            if tool != 'assign_gap':
+                gap_receipt = None
         if tool == 'inspect_terraces':
             terrace_receipt = None
             if data.get('proposal') and image:
@@ -184,6 +187,17 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             from cym_island_review import verify_edit
             piece_edits.append(verify_edit(piece_receipt, args, data))
             piece_receipt = None
+        elif tool == 'inspect_gaps':
+            gap_receipt = None
+            if data.get('proposal') and image:
+                from cym_gap_review import verify_review
+                gap_receipt = verify_review(current_views, args, data, result,
+                                            camera_arguments=row_camera_args)
+                measured = True
+        elif tool == 'assign_gap':
+            from cym_gap_review import verify_edit
+            gap_edits.append(verify_edit(gap_receipt, args, data))
+            gap_receipt = None
         elif tool == 'inspect_piece_rows':
             row_receipt = None
             if data.get('proposal') and image:
@@ -214,6 +228,9 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             direction = _direction(data)
             if direction is not None:
                 if data.get('view_id') and data.get('filtered') is False:
+                    if (gap_edits and data.get('revision') == preview['revision']
+                            and data.get('mode') == 'named' and args.get('mode') == 'named'):
+                        gap_checks.append(direction)
                     current_views[data['view_id']] = (data.get('revision'), direction)
                     detail_cameras[data['view_id']] = data['camera']
                     row_camera_args[data['view_id']] = args
@@ -265,6 +282,10 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
         raise ValueError('Replayed pieces differ from the inspected native components')
     if row_edits != [step for step in preview.get('steps', []) if step['operation'] == 'piece_row_split']:
         raise ValueError('Replayed piece rows differ from the inspected spatial order')
+    if gap_edits != [step for step in preview.get('steps', []) if step['operation'] == 'gap_assign']:
+        raise ValueError('Replayed gaps differ from the reviewed islands or destinations')
+    if gap_edits and not any(a @ b <= np.cos(np.pi / 6) + 1e-7 for a in gap_checks for b in gap_checks):
+        raise ValueError('Check the final gap assignment in two unfiltered named views 30 degrees apart')
     if panel_edits != [step for step in preview.get('steps', []) if step['operation'] == 'panel_cuts']:
         raise ValueError('Replayed panel cuts differ from the inspected surfaces')
     if tube_edits != [step for step in preview.get('steps', []) if step['operation'] == 'tube_extension']:

@@ -295,6 +295,23 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         server.add_tool(rename_regions, annotations=EDIT)
 
     @server.tool(annotations=EDIT)
+    def assign_gap(proposal: str, target: Index) -> dict:
+        """Assign the entire inspected unclaimed island to a named neighbor in readyTargets.
+        Choose by surface continuity and part identity, never by contact length alone.
+        Recheck in named views and undo if the join crosses an actual part boundary."""
+        from cym_gap_review import assign_gap as accept
+        return accept(scene, proposal, target)
+
+    @server.tool(annotations=READ, structured_output=False)
+    def inspect_gaps(candidate: str | None = None, view_ids: list[str] | None = None):
+        """List unclaimed surface islands and adjacent names. For one candidate, supply its
+        token and two to four current unfiltered views. Inspect the entire island, seam
+        and surrounding parts. readyTargets establish visibility only, not identity."""
+        from cym_gap_review import inspect_gaps as inspect
+        data, images = inspect(scene, candidate, view_ids)
+        return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
+
+    @server.tool(annotations=EDIT)
     def absorb_gaps(view_id: str, target: Index, polygon: list[tuple[Index, Index]]) -> dict:
         """Gather visible pink fragments into one EXISTING named label. Use an unfiltered
         gaps close-up, 3-64 ordered pixel [x,y] pairs. Only unnamed positive faces with
