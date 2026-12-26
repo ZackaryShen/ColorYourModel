@@ -233,6 +233,19 @@ Windows 可执行文件名为 `cym-native.exe`。请保留文件名，脚本据�
 
 ## 独立验收
 
+有独立逐面标注时，在模型提交预览后再运行以下命令。保留原生面序，标注文件和作者命名不交给模型进程。
+
+```sh
+"$PY" tools/score_cym_partitions.py white truth.npz run/preview.json \
+  --second-preview revised/preview.json > comparison.json
+```
+
+`truth.npz` 需含整数 `part_ids`，默认仅评正标签，可用等长布尔数组 `known_mask` 指明已知面。可加入字符串标量 `meshSha256` 校验网格和初始标签。缺少它时输出的 `truthFingerprintVerified` 为假，需另行核实面序。第二份预览可省略。
+
+- 每个标注实例对照一次可点击的完整选区，分别报告等部件平均和按面积加权的 IoU。严格一对一匹配用两侧有效区数的较大值作分母，同时惩罚漏分和拆碎。父组折叠后的结果单列。
+- 混区与过切统计已命名面的面积。边界按原生共边长度核对，只计恰有两个邻面且两侧标注已知的边。无分母时返回 `null`。未命名面占比、独立件和未焊合顶点会影响解释。
+- 指标只比较选区和标注的重合。名称是否合适需另查。命名覆盖率、最佳点击、严格一对一和手修总分分开报告。
+
 在模型进程之外运行 `python tools/score_cym_astra.py frozen.json jobs scored.json --edits verified-edits.json`。每个用例放在 `jobs/<name>`。输入沿用 `score_reference_partition.py` 的清单、参考图路径和 SHA-256。采用额外细分时，提前冻结 proposalMesh 和 proposalMeshSha256，必须和 geometry 逐顶点、逐面一致。评估始终用 geometry 计算纯几何对照。
 
 脚本将每个请求的 trace.json 与 events.jsonl 的原始 MCP 返回逐一比对，检查输入摘要、参考图、非空视角、有效测量和最终预览版本。独立改参记录需包含 sourceMesh、sourceEvidence、savedProject 和各自的 Sha256 后缀字段。未提供时保持待测。手修必须为同一操作者、平衡先后、两路逐区 IoU 均达 0.90 的实测。
