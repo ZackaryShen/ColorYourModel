@@ -1,4 +1,5 @@
 import { decodeMeshResponse } from "../utils/meshResponse";
+import { COMPACT_GROUP_FILL_MIN_FACES, decodeGroupFillResponse, type GroupFillResponse } from "../utils/groupFillResponse";
 import { invoke as rawInvoke } from "@tauri-apps/api/core";
 import { invokeTab, carryTabResult, isCurrentTabResult } from "../utils/tabCommand";
 import { useT, translateError } from "../i18n";
@@ -485,7 +486,7 @@ export function useTauriCommand() {
     return queueHistoryAction(async () => {
       if (!owned()) return;
       const state = useAppStore.getState();
-      if (!canFillPaintGroup(state)) return;
+      if (!canFillPaintGroup(state) || !state.meshData) return;
       if (availablePaintGroupLayer(paintGroupLayers(state.segments), state.paintGroupLayer) !== groupLayer) return;
       const members = new Set(state.segments.filter(s => paintGroupName(s, groupLayer) === groupName).map(s => s.id));
       if (members.size < 2 || members.size !== labels.length
@@ -498,8 +499,14 @@ export function useTauriCommand() {
         return;
       }
       try {
-        const result = await invoke<PaintResult>("fill_segments_paint", { labels, color, groupName, groupLayer });
-        if (!owned() || !isCurrentTabResult(result)) return;
+        const faceCount = state.meshData.faceCount;
+        const response = await invoke<GroupFillResponse>("fill_segments_paint", {
+          labels, color, groupName, groupLayer,
+          ...(faceCount >= COMPACT_GROUP_FILL_MIN_FACES ? { compact: true } : {}),
+        });
+        if (!owned() || !isCurrentTabResult(response) ||
+            useAppStore.getState().meshData?.faceCount !== faceCount) return;
+        const result = carryTabResult(response, decodeGroupFillResponse(response, faceCount, color));
         applyQueuedPaintResult(result);
         const current = useAppStore.getState();
         if (availablePaintGroupLayer(paintGroupLayers(current.segments), current.paintGroupLayer) === groupLayer) {

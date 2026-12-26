@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{
+    ipc::{InvokeResponseBody, Response},
+    State,
+};
 
 use crate::commands::mesh::AppState;
 use crate::mesh::face_colors::mix_color;
@@ -517,24 +520,81 @@ fn fill_paint_group(
 
 /// Fill the validated selection as a single undoable operation.
 #[tauri::command]
-pub fn fill_segments_paint(
+pub async fn fill_segments_paint(
     group_name: String,
     group_layer: Option<crate::threemf::paint_groups::GroupLayer>,
     labels: Vec<u32>,
     color: [u8; 4],
     tab_id: u64,
-    state: State<AppState>,
-) -> Result<PaintResult, String> {
-    let mut mesh_guard = state.lock_mesh(tab_id)?;
-    let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
-    let result = fill_paint_group(mesh, group_layer.unwrap_or_default(), &group_name, &labels, color)?;
+    compact: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Response, String> {
+    let state = AppState {
+        workspace: std::sync::Arc::clone(&state.workspace),
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        fill_segments_response(
+            &state,
+            tab_id,
+            group_layer.unwrap_or_default(),
+            &group_name,
+            &labels,
+            color,
+            compact.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn fill_segments_response(
+    state: &AppState,
+    tab_id: u64,
+    layer: crate::threemf::paint_groups::GroupLayer,
+    group_name: &str,
+    labels: &[u32],
+    color: [u8; 4],
+    compact: bool,
+) -> Result<Response, String> {
+    let (result, face_count) = {
+        let mut mesh_guard = state.lock_mesh(tab_id)?;
+        let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
+        let face_count = compact
+            .then(|| u32::try_from(mesh.faces.len()))
+            .transpose()
+            .map_err(|_| "Too many faces for a compact group fill")?;
+        let result = fill_paint_group(mesh, layer, group_name, labels, color)?;
+        mesh_guard.commit_if(!result.updated_faces.is_empty());
+        (result, face_count)
+    };
     log::info!(
         "[cmd:fill_segments_paint] labels={} faces={}",
         labels.len(),
         result.updated_faces.len()
     );
-    mesh_guard.commit_if(!result.updated_faces.is_empty());
-    Ok(result)
+    if let Some(face_count) = face_count {
+        Ok(Response::new(compact_fill_patch(result, face_count, color)))
+    } else {
+        let json = serde_json::to_string(&result).map_err(|e| e.to_string())?;
+        Ok(Response::new(InvokeResponseBody::Json(json)))
+    }
+}
+
+/// CYMF v1: magic, version, flags, two reserved bytes, LE counts, RGBA,
+/// then a native face bitmap with the earliest face in the least-significant bit.
+fn compact_fill_patch(result: PaintResult, face_count: u32, color: [u8; 4]) -> Vec<u8> {
+    const HEADER_SIZE: usize = 20;
+    let mut bytes = Vec::with_capacity(HEADER_SIZE + (face_count as usize).div_ceil(8));
+    bytes.extend_from_slice(b"CYMF");
+    bytes.extend_from_slice(&[1, u8::from(result.has_projection_paint), 0, 0]);
+    bytes.extend_from_slice(&face_count.to_le_bytes());
+    bytes.extend_from_slice(&(result.updated_faces.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&color);
+    bytes.resize(HEADER_SIZE + (face_count as usize).div_ceil(8), 0);
+    for face in result.updated_faces {
+        bytes[HEADER_SIZE + face as usize / 8] |= 1 << (face % 8);
+    }
+    bytes
 }
 
 /// One row of the colour panel's "used colours" section (issue #23).
@@ -1357,6 +1417,86 @@ mod fill_segments_tests {
         let family = fill_paint_group(&mut m, GroupLayer::Family, "Rotor", &[1, 3], [15, 93, 35, 255]).unwrap();
         assert_eq!(family.updated_faces, vec![0, 2]);
         assert_eq!(m.history.undo_depth(), 2);
+    }
+
+    #[test]
+    fn compact_group_fill_preserves_tab_and_history_semantics() {
+        use crate::threemf::paint_groups::{GroupLayer, PaintGroup, PaintGroups};
+        use tauri::ipc::IpcResponse;
+
+        let state = AppState::new();
+        let mut mesh = two_region_mesh();
+        mesh.segment_labels = vec![1, 3, 0, 2];
+        mesh.paint_groups = Some(PaintGroups::seal(&mesh, vec![PaintGroup {
+            name: "Rotor".into(),
+            members: vec![1, 2],
+        }]).unwrap());
+        mesh.projection_faces.insert(1);
+        let original = mesh.face_colors.clone();
+        let (inactive, active, revision) = {
+            let mut workspace = state.workspace.lock().unwrap();
+            let inactive = workspace.append(two_region_mesh(), "Other".into()).unwrap();
+            let active = workspace.append(mesh, "Rotor".into()).unwrap();
+            workspace.tabs[1].dirty = false;
+            (inactive, active, workspace.edit_revision)
+        };
+        let color = [15, 93, 35, 77];
+        let fill = |tab, compact| {
+            fill_segments_response(&state, tab, GroupLayer::Assembly, "Rotor", &[2, 1], color, compact)
+        };
+        assert!(fill(inactive, true).is_err());
+        let InvokeResponseBody::Raw(bytes) = fill(active, true).unwrap().body().unwrap() else {
+            panic!("expected raw IPC response");
+        };
+        assert_eq!(
+            bytes,
+            [b'C', b'Y', b'M', b'F', 1, 1, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0,
+             15, 93, 35, 77, 0b0000_1001]
+        );
+
+        let InvokeResponseBody::Raw(no_op) = fill(active, true).unwrap().body().unwrap() else {
+            panic!("expected raw no-op");
+        };
+        assert_eq!(&no_op[12..16], &[0; 4]);
+        assert_eq!(no_op[20], 0);
+
+        let mut workspace = state.workspace.lock().unwrap();
+        assert_eq!(workspace.edit_revision, revision + 1);
+        assert!(workspace.tabs[1].dirty);
+        assert_eq!(workspace.tabs[0].mesh.as_ref().unwrap().face_colors, original);
+        let active_mesh = workspace.tabs[1].mesh.as_mut().unwrap();
+        assert_eq!(active_mesh.face_colors, vec![color, original[1], original[2], color]);
+        assert_eq!(active_mesh.history.undo_depth(), 1);
+        active_mesh.history.jump_to(0, &mut active_mesh.face_colors, &mut active_mesh.segment_labels);
+        assert_eq!(active_mesh.face_colors, original);
+        assert!(active_mesh.active_group_layer(GroupLayer::Assembly).is_some());
+        drop(workspace);
+
+        let InvokeResponseBody::Json(json) = fill(active, false).unwrap().body().unwrap() else {
+            panic!("expected legacy JSON");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+            serde_json::json!({
+                "updatedFaces":[0,3], "updatedColors":[color,color], "hasProjectionPaint":true,
+            })
+        );
+    }
+
+    #[test]
+    fn compact_fill_bitmap_uses_native_face_count_and_zero_padding() {
+        let face_count = 3_000_003u32;
+        let color = [1, 2, 3, 4];
+        let patch = compact_fill_patch(PaintResult {
+            updated_faces: vec![0, 7, 8, face_count - 1],
+            updated_colors: vec![color; 4],
+            has_projection_paint: false,
+        }, face_count, color);
+        assert_eq!(patch.len(), 375_021);
+        assert_eq!(&patch[8..12], &face_count.to_le_bytes());
+        assert_eq!(&patch[20..22], &[0b1000_0001, 1]);
+        assert_eq!(patch[patch.len()-1], 0b100);
+        assert!(patch[22..patch.len()-1].iter().all(|&value| value == 0));
     }
 
     #[test]
