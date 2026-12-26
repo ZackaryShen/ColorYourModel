@@ -48,7 +48,7 @@ def _surface(v, f, selection, obs, scale, pairs):
     )
 
 
-def _cut(s, foreground, penalty, unseen_cost):
+def _cut(s, foreground, penalty, unseen_cost, *, fixed_background=None):
     """Source and sink compete across opposite manifold edges of one parent."""
     n = len(s.ids)
     # Surface area and shared edge lengths are in the fitted camera's pixel units.
@@ -56,6 +56,10 @@ def _cut(s, foreground, penalty, unseen_cost):
     edge = penalty * s.length * (0.05 + 0.95 / (1 + (s.angle / 20.0) ** 3))
     observed = np.minimum(s.area, 0.5 * s.area + 0.65 * s.hits)
     unary = np.where(s.colors == 0, -unseen_cost * s.area, np.where(foreground, observed, -observed))
+    if fixed_background is not None:
+        # A locked rim cannot be made cheaper by removing all its incident edges.
+        incident = np.bincount(s.left, weights=edge, minlength=n) + np.bincount(s.right, weights=edge, minlength=n)
+        unary[fixed_background] = -(1 + incident[fixed_background])
     pos, neg = np.flatnonzero(unary > 0), np.flatnonzero(unary < 0)
     rows = np.r_[s.left, s.right, np.full(len(pos), n), neg]
     cols = np.r_[s.right, s.left, pos, np.full(len(neg), n + 1)]
@@ -167,7 +171,7 @@ def _contrasts(labels, obs, palette, names):
     radix = len(rgb)
     ids, inv = np.unique(labels[valid].astype(np.int64) * radix + obs.colors[valid], return_inverse=True)
     hist = {}
-    for pair, count in zip(ids, np.bincount(inv.ravel(), weights=obs.samples[valid])):
+    for pair, count in zip(ids, np.bincount(inv.ravel(), weights=obs.samples[valid]), strict=True):
         parent, color = divmod(int(pair), radix)
         if parent in names:
             hist.setdefault(parent, {})[color] = int(count)
@@ -190,6 +194,68 @@ def _contrasts(labels, obs, palette, names):
             preferred = max(choices)
             options.append((preferred[0], parent, preferred[-1]))
     return sorted(options, key=lambda row: (-row[0], row[1]))
+
+
+def _local_candidate(s, rim, accepted, total_area):
+    foreground = np.isin(s.colors, accepted)
+    if np.any(foreground & rim) or total_area <= 0:
+        return None
+    collar = rim.copy()
+    collar[s.left[rim[s.right]]] = True
+    collar[s.right[rim[s.left]]] = True
+
+    def solve(perimeter, unseen):
+        result = _cut(s, foreground, perimeter, unseen, fixed_background=rim)
+        result = _supported(s, result, foreground)
+        if result[collar].any():
+            return np.zeros_like(result)
+        return result
+
+    # The local path intentionally tolerates less unseen area than the full
+    # solver. Cross-check the cut with a shorter reach and larger unknown cost.
+    first = solve(0.70, 0.10)
+    row = _evaluate(s, accepted, foreground, first, lambda: solve(0.55, 0.125))
+    if row is None or row['observedFraction'] < 0.5:
+        return None
+    fraction = float(s.area[first].sum() / total_area)
+    if not 0.01 <= fraction <= 0.5:
+        return None
+    row.update(method='local_surface_cut', areaFraction=fraction, graphFaces=len(s.ids))
+    return row
+
+
+def _large_parents(v, f, labels, obs, scale, options, budget, pairs):
+    from cym_photo_patch import accent_colors, neighborhood, scaled_area
+
+    area = None
+    skipped, candidates = [], []
+    for _, parent, colors in options:
+        selection = labels == parent
+        if (budget <= 0 or len(candidates) >= _MAX_CANDIDATES or selection.sum() <= _MAX_GRAPH
+                or len(f) > 2_500_000):
+            skipped.append(parent)
+            continue
+        accents = accent_colors(selection, obs, colors)
+        seeds = selection & np.isin(obs.colors, accents)
+        limit = min(_MAX_GRAPH, budget)
+        if np.count_nonzero(seeds) > limit or obs.samples[seeds].sum() < _MIN_PIXELS:
+            skipped.append(parent)
+            continue
+        if pairs is None:
+            pairs = native_manifold_edges(f)
+        if area is None:
+            area = scaled_area(v, f, scale)
+        section = neighborhood(v, f, pairs, selection, seeds, scale, area, limit)
+        if section is None:
+            skipped.append(parent)
+            continue
+        within, rim = section
+        s = _surface(v, f, within, obs, scale, pairs)
+        budget -= len(s.ids)
+        row = _local_candidate(s, rim, accents, area[selection].sum())
+        if row is not None:
+            candidates.append(dict(parent=parent, **row))
+    return candidates, skipped
 
 
 def color_candidates(v, f, labels, names, obs, palette, scale):
@@ -226,4 +292,9 @@ def color_candidates(v, f, labels, names, obs, palette, scale):
         row = _candidate(mesh, accepted)
         if row is not None:
             candidates.append(dict(parent=parent, **row))
+    # Preserve prior proposal IDs and digests when a full-parent cut already exists.
+    if not candidates and skipped:
+        pending = [opt for opt in options if opt[1] in skipped]
+        candidates, skipped = _large_parents(v.astype(float, copy=False), f, labels, obs, scale,
+                                             pending, budget, pairs)
     return dict(candidates=candidates, skippedBudget=skipped, contrastingParents=len(options))
