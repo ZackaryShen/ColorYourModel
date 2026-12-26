@@ -5,6 +5,12 @@ from functools import cached_property
 from hashlib import blake2s
 
 import numpy as np
+from cym_dome_topology import (
+    DomeTopologyBudget,
+    compact_topology,
+    contracted_levels,
+    foreign_seams,
+)
 from cym_fit_geometry import (
     _basis,
     _camera,
@@ -22,6 +28,8 @@ from scipy.spatial import ConvexHull, QhullError
 _MAX_NATIVE_FACES = 2_000_000
 _MAX_VERTICES = 2_700_000
 _MAX_PARENT_FACES = 240_000
+_MAX_LARGE_PARENT_FACES = 800_000
+_MAX_LARGE_SEEDS = 240
 _MAX_SEEDS_PER_SCALE = 34
 _MAX_OPTIONS = 16
 _CREASE_LEVELS = (52, 48, 43, 39, 35, 32, 29, 26, 23, 20)
@@ -45,6 +53,7 @@ class _Scope:
     labels: np.ndarray
     ids: np.ndarray
     parent: int
+    compact: bool = False
 
     @cached_property
     def adjacent_diameters(self):
@@ -62,6 +71,8 @@ class _Scope:
     @cached_property
     def outside(self):
         """Indexed manifold connections supply evidence, never selectable faces."""
+        if self.compact:
+            return foreign_seams(self.v, self.f, self.labels, self.ids, self.parent)
         a, b = native_manifold_edges(self.f)
         from_a, from_b = self.labels[a // 3] == self.parent, self.labels[b // 3] == self.parent
         cross = from_a != from_b
@@ -318,7 +329,18 @@ def _dome(scope, mesh, keep, signed):
     return ids, facts
 
 
-def _competitive_seeds(mesh, signed):
+def _seed_shape(size, perimeter, support):
+    return (size >= 9) & (perimeter > 0) & (support >= 0.35 * perimeter)
+
+
+def _admitted_regions(possible, mass, perimeter, support, low, high):
+    eligible = np.flatnonzero(possible & (mass >= low) & (mass <= high) & (mass > 0.021 * perimeter**2))
+    priorities = support[eligible] / perimeter[eligible]
+    order = np.lexsort((-mass[eligible], -priorities))[:_MAX_SEEDS_PER_SCALE]
+    return eligible[order]
+
+
+def _competitive_seeds(mesh, signed, *, large=False):
     area = mesh.area.sum()
     low, high = 0.000055 * area, 0.041 * area
     # Prior labels can already surround the entire feature at its native
@@ -337,6 +359,15 @@ def _competitive_seeds(mesh, signed):
     order = np.argsort(-component_mass[independent], kind="stable")[:_MAX_SEEDS_PER_SCALE]
     yield from (mesh.shell == part for part in independent[order])
     for levels, angle in ((_CREASE_LEVELS, np.abs(signed)), (_CONCAVITY_LEVELS, -signed)):
+        if large:
+            for components, mass, possible, perimeter, support in contracted_levels(
+                mesh, signed, levels, angle, high, _seed_shape
+            ):
+                yield from (
+                    components == key
+                    for key in _admitted_regions(possible, mass, perimeter, support, low, high)
+                )
+            continue
         for threshold in levels:
             edges = angle <= threshold
             components = _components(len(mesh.faces), mesh.a[edges], mesh.b[edges])
@@ -350,17 +381,10 @@ def _competitive_seeds(mesh, signed):
                 adjacency, weights=np.tile(length * (signed[cut] < -19.0), 2), minlength=len(size)
             )
             mass = np.bincount(components, weights=mesh.area)
-            eligible = np.flatnonzero(
-                (size >= 9)
-                & (mass >= low)
-                & (mass <= high)
-                & (perimeter > 0)
-                & (support >= 0.35 * perimeter)
-                & (mass > 0.021 * perimeter**2)
+            possible = _seed_shape(size, perimeter, support)
+            yield from (
+                components == key for key in _admitted_regions(possible, mass, perimeter, support, low, high)
             )
-            priorities = support[eligible] / perimeter[eligible]
-            order = np.lexsort((-mass[eligible], -priorities))[:_MAX_SEEDS_PER_SCALE]
-            yield from (components == key for key in eligible[order])
 
 
 def _repeat_counts(rows):
@@ -391,25 +415,35 @@ def propose_domed_candidates(vertices, faces, labels, *, parent):
     v, f, labels, _ = _inputs(vertices, faces, labels, parent)
     own = labels == parent
     count = int(own.sum())
-    if not 22 <= count <= _MAX_PARENT_FACES:
+    if not 22 <= count <= _MAX_LARGE_PARENT_FACES:
         return [], {"status": "parent_face_budget_or_empty", "activeFaces": count}
+    large = count > _MAX_PARENT_FACES
     ids = np.flatnonzero(own).astype(np.uint32)
-    scope = _Scope(v, f, labels, ids, parent)
-    mesh = _topology(v, f, own)
+    scope = _Scope(v, f, labels, ids, parent, compact=large)
+    mesh = (compact_topology if large else _topology)(v, f, own)
     if mesh.area.sum() <= 0:
         return [], {"status": "no_positive_area", "activeFaces": count}
     center = np.average(mesh.centers, weights=mesh.area, axis=0)
     mesh.size = float(2 * np.linalg.norm(v[np.unique(mesh.faces)] - center, axis=1).max())
     angle = np.degrees(np.arctan2(mesh.folds, mesh.cosine))
     candidates, seen = [], set()
-    for keep in _competitive_seeds(mesh, angle):
-        token = blake2s(np.packbits(keep).data, digest_size=12).digest()
-        if token in seen:
-            continue
-        seen.add(token)
-        found = _dome(scope, mesh, keep, angle)
-        if found is not None:
-            candidates.append(found)
+    try:
+        for keep in _competitive_seeds(mesh, angle, large=large):
+            token = blake2s(np.packbits(keep).data, digest_size=12).digest()
+            if token in seen:
+                continue
+            if large and len(seen) >= _MAX_LARGE_SEEDS:
+                return [], {
+                    "status": "large_verification_budget",
+                    "activeFaces": count,
+                    "distinctSeeds": len(seen),
+                }
+            seen.add(token)
+            found = _dome(scope, mesh, keep, angle)
+            if found is not None:
+                candidates.append(found)
+    except DomeTopologyBudget:
+        return [], {"status": "large_topology_budget", "activeFaces": count}
     ranked, removed = [], 0
     for native, facts in sorted(candidates, key=lambda row: (-row[1]["geometryScore"], int(row[0][0]))):
         if any(
