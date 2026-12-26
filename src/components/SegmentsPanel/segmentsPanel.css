@@ -1,0 +1,27 @@
+.cym-segment-group-list {
+  max-height: clamp(180px, 38vh, 270px);
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  scrollbar-color: var(--text-2, #bbbbbb) var(--bg-elevated, #3a3a3a);
+  scrollbar-width: thin;
+}
+
+.cym-segment-group-list::-webkit-scrollbar {
+  width: 8px;
+}
+
+.cym-segment-group-list::-webkit-scrollbar-track {
+  background: var(--bg-elevated, #3a3a3a);
+  border-radius: 4px;
+}
+
+.cym-segment-group-list::-webkit-scrollbar-thumb {
+  background: var(--text-2, #bbbbbb);
+  border-radius: 4px;
+}
+
+.cym-segment-group-scroll-hint {
+  padding: 4px 4px 0;
+  color: var(--text-2, #bbbbbb);
+  font-size: 11px;
+}

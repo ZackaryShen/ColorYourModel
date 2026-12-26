@@ -222,14 +222,13 @@ export function useMesh() {
   }, []);
 
   const updateFaceColors = useCallback(
-    (updatedFaces: number[], updatedColors: number[][]) => {
-      if (!geometryRef.current) {
-        log.warn("useMesh", "updateFaceColors: no geometry ref");
-        return;
-      }
-
-      const colorAttr = geometryRef.current.getAttribute("color") as THREE.Float32BufferAttribute;
-      if (!colorAttr) return;
+    (updatedFaces: number[], updatedColors: number[][], keepSegmentPreview = false) => {
+      const state = useAppStore.getState();
+      const segmentPreview = keepSegmentPreview && state.segmentView
+        && state.meshData?.segmentLabels.length === state.meshData?.faceCount;
+      const colorAttr = segmentPreview ? undefined
+        : geometryRef.current?.getAttribute("color") as THREE.Float32BufferAttribute | undefined;
+      const cache = paintColorRef.current;
 
       log.debug("useMesh", "updateFaceColors", { count: updatedFaces.length });
 
@@ -240,8 +239,6 @@ export function useMesh() {
       // after each upload, so we only add the current batch here (no manual clear).
       let vMin = Infinity;
       let vMax = 0;
-      const cache = paintColorRef.current;
-
       for (let j = 0; j < updatedFaces.length; j++) {
         const faceIdx = updatedFaces[j];
         const c = updatedColors[j];
@@ -251,7 +248,7 @@ export function useMesh() {
 
         for (let v = 0; v < 3; v++) {
           const vi = faceIdx * 3 + v;
-          colorAttr.setXYZ(vi, r, g, b);
+          colorAttr?.setXYZ(vi, r, g, b);
           if (cache) {
             const o = faceIdx * 9 + v * 3;
             cache[o] = r;
@@ -267,14 +264,14 @@ export function useMesh() {
       // redo and `finalizeSegment` all see the CURRENT paint state. In-place
       // mutation keeps the `meshData` reference stable (no camera reset, no
       // geometry rebuild) — iteration 18, B2/B3.
-      useAppStore.getState().applyFaceColors(updatedFaces, updatedColors);
+      state.applyFaceColors(updatedFaces, updatedColors);
 
-      if (vMin !== Infinity) {
+      if (colorAttr && vMin !== Infinity) {
         // addUpdateRange start/count are in ARRAY ELEMENTS (floats); vertex vi →
         // offset vi*3, itemSize 3.
         colorAttr.addUpdateRange(vMin * 3, (vMax - vMin + 1) * 3);
+        colorAttr.needsUpdate = true;
       }
-      colorAttr.needsUpdate = true;
 
       // Iteration 28 diagnostic: read back the GPU buffer at the FIRST updated
       // face to confirm the write actually landed. Pure black on screen with a
@@ -282,7 +279,7 @@ export function useMesh() {
       // render/tonemapping path hides it; a black readback means the color
       // source itself was ~0 (i.e. currentColor was black). This is the only
       // information that can disambiguate the two without devtools.
-      if (updatedFaces.length > 0) {
+      if (colorAttr && updatedFaces.length > 0) {
         const f0 = updatedFaces[0];
         const r0 = colorAttr.array[f0 * 9];
         const g0 = colorAttr.array[f0 * 9 + 1];

@@ -1,32 +1,32 @@
-import { isCurrentTabResult } from "../utils/tabCommand";
+import { captureTabOwnership, isCurrentTabOwnership, isCurrentTabResult } from "../utils/tabCommand";
 import { useCallback } from "react";
 import { useAppStore } from "../store/appStore";
 import { log } from "../utils/logger";
-import type { HistoryResult, HistoryState } from "../types/mesh";
+import type { HistoryResult, HistoryState, PaintResult } from "../types/mesh";
 
 /**
  * Bridge between the backend-owned undo/redo timeline and the React tree.
  *
- * The live `updateFaceColors` (and therefore the GPU color buffer) lives inside
- * the single `useMesh` instance that `MeshDisplay` mounts. The toolbar buttons
- * and the global keyboard handler also need to apply a `HistoryResult`, but they
- * cannot hold that instance. So `MeshDisplay` registers `applyHistory` here once,
- * and anyone with a `HistoryResult` calls `applyHistoryResult` to run it through
- * the real mesh.
+ * MeshDisplay attaches the live color buffer here. Queue actions apply their
+ * patches before the next command runs, including when no viewport is mounted.
  */
 
-type Applier = (r: HistoryResult | null) => void;
+type PaintApplier = (faces: number[], colors: number[][]) => void;
 type HistoryAction = () => Promise<void>;
 type HistoryScheduler = (action: HistoryAction) => Promise<void>;
 
-let applier: Applier | null = null;
+let paintApplier: PaintApplier | null = null;
 let scheduler: HistoryScheduler | null = null;
+let queuedActions = Promise.resolve();
 // Guards the IPC round-trip so a held Ctrl key (auto-repeat keydown) or a
 // double-click can't stack undo/redo commands against the backend.
 let draining = false;
 
-export function setHistoryApplier(fn: Applier | null) {
-  applier = fn;
+export function registerHistoryPaintApplier(fn: PaintApplier) {
+  paintApplier = fn;
+  return () => {
+    if (paintApplier === fn) paintApplier = null;
+  };
 }
 
 /** History and paint must apply in the same order in Rust and the viewport. */
@@ -38,11 +38,43 @@ export function registerHistoryScheduler(schedule: HistoryScheduler) {
 }
 
 export function queueHistoryAction(action: HistoryAction): Promise<void> {
-  return scheduler ? scheduler(action) : action();
+  const previous = queuedActions;
+  const run = () => previous.then(action);
+  const completion = scheduler ? scheduler(run) : run();
+  // A cancelled viewport queue can resolve its pending actions before its
+  // in-flight action finishes. Keep that action in order across unmounts.
+  queuedActions = Promise.allSettled([previous, completion]).then(() => undefined);
+  return completion;
+}
+
+function applyFaceColorPatch(faces: number[], colors: number[][]) {
+  if (paintApplier) paintApplier(faces, colors);
+  else useAppStore.getState().applyFaceColors(faces, colors);
+}
+
+export function applyQueuedPaintResult(result: PaintResult) {
+  if (!isCurrentTabResult(result) || result.updatedFaces.length === 0) return;
+  applyFaceColorPatch(result.updatedFaces, result.updatedColors);
+  const state = useAppStore.getState();
+  state.syncProjectionOwnership(result.hasProjectionPaint);
+  state.markHistoryDirty();
 }
 
 export function applyHistoryResult(r: HistoryResult | null) {
-  if (applier && isCurrentTabResult(r)) applier(r);
+  if (!r || !isCurrentTabResult(r)) return;
+  const state = useAppStore.getState();
+  state.setHistoryFlags(r.canUndo, r.canRedo);
+  if (!r.applied) return;
+  state.syncProjectionOwnership(r.hasProjectionPaint);
+  state.restoreHistoryGradient(r.gradientContext, r.hasGradientPaint);
+  if (r.full) {
+    if (r.segmentLabels && r.segments && r.faceColors) {
+      state.updateSegmentLabels(r.segmentLabels, r.segments, r.faceColors);
+    }
+  } else {
+    const colors = r.faces.map((_, i) => r.colors.slice(i * 4, i * 4 + 4));
+    applyFaceColorPatch(r.faces, colors);
+  }
 }
 
 export interface UndoRedoCommands {
@@ -66,10 +98,12 @@ export function useUndoRedo(cmds: UndoRedoCommands) {
     async (fn: () => Promise<HistoryResult | null>) => {
       if (draining) return;
       draining = true;
+      const owner = captureTabOwnership();
       try {
         await queueHistoryAction(async () => {
+          if (!isCurrentTabOwnership(owner)) return;
           const res = await fn();
-          applyHistoryResult(res);
+          if (isCurrentTabOwnership(owner)) applyHistoryResult(res);
         });
       } catch (e) {
         log.error("useUndoRedo", "history operation failed", { error: String(e) });

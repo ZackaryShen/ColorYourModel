@@ -8,10 +8,17 @@ import type { ExportSelection, TextureMappingRequest } from "../types/export";
 import type { GeometryExportFormat } from "../types/modelFormats";
 import type { SegmentationAlgorithm, SplitMethod, SplitResult } from "../types/segment";
 import { log } from "../utils/logger";
+import { applyQueuedPaintResult, queueHistoryAction } from "./useHistory";
 
 export type PaintSourceGroup =
   | { source: [number, number, number, number]; faces: number }
   | { stops: [number, number, number, number][]; faces: number };
+
+export function canFillPaintGroup(state: ReturnType<typeof useAppStore.getState>): boolean {
+  return state.isLoaded && state.activeTabId !== null && state.meshData !== null
+    && !state.isLoading && !state.importBusy && !state.saveBusy
+    && !state.pendingImportPath && state.pendingCloseTabId === null;
+}
 
 export function useTauriCommand() {
   const t = useT();
@@ -467,22 +474,42 @@ export function useTauriCommand() {
     }
   };
 
-  /** Fill N regions in ONE backend call (#29 multi-select fill): one IPC,
-   *  exactly one history entry — a single Ctrl+Z restores every filled
-   *  region. Returns the incremental payload or null on failure. */
-  const fillSegments = async (
+  const fillSegments = (
+    groupName: string,
     labels: number[],
-    color: number[]
-  ): Promise<{ updatedFaces: number[]; updatedColors: number[][] } | null> => {
-    try {
-      return await invoke<{ updatedFaces: number[]; updatedColors: number[][] }>(
-        "fill_segments_paint",
-        { labels, color }
-      );
-    } catch (e) {
-      log.error("useTauriCommand", "fillSegments failed", { labels: labels.length, error: String(e) });
-      return null;
-    }
+    color: [number, number, number, number]
+  ): Promise<void> => {
+    const startedInSegmentView = useAppStore.getState().segmentView;
+    return queueHistoryAction(async () => {
+      if (!owned()) return;
+      const state = useAppStore.getState();
+      if (!canFillPaintGroup(state)) return;
+      const members = new Set(state.segments.filter(s => s.paintGroup === groupName).map(s => s.id));
+      if (members.size < 2 || members.size !== labels.length
+        || new Set(labels).size !== members.size || labels.some(id => !members.has(id))) {
+        setStatusMessage("segments.paintGroupChanged");
+        return;
+      }
+      if (labels.some(id => state.hiddenSegments.has(id))) {
+        setStatusMessage("segments.paintGroupShowMembers");
+        return;
+      }
+      try {
+        const result = await invoke<PaintResult>("fill_segments_paint", { labels, color, groupName });
+        if (!owned() || !isCurrentTabResult(result)) return;
+        applyQueuedPaintResult(result);
+        const current = useAppStore.getState();
+        if (current.viewSelectedPaintGroup === groupName) current.setViewSelectedRegions([]);
+        if (startedInSegmentView) current.setSegmentView(false);
+        setStatusMessage(result.updatedFaces.length
+          ? t("segments.paintGroupFilled", result.updatedFaces.length)
+          : "segments.paintGroupNoChange");
+      } catch (e) {
+        if (!owned()) return;
+        log.error("useTauriCommand", "fillSegments failed", { groupName, labels: labels.length, error: String(e) });
+        setStatusMessage(t("segments.paintGroupFillError", tErr(e)));
+      }
+    });
   };
 
   /**

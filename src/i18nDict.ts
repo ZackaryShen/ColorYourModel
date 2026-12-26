@@ -231,6 +231,20 @@ const dict: Record<string, Record<Lang, string>> = {
 
   // SegmentsPanel
   "segments.title": { zh: "分区", en: "Regions" },
+  "segments.paintGroupList": { zh: "分区组列表", en: "Region groups" },
+  "segments.paintGroupScroll": { zh: "滚动查看其他分区", en: "Scroll for more regions" },
+  "segments.paintGroupExpand": { zh: "展开组：{0}", en: "Expand group: {0}" },
+  "segments.paintGroupCollapse": { zh: "折叠组：{0}", en: "Collapse group: {0}" },
+  "segments.paintGroupSelect": { zh: "选择组：{0}", en: "Select group: {0}" },
+  "segments.paintGroupShow": { zh: "显示组：{0}", en: "Show group: {0}" },
+  "segments.paintGroupHide": { zh: "隐藏组：{0}", en: "Hide group: {0}" },
+  "segments.paintGroupFill": { zh: "用当前颜色填色组：{0}", en: "Fill group with current color: {0}" },
+  "segments.paintGroupFillShort": { zh: "整组填色", en: "Fill group" },
+  "segments.paintGroupShowMembers": { zh: "请显示组内全部分区后再填色", en: "Show every region in the group before filling" },
+  "segments.paintGroupChanged": { zh: "组的分区已变更，请重新选择", en: "The regions in the group have changed. Select the group again." },
+  "segments.paintGroupFilled": { zh: "整组填色完成，已更新 {0} 个面", en: "Group filled across {0} faces" },
+  "segments.paintGroupNoChange": { zh: "组内的面已是当前颜色", en: "The group already has the current color" },
+  "segments.paintGroupFillError": { zh: "整组填色失败：{0}", en: "Could not fill the group: {0}" },
   // Region visibility (issue #24)
   "segments.eyeHint": { zh: "显隐该分区 · Alt+点击=只显示此分区", en: "Toggle visibility · Alt+click = isolate" },
   "segments.showAll": { zh: "全部显示", en: "Show all" },

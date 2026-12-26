@@ -228,6 +228,8 @@ interface AppStore {
    *  NOT persisted. */
   viewSelectedRegions: number[];
   setViewSelectedRegions: (v: number[]) => void;
+  viewSelectedPaintGroup: string | null;
+  togglePaintGroupSelection: (name: string) => void;
   setSnapEnabled: (enabled: boolean) => void;
   setSegmentView: (enabled: boolean) => void;
   /** One-shot suggestion card (Viewport top-centre): raised right after the
@@ -451,7 +453,15 @@ const projectSegments = (segments: Segment[]): Segment[] =>
     name: s.name,
     color: s.color,
     faceCount: s.faceCount,
+    ...(s.paintGroup === undefined ? {} : { paintGroup: s.paintGroup }),
   }));
+
+function retirePaintGroupSelection(state: AppStore, segments: Segment[]): Partial<AppStore> {
+  if (state.viewSelectedPaintGroup === null) return {};
+  const members = new Set(segments.filter(s => s.paintGroup === state.viewSelectedPaintGroup).map(s => s.id));
+  if (members.size === state.viewSelectedRegions.length && state.viewSelectedRegions.every(id => members.has(id))) return {};
+  return { viewSelectedPaintGroup: null, viewSelectedRegions: [] };
+}
 
 /** M5: whitelist + range validation applied on every rehydrate. A corrupted or
  *  hand-edited payload can only ever degrade to the in-code defaults, never
@@ -573,6 +583,7 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
   mergePicked: [],
   hiddenSegments: new Set<number>(),
   viewSelectedRegions: [],
+  viewSelectedPaintGroup: null,
   snapEnabled: false,
   segmentView: false,
   toast: null,
@@ -651,6 +662,7 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
       // with every region visible.
       hiddenSegments: new Set(data.tabId != null && data.tabId === previous.activeTabId ? previous.hiddenSegments : data.tabId == null ? [] : previous.tabViews[data.tabId] ?? []),
       viewSelectedRegions: [],
+      viewSelectedPaintGroup: null,
       segments: projectSegments(data.segments),
       statusMessage: translate("status.loaded", get().language, data.faceCount.toLocaleString()),
     })),
@@ -660,6 +672,7 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
   updateSegmentLabels: (labels, segments, faceColors) =>
     set((state) => ({
       paintDirty: true,
+      ...retirePaintGroupSelection(state, segments),
       meshData:
         state.meshData
           ? {
@@ -689,6 +702,7 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
   // for the same region depending on where you looked.
   setSegmentMetadata: (segments) =>
     set((state) => ({
+      ...retirePaintGroupSelection(state, segments),
       meshData: state.meshData
         ? { ...state.meshData, segments: projectSegments(segments) }
         : null,
@@ -760,8 +774,13 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
     set({ theme: t });
   },
   setCurrentColor: (c) => set({ currentColor: c }),
-  setSegments: (segments) => set({ segments }),
-  setSelectedSegment: (id) => set({ selectedSegment: id }),
+  setSegments: (segments) => set((state) => ({ segments, ...retirePaintGroupSelection(state, segments) })),
+  setSelectedSegment: (id) => set((state) => ({
+    selectedSegment: id,
+    ...(id !== null && state.viewSelectedPaintGroup !== null
+      ? { viewSelectedPaintGroup: null, viewSelectedRegions: [] }
+      : {}),
+  })),
   setHoveredSegment: (id) => set({ hoveredSegment: id }),
   // `selectedSegment` follows the anchor so the viewport highlight and the
   // merge bar's "merge into X" always name the same region. An emptied list
@@ -772,13 +791,25 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
     const next = prev.includes(label)
       ? prev.filter((x) => x !== label)
       : [...prev, label];
-    if (next.length > 0) set({ mergePicked: next, selectedSegment: next[0] });
+    if (next.length > 0) {
+      set((state) => ({
+        mergePicked: next,
+        selectedSegment: next[0],
+        ...(state.viewSelectedPaintGroup === null ? {} : { viewSelectedPaintGroup: null, viewSelectedRegions: [] }),
+      }));
+    }
     else set({ mergePicked: next });
   },
   clearMergePicked: () => set({ mergePicked: [] }),
   setMergePicked: (list) => set({ mergePicked: list }),
   setHiddenSegments: (s) => set({ hiddenSegments: s }),
-  setViewSelectedRegions: (v) => set({ viewSelectedRegions: v }),
+  setViewSelectedRegions: (v) => set({ viewSelectedRegions: v, viewSelectedPaintGroup: null }),
+  togglePaintGroupSelection: (name) => set((state) => {
+    if (state.viewSelectedPaintGroup === name) return { viewSelectedPaintGroup: null, viewSelectedRegions: [] };
+    const members = state.segments.filter(s => s.paintGroup === name).map(s => s.id);
+    if (members.length < 2) return state;
+    return { viewSelectedRegions: members, viewSelectedPaintGroup: name, selectedSegment: null, hoveredSegment: null, mergePicked: [] };
+  }),
   setSnapEnabled: (enabled) => set({ snapEnabled: enabled }),
   setSegmentView: (enabled) =>
     set((s) => ({

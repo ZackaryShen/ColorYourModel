@@ -1,7 +1,7 @@
 import { isCurrentTabResult } from "../../utils/tabCommand";
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useAppStore } from "../../store/appStore";
-import { useTauriCommand } from "../../hooks/useTauriCommand";
+import { canFillPaintGroup, useTauriCommand } from "../../hooks/useTauriCommand";
 import { useSegmentMerge } from "../../hooks/useSegmentMerge";
 import { useT } from "../../i18n";
 import { segmentColorHex } from "../../utils/segmentPalette";
@@ -9,6 +9,8 @@ import { displaySegmentName } from "../../utils/segmentLabel";
 import { toggleHiddenLabels, isolateLabel, pruneHiddenLabels } from "../../utils/segmentVisibility";
 import { resetGateTransition, type ResetPhase } from "../../utils/resetGate";
 import { ResetConfirmDialog } from "../ResetConfirmDialog";
+import type { Segment } from "../../types/mesh";
+import "./segmentsPanel.css";
 import {
   buildAlgorithm,
   DEFAULT_ALGORITHM_PARAMS,
@@ -32,8 +34,54 @@ export function SegmentsPanel() {
   const setMergePicked = useAppStore((s) => s.setMergePicked);
   const clearMergePicked = useAppStore((s) => s.clearMergePicked);
   const toggleMergePicked = useAppStore((s) => s.toggleMergePicked);
-  const { renameSegment, splitSegment, resegmentRegion, resetSegmentation } = useTauriCommand();
+  const { renameSegment, splitSegment, resegmentRegion, resetSegmentation, fillSegments } = useTauriCommand();
   const isLoaded = useAppStore((s) => s.isLoaded);
+  const groupFillReady = useAppStore(canFillPaintGroup);
+  const currentColor = useAppStore((s) => s.currentColor);
+  const selectedGroup = useAppStore(s => s.viewSelectedPaintGroup);
+  const togglePaintGroupSelection = useAppStore(s => s.togglePaintGroupSelection);
+  const setViewSelectedRegions = useAppStore(s => s.setViewSelectedRegions);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
+  const [groupScrollHint, setGroupScrollHint] = useState(false);
+  const groupScrollHintId = useId();
+  const listRef = useRef<HTMLDivElement>(null);
+  const expandedRow = useRef<HTMLElement | null>(null);
+  const tabEpoch = useAppStore(s => s.tabEpoch);
+  const paintGroups = useMemo(() => {
+    const groups = new Map<string, Segment[]>();
+    for (const segment of segments) {
+      const name = segment.paintGroup;
+      if (!name) continue;
+      const group = groups.get(name);
+      if (group) group.push(segment);
+      else groups.set(name, [segment]);
+    }
+    return groups;
+  }, [segments]);
+  const hasPaintGroups = [...paintGroups.values()].some(members => members.length > 1);
+  useEffect(() => setExpandedGroups(new Set()), [tabEpoch]);
+  useEffect(() => {
+    setExpandedGroups(previous => {
+      const live = new Set([...previous].filter(name => paintGroups.has(name)));
+      return live.size === previous.size ? previous : live;
+    });
+  }, [paintGroups]);
+  useLayoutEffect(() => {
+    const row = expandedRow.current;
+    const list = listRef.current;
+    expandedRow.current = null;
+    if (!row || !list?.contains(row)) return;
+
+    const bounds = row.getBoundingClientRect();
+    const offset = bounds.top - list.getBoundingClientRect().top;
+    if (offset < 0 || bounds.height > list.clientHeight) {
+      // A long group gets the entire visible list below its own header.
+      list.scrollTop += offset;
+    } else {
+      const overflow = offset + bounds.height - list.clientHeight;
+      if (overflow > 0) list.scrollTop += overflow;
+    }
+  }, [expandedGroups]);
   // Issue #24: per-region visibility. View state only — hidden regions still
   // export, never enter the undo timeline, and are skipped by picking.
   const hiddenSegments = useAppStore((s) => s.hiddenSegments);
@@ -78,6 +126,20 @@ export function SegmentsPanel() {
   const [resegKind, setResegKind] = useState<AlgorithmKind>("concavity");
   const [resegK, setResegK] = useState(6);
   const [resegmenting, setResegmenting] = useState(false);
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!hasPaintGroups || !list) {
+      setGroupScrollHint(false);
+      return;
+    }
+    const measure = () => setGroupScrollHint(list.scrollHeight > list.clientHeight + 1);
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(list);
+    return () => observer.disconnect();
+  }, [expandedGroups, hasPaintGroups, resegmentFor, segments, splitFor]);
 
   // Which row is in edit mode, and the text being typed. Held here rather than
   // per-row so only one row can ever be open: two open editors would both
@@ -148,10 +210,11 @@ export function SegmentsPanel() {
       if (e.key !== "Escape") return;
       if (resetPhase !== "idle") return;
       if (picked.length > 0) setMergePicked([]);
+      if (selectedGroup !== null) setViewSelectedRegions([]);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [picked, resetPhase]);
+  }, [picked, resetPhase, selectedGroup, setMergePicked, setViewSelectedRegions]);
 
   // Issue #24: a hidden label that no longer exists (merge / reset / undo
   // rewrote the partition) must not hide a future region reusing the label.
@@ -303,6 +366,174 @@ export function SegmentsPanel() {
     );
   }
 
+  const renderSegment = (seg: Segment, grouped = false) => {
+    const editing = editingId === seg.id;
+    const pickIndex = picked.indexOf(seg.id);
+    const splitOpen = splitFor === seg.id && !editing;
+    const resegOpen = resegmentFor === seg.id && !editing;
+    return (
+      <Fragment key={seg.id}>
+        <div
+          onClick={(e) => {
+            if (editing) return;
+            toggle(seg.id, e.ctrlKey || e.metaKey);
+          }}
+          onDoubleClick={() => beginEdit(seg.id, seg.name)}
+          title={t("segments.renameHint")}
+          style={{
+            ...styles.item,
+            ...(grouped ? styles.groupChildItem : {}),
+            ...(selectedSegment === seg.id ? styles.itemActive : {}),
+            ...(pickIndex >= 0 ? styles.itemPicked : {}),
+            // Issue #24: a hidden row dims — the region is still in the
+            // model and still exports, it is just not on screen.
+            ...(hiddenSegments.has(seg.id) ? styles.itemHidden : {}),
+          }}
+        >
+          <button
+            className="cym-btn"
+            onClick={(e) => onEyeClick(e, seg.id)}
+            title={t("segments.eyeHint")}
+            style={{
+              ...styles.eyeBtn,
+              ...(hiddenSegments.has(seg.id) ? styles.eyeHidden : {}),
+            }}
+          >
+            {hiddenSegments.has(seg.id) ? "🚫" : "👁"}
+          </button>
+          <div
+            style={{
+              ...styles.colorDot,
+              // Keyed by label, matching what the segment view paints. The
+              // list index would drift the moment a label is missing from
+              // the 0..N run, which is the normal case.
+              backgroundColor: segmentColorHex(seg.id),
+            }}
+          />
+          {editing ? (
+            <input
+              ref={inputRef}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onClick={(e) => e.stopPropagation()}
+              onBlur={() => void commit(seg.id)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void commit(seg.id);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  cancel();
+                }
+                // Painting shortcuts live on window; a keystroke meant for
+                // this field must not also switch tools.
+                e.stopPropagation();
+              }}
+              maxLength={64}
+              style={styles.itemInput}
+            />
+          ) : (
+            <span style={styles.itemName} title={displaySegmentName(seg.name, t)}>{displaySegmentName(seg.name, t)}</span>
+          )}
+          <span style={styles.itemCount}>{seg.faceCount}</span>
+          {!editing && !splitOpen && !resegOpen && (
+            <button
+              title={t("segments.splitHint")}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSplitFor(seg.id);
+              }}
+              style={styles.splitButton}
+            >
+              {t("segments.split")}
+            </button>
+          )}
+          {!editing && !splitOpen && !resegOpen && (
+            <button
+              title={t("segments.resegmentHint")}
+              onClick={(e) => {
+                e.stopPropagation();
+                setResegmentFor(seg.id);
+              }}
+              style={styles.resegmentButton}
+            >
+              {t("segments.resegment")}
+            </button>
+          )}
+        </div>
+        {splitOpen && (
+          <div style={styles.splitForm} onClick={(e) => e.stopPropagation()}>
+            <span style={styles.splitFormLabel}>{t("segments.splitThreshold")}</span>
+            <input
+              type="range"
+              min={5}
+              max={90}
+              value={splitThreshold}
+              onChange={(e) => setSplitThreshold(Number(e.target.value))}
+              style={{ width: 90 }}
+            />
+            <span style={styles.splitThreshVal}>{splitThreshold}°</span>
+            <button
+              onClick={() => void runSplit(seg.id, { type: "crease", thresholdDeg: splitThreshold })}
+              disabled={splitting}
+              style={styles.splitGo}
+            >
+              {t("segments.splitAlongCreases")}
+            </button>
+            {referenceRegions && (
+              <button
+                onClick={() => void runSplit(seg.id, { type: "geometryFusion" })}
+                disabled={splitting}
+                title={t("segments.splitGeometryHint")}
+                style={styles.splitGo}
+              >
+                {t("segments.splitGeometry")}
+              </button>
+            )}
+            <button onClick={() => setSplitFor(null)} style={styles.splitCancel}>
+              ×
+            </button>
+          </div>
+        )}
+        {resegOpen && (
+          <div style={styles.resegForm} onClick={(e) => e.stopPropagation()}>
+            <span style={styles.splitFormLabel}>{t("segments.resegmentAlgo")}</span>
+            <select
+              value={resegKind}
+              onChange={(e) => setResegKind(e.target.value as AlgorithmKind)}
+              style={styles.resegSelect}
+            >
+              {ALGORITHM_KINDS.map((k) => (
+                <option key={k} value={k}>
+                  {algoLabel(k)}
+                </option>
+              ))}
+            </select>
+            <input
+              type="range"
+              min={1}
+              max={48}
+              value={resegK}
+              onChange={(e) => setResegK(Number(e.target.value))}
+              style={{ width: 80 }}
+            />
+            <span style={styles.splitThreshVal}>{resegK}</span>
+            <button
+              onClick={() => void runResegment(seg.id)}
+              disabled={resegmenting}
+              style={styles.resegGo}
+            >
+              {t("segments.resegmentRun")}
+            </button>
+            <button onClick={() => setResegmentFor(null)} style={styles.splitCancel}>
+              ×
+            </button>
+          </div>
+        )}
+      </Fragment>
+    );
+  };
+
   return (
     <div style={styles.container}>
       <div style={{ ...styles.header, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -314,13 +545,7 @@ export function SegmentsPanel() {
             </span>
           )}
           <button
-            onClick={() =>
-              applyHidden(
-                hiddenSegments.size > 0
-                  ? new Set<number>()
-                  : new Set(segments.map((sg) => sg.id))
-              )
-            }
+            onClick={() => applyHidden(hiddenSegments.size > 0 ? new Set<number>() : new Set(segments.map(s => s.id)))}
             disabled={segments.length === 0}
             title={t("segments.toggleAll")}
             style={styles.visBtn}
@@ -337,174 +562,93 @@ export function SegmentsPanel() {
           </button>
         </div>
       </div>
-      <div style={styles.list}>
-        {segments.map((seg) => {
-          const editing = editingId === seg.id;
-          const pickIndex = picked.indexOf(seg.id);
-          const splitOpen = splitFor === seg.id && !editing;
-          const resegOpen = resegmentFor === seg.id && !editing;
+      <div
+        ref={listRef}
+        className={hasPaintGroups ? "cym-segment-group-list" : undefined}
+        style={hasPaintGroups ? { ...styles.list, maxHeight: undefined } : styles.list}
+        tabIndex={hasPaintGroups ? 0 : undefined}
+        role={hasPaintGroups ? "region" : undefined}
+        aria-label={hasPaintGroups ? t("segments.paintGroupList") : undefined}
+        aria-describedby={hasPaintGroups && groupScrollHint ? groupScrollHintId : undefined}
+      >
+        {segments.map(seg => {
+          const name = seg.paintGroup;
+          const members = name ? paintGroups.get(name) : undefined;
+          if (!name || !members || members.length < 2) return renderSegment(seg);
+          if (members[0].id !== seg.id) return null;
+          const labels = members.map(member => member.id);
+          const expanded = expandedGroups.has(name);
+          const hidden = labels.filter(label => hiddenSegments.has(label)).length;
+          const allHidden = hidden === labels.length;
+          const expandLabel = t(expanded ? "segments.paintGroupCollapse" : "segments.paintGroupExpand", name);
+          const fillLabel = t("segments.paintGroupFill", name);
           return (
-            <Fragment key={seg.id}>
-              <div
-                onClick={(e) => {
-                  if (editing) return;
-                  toggle(seg.id, e.ctrlKey || e.metaKey);
-                }}
-                onDoubleClick={() => beginEdit(seg.id, seg.name)}
-                title={t("segments.renameHint")}
-                style={{
-                  ...styles.item,
-                  ...(selectedSegment === seg.id ? styles.itemActive : {}),
-                  ...(pickIndex >= 0 ? styles.itemPicked : {}),
-                  // Issue #24: a hidden row dims — the region is still in the
-                  // model and still exports, it is just not on screen.
-                  ...(hiddenSegments.has(seg.id) ? styles.itemHidden : {}),
-                }}
-              >
+            <div key={`paint-group:${name}`} data-paint-group={name}>
+              <div style={{ ...styles.groupRow, ...(selectedGroup === name ? styles.itemActive : {}) }}>
                 <button
                   className="cym-btn"
-                  onClick={(e) => onEyeClick(e, seg.id)}
-                  title={t("segments.eyeHint")}
-                  style={{
-                    ...styles.eyeBtn,
-                    ...(hiddenSegments.has(seg.id) ? styles.eyeHidden : {}),
+                  type="button"
+                  aria-label={expandLabel}
+                  aria-expanded={expanded}
+                  title={expandLabel}
+                  style={styles.groupToggle}
+                  onClick={(event) => {
+                    if (!expanded) expandedRow.current = event.currentTarget.closest("[data-paint-group]");
+                    setExpandedGroups(previous => {
+                      const next = new Set(previous);
+                      if (next.has(name)) next.delete(name);
+                      else next.add(name);
+                      return next;
+                    });
                   }}
                 >
-                  {hiddenSegments.has(seg.id) ? "🚫" : "👁"}
+                  {expanded ? "▾" : "▸"}
                 </button>
-                <div
-                  style={{
-                    ...styles.colorDot,
-                    // Keyed by label, matching what the segment view paints. The
-                    // list index would drift the moment a label is missing from
-                    // the 0..N run, which is the normal case.
-                    backgroundColor: segmentColorHex(seg.id),
-                  }}
-                />
-                {editing ? (
-                  <input
-                    ref={inputRef}
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    onClick={(e) => e.stopPropagation()}
-                    onBlur={() => void commit(seg.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void commit(seg.id);
-                      } else if (e.key === "Escape") {
-                        e.preventDefault();
-                        cancel();
-                      }
-                      // Painting shortcuts live on window; a keystroke meant for
-                      // this field must not also switch tools.
-                      e.stopPropagation();
-                    }}
-                    maxLength={64}
-                    style={styles.itemInput}
-                  />
-                ) : (
-                  <span style={styles.itemName} title={displaySegmentName(seg.name, t)}>{displaySegmentName(seg.name, t)}</span>
-                )}
-                <span style={styles.itemCount}>{seg.faceCount}</span>
-                {!editing && !splitOpen && !resegOpen && (
-                  <button
-                    title={t("segments.splitHint")}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSplitFor(seg.id);
-                    }}
-                    style={styles.splitButton}
-                  >
-                    {t("segments.split")}
-                  </button>
-                )}
-                {!editing && !splitOpen && !resegOpen && (
-                  <button
-                    title={t("segments.resegmentHint")}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setResegmentFor(seg.id);
-                    }}
-                    style={styles.resegmentButton}
-                  >
-                    {t("segments.resegment")}
-                  </button>
-                )}
+                <button
+                  className="cym-btn"
+                  type="button"
+                  aria-label={t("segments.paintGroupSelect", name)}
+                  aria-pressed={selectedGroup === name}
+                  title={t("segments.paintGroupSelect", name)}
+                  style={styles.groupName}
+                  onClick={() => togglePaintGroupSelection(name)}
+                >
+                  <span style={styles.groupNameText} title={name}>{name}</span>
+                  <span style={styles.groupCount}>{labels.length}</span>
+                </button>
+                <button
+                  className="cym-btn"
+                  type="button"
+                  aria-label={t(allHidden ? "segments.paintGroupShow" : "segments.paintGroupHide", name)}
+                  title={t(allHidden ? "segments.paintGroupShow" : "segments.paintGroupHide", name)}
+                  style={{ ...styles.eyeBtn, ...(hidden ? styles.eyeHidden : {}) }}
+                  onClick={() => applyHidden(toggleHiddenLabels(hiddenSegments, labels))}
+                >
+                  {allHidden ? "🚫" : "👁"}
+                </button>
+                <button
+                  className="cym-btn"
+                  type="button"
+                  aria-label={fillLabel}
+                  disabled={!groupFillReady || hidden > 0}
+                  title={hidden > 0 ? t("segments.paintGroupShowMembers") : fillLabel}
+                  style={styles.groupFill}
+                  onClick={() => void fillSegments(name, labels, currentColor)}
+                >
+                  <span style={{ ...styles.groupSwatch, backgroundColor: `rgb(${currentColor.slice(0, 3).join(",")})` }} />
+                  {t("segments.paintGroupFillShort")}
+                </button>
               </div>
-              {splitOpen && (
-                <div style={styles.splitForm} onClick={(e) => e.stopPropagation()}>
-                  <span style={styles.splitFormLabel}>{t("segments.splitThreshold")}</span>
-                  <input
-                    type="range"
-                    min={5}
-                    max={90}
-                    value={splitThreshold}
-                    onChange={(e) => setSplitThreshold(Number(e.target.value))}
-                    style={{ width: 90 }}
-                  />
-                  <span style={styles.splitThreshVal}>{splitThreshold}°</span>
-                  <button
-                    onClick={() => void runSplit(seg.id, { type: "crease", thresholdDeg: splitThreshold })}
-                    disabled={splitting}
-                    style={styles.splitGo}
-                  >
-                    {t("segments.splitAlongCreases")}
-                  </button>
-                  {referenceRegions && (
-                    <button
-                      onClick={() => void runSplit(seg.id, { type: "geometryFusion" })}
-                      disabled={splitting}
-                      title={t("segments.splitGeometryHint")}
-                      style={styles.splitGo}
-                    >
-                      {t("segments.splitGeometry")}
-                    </button>
-                  )}
-                  <button onClick={() => setSplitFor(null)} style={styles.splitCancel}>
-                    ×
-                  </button>
-                </div>
-              )}
-              {resegOpen && (
-                <div style={styles.resegForm} onClick={(e) => e.stopPropagation()}>
-                  <span style={styles.splitFormLabel}>{t("segments.resegmentAlgo")}</span>
-                  <select
-                    value={resegKind}
-                    onChange={(e) => setResegKind(e.target.value as AlgorithmKind)}
-                    style={styles.resegSelect}
-                  >
-                    {ALGORITHM_KINDS.map((k) => (
-                      <option key={k} value={k}>
-                        {algoLabel(k)}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="range"
-                    min={1}
-                    max={48}
-                    value={resegK}
-                    onChange={(e) => setResegK(Number(e.target.value))}
-                    style={{ width: 80 }}
-                  />
-                  <span style={styles.splitThreshVal}>{resegK}</span>
-                  <button
-                    onClick={() => void runResegment(seg.id)}
-                    disabled={resegmenting}
-                    style={styles.resegGo}
-                  >
-                    {t("segments.resegmentRun")}
-                  </button>
-                  <button onClick={() => setResegmentFor(null)} style={styles.splitCancel}>
-                    ×
-                  </button>
-                </div>
-              )}
-            </Fragment>
+              {expanded && <div style={styles.groupChildren}>{members.map(member => renderSegment(member, true))}</div>}
+            </div>
           );
         })}
       </div>
+      {hasPaintGroups && groupScrollHint && (
+        <div id={groupScrollHintId} className="cym-segment-group-scroll-hint">
+          <span aria-hidden="true">↕ </span>{t("segments.paintGroupScroll")}
+        </div>
+      )}
       {target && (
         <button
           onClick={() => void mergePicked()}
@@ -603,6 +747,75 @@ const styles: Record<string, React.CSSProperties> = {
   itemHidden: {
     opacity: 0.45,
   },
+  groupRow: {
+    display: "flex",
+    alignItems: "center",
+    gap: 4,
+    padding: "4px",
+    borderRadius: 4,
+    background: "var(--bg-elevated, #3a3a3a)",
+  },
+  groupToggle: {
+    width: 18,
+    flexShrink: 0,
+    padding: 0,
+    border: 0,
+    background: "transparent",
+    color: "var(--text-2, #bbbbbb)",
+    cursor: "pointer",
+  },
+  groupName: {
+    display: "flex",
+    flex: 1,
+    alignItems: "baseline",
+    gap: 5,
+    minWidth: 0,
+    padding: "3px 0",
+    border: 0,
+    background: "transparent",
+    color: "var(--text-1, #cccccc)",
+    fontSize: 12,
+    fontWeight: 600,
+    textAlign: "left",
+    cursor: "pointer",
+  },
+  groupNameText: {
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
+  groupCount: {
+    color: "var(--text-2, #bbbbbb)",
+    fontSize: 11,
+  },
+  groupFill: {
+    display: "inline-flex",
+    alignItems: "center",
+    gap: 4,
+    padding: "2px 5px",
+    borderRadius: 4,
+    border: "1px solid var(--border, #555555)",
+    background: "transparent",
+    color: "var(--text-1, #cccccc)",
+    fontSize: 11,
+    whiteSpace: "nowrap",
+  },
+  groupSwatch: {
+    width: 9,
+    height: 9,
+    border: "1px solid var(--border, #555555)",
+    borderRadius: 2,
+    flexShrink: 0,
+  },
+  groupChildren: {
+    marginInlineStart: 7,
+    borderInlineStart: "1px solid var(--border, #555555)",
+  },
+  groupChildItem: {
+    gap: 4,
+    flexWrap: "wrap",
+    paddingInline: 4,
+  },
   visBtn: {
     padding: "2px 8px",
     borderRadius: 4,
@@ -615,6 +828,7 @@ const styles: Record<string, React.CSSProperties> = {
   },
   itemName: {
     flex: 1,
+    minWidth: 0,
     overflow: "hidden",
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",

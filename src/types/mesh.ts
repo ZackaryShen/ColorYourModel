@@ -12,6 +12,7 @@ export interface Segment {
   name: string;
   color: [number, number, number, number] | null;
   faceCount: number;
+  paintGroup?: string;
 }
 
 export interface MeshData {

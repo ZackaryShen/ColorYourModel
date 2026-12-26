@@ -9,8 +9,8 @@ import { useMesh } from "../../hooks/useMesh";
 import { usePaintTool, MANUAL_SEGMENT_OFFSET } from "../../hooks/usePaintTool";
 import { usePaintStroke } from "../../hooks/usePaintStroke";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
-import { registerHistoryScheduler, useUndoRedo, setHistoryApplier } from "../../hooks/useHistory";
-import { PaintTool, type HistoryResult, type PaintResult } from "../../types/mesh";
+import { registerHistoryPaintApplier, registerHistoryScheduler, useUndoRedo } from "../../hooks/useHistory";
+import { PaintTool, type PaintResult } from "../../types/mesh";
 import { log } from "../../utils/logger";
 import { hintKeyForTool } from "../../utils/controlsHint";
 import { useT } from "../../i18n";
@@ -23,6 +23,7 @@ import { MergeBar } from "./MergeBar";
 import { filterVisibleHits, firstVisibleHit, toggleHiddenLabels } from "../../utils/segmentVisibility";
 import { nearestSeedPx, pointerToCanvasPx, seedEraseRadiusPx, type SeedLike } from "../../utils/seedErase";
 import { createSerialPaintQueue, type PaintJob } from "./paintQueue";
+import { patchPaintGroupShader, writePaintGroupMask } from "./paintGroupOverlay";
 import { isGradientTool } from "../../utils/gradientPaint";
 import { GradientGuide } from "./GradientGuide";
 import { bindGradientPointer, gradientHit, startGradientGesture, type GradientGesture, type GradientPaintJob } from "./gradientGesture";
@@ -960,6 +961,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
   const { undo: historyUndo, redo: historyRedo } = useUndoRedo({ undo, redo, historyState });
   const t = useT();
   const meshRef = useRef<THREE.Mesh>(null);
+  const { gl, camera, invalidate } = useThree();
   // Seed smear-erase: true between pointerdown and pointerup while 启用种子擦除.
   const eraseDragRef = useRef(false);
   // (0.2.0 transformMode selector intentionally not ported — no transform feature on 012)
@@ -977,7 +979,9 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
   // merge — including the panel's deliberate survivor retention. Labels
   // that genuinely vanish are pruned live by the panel's filter instead.
   const viewSelectedRegions = useAppStore((s) => s.viewSelectedRegions);
+  const viewSelectedPaintGroup = useAppStore((s) => s.viewSelectedPaintGroup);
   const hiddenSegments = useAppStore((s) => s.hiddenSegments);
+  const outlinedViewRegions = viewSelectedPaintGroup === null ? viewSelectedRegions : [];
   const tabId = useAppStore(s => s.activeTabId);
   const modelVertices = useAppStore((s) => s.meshData?.vertices);
   useEffect(() => {
@@ -1015,13 +1019,13 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
       }
     }
     attr.needsUpdate = true;
-  }, [hiddenSegments, modelFaceLabels, meshRef]);
+    invalidate();
+  }, [hiddenSegments, modelFaceLabels, meshRef, invalidate]);
 
   const isPainting = useRef(false);
   // Segment paint state: track current label + painted faces for dedup
   const currentSegLabelRef = useRef<number | null>(null);
   const segPaintedFacesRef = useRef<Set<number>>(new Set());
-  const { gl, camera, invalidate } = useThree();
   const raycaster = useMemo(() => {
     const r = new THREE.Raycaster();
     // BVH: return only the nearest hit (we only ever read hits[0]).
@@ -1250,43 +1254,10 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
     publishGeometry(geometry);
   }, [geometry, publishGeometry]);
 
-  // Apply a HistoryResult from the backend. The frontend owns no timeline — it
-  // only renders the patch the backend computed:
-  //   - full === false → incremental colour patch via useMesh.updateFaceColors
-  //     (writes the store buffer in place + uploads the touched GPU range).
-  //   - full === true  → replace the whole mesh-data object so the memoised
-  //     colour buffers + geometry rebuild and repaint (labels may have moved,
-  //     which the segment view memoises on object identity).
-  // Registered on a bridge so the Toolbar (which can't see this mesh instance)
-  // can drive undo/redo through the one real `updateFaceColors`.
-  const applyHistory = useCallback(
-    (result: HistoryResult | null) => {
-      if (!result || !isCurrentTabResult(result)) return;
-      const st = useAppStore.getState();
-      st.setHistoryFlags(result.canUndo, result.canRedo);
-      if (!result.applied) return;
-      st.syncProjectionOwnership(result.hasProjectionPaint);
-      st.restoreHistoryGradient(result.gradientContext, result.hasGradientPaint);
-      if (result.full) {
-        if (result.segmentLabels && result.segments && result.faceColors) {
-          st.updateSegmentLabels(result.segmentLabels, result.segments, result.faceColors);
-        }
-      } else {
-        const colors: number[][] = [];
-        for (let i = 0; i < result.faces.length; i++) {
-          const o = i * 4;
-          colors.push([result.colors[o], result.colors[o + 1], result.colors[o + 2], result.colors[o + 3]]);
-        }
-        updateFaceColors(result.faces, colors);
-      }
-    },
-    [updateFaceColors]
-  );
-
-  useEffect(() => {
-    setHistoryApplier(applyHistory);
-    return () => setHistoryApplier(null);
-  }, [applyHistory]);
+  useLayoutEffect(() => registerHistoryPaintApplier((faces, colors) => {
+    updateFaceColors(faces, colors, true);
+    invalidate();
+  }), [updateFaceColors, invalidate]);
 
   useEffect(() => {
     if (!geometry || !meshData || meshData.faceCount === 0) return;
@@ -1411,7 +1382,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
   // Published after commit, never during render (P1-8). `enqueuePaint` reads it
   // synchronously from a pointer handler, so a layout effect is early enough.
   const needsOutline = renderedHighlightLabel !== null || mergePicked.length > 0 ||
-    viewSelectedRegions.length > 0 || (segmentView && hoveredSegment !== null) ||
+    outlinedViewRegions.length > 0 || (segmentView && hoveredSegment !== null) ||
     Boolean(usedColourFaces?.length || paintSourceHoverFaces?.length);
   useEffect(() => {
     if (!meshData || !needsOutline || edgeGeometry.current === meshData.faces) return;
@@ -1459,7 +1430,16 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
   // highlights instantly — this is what retired the `giantSegmentIds` guard.
   const highlightLabel = useRef({ value: -1 });
   const highlightColor = useRef(new THREE.Color(0x00ffff));
+  const paintGroupActive = useRef({ value: 0 });
   const overlayColors = useOverlayColors();
+
+  useLayoutEffect(() => {
+    const wasActive = paintGroupActive.current.value;
+    const active = geometry && modelFaceLabels && viewSelectedPaintGroup !== null
+      && writePaintGroupMask(geometry, modelFaceLabels, viewSelectedRegions) ? 1 : 0;
+    paintGroupActive.current.value = active;
+    if (active || wasActive) invalidate();
+  }, [geometry, modelFaceLabels, viewSelectedPaintGroup, viewSelectedRegions, invalidate]);
 
   // Type the callback to match three's expected `onBeforeCompile` signature so
   // the assignment to `material.onBeforeCompile` type-checks.
@@ -1483,6 +1463,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
         "#include <color_fragment>",
         "#include <color_fragment>\nif (uHighlightLabel >= 0.0 && abs(vSegLabel - uHighlightLabel) < 0.5) { diffuseColor.rgb = mix(diffuseColor.rgb, uHighlightColor, 0.45); }\nif (vHidden > 0.5) {\n    discard;\n  }"
       );
+    patchPaintGroupShader(shader, paintGroupActive.current);
   }, []);
 
   const assignHighlightMaterial = useCallback(
@@ -2719,8 +2700,8 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
           colour first, the rest secondary) — without this the selection had
           NO viewport feedback and read as "cannot select" (acceptance round
           7 feedback #2). */}
-      {viewSelectedRegions.length > 0 && meshData && edgeMap && facesBySeg && (
-        <SegmentOutline meshData={meshData} labels={viewSelectedRegions} edgeMap={edgeMap} facesBySeg={facesBySeg} />
+      {outlinedViewRegions.length > 0 && meshData && edgeMap && facesBySeg && (
+        <SegmentOutline meshData={meshData} labels={outlinedViewRegions} edgeMap={edgeMap} facesBySeg={facesBySeg} />
       )}
       {/* Issue #29 governance (acceptance round 4): outline the whole hovered
           paint stroke — every face the brush pass touched, variants included. */}
