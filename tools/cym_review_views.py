@@ -5,7 +5,7 @@ from itertools import combinations
 import numpy as np
 
 from cym_disagreement_views import _raster_faces
-from cym_views import _camera, _rasterize
+from cym_views import _camera, _orbit_angle, _rasterize
 
 
 # Ignore single grazing hits and ensure independent directions.
@@ -54,7 +54,7 @@ def _verify_recorded_cameras(ids, cameras, camera_arguments):
         observed = camera_arguments[key]
         focus = observed.get('focus')
         expected.append([
-            float(observed['azimuth']) % 360, float(observed['elevation']) % 360,
+            _orbit_angle(float(observed['azimuth'])), _orbit_angle(float(observed['elevation'])),
             float(observed.get('zoom', 1)),
             list(point.validate_python(focus)) if focus is not None else None,
         ])
@@ -75,7 +75,7 @@ def _snapshot_views(scene, ids):
         if (view is None or meta is None or meta['revision'] != revision or meta['filtered']
                 or any(getattr(view, k) is not None for k in ('only', 'hide', 'clip'))):
             raise ValueError('Choose current views without filters, clips or isolation')
-        cameras.append([view.azimuth % 360, view.elevation % 360, view.zoom,
+        cameras.append([_orbit_angle(view.azimuth), _orbit_angle(view.elevation), view.zoom,
                         None if view.focus is None else view.focus.tolist()])
     directions = [_camera_values(camera) for camera in cameras]
     if not _separated(directions):

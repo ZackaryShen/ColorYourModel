@@ -8,6 +8,7 @@ from hashlib import sha256
 
 import numpy as np
 from cym_island_review import _mark, _next_label, _pieces
+from cym_local_surfaces import reviewable_views
 from cym_piece_rows import propose_piece_rows
 from cym_preview import name_key
 from cym_regions import _label
@@ -114,6 +115,16 @@ def _summary(scene, parent, labels, arrangement):
         if arrangement == _CIRCUMFERENTIAL:
             data["geometryEvidence"] = row["geometryEvidence"]
             data["cameraEvidence"] = {"status": "suggested_orbit", "reviewViewRange": [4, 8]}
+        else:
+            for camera in data["cameras"]:
+                camera.setdefault("zoom", 1.0)
+            reviewed = reviewable_views(scene, data["cameras"])
+            if reviewed != data["cameras"]:
+                # The geometry probe attested the original zoom, not its replacement.
+                data["cameraEvidence"] = {
+                    "status": "budget_reframed" if len(reviewed) >= 2 else "camera_budget"
+                }
+                data["cameras"] = reviewed
         public.append(data)
     return public, diagnostics
 

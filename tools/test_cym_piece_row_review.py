@@ -7,6 +7,7 @@ from base64 import b64encode
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 from cym_character_evidence import audit_events
@@ -18,6 +19,7 @@ from cym_piece_row_review import (
     verify_edit,
     verify_review,
 )
+from cym_piece_rows import propose_piece_rows
 from cym_receipts import VERSION
 from cym_scene import Scene, mesh_fingerprint
 from test_cym_piece_rows import _box, _join
@@ -86,6 +88,56 @@ class PieceRowReviewTests(unittest.TestCase):
             key: (scene.revision, np.array(scene.frames[key]["camera"]["toward_camera"])) for key in views
         }
         return report, jpegs, observed
+
+    def test_suggested_camera_with_tiny_negative_elevation_replays(self):
+        rows, diagnostics = propose_piece_rows(
+            self.scene.v, self.scene.f, self.scene.regions.labels, parent=7
+        )
+        rows[0]["cameraHints"] = [
+            {"azimuth": az, "elevation": el, "zoom": 1.0, "focus": [0.0, 0.0, 0.0]}
+            for az, el in ((0.0, -8.5e-15), (42.0, 0.0))
+        ]
+        self.assertEqual(rows[0]["cameraHints"][0]["elevation"] % 360.0, 360.0)
+        with patch("cym_piece_row_review.propose_piece_rows", return_value=(rows, diagnostics)):
+            row = self.read()
+        self.assertEqual(row["cameras"][0]["elevation"], 0.0)
+        self.assertEqual(row["cameras"][0]["zoom"], 1.0)
+        # Also cover a manually requested camera, bypassing hint normalization.
+        report, _, _ = self.inspect(cameras=rows[0]["cameraHints"])
+        self.assertTrue(report["ready"])
+        from cym_review_views import _camera_values, _verify_recorded_cameras
+
+        _verify_recorded_cameras(
+            ["view"], [[0.0, 0.0, 1.0, [0.0, 0.0, 0.0]]], {"view": rows[0]["cameraHints"][0]}
+        )
+        with self.assertRaisesRegex(ValueError, "Unsupported"):
+            _camera_values([0, 360, 1, None])
+        report, images, _ = self.inspect(cameras=row["cameras"])
+        self.assertTrue(report["ready"])
+        self.assertEqual(len(images), 2)
+
+    def test_row_menu_widens_expensive_camera_without_advertising_stale_evidence(self):
+        rows, diagnostics = propose_piece_rows(
+            self.scene.v, self.scene.f, self.scene.regions.labels, parent=7
+        )
+        rows[0]["cameraHints"] = [
+            {"azimuth": az, "elevation": 0.0, "zoom": 2.0, "focus": [0.0, 0.0, 0.0]} for az in (0.0, 42.0)
+        ]
+        with patch("cym_piece_row_review.propose_piece_rows", return_value=(rows, diagnostics)):
+            with patch(
+                "cym_local_surfaces._raster_faces",
+                side_effect=[None, None, np.array([0]), None, None, np.array([0])],
+            ):
+                row = self.read()
+            self.assertEqual(row["cameraEvidence"], {"status": "budget_reframed"})
+            self.assertEqual(row["cameras"], [dict(cam, zoom=1.0) for cam in rows[0]["cameraHints"]])
+            with patch("cym_local_surfaces._raster_faces", return_value=None):
+                unreviewable = self.read()
+            self.assertFalse(unreviewable["cameras"])
+            self.assertEqual(unreviewable["cameraEvidence"], {"status": "camera_budget"})
+        self.assertEqual(rows[0]["cameraHints"][0]["zoom"], 2.0)
+        report, _, _ = self.inspect(cameras=row["cameras"])
+        self.assertTrue(report["ready"])
 
     def test_full_row_keeps_one_original_piece_and_numbers_the_other_eleven(self):
         report, images, observed = self.inspect()

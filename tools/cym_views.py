@@ -51,6 +51,12 @@ def _snapshot(values, dtype=None):
     return copy
 
 
+def _orbit_angle(value):
+    # A tiny negative pitch can round up to 360 after the modulo.
+    angle = value % 360
+    return 0.0 if angle == 360 else angle
+
+
 def _camera(azimuth, elevation):
     az, el = np.deg2rad([azimuth, elevation])
     right = np.array([np.cos(az), np.sin(az), 0])
@@ -223,7 +229,7 @@ class Views:
     def _project(self, azimuth, elevation, zoom, focus):
         if not np.isfinite([azimuth, elevation, zoom]).all() or zoom <= 0:
             raise ValueError("camera angles must be finite and zoom must be finite and positive")
-        basis = _camera(azimuth % 360, elevation % 360)
+        basis = _camera(_orbit_angle(azimuth), _orbit_angle(elevation))
         screen = self._v @ basis.astype(np.float32).T
         lo, hi = screen.min(axis=0), screen.max(axis=0)
         extent = float((hi - lo)[:2].max())

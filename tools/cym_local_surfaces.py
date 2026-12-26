@@ -45,9 +45,15 @@ def _suggested_views(scene, facts):
 
 def reviewable_views(scene, cameras):
     """Preserve the viewing direction and target when widening expensive close-ups."""
+    from cym_views import _orbit_angle
+
     result = []
     r = scene.views
     for shot in cameras:
+        shot = dict(shot)
+        for key in ("azimuth", "elevation"):
+            if _orbit_angle(shot[key]) == 0:
+                shot[key] = 0.0
         zoom = shot["zoom"]
         for scale in dict.fromkeys(min(z, zoom) for z in (zoom, 2, 1.5, 1, 0.75, 0.5, 0.35)):
             camera = {**shot, "zoom": scale}
