@@ -113,6 +113,8 @@ class VisualReviewTests(unittest.TestCase):
             self.out,
             require_initial_inspection=True,
         )
+        self.out.mkdir()
+        asyncio.run(review.overview())
         self.assertNotIn("finish", review.allowed(8))
         review.history.append({"action": "panels"})
         self.assertIn("finish", review.allowed(8))
