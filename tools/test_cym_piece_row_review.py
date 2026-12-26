@@ -13,6 +13,7 @@ import numpy as np
 from cym_character_evidence import audit_events
 from cym_mcp import create_server
 from cym_piece_row_review import (
+    _add_array_rows,
     accept_piece_row,
     inspect_piece_rows,
     partition_piece_row,
@@ -25,6 +26,7 @@ from cym_row_context import row_context
 from cym_scene import Scene, mesh_fingerprint
 from test_cym_circular_pieces import _combine, _orbit
 from test_cym_piece_rows import _box, _join
+from test_cym_staggered_pieces import _controls
 
 
 def piece_row_fixture(path, *, count=12, remainder=False, circle=False):
@@ -175,6 +177,73 @@ class PieceRowReviewTests(unittest.TestCase):
         self.assertEqual(self.scene.names, {7: "Series"})
         self.assertTrue(np.all(self.scene.regions.labels == 7))
 
+    def test_matching_array_enriches_the_original_native_row_once(self):
+        mask = np.arange(12, dtype=np.uint32)
+        legacy = {"parent": 7, "members": [(mask, {"pieceId": 1})], "rowId": "original"}
+        array = {
+            **legacy,
+            "rowId": "new",
+            "arrangement": "staggered_array",
+            "arrayId": "array-example",
+            "lane": 2,
+            "laneCenterWorld": [0, 1, 0],
+            "arrayEvidence": {"lineCount": 3},
+        }
+        (merged,) = _add_array_rows([legacy], [array])
+        self.assertEqual(merged["rowId"], "original")
+        self.assertEqual(merged["arrayArrangement"], "staggered_array")
+        self.assertEqual(merged["laneCenterWorld"], [0, 1, 0])
+        self.assertNotIn("arrayEvidence", legacy)
+
+    def test_staggered_menu_numbering_switches_to_linear_and_replays_same_row_ids(self):
+        centers = [[x + 0.25 * y, y, 0] for y in range(3) for x in range(6)]
+        vertices, faces, labels = _controls(centers)
+        mesh = self.directory / "array.json"
+        mesh.write_text(
+            json.dumps({"vertices": vertices.tolist(), "faces": faces.tolist(), "labels": labels.tolist()})
+        )
+
+        def fresh():
+            scene = Scene(mesh)
+            scene.names = {7: "Controls"}
+            return scene
+
+        scene = fresh()
+        menu, images = inspect_piece_rows(scene)
+        self.assertFalse(images)
+        original = [row for row in menu["rows"] if row.get("arrayArrangement") == "staggered_array"]
+        self.assertEqual([row["lane"] for row in original], [1, 2, 3])
+        self.assertEqual(len({row["arrayId"] for row in original}), 1)
+        self.assertTrue(all(row["arrayEvidence"]["lineCount"] == 3 for row in original))
+        self.assertTrue(all(len(row["laneCenterWorld"]) == 3 for row in original))
+        self.assertEqual(menu["diagnostics"]["staggeredPieces"]["arrays"], 1)
+
+        replay = fresh()
+        for index, lane in enumerate(original, 1):
+            scoped, _ = inspect_piece_rows(scene, 7)
+            row = next(row for row in scoped["rows"] if row["rowId"] == lane["rowId"])
+            self.assertEqual("arrayArrangement" in row, index == 1)
+            cameras = {scene.render(**cam)[1]["view_id"]: cam for cam in row["cameras"]}
+            args = {"label": 7, "row": row["rowId"], "view_ids": list(cameras)}
+            report, jpegs = inspect_piece_rows(scene, **args)
+            self.assertTrue(report["ready"])
+            observed = {
+                key: (scene.revision, np.array(scene.frames[key]["camera"]["toward_camera"]))
+                for key in cameras
+            }
+            raw = {"content": [{"type": "image", "data": b64encode(body).decode()} for body in jpegs]}
+            receipt = verify_review(observed, args, report, raw, camera_arguments=cameras)
+            edit = {"proposal": receipt["proposal"], "prefix": f"Control lane {index}"}
+            changed = accept_piece_row(scene, **edit)
+            step = verify_edit(receipt, edit, changed)
+            self.assertEqual(scene.steps[-1], step)
+            self.assertNotIn("arrangement", step["parameters"])
+            self.assertEqual(changed["changedFaces"], 72 if index < 3 else 60)
+            replay.modify(step["operation"], **step["parameters"])
+        self.assertEqual(np.count_nonzero(scene.regions.labels == 7), 12)
+        np.testing.assert_array_equal(replay.regions.labels, scene.regions.labels)
+        self.assertEqual(replay.names, scene.names)
+
     def test_default_menu_reviews_and_replays_exact_discrete_circle(self):
         mesh, prior = piece_row_fixture(self.directory, circle=True)
         scene = Scene(mesh, prior=prior)
@@ -204,7 +273,9 @@ class PieceRowReviewTests(unittest.TestCase):
             scene.render(**camera, mode="labels")[1]["view_id"]: camera for camera in circle["cameras"]
         }
         views = list(raw_inputs)
-        with patch("cym_piece_row_review.row_context", side_effect=AssertionError("context was used for editing")):
+        with patch(
+            "cym_piece_row_review.row_context", side_effect=AssertionError("context was used for editing")
+        ):
             data, jpegs = inspect_piece_rows(scene, 8, circle["rowId"], views)
             self.assertTrue(data["ready"], data)
             args = {"label": 8, "row": circle["rowId"], "view_ids": views}

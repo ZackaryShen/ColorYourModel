@@ -25,6 +25,7 @@ from cym_review_views import (
 )
 from cym_row_context import row_context
 from cym_semantics import _group_color
+from cym_staggered_pieces import propose_staggered_pieces
 from cym_views import SIZE, _image
 
 _OPERATION = "piece_row_split"
@@ -87,6 +88,29 @@ def _ring_geometry(scene, parent, labels, *, camera_hints):
     )
 
 
+_ARRAY_FIELDS = ("arrayId", "lane", "laneCenterWorld", "arrayEvidence")
+
+
+def _add_array_rows(previous, arrays):
+    """Preserve a legacy choice and enrich it when the same islands form a new lane."""
+    result = list(previous)
+    by_pieces = {
+        (row["parent"], tuple(sorted(item["pieceId"] for _, item in row["members"]))): i
+        for i, row in enumerate(result)
+    }
+    for array in arrays:
+        key = array["parent"], tuple(sorted(item["pieceId"] for _, item in array["members"]))
+        index = by_pieces.get(key)
+        fields = {name: array[name] for name in _ARRAY_FIELDS}
+        fields["arrayArrangement"] = array["arrangement"]
+        if index is None:
+            by_pieces[key] = len(result)
+            result.append({**array, **fields})
+        else:
+            result[index] = {**result[index], **fields}
+    return result
+
+
 def _summary(scene, parent, labels, arrangement):
     context = {}
     if arrangement == _CIRCUMFERENTIAL:
@@ -95,8 +119,9 @@ def _summary(scene, parent, labels, arrangement):
         linear, diagnostics = propose_piece_rows(scene.v, scene.f, labels, parent=parent)
         context = row_context(scene.v, scene.f, labels, linear)
         circular, circular_diagnostics = propose_circular_pieces(scene.v, scene.f, labels, parent=parent)
-        rows = linear + circular
-        diagnostics = dict(diagnostics, circularPieces=circular_diagnostics)
+        arrays, array_diagnostics = propose_staggered_pieces(scene.v, scene.f, labels, parent=parent)
+        rows = _add_array_rows(linear + circular, arrays)
+        diagnostics = dict(diagnostics, circularPieces=circular_diagnostics, staggeredPieces=array_diagnostics)
     counts = {int(label): int(count) for label, count in zip(*np.unique(labels, return_counts=True))}
     public = []
     for row in rows:
@@ -110,7 +135,7 @@ def _summary(scene, parent, labels, arrangement):
         data = {
             **{
                 field: row[field]
-                for field in ("rowId", "parent", "arrangement", "spacing", "arrayId")
+                for field in ("rowId", "parent", "arrangement", "spacing", "arrayArrangement", *_ARRAY_FIELDS)
                 if field in row
             },
             "parentName": scene.names[key],
@@ -164,6 +189,11 @@ def _native_row(scene, parent, row_id, old_labels):
     detect = propose_circular_pieces if row_id.startswith("circle-") else propose_piece_rows
     rows, _ = detect(scene.v, scene.f, old_labels, parent=parent, camera_hints=False)
     matches = [row for row in rows if row["rowId"] == row_id]
+    if not matches and row_id.startswith("row-"):
+        arrays, _ = propose_staggered_pieces(
+            scene.v, scene.f, old_labels, parent=parent, camera_hints=False
+        )
+        matches = [row for row in arrays if row["rowId"] == row_id]
     if len(matches) != 1:
         raise ValueError("Unknown or stale native piece row")
     row = matches[0]
