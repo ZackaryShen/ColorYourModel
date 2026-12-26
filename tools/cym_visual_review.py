@@ -132,6 +132,12 @@ def _oblique(hint):
     ]
 
 
+def _paired_views(hint):
+    # The inner floor may only be visible looking straight through the opening.
+    az, el = hint
+    return [hint, [(az + 180) % 360, -el], *_oblique(hint)[:2]]
+
+
 def _public(row):
     return {
         k: v
@@ -360,7 +366,8 @@ class Review:
             ):
                 raise ValueError("Choose a listed set of candidates")
             args["candidates"] = ids
-            views = _oblique(self.menu[label][ids[0] - 1]["camera"])
+            first = self.menu[label][ids[0] - 1]
+            views = (_paired_views if first["method"] == "matched_floor_pair" else _oblique)(first["camera"])
             if len(ids) > 1:
                 views = views[:2] + _oblique(self.menu[label][ids[-1] - 1]["camera"])[:2]
         elif label not in self.repeats:

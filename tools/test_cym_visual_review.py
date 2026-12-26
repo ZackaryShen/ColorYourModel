@@ -207,6 +207,18 @@ class VisualReviewTests(unittest.TestCase):
                 validate(parse_reply(raw))
         self.assertEqual(validate(parse_reply('```json\n{"action":"finish","why":"ok"}\n```')), "finish")
 
+    def test_recessed_pair_shows_both_faces_in_one_review(self):
+        from cym_views import _camera
+        from cym_visual_review import _paired_views
+
+        for hint in ([0, 90], [70, 0], [49, -72]):
+            views = _angles(_paired_views(hint))
+            facing = _camera(*hint)[2]
+            scores = [float(_camera(*v)[2] @ facing) for v in views]
+            self.assertGreater(max(scores), .99)
+            self.assertLess(min(scores), -.99)
+            self.assertEqual(sum(abs(x) < .95 for x in scores), 2)
+
     def test_camera_limits_are_checked_before_rpc(self):
         for views in (
             [[0, 90], [90, 90]],

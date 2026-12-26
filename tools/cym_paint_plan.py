@@ -70,9 +70,10 @@ in 3D. Check the landmark's identity, and name the pair relative to it. When an 
 is unclear use numbered roles. Never derive handedness from screen position.
 Check the surrounding object. A loop or a thin wall alone does not imply a useful part.
 A matched_floor_pair is a recessed bottom with two coaxial rims and external bands.
-Inspect it from outside the base using the suggested camera and two oblique views.
+Inspect it from outside the base, straight through the opening on the opposite
+side and from an oblique view. Review the entire paired selection together.
 Select the paired insert as one part if the assembled container supports that role.
-Keep ordinary vessels intact. Ignore the unobserved inside for naming.
+Keep ordinary vessels intact. Do not invent details hidden inside.
 Use inspect_panel_cuts(label, view_ids, candidates) and split_panel_cuts with short role
 names. Compare overlapping alternatives separately. Slate is the part left behind.
 
