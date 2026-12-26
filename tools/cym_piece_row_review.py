@@ -8,6 +8,11 @@ from hashlib import sha256
 
 import numpy as np
 from cym_circular_pieces import propose_circular_pieces
+from cym_interlock import (
+    could_be_closed_ring,
+    propose_interlock_evidence,
+    within_visual_budget,
+)
 from cym_island_review import _mark, _next_label, _pieces
 from cym_local_surfaces import reviewable_views
 from cym_piece_rows import propose_piece_rows
@@ -35,6 +40,8 @@ _CIRCUMFERENTIAL = "circumferential"
 _CIRCULAR_PIECES = "circular_pieces"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _MAX_PIECES = 64
+_MAX_GLOBAL_INTERLOCK_PARENTS = 6
+_MAX_CACHED_INTERLOCK_PARENTS = 12
 
 
 def _row_id(value, arrangement=None):
@@ -111,7 +118,78 @@ def _add_array_rows(previous, arrays):
     return result
 
 
-def _summary(scene, parent, labels, arrangement):
+def _interlock_cache(scene, revision):
+    entry = getattr(scene, "_piece_interlocks", None)
+    if entry is not None and entry[0] == revision:
+        return entry[1]
+    entries = {}
+    if scene.revision == revision:
+        scene._piece_interlocks = revision, entries
+    return entries
+
+
+def _parent_interlocks(scene, parent, labels, revision):
+    cache = _interlock_cache(scene, revision)
+    if parent not in cache:
+        pairs, diagnostics = propose_interlock_evidence(scene.v, scene.f, labels, parent=parent)
+        if len(cache) >= _MAX_CACHED_INTERLOCK_PARENTS:
+            cache.pop(next(iter(cache)))
+        cache[parent] = pairs, diagnostics, {}
+    pairs, diagnostics, _ = cache[parent]
+    if not pairs:
+        return None
+    return {
+        "parent": parent,
+        "parentName": scene.names.get(parent),
+        "pairs": pairs,
+        "diagnostics": diagnostics,
+    }
+
+
+def _interlock_catalog(scene, parent, labels, revision, rows):
+    if not within_visual_budget(scene.v, scene.f):
+        return {}
+    targets = {parent} if parent is not None else set()
+    for row in rows if parent is None else ():
+        label = row["parent"]
+        if label in targets or label not in scene.names:
+            continue
+        if any(could_be_closed_ring(scene.f, native) for native, _ in row["members"]):
+            targets.add(label)
+        if len(targets) == _MAX_GLOBAL_INTERLOCK_PARENTS:
+            break
+    return {
+        label: evidence
+        for label in sorted(targets)
+        if (evidence := _parent_interlocks(scene, label, labels, revision)) is not None
+    }
+
+
+def _row_interlock(row, pairs, siblings):
+    selected = {piece["pieceId"] for piece in row["pieces"]}
+    within, outside, partners, relevant = [], [], set(), []
+    for pair in pairs:
+        linked = set(pair["pieceIds"])
+        if not (selected & linked):
+            continue
+        relevant.append(pair)
+        if linked <= selected:
+            within.append(pair["pairId"])
+        else:
+            outside.append(pair["pairId"])
+            partners.update(linked - selected)
+    if not relevant:
+        return None, []
+    return {
+        "withinRowPairIds": within,
+        "outsideRowPairIds": outside,
+        "crossRowIds": sorted(
+            key for key, pieces in siblings.items() if key != row["rowId"] and pieces & partners
+        ),
+    }, relevant
+
+
+def _summary(scene, parent, labels, arrangement, revision):
     context = {}
     if arrangement == _CIRCUMFERENTIAL:
         rows, diagnostics = _ring_geometry(scene, parent, labels, camera_hints=True)
@@ -121,7 +199,10 @@ def _summary(scene, parent, labels, arrangement):
         circular, circular_diagnostics = propose_circular_pieces(scene.v, scene.f, labels, parent=parent)
         arrays, array_diagnostics = propose_staggered_pieces(scene.v, scene.f, labels, parent=parent)
         rows = _add_array_rows(linear + circular, arrays)
-        diagnostics = dict(diagnostics, circularPieces=circular_diagnostics, staggeredPieces=array_diagnostics)
+        diagnostics = dict(
+            diagnostics, circularPieces=circular_diagnostics, staggeredPieces=array_diagnostics
+        )
+    interlocks = {} if arrangement else _interlock_catalog(scene, parent, labels, revision, rows)
     counts = {int(label): int(count) for label, count in zip(*np.unique(labels, return_counts=True))}
     public = []
     for row in rows:
@@ -182,7 +263,20 @@ def _summary(scene, parent, labels, arrangement):
                 }
                 data["cameras"] = reviewed
         public.append(data)
-    return public, diagnostics
+    if interlocks:
+        by_parent = {}
+        for row in public:
+            by_parent.setdefault(row["parent"], {})[row["rowId"]] = {p["pieceId"] for p in row["pieces"]}
+        cache = _interlock_cache(scene, revision)
+        for label in interlocks.keys() & cache.keys():
+            cache[label][2].update(by_parent.get(label, {}))
+        for row in public:
+            label = row["parent"]
+            if label in interlocks:
+                linked, _ = _row_interlock(row, interlocks[label]["pairs"], by_parent[label])
+                if linked is not None:
+                    row["interlock"] = linked
+    return public, diagnostics, deepcopy(list(interlocks.values()))
 
 
 def _native_row(scene, parent, row_id, old_labels):
@@ -190,9 +284,7 @@ def _native_row(scene, parent, row_id, old_labels):
     rows, _ = detect(scene.v, scene.f, old_labels, parent=parent, camera_hints=False)
     matches = [row for row in rows if row["rowId"] == row_id]
     if not matches and row_id.startswith("row-"):
-        arrays, _ = propose_staggered_pieces(
-            scene.v, scene.f, old_labels, parent=parent, camera_hints=False
-        )
+        arrays, _ = propose_staggered_pieces(scene.v, scene.f, old_labels, parent=parent, camera_hints=False)
         matches = [row for row in arrays if row["rowId"] == row_id]
     if len(matches) != 1:
         raise ValueError("Unknown or stale native piece row")
@@ -387,6 +479,24 @@ def _sample(scene, parent, row_id, cameras, arrangement=None):
     return overlay, data, pictures
 
 
+def _review_interlocks(scene, row, overlay, revision, labels):
+    if not within_visual_budget(scene.v, scene.f):
+        return
+    parent = row["parent"]
+    cached = _interlock_cache(scene, revision)
+    if parent not in cached and not any(
+        piece["faces"] % 2 == 0 and could_be_closed_ring(scene.f, np.flatnonzero(overlay == piece["rank"]))
+        for piece in row["pieces"]
+    ):
+        return
+    evidence = _parent_interlocks(scene, parent, labels, revision)
+    if evidence is not None:
+        _, _, siblings = cached.get(parent, ([], {}, {}))
+        linked, relevant = _row_interlock(row, evidence["pairs"], siblings)
+        if linked is not None:
+            row["interlock"] = {**linked, "pairs": deepcopy(relevant)}
+
+
 def inspect_piece_rows(scene, label=None, row=None, view_ids=None, arrangement=None):
     """List geometric rows or review an exact row in fresh unfiltered views."""
     scene._piece_row_review = None
@@ -396,16 +506,23 @@ def inspect_piece_rows(scene, label=None, row=None, view_ids=None, arrangement=N
         if row is not None:
             raise ValueError("Render fresh views before choosing one piece row")
         revision = scene.revision
-        catalog, diagnostics = _summary(scene, parent, scene.regions.labels.copy(), arrangement)
+        catalog, diagnostics, interlocks = _summary(
+            scene, parent, scene.regions.labels.copy(), arrangement, revision
+        )
         if revision != scene.revision:
             raise ValueError("The preview changed during row discovery")
-        return {"revision": revision, "rows": catalog, "diagnostics": diagnostics}, []
+        report = {"revision": revision, "rows": catalog, "diagnostics": diagnostics}
+        if interlocks:
+            report["interlocks"] = interlocks
+        return report, []
     if parent is None:
         raise ValueError("Specify the current parent of the piece row")
     chosen = _row_id(row, arrangement)
     ids = _review_ids(view_ids, arrangement)
     revision, original, history, metadata, _, cameras, _ = _snapshot_views(scene, ids)
-    _, data, images = _sample(scene, parent, chosen, cameras, arrangement)
+    overlay, data, images = _sample(scene, parent, chosen, cameras, arrangement)
+    if arrangement is None:
+        _review_interlocks(scene, data, overlay, revision, original)
     _check_current(scene, ids, revision, original, history, metadata)
     data["views"] = ids
     if data["ready"]:

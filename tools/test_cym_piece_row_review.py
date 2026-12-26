@@ -11,9 +11,11 @@ from unittest.mock import patch
 
 import numpy as np
 from cym_character_evidence import audit_events
+from cym_interlock import propose_interlock_evidence
 from cym_mcp import create_server
 from cym_piece_row_review import (
     _add_array_rows,
+    _row_interlock,
     accept_piece_row,
     inspect_piece_rows,
     partition_piece_row,
@@ -25,6 +27,7 @@ from cym_receipts import VERSION
 from cym_row_context import row_context
 from cym_scene import Scene, mesh_fingerprint
 from test_cym_circular_pieces import _combine, _orbit
+from test_cym_interlock import _torus
 from test_cym_piece_rows import _box, _join
 from test_cym_staggered_pieces import _controls
 
@@ -243,6 +246,108 @@ class PieceRowReviewTests(unittest.TestCase):
         self.assertEqual(np.count_nonzero(scene.regions.labels == 7), 12)
         np.testing.assert_array_equal(replay.regions.labels, scene.regions.labels)
         self.assertEqual(replay.names, scene.names)
+
+    def _chain_mesh(self, count):
+        parts = [(*_torus((i * 1.28, 0, 0), angle=(i % 2) * np.pi / 2), 7) for i in range(count)]
+        vertices, faces, labels = _join(parts)
+        path = self.directory / f"chain-{count}.json"
+        path.write_text(
+            json.dumps({"vertices": vertices.tolist(), "faces": faces.tolist(), "labels": labels.tolist()})
+        )
+        return path
+
+    def test_interlock_classifies_within_row_and_links_to_another_row(self):
+        row = {"rowId": "current", "pieces": [{"pieceId": 1}, {"pieceId": 2}]}
+        pairs = [
+            {"pairId": "within", "pieceIds": [1, 2]},
+            {"pairId": "outside", "pieceIds": [1, 3]},
+            {"pairId": "unrelated", "pieceIds": [4, 5]},
+        ]
+        association, relevant = _row_interlock(row, pairs, {"current": {1, 2}, "other": {3, 4}})
+        self.assertEqual(
+            association,
+            {
+                "withinRowPairIds": ["within"],
+                "outsideRowPairIds": ["outside"],
+                "crossRowIds": ["other"],
+            },
+        )
+        self.assertEqual(relevant, pairs[:2])
+
+    def test_default_independent_row_does_not_activate_interlock_detector(self):
+        with patch("cym_piece_row_review.propose_interlock_evidence") as links:
+            menu, _ = inspect_piece_rows(self.scene)
+        self.assertEqual(len(menu["rows"]), 1)
+        self.assertNotIn("interlocks", menu)
+        self.assertNotIn("interlock", menu["rows"][0])
+        links.assert_not_called()
+
+    def test_scoped_interlock_can_show_links_with_no_ordered_row(self):
+        scene = Scene(self._chain_mesh(2))
+        scene.names = {7: "Two links"}
+        with patch(
+            "cym_piece_row_review.propose_interlock_evidence", wraps=propose_interlock_evidence
+        ) as links:
+            global_menu, _ = inspect_piece_rows(scene)
+            self.assertNotIn("interlocks", global_menu)
+            links.assert_not_called()
+            scoped, _ = inspect_piece_rows(scene, 7)
+            self.assertEqual(scoped["rows"], [])
+            (advice,) = scoped["interlocks"]
+            self.assertEqual(advice["parent"], 7)
+            self.assertEqual(advice["pairs"][0]["pieceIds"], [1, 2])
+            links.assert_called_once()
+
+    def test_linked_chain_advice_is_cached_advisory_and_legacy_receipt_replays(self):
+        mesh = self._chain_mesh(6)
+
+        def fresh():
+            scene = Scene(mesh)
+            scene.names = {7: "Chain"}
+            return scene
+
+        scene = fresh()
+        with patch(
+            "cym_piece_row_review.propose_interlock_evidence", wraps=propose_interlock_evidence
+        ) as links:
+            report, _ = inspect_piece_rows(scene)
+            self.assertEqual(len(report["rows"]), 2)
+            chosen, sibling = report["rows"]
+            self.assertEqual(chosen["interlock"]["crossRowIds"], [sibling["rowId"]])
+            self.assertEqual(len(chosen["interlock"]["outsideRowPairIds"]), 5)
+            self.assertFalse(chosen["interlock"]["withinRowPairIds"])
+            (parent,) = report["interlocks"]
+            self.assertEqual(len(parent["pairs"]), 5)
+            scoped, _ = inspect_piece_rows(scene, 7)
+            self.assertEqual(scoped["interlocks"], report["interlocks"])
+            cameras = [scene.render(**camera)[1]["view_id"] for camera in chosen["cameras"]]
+            review, _ = inspect_piece_rows(scene, 7, chosen["rowId"], cameras)
+            self.assertTrue(review["ready"])
+            self.assertEqual(review["interlock"]["pairs"], parent["pairs"])
+            self.assertEqual(review["interlock"]["crossRowIds"], [sibling["rowId"]])
+            links.assert_called_once()
+
+        # Reproduce the old proof with the visual advisory disabled and replay without any advisory calls.
+        earlier = fresh()
+        camera_ids = [earlier.render(**camera)[1]["view_id"] for camera in chosen["cameras"]]
+        with patch("cym_piece_row_review.propose_interlock_evidence", return_value=([], {})):
+            archived, _ = inspect_piece_rows(earlier, 7, chosen["rowId"], camera_ids)
+        self.assertNotIn("interlock", archived)
+        self.assertEqual(review["proposal"], archived["proposal"])
+        accept_piece_row(scene, review["proposal"], "Link")
+        replay = fresh()
+        step = scene.steps[-1]
+        with patch(
+            "cym_piece_row_review.propose_interlock_evidence", side_effect=AssertionError("advice on replay")
+        ):
+            replay.modify(step["operation"], **step["parameters"])
+        np.testing.assert_array_equal(replay.regions.labels, scene.regions.labels)
+        with patch(
+            "cym_piece_row_review.propose_interlock_evidence", wraps=propose_interlock_evidence
+        ) as links:
+            after, _ = inspect_piece_rows(scene, 7)
+            links.assert_called_once()
+        self.assertNotIn("interlocks", after)
 
     def test_default_menu_reviews_and_replays_exact_discrete_circle(self):
         mesh, prior = piece_row_fixture(self.directory, circle=True)

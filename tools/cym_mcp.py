@@ -684,8 +684,9 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
     def inspect_piece_rows(label: Index | None = None, row: str | None = None,
                            view_ids: list[str] | None = None,
                            arrangement: Literal['circumferential'] | None = None):
-        """Find ordered rows or circles of separate native pieces. Check context for
-        shared supports or spans of a continuous structure before numbering. For
+        """Find rows, parallel banks or circles of native pieces. Check context for
+        shared supports and interlock for pieces threaded through each other.
+        A parent-only query can reveal interlocks without a straight row. For
         circular_pieces use the row ID and omit the arrangement parameter.
         To review one row, supply its row ID, parent label and two to four current unfiltered
         views. Check each piece and any remainder from two directions before numbering.
