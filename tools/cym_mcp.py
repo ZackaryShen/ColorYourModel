@@ -398,7 +398,8 @@ def create_server(scene, *, defer_renames=False):
         def preview_patch(view_id: str, x: Index, y: Index, angle: float = 12):
             """Pick a pixel on a review_materials image. Cyan shows the connected same-color
             patch up to the given adjacent normal angle in degrees within one physical part.
-            Inspect size and boundaries before acting. Only the latest preview is assignable."""
+            enclosedTarget identifies a larger material surrounding every boundary edge.
+            First previews allow only that target. Null means defer. Check for real accents."""
             image, info = scene.materials.preview(view_id, x, y, angle)
             return [json.dumps(info), Image(data=image, format='jpeg')]
 
@@ -406,6 +407,8 @@ def create_server(scene, *, defer_renames=False):
         def reassign_patch(patch: str, target: Index, rationale: str) -> dict:
             """Move the latest cyan patch to an existing material ID when the photo supports
             the entire change. Check the result from another angle and undo any spill."""
+            if scene.prior_digest is None:
+                scene.materials.require_enclosed(patch, target)
             return scene.modify('patch', patch=patch, target=target, rationale=rationale)
 
     @server.tool(annotations=READ)

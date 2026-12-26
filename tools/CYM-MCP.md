@@ -59,6 +59,7 @@ npm ci
 - `inspect_assembly` 展示原装配编号。`propose_motorcycle` 要求逐图视角和两个整轮编号，交给 CYM 的机车模板和 OpenSCAD 验证。仅适用于符合模板的车型。`propose_rim_band` 从图片拟合圆杯外壁色带。
 - 机车拟合后可用 `review_materials` 在装配坐标系下查看材质预览，结合参考图找出疑点。用该视图的像素调用 `preview_patch`，青色高亮显示同一零件内沿共边、同材质且满足相邻面夹角的连通区域。夹角只限制相邻两面，光滑曲面仍可能绕到背面。
 - 查看材质后可调用 `explore_unseen_materials`。从 26 个装配方向中选择新增可见面积最大的方向，返回可点选的视图。只要一个像素可见就计入整个三角面，按会话累计并跨材质版本去重。这个数值只用于选角，不能据此判断材质正确或已看清整面。修改后须先用 `review_materials` 查看新版本。
+- 机车首轮预览中，只有当前色块的每条边界都与同一零件内更大的同材质连通区共边，才能改为该区材质。开边、非流形边、混合邻区会使 `preview_patch` 返回的 `enclosedTarget` 为空。此时留待复核。封闭的小块也可能是真实装饰，应以照片核实。加载已有预览复查时可单独判断。
 - 整块都有依据时，给 `reassign_patch` 传最近一次预览的标识、已有材质编号和依据。换角度复查，越界就撤销。装配空间的修改保留原盘面序。验收仍需用 `rotate_model` 查看至少两个不同方向，最后一次修改后要在原盘查看 labels。
 - `revert_preview` 可撤销最近四步或重置。提交前用 labels 模式检查当前版本。`submit_preview` 只写一次，不能覆盖原文件。
 
@@ -128,4 +129,4 @@ npm ci
 
 在模型进程之外运行 `python tools/score_cym_astra.py frozen.json jobs scored.json --edits verified-edits.json`。每个用例放在 `jobs/<name>`。输入沿用 `score_reference_partition.py` 的清单、参考图路径和 SHA-256。采用额外细分时，提前冻结 proposalMesh 和 proposalMeshSha256，必须和 geometry 逐顶点、逐面一致。评估始终用 geometry 计算纯几何对照。
 
-脚本检查每次提交的输入摘要、参考图调用、多角度、测量与提交版本。独立改参记录需包含 sourceMesh、sourceEvidence、savedProject 和各自的 Sha256 后缀字段。未提供时保持待测。手修必须为同一操作者、平衡先后、两路逐区 IoU 均达 0.90 的实测。补齐本次 manualRepair 后用原评分器计算完整总分，按未舍入 total 与 90 比较。通用 passed 字段使用项目原有的 80 分门槛。
+脚本将每个请求的 trace.json 与 events.jsonl 的原始 MCP 返回逐一比对，检查输入摘要、参考图、非空视角、有效测量和最终预览版本。独立改参记录需包含 sourceMesh、sourceEvidence、savedProject 和各自的 Sha256 后缀字段。未提供时保持待测。手修必须为同一操作者、平衡先后、两路逐区 IoU 均达 0.90 的实测。补齐本次 manualRepair 后用原评分器计算完整总分，按未舍入 total 与 90 比较。通用 passed 字段使用项目原有的 80 分门槛。

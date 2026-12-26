@@ -8,6 +8,37 @@ from cym_motorcycle import motorcycle_geometry
 from cym_views import Views
 
 
+def enclosed_target(pairs, labels, areas, ids, first, end):
+    """A smaller island fully surrounded by one connected material in its own part."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    left, right = (slots // 3 for slots in pairs)
+    chosen = np.zeros(len(labels), bool)
+    chosen[ids] = True
+    a, b = chosen[left], chosen[right]
+    if np.count_nonzero(a) + np.count_nonzero(b) != 3 * len(ids):
+        return None  # Open, non-manifold or inconsistently wound edge.
+    rim = np.r_[left[b & ~a], right[a & ~b]]
+    if not len(rim) or rim.min() < first or rim.max() >= end:
+        return None
+    target = labels[rim[0]]
+    if target == labels[ids[0]] or np.any(labels[rim] != target):
+        return None
+    allowed = (labels == target) & (areas > 0)
+    allowed[:first] = allowed[end:] = False
+    if not allowed[rim].all():
+        return None
+    shared = allowed[left] & allowed[right]
+    graph = coo_matrix((np.ones(shared.sum(), dtype=np.uint8),
+                        (left[shared] - first, right[shared] - first)), shape=(end-first, end-first))
+    _, components = connected_components(graph, directed=False)
+    ring = components[rim - first]
+    if np.any(ring != ring[0]) or areas[first:end][components == ring[0]].sum() <= areas[ids].sum():
+        return None
+    return int(target)
+
+
 class MaterialReview:
     def __init__(self, scene):
         self.scene = scene
@@ -71,6 +102,11 @@ class MaterialReview:
                     seenArea=float(self.areas[self.seen].sum()), totalArea=float(self.areas.sum()))
         return jpeg, meta
 
+    @cached_property
+    def edge_pairs(self):
+        from cym_patch import native_manifold_edges
+        return native_manifold_edges(self.f)
+
     def preview(self, view_id, x, y, angle):
         from cym_patch import patch_faces
 
@@ -103,15 +139,22 @@ class MaterialReview:
         origin, zoom, az, el = self.cameras[view_id]
         image, _ = highlighted.render(az, el, mode='labels', focus=origin, zoom=zoom, colors=colors)
         token = hashlib.sha256(f'{self.scene.revision}:'.encode() + ids.astype('<u4').tobytes()).hexdigest()[:16]
-        self.pending = token, ids, dict(seed=seed, angle=angle)
+        target = enclosed_target(self.edge_pairs, labels, self.areas, ids, part['firstFace'], part['endFace'])
+        if target not in self.scene.colors:
+            target = None
+        self.pending = token, ids, dict(seed=seed, angle=angle), target
         info = dict(patch=token, part=part['number'], label=hit['label'], point=hit['point'],
-                    bounds=bounds.tolist(), area=float(area), faces=len(ids), space='assembly')
+                    bounds=bounds.tolist(), area=float(area), faces=len(ids), space='assembly', enclosedTarget=target)
         return image, info
+
+    def require_enclosed(self, patch, target):
+        if not self.pending or self.pending[0] != patch or self.pending[3] != target:
+            raise ValueError('First preview requires the latest enclosedTarget. Leave other patches for review.')
 
     def apply(self, patch, target, rationale):
         if not self.pending or patch != self.pending[0]:
             raise ValueError('Preview a fresh patch before assigning it')
-        _, ids, selection = self.pending
+        _, ids, selection, _ = self.pending
         labels = self.scene.regions.labels
         current = int(labels[ids[0]])
         if (not rationale.strip() or target not in self.scene.colors or current == target

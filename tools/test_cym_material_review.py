@@ -1,3 +1,5 @@
+import asyncio
+import importlib.util
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -76,6 +78,20 @@ class ReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             s.modify('patch', patch=info['patch'], target=2, rationale='expired')
 
+    @unittest.skipUnless(importlib.util.find_spec('mcp'), 'Install requirements-cym-mcp.txt')
+    def test_first_preview_mcp_rejects_open_patch_without_editing(self):
+        from cym_mcp import create_server
+        from mcp.server.fastmcp.exceptions import ToolError
+        s = self.scene
+        _, meta = s.materials.render(0, 0)
+        _, info = s.materials.preview(meta['view_id'], 285, 384, 12)
+        self.assertIsNone(info['enclosedTarget'])
+        with self.assertRaisesRegex(ToolError, 'enclosedTarget'):
+            asyncio.run(create_server(s).call_tool('reassign_patch', dict(
+                patch=info['patch'], target=2, rationale='looks similar')))
+        np.testing.assert_array_equal(s.regions.labels, self.initial)
+        self.assertEqual(s.revision, 1)
+
     def test_reject_old_preview_unknown_target_and_removal(self):
         s = self.scene
         _, meta = s.materials.render(0, 0)
@@ -91,3 +107,24 @@ class ReviewTests(unittest.TestCase):
             s.materials.render(0, 0)
         s.modify('undo')
         self.assertIn(2, s.colors)
+
+
+class EnclosureTests(unittest.TestCase):
+    def target(self, labels=(2, 1, 1, 1), areas=(1, 1, 1, 1), end=4, omit=False):
+        from cym_material_review import enclosed_target
+        from cym_patch import native_manifold_edges
+        f = np.array([[0, 1, 2], [1, 0, 3], [2, 1, 3], [0, 2, 3]])
+        pairs = native_manifold_edges(f[:-1] if omit else f)
+        return enclosed_target(pairs, np.array(labels), np.array(areas), np.array([0]), 0, end)
+
+    def test_smaller_manifold_island_has_a_unique_destination(self):
+        self.assertEqual(self.target(), 1)
+
+    def test_reject_open_edges_part_boundaries_and_mixed_rims(self):
+        self.assertIsNone(self.target(omit=True))
+        self.assertIsNone(self.target(end=3))
+        self.assertIsNone(self.target(labels=(2, 1, 3, 1)))
+        self.assertIsNone(self.target(labels=(2, 2, 2, 2)))
+
+    def test_large_patch_does_not_absorb_into_smaller_neighbor(self):
+        self.assertIsNone(self.target(areas=(3, 1, 1, 1)))
