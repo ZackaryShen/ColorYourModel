@@ -597,7 +597,7 @@ class Review:
             item.get("action") in {"look", "panels", "pieces", "row"}
             for item in self.history
         )
-        if self.require_initial_inspection and not inspected:
+        if self.require_initial_inspection and not inspected and "finish" in actions:
             actions.remove("finish")
         # The overview cannot show whether a ranked surface and the named leaf coincide.
         opening_check = self.panels and not any(
