@@ -283,6 +283,49 @@ class VisualReviewTests(unittest.TestCase):
 
 
 class OrderedReviewTests(unittest.TestCase):
+    def test_repacked_arrays_keep_original_lanes_with_unrelated_menu_indices(self):
+        from cym_visual_review import _LaneIndex
+
+        lanes = _LaneIndex()
+
+        def lane(parent, native, position, array="old", size=4):
+            return {
+                "parent": parent,
+                "rowId": native,
+                "arrayId": array,
+                "lane": position,
+                "arrayArrangement": "staggered_array",
+                "arrayEvidence": {"lineCount": size},
+            }
+
+        first = [lane(6, i, i) for i in range(1, 5)]
+        lanes.remember(first)
+        lanes.remember([lane(6, i, i - 1, "new", 3) for i in (4, 3, 2)])
+        self.assertEqual(
+            lanes.hint(first[1]),
+            {"bank": 1, "lane": 2, "lanes": 4, "layout": "staggered_array"},
+        )
+        singles = [{"parent": 6, "rowId": i} for i in (3, 4)]
+        lanes.remember(singles)
+        self.assertEqual(lanes.hint(singles[0]), lanes.hint(first[2]))
+        self.assertIsNone(lanes.hint({"parent": 6, "rowId": 5}))
+        self.assertIsNone(lanes.hint({"parent": 9, "rowId": 3}))
+        lanes.remember([lane(9, 7, 3)])
+        self.assertEqual(lanes.hint(lane(9, 7, 3))["bank"], 2)
+
+    def test_series_order_rechecks_controls_before_structural_repetition(self):
+        review = Review.__new__(Review)
+        review.inspected_rows = {"done"}
+        review.rows = {
+            1: {"rowId": "slats", "context": {"assessment": "common_support"}},
+            2: {"rowId": "rim", "arrangement": "circular_pieces"},
+            3: {"rowId": "done", "series": {"bank": 1, "lane": 1}},
+            4: {"rowId": "few", "series": {"bank": 1, "lane": 3}},
+            5: {"rowId": "more", "series": {"bank": 1, "lane": 2}},
+            6: {"rowId": "other"},
+        }
+        self.assertEqual(review.pending_rows(), [5, 4, 2, 6, 1])
+
     def test_linear_context_and_native_circle_survive_a_catalog_refresh(self):
         from test_cym_piece_row_review import piece_row_fixture
 

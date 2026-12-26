@@ -185,6 +185,39 @@ def _review_zoom(renderer, az, el):
     raise ValueError("Choose a different direction")
 
 
+class _LaneIndex:
+    """Keep visual lane addresses while the remaining array is rediscovered."""
+
+    def __init__(self):
+        self.banks = {}
+        self.lanes = {}
+
+    def remember(self, rows):
+        for row in rows:
+            key = row["parent"], row["rowId"]
+            if "lane" not in row or key in self.lanes:
+                continue
+            group = row["parent"], row["arrayId"]
+            self.lanes[key] = {
+                "bank": self.banks.setdefault(group, len(self.banks) + 1),
+                "lane": row["lane"],
+                "lanes": row["arrayEvidence"]["lineCount"],
+                "layout": row["arrayArrangement"],
+            }
+
+    def hint(self, row):
+        return self.lanes.get((row["parent"], row["rowId"]))
+
+
+def _row_priority(item):
+    index, row = item
+    if row.get("context", {}).get("assessment") in ("structural_continuation", "common_support"):
+        return (3, index)
+    if "series" in row:
+        return (0, row["series"]["bank"], row["series"]["lane"])
+    return (1 if row.get("arrangement") == "circular_pieces" else 2, index)
+
+
 class Review:
     def __init__(self, scene, directory):
         self.scene = scene
@@ -194,6 +227,7 @@ class Review:
         self.calls = []
         self.history = []
         self.inspected_rows = set()
+        self.lanes = _LaneIndex()
         self.check = None
         self.edits = 0
         from cym_partition_metrics import _areas
@@ -297,17 +331,20 @@ class Review:
         series = []
         if any(count >= 3 for _, count in repeats):
             menu, _ = await self.call("inspect_piece_rows")
+            self.lanes.remember(menu["rows"])
             for row in menu["rows"]:
                 if not 2 <= len(row["cameras"]) <= 4:
                     continue
                 index = len(series) + 1
+                if series_hint := self.lanes.hint(row):
+                    row = dict(row, series=series_hint)
                 self.rows[index] = row
                 series.append(
                     {
                         "index": index,
                         "label": row["parent"],
                         "count": len(row["pieces"]),
-                        **{k: row[k] for k in ("spacing", "arrangement", "context") if k in row},
+                        **{k: row[k] for k in ("spacing", "arrangement", "context", "series") if k in row},
                         "remainderFaces": row["remainderFaces"],
                     }
                 )
@@ -337,7 +374,8 @@ class Review:
 
     def pending_rows(self):
         # Indices change when another row is split. The native sequence ID stays stable.
-        return [i for i, row in self.rows.items() if row["rowId"] not in self.inspected_rows]
+        ordered = sorted(self.rows.items(), key=_row_priority)
+        return [i for i, row in ordered if row["rowId"] not in self.inspected_rows]
 
     async def suggested(self, cameras, mode):
         ids, images = [], []
@@ -370,7 +408,7 @@ class Review:
             "label": data["parent"],
             "views": views,
             "count": len(data["pieces"]),
-            **{k: row[k] for k in ("arrangement", "context") if k in row},
+            **{k: row[k] for k in ("arrangement", "context", "series") if k in row},
             "ready": True,
             "hasRemainder": data["hasRemainder"],
         }, _card(images)
@@ -630,6 +668,14 @@ def _prompt(review, state, remaining):
                 text
                 + "\nThe 3D end contacts suggest a single fixed structure. Skip if these are spans "
                 + "between joints or slats of one grille. Number only with visible independent roles."
+            )
+        if group := state.get("series"):
+            return (
+                text
+                + "\nThis lane belongs to an array. Look for individually operable controls, such as "
+                + "separate buttons. Number every complete member if independently usable. Skip rails "
+                + "or shared structures. Use a fresh role prefix for this lane, e.g. the physical role "
+                + f"followed by 'bank {group['bank']} row {group['lane']}'. Ranks are appended automatically."
             )
         return (
             text
