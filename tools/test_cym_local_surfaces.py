@@ -154,6 +154,13 @@ class LocalSurfaceTests(unittest.TestCase):
         accept_panels(scene, report["proposal"], {"Port": row["id"]})
         np.testing.assert_array_equal(scene.regions.labels == 2, inside)
         params = scene.steps[-1]["parameters"]
+        self.assertEqual(params["detail_version"], 2)
+        for bad in (None, False, 1, 2.0, 3):
+            altered = dict(params, detail_version=bad)
+            if bad is None:
+                del altered["detail_version"]
+            with self.subTest(version=bad), self.assertRaises(ValueError):
+                self.scene(v, f).modify("panel_cuts", **altered)
         second = self.scene(v, f)
         second.modify("panel_cuts", **params)
         np.testing.assert_array_equal(second.regions.labels, scene.regions.labels)

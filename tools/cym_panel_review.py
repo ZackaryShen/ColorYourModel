@@ -177,18 +177,18 @@ def _generate(v, f, labels, *, parent, named):
     }
 
 
-def _options(scene, parent, feature=None):
+def _options(scene, parent, feature=None, *, complete=False):
     if parent is not None and (
         type(parent) is not int or parent <= 0 or (parent not in scene.names and feature != "domes")
     ):
         raise ValueError("Choose an existing named part")
     # Keep just one leaf cached. Replaying in a fresh scene regenerates every mask.
-    key = scene.revision, parent, feature
+    key = scene.revision, parent, feature, complete
     previous = getattr(scene, "_last_panels", None)
     if previous is not None and previous[0] == key:
         return previous[1]
     if feature in ("fittings", "domes"):
-        result = fitting_options(scene, parent, feature)
+        result = fitting_options(scene, parent, feature, complete=complete)
         scene._last_panels = key, result
         return result
     options, stats = _generate(
@@ -264,7 +264,7 @@ def _options(scene, parent, feature=None):
 
 def panel_summary(scene, parent=None, *, feature=None):
     query = local_request(feature, None, parent, None)
-    groups, stats = _options(scene, parent, feature)
+    groups, stats = _options(scene, parent, feature, complete=feature == "fittings")
 
     def summary(row):
         if feature in ("fittings", "domes"):
@@ -411,17 +411,27 @@ def _supported(samples, directions):
     return _separated(views)
 
 
+def _detail_rule(feature, version):
+    # Pre-version previews are replayed against the original strict mask.
+    if version is None:
+        return {}
+    if type(version) is not int or version != 2 or feature not in ("fittings", "plaque"):
+        raise ValueError("Unsupported native detail revision")
+    return {"detail_version": version}
+
+
 def _sample(scene, parent, candidates, cameras, frames=None, *, query, legacy_fascia=False):
     directions = _camera_directions(cameras)
     if parent not in scene.names and query.get("feature") != "domes":
         raise ValueError("Choose an existing named part")
     rasters = None
+    complete = "detail_version" in query
     if query.get("feature") in ("relief", "plaque"):
         options, rasters = relief_options(
-            scene, parent, cameras, query["boxes"], frames, plaque=query["feature"] == "plaque"
+            scene, parent, cameras, query["boxes"], frames, plaque=query["feature"] == "plaque", complete=complete
         )
     else:
-        options = _options(scene, parent, query.get("feature"))[0].get(parent, [])
+        options = _options(scene, parent, query.get("feature"), complete=complete)[0].get(parent, [])
     overlay, rows = _overlay(scene, parent, candidates, options, legacy_fascia=legacy_fascia)
     display = overlay
     if parent not in scene.names:
@@ -467,6 +477,8 @@ def inspect_panels(scene, label=None, view_ids=None, candidates=None, *, feature
     if label is None:
         raise ValueError("Specify the parent of the panel candidates")
     ids = _view_ids(view_ids)
+    if feature in ("fittings", "plaque"):
+        query.update(_detail_rule(feature, 2))
     rev, labels, history, meta, frames, cameras, _ = _snapshot_views(scene, ids)
     token, _, rows, images = _sample(scene, label, candidates, cameras, frames, query=query)
     _check_current(scene, ids, rev, labels, history, meta)
@@ -522,6 +534,7 @@ def _params(receipt, proposal, names):
         "candidates": [r["id"] for r in rows],
         "names": names,
         **local_request(receipt.get("feature"), receipt.get("boxes"), receipt["parent"], receipt["views"]),
+        **_detail_rule(receipt.get("feature"), receipt.get("detail_version")),
     }
 
 
@@ -531,10 +544,12 @@ def accept_panels(scene, proposal, names):
 
 
 def partition_panels(
-    scene, *, parent, candidates, cameras, proposal, names, feature=None, boxes=None, fascia_digest=None
+    scene, *, parent, candidates, cameras, proposal, names, feature=None, boxes=None, fascia_digest=None,
+    detail_version=None,
 ):
     """Recompute occlusion and geometry even when replay has no frame history."""
     query = local_request(feature, boxes, parent, cameras)
+    query.update(_detail_rule(feature, detail_version))
     digest, overlay, rows, _ = _sample(
         scene,
         parent,
@@ -553,7 +568,7 @@ def partition_panels(
     }:
         raise ValueError("Panel labels or names conflict with existing parts")
     if feature in ("fittings", "domes"):
-        verify_fits(scene, parent, rows, overlay, chosen, feature)
+        verify_fits(scene, parent, rows, overlay, chosen, feature, complete=detail_version is not None)
     splits = []
     for key, row in enumerate(rows, 2):
         i = row["id"]
@@ -581,6 +596,7 @@ def verify_review(views, args, data, result, *, camera_arguments=None):
     if boxes is not None:
         boxes = [[parse_index(x) for x in b] for b in boxes]
     requested = local_request(args.get("feature"), boxes, parse_index(args.get("label")), ids)
+    _detail_rule(data.get("feature"), data.get("detail_version"))
     if requested != local_request(data.get("feature"), data.get("boxes"), data.get("parent"), ids):
         raise ValueError("Panel request differs from the reviewed feature")
     images = [

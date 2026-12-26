@@ -417,7 +417,7 @@ def _native_digest(ids, faces):
     return digest.hexdigest()
 
 
-def propose_fit_candidates(vertices, faces, labels, *, parent):
+def propose_fit_candidates(vertices, faces, labels, *, parent, complete=False):
     """Return disjoint optional native masks and replayable three-dimensional geometry evidence."""
     parent = _label(parent)
     if not parent:
@@ -477,6 +477,24 @@ def propose_fit_candidates(vertices, faces, labels, *, parent):
             continue
         keep, evidence = during
         ids = native[keep].astype(np.uint32)
+        if complete and method == "planar_fit":
+            from cym_detail_holes import enclosed_detail_faces
+
+            additions = enclosed_detail_faces(v, f, labels, parent, ids, flat=True)
+            if len(additions):
+                updated = keep.copy()
+                updated[np.searchsorted(native, additions)] = True
+                boundary = _outer_boundary(mesh, updated)
+                if boundary is not None:
+                    ix, lengths, closed, branch = boundary
+                    steep = float(lengths[mesh.cosine[ix] < np.cos(np.deg2rad(45))].sum() / lengths.sum())
+                    if steep >= 0.45:
+                        keep = updated
+                        ids = native[keep].astype(np.uint32)
+                        evidence.update(
+                            steepRimLengthFraction=steep, closedRimFraction=closed,
+                            branchedRimLengthFraction=branch, enclosedFaces=len(additions),
+                        )
         if any(
             np.intersect1d(ids, old, assume_unique=True).size > 0.70 * min(len(ids), len(old))
             for old, _ in choices

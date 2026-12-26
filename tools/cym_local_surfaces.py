@@ -121,7 +121,7 @@ def _dome_survey(scene):
     return groups, {"skippedParents": skipped + eligible[32:], "screened": min(len(eligible), 32)}
 
 
-def fitting_options(scene, parent, feature):
+def fitting_options(scene, parent, feature, *, complete=False):
     args = (scene.v, scene.f, scene.regions.labels)
     if feature == "domes":
         if parent is None:
@@ -131,7 +131,7 @@ def fitting_options(scene, parent, feature):
         from cym_fit_geometry import propose_fit_candidates
         from cym_socket_geometry import propose_socket_candidates
 
-        caps, raised = propose_fit_candidates(*args, parent=parent)
+        caps, raised = propose_fit_candidates(*args, parent=parent, complete=complete)
         holes, recessed = propose_socket_candidates(*args, parent=parent)
         candidates = caps + holes
         stats = {"positive": raised, "negative": recessed}
@@ -144,7 +144,7 @@ def fitting_options(scene, parent, feature):
     return {parent: rows} if rows else {}, stats
 
 
-def verify_fits(scene, parent, rows, overlay, chosen, feature):
+def verify_fits(scene, parent, rows, overlay, chosen, feature, *, complete=False):
     """Only requested positive fits compile a fixed OpenSCAD template."""
     selected = [(key, r) for key, r in enumerate(rows, 2) if r["id"] in chosen and r["family"] != "socket"]
     if not selected:
@@ -157,7 +157,7 @@ def verify_fits(scene, parent, rows, overlay, chosen, feature):
         from cym_fit_geometry import propose_fit_candidates as discover
         from cym_fit_geometry import validate_fit_constraint as validate
 
-        caps, _ = discover(scene.v, scene.f, scene.regions.labels, parent=parent)
+        caps, _ = discover(scene.v, scene.f, scene.regions.labels, parent=parent, complete=complete)
     for key, row in selected:
         if row["id"] > len(caps):
             raise ValueError("Fit candidate changed during validation")
@@ -185,7 +185,7 @@ def _detail_samples(scene, camera, box):
     return _rasterize(screen, r._f, offered, None, viewport=size)[0], pixels_per_unit
 
 
-def relief_options(scene, parent, cameras, boxes, frames, *, plaque=False):
+def relief_options(scene, parent, cameras, boxes, frames, *, plaque=False, complete=False):
     from cym_plaque_geometry import PlaqueView, propose_plaque_candidate
     from cym_relief_geometry import ReliefView, propose_relief_candidate
 
@@ -202,11 +202,28 @@ def relief_options(scene, parent, cameras, boxes, frames, *, plaque=False):
     candidate = propose(scene.f, views, allowed_faces=mask)
     if not len(candidate.face_ids):
         raise ValueError("No shared raised detail. Check the boxes and leave some smooth surface around it.")
+    enclosed = 0
+    if complete and plaque:
+        from dataclasses import replace
+
+        from cym_detail_holes import enclosed_detail_faces
+        from cym_relief_geometry import _indexed_boundary
+
+        extra = enclosed_detail_faces(scene.v, scene.f, scene.regions.labels, parent, candidate.face_ids)
+        if len(extra):
+            filled = np.union1d(candidate.face_ids, extra)
+            boundary, sizes = _indexed_boundary(scene.f[filled])
+            candidate = replace(
+                candidate, face_ids=filled, boundary_edges=boundary, component_sizes=sizes,
+                uncertain_face_ids=np.setdiff1d(candidate.uncertain_face_ids, extra),
+            )
+            enclosed = len(extra)
     evidence = {
         "components": len(candidate.component_sizes),
         "largestComponent": max(candidate.component_sizes),
         "unresolvedFaces": len(candidate.uncertain_face_ids),
         "boundaryEdges": len(candidate.boundary_edges),
+        **({"enclosedFaces": enclosed} if enclosed else {}),
     }
     row = {
         "id": 1,
