@@ -146,16 +146,39 @@ def main():
         type=Path,
         help="New local evidence folder. Use preview.json only when verified.json exists.",
     )
-    cli.add_argument("--model", required=True, help="Exact provider/model configured in Pi")
     cli.add_argument(
-        "--turns", type=int, default=12, help="Maximum vision requests including retries (2 to 32)"
+        "--model", required=True, help="Exact provider/model configured in Pi"
     )
-    cli.add_argument("--timeout", type=int, default=180, help="Per-request timeout in seconds")
+    cli.add_argument(
+        "--local",
+        action="store_true",
+        help="Inspect local surface details on a verified structural preview",
+    )
+    cli.add_argument(
+        "--turns",
+        type=int,
+        help="Maximum vision requests including retries (2 to 32, default 12 or 18 for --local)",
+    )
+    cli.add_argument(
+        "--timeout", type=int, default=180, help="Per-request timeout in seconds"
+    )
     options = cli.parse_args()
     try:
         decide = pi_reviewer(options.model, timeout=options.timeout)
+        review, turns = explore, 12
+        if options.local:
+            from cym_local_vision import explore_local
+
+            review, turns = explore_local, 18
         result = asyncio.run(
-            explore(options.mesh, options.prior, options.output, options.model, decide, turns=options.turns)
+            review(
+                options.mesh,
+                options.prior,
+                options.output,
+                options.model,
+                decide,
+                turns=turns if options.turns is None else options.turns,
+            )
         )
     except (OSError, ValueError, RuntimeError) as error:
         cli.exit(2, f"{cli.prog}: {error}\n")
