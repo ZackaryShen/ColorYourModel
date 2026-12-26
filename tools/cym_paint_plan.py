@@ -193,22 +193,20 @@ alone from its own suggestedViews. Use two current unfiltered views each time.
 Confirm each separate ready detail with its own concise role and stable position.
 Reject natural bumps, fabric folds and anatomy. A circular rim alone proves no role.
 
-Then look for visible raised ornament or relief on a curved surface. Inspect with
-unfiltered white close-ups after using pick_surface to find the parent and XYZ.
-Keep the ornament near the center of each view. Use 2-3 close-ups from directions
-at least 30 degrees apart, with a clear margin of smooth skin around the entire
-ornament. For a broad flat raised pad with a continuous step choose feature="plaque".
-Use inspect_detail_sites(view_id) to locate raised-face targets in the current
-unfiltered view. These are camera hints. Reject bevels, individual facets or natural
-bumps. For a plausible plaque use the site's label and box on the same view in
-plan_detail_views(label, view_id, box). You can also center your own box on a pad
-when no site was suggested. Render ALL THREE returned cameras exactly with
-rotate_model. Check the boxes, then inspect with all three new view_ids and their
-projected boxes in order. If off center, re-plan from a better seed view.
-For fine motifs choose "relief". In inspect_panel_cuts include label, view_ids and boxes,
-one inclusive [left,top,right,bottom] in each 768x768 image. This is a search window,
-not a traced boundary. Keep surrounding edges outside. Review the highlighted geometry.
-Do not split skin folds, anatomy, ordinary ridges, or ambiguous natural bumps as ornament.
+Then look for raised ornaments on unfiltered white close-ups. Use pick_surface to
+find the named parent and XYZ. Center the full motif and leave smooth backing around it.
+Use inspect_detail_sites(view_id) for optional camera targets in that view, or draw an
+inclusive [left,top,right,bottom] search box in its 768x768 image. Do not trace the outline.
+For a broad flat pad with a continuous step use plan_detail_views(label, view_id, box)
+and feature="plaque". For branched or curved motifs use plan_relief_views(label, view_id, box)
+and feature="relief". If the plaque route cannot support a clearly curved motif, try
+plan_relief_views from the original white close-up. If that plan is undetermined, use
+a less oblique seed with more visible backing, or leave the motif unchanged.
+For a successful plan render all three cameras exactly with rotate_model, without filters.
+Verify the entire motif and smooth backing fit in the boxes. Call inspect_panel_cuts with
+the feature, label and all three fresh view_ids and boxes in corresponding order.
+Inspect the actual highlighted selection before splitting. Leave ordinary anatomy,
+facets, skin folds, unsupported branches, and ambiguous natural bumps intact.
 
 For accepted proposals call split_panel_cuts with distinct, concise functional names
 in the prior language. Check the updated view from other directions. Undo any spill.

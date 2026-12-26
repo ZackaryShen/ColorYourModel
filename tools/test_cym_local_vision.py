@@ -9,11 +9,13 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
-from cym_local_vision import _checks, _focus_cameras, explore_local
+from cym_local_surfaces import NoSharedRelief, relief_options
+from cym_local_vision import LocalReview, _checks, _focus_cameras, explore_local
 from cym_scene import Scene, mesh_fingerprint
 from PIL import Image
 from test_cym_domed_geometry import _spherical_cap
 from test_cym_plaque_geometry import _surface
+from test_cym_relief_geometry import _surface as _curved_surface
 from test_cym_socket_geometry import _RECTANGLE, _recess
 
 
@@ -323,6 +325,113 @@ class LocalVisionTests(unittest.TestCase):
         saved, replay = self.output_replays()
         self.assertEqual(saved["steps"][0]["parameters"]["boxes"], check["boxes"])
         self.assertGreater((replay.regions.labels[lift > 0.95 * lift.max()] == 2).mean(), 0.82)
+
+    def test_curved_relief_plan_requires_a_separate_visual_check_before_apply(self):
+        v, f, heights = _curved_surface("turned branch", grid=132)
+        self.fixture(v, f)
+
+        def check(data):
+            self.assertEqual(data["current"]["stage"], "relief orbit")
+            self.assertEqual(len(data["current"]["boxes"]), 3)
+            self.assertNotIn("accept", data["allowed"])
+            self.assertNotIn("plaque_check", data["allowed"])
+            return self.choice("relief_check")
+
+        def accept(data):
+            self.assertEqual(data["current"]["feature"], "relief")
+            self.assertTrue(data["current"]["choices"][0]["ready"])
+            return self.choice("accept", parts=[{"id": 1, "name": "Branch ornament"}])
+
+        result = self.scripted(
+            self.choice("look", views=[[0, 0], [90, 15]]),
+            self.choice("relief", label=1, view=1, box=[125, 130, 641, 641]),
+            check,
+            accept,
+            self.choice("finish"),
+        )
+        self.assertEqual((result["errors"], result["revision"]), (0, 1))
+        (plan,) = self.calls("plan_relief_views")
+        (inspect,) = [c for c in self.calls("inspect_panel_cuts") if c["feature"] == "relief"]
+        self.assertNotIn(plan["view_id"], inspect["view_ids"])
+        self.assertEqual(len(inspect["view_ids"]), 3)
+        self.assertFalse(self.calls("plan_detail_views"))
+        saved, replay = self.output_replays()
+        self.assertEqual(saved["steps"][0]["parameters"]["boxes"], inspect["boxes"])
+        painted = replay.regions.labels == 2
+        self.assertGreater(np.mean(painted[heights >= .2 * heights.max()]), .70)
+        self.assertLess(np.mean(heights[painted] <= .01 * heights.max()), .01)
+
+    def test_rejected_plaque_checks_curved_orbit_once_without_creating_a_proposal(self):
+        v, f, _ = _curved_surface("turned branch", grid=132)
+        self.fixture(v, f)
+
+        def original_plan(scene, label, view_id, box):
+            return {"parent": label, "revision": scene.revision, "seed": view_id, "views": [
+                {"camera": {"azimuth": az, "elevation": 0., "zoom": 1., "focus": None},
+                 "box": list(box)} for az in (0., 334., 26.)
+            ]}
+
+        def reject_flat(scene, *args, plaque=False, **kwargs):
+            if plaque:
+                raise NoSharedRelief("No shared raised pad")
+            return relief_options(scene, *args, plaque=plaque, **kwargs)
+
+        def fallback(data):
+            self.assertEqual(data["current"]["stage"], "relief orbit")
+            self.assertIn("relief_check", data["allowed"])
+            self.assertNotIn("accept", data["allowed"])
+            return self.choice("skip")
+
+        with (
+            patch("cym_detail_orbit.plan_detail_views", side_effect=original_plan),
+            patch("cym_panel_review.relief_options", side_effect=reject_flat),
+        ):
+            result = self.scripted(
+                self.choice("look", views=[[0, 0], [90, 15]]),
+                self.choice("plaque", label=1, view=1, box=[125, 130, 641, 641]),
+                self.choice("plaque_check"),
+                fallback,
+                self.choice("finish"),
+                self.choice("finish"),
+            )
+        self.assertEqual((result["errors"], result["revision"]), (0, 0))
+        self.assertEqual(len(self.calls("plan_relief_views")), 1)
+        self.assertEqual(self.calls("plan_relief_views")[0], self.calls("plan_detail_views")[0])
+        self.assertFalse(self.calls("split_panel_cuts"))
+        self.output_replays()
+
+    def test_small_relief_seed_reframes_the_same_physical_window_once(self):
+        self.fixture(*_curved_surface("smooth curve", grid=36)[:2])
+        scene = Scene(self.mesh, prior=self.prior)
+        self.out.mkdir()
+        review = LocalReview(scene, self.out)
+        source = scene.render(12, 16)[1]
+        box = [252, 227, 317, 303]
+
+        def plane_point(meta, pixel):
+            camera = meta["camera"]
+            delta = (np.asarray(pixel) + .5 - camera["center_pixel"]) / camera["pixels_per_unit"]
+            return (np.asarray(camera["origin"]) + delta[0] * np.asarray(camera["right"])
+                    + delta[1] * np.asarray(camera["down"]))
+
+        def abstain(scene, label, view_id, framed):
+            self.assertEqual(label, 1)
+            self.assertNotEqual(source["view_id"], view_id)
+            target = scene.frames[view_id]
+            self.assertFalse(target["filtered"])
+            self.assertGreater(target["camera"]["pixels_per_unit"], source["camera"]["pixels_per_unit"])
+            for original, current in zip((box[:2], box[2:]), (framed[:2], framed[2:]), strict=True):
+                np.testing.assert_allclose(plane_point(source, original), plane_point(target, current),
+                                           atol=1 / target["camera"]["pixels_per_unit"])
+            return {"parent": label, "revision": 0, "seed": view_id, "status": "undetermined",
+                    "views": [], "reason": "no_confident_seed_relief"}
+
+        with patch("cym_relief_cameras.plan_relief_views", side_effect=abstain):
+            plan = asyncio.run(review._relief_plan(1, source["view_id"], box))
+        self.assertEqual(plan["status"], "undetermined")
+        self.assertEqual([entry["tool"] for entry in review.calls], ["rotate_model", "plan_relief_views"])
+        self.assertIsNone(review.proposal)
+        self.assertEqual(scene.steps, [])
 
     def test_bad_trace_never_publishes_even_after_a_real_edit(self):
         self.sockets()

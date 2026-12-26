@@ -629,8 +629,9 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
     @server.tool(annotations=READ)
     def inspect_detail_sites(view_id: str, label: Index | None = None) -> dict:
         """Find promising raised surfaces on a current unfiltered view. Use a site's
-        label and box with plan_detail_views on that same view. These are camera
-        targets only. Empty results do not rule out details at another angle."""
+        label and box with plan_detail_views for a flat pad or plan_relief_views
+        for a curved motif. These are camera targets from this view. Empty results
+        do not rule out details at another angle."""
         from cym_detail_sites import inspect_detail_sites as inspect
         return inspect(scene, view_id, label=label)
 
@@ -642,6 +643,17 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         check that the boxes fit before calling inspect_panel_cuts with those new
         view_ids and boxes. This plan alone never approves or selects any faces."""
         from cym_detail_orbit import plan_detail_views as plan
+        return plan(scene, label, view_id, box)
+
+    @server.tool(annotations=READ)
+    def plan_relief_views(label: Index, view_id: str, box: tuple[Index, Index, Index, Index]) -> dict:
+        """Plan three camera hints for a raised motif on a curved named surface.
+        Use a current unfiltered white view and include smooth backing in the box.
+        When status is ready, render all returned cameras with rotate_model, check
+        each box, and call inspect_panel_cuts with feature="relief", the fresh view
+        IDs and corresponding boxes. An undetermined plan may need a better seed.
+        The plan supplies camera hints only."""
+        from cym_relief_cameras import plan_relief_views as plan
         return plan(scene, label, view_id, box)
 
     @server.tool(annotations=READ, structured_output=False)
@@ -667,6 +679,7 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         Inspect suggestedViews, passing feature again. For a raised motif use "relief"
         or "plaque" for a flat raised pad with 2-4 current close-ups and boxes, one
         [left,top,right,bottom] in 0..767 per view. Leave smooth surface around it.
+        Use plan_relief_views for a curved motif or after an unsuitable flat-pad plan.
         No boxes for other modes. Do not cut ordinary facial contours as relief."""
         from cym_panel_review import inspect_panels
         data, images = inspect_panels(scene, label, view_ids, candidates, feature=feature, boxes=boxes)
