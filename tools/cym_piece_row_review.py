@@ -45,6 +45,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _MAX_PIECES = 64
 _MAX_GLOBAL_INTERLOCK_PARENTS = 6
 _MAX_CACHED_INTERLOCK_PARENTS = 12
+_MAX_EXTENDED_VIEWS = 6
 
 
 def _row_id(value, arrangement=None):
@@ -72,10 +73,21 @@ def _check_arrangement(arrangement, label):
         raise ValueError("Circumferential selections require an explicitly selected parent")
 
 
-def _review_ids(ids, arrangement):
-    if arrangement != _CIRCUMFERENTIAL:
+def _extended(extended, row_id, arrangement):
+    if type(extended) is not bool or (
+        extended and (_reported_arrangement(row_id, arrangement) is not None or not row_id.startswith("row-"))
+    ):
+        raise ValueError("Extended views require a native linear or parallel row")
+    return extended
+
+
+def _review_ids(ids, arrangement, *, extended=False):
+    if arrangement != _CIRCUMFERENTIAL and not extended:
         return _view_ids(ids)
-    if not isinstance(ids, (tuple, list)) or not 4 <= len(ids) <= 8:
+    smallest, largest = (5, _MAX_EXTENDED_VIEWS) if extended else (4, 8)
+    if not isinstance(ids, (tuple, list)) or not smallest <= len(ids) <= largest:
+        if extended:
+            raise ValueError("Choose five or six distinct current row views")
         raise ValueError("Choose four to eight distinct current orbit views")
     _view_ids(ids[:4])
     _view_ids(ids[-4:])
@@ -365,17 +377,18 @@ def _summary(scene, parent, labels, arrangement, revision):
     return public, diagnostics, deepcopy(list(interlocks.values()))
 
 
-def _native_row(scene, parent, row_id, old_labels):
+def _native_row(scene, parent, row_id, old_labels, *, extended=False):
     mode = _reported_arrangement(row_id, None)
     if mode == CONTROL_BANK:
         rows, _ = propose_control_bank(scene.v, scene.f, old_labels, parent=parent, named=scene.names)
         matches = [row for row in rows if row["rowId"] == row_id]
     else:
-        detectors = (
-            (propose_circular_pieces,)
-            if mode == _CIRCULAR_PIECES
-            else (propose_piece_rows, propose_staggered_pieces, propose_irregular_controls)
-        )
+        if extended:
+            detectors = (propose_piece_rows,)
+        elif mode == _CIRCULAR_PIECES:
+            detectors = (propose_circular_pieces,)
+        else:
+            detectors = (propose_piece_rows, propose_staggered_pieces, propose_irregular_controls)
         for detect in detectors:
             rows, _ = detect(scene.v, scene.f, old_labels, parent=parent, camera_hints=False)
             matches = [row for row in rows if row["rowId"] == row_id]
@@ -384,6 +397,8 @@ def _native_row(scene, parent, row_id, old_labels):
     if len(matches) != 1:
         raise ValueError("Unknown or stale native piece row")
     row = matches[0]
+    if extended and row.get("arrangement") not in ("line", "parallel_array"):
+        raise ValueError("Extended views require a native linear or parallel row")
     islands, table, reason, parent_count = _pieces(scene, parent)
     if reason is not None:
         raise ValueError(f"Cannot review native row: {reason}")
@@ -474,8 +489,10 @@ def _native_sections(scene, parent, row_id, labels, arrangement):
     return overlay, pieces, int(original.sum()), int(leftover.sum()), positive
 
 
-def _directions(cameras, arrangement=None):
+def _directions(cameras, arrangement=None, *, extended=False):
     lo, hi = (4, 8) if arrangement == _CIRCUMFERENTIAL else (2, 4)
+    if extended:
+        lo, hi = (5, _MAX_EXTENDED_VIEWS)
     if not isinstance(cameras, list) or not lo <= len(cameras) <= hi:
         raise ValueError(f"Require {lo} to {hi} exact row-review cameras")
     values = [_camera_values(camera) for camera in cameras]
@@ -516,14 +533,16 @@ def _proof(scene, labels, names, overlay, row, cameras):
     ]
     if row.get("arrangement") == _CIRCUMFERENTIAL:
         head.append(_CIRCUMFERENTIAL)
+    if row.get("extended") is True:
+        head.append({"extended": True})
     digest = sha256(json.dumps(head, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
     digest.update(np.ascontiguousarray(labels, dtype="<u4").data)
     digest.update(overlay.data)
     return digest.hexdigest()
 
 
-def _sample(scene, parent, row_id, cameras, arrangement=None):
-    direction = _directions(cameras, arrangement)
+def _sample(scene, parent, row_id, cameras, arrangement=None, *, extended=False):
+    direction = _directions(cameras, arrangement, extended=_extended(extended, row_id, arrangement))
     revision = scene.revision
     names = sorted(scene.names.items())
     labels = scene.regions.labels.copy()
@@ -531,7 +550,7 @@ def _sample(scene, parent, row_id, cameras, arrangement=None):
     if reported in (_CIRCUMFERENTIAL, RADIAL_ARMS):
         selection = _native_sections(scene, parent, row_id, labels, reported)
     else:
-        selection = _native_row(scene, parent, row_id, labels)
+        selection = _native_row(scene, parent, row_id, labels, extended=extended)
     overlay, pieces, old_count, remaining_count, positive_remainder = selection
     rest = len(pieces) + 1
     colors = {0: "#c4ccd4", rest: "#526277", **{p["rank"]: p["displayColor"] for p in pieces}}
@@ -582,6 +601,8 @@ def _sample(scene, parent, row_id, cameras, arrangement=None):
     }
     if reported is not None:
         data["arrangement"] = reported
+    if extended:
+        data["extended"] = True
     data["proposal"] = _proof(scene, labels, names, overlay, data, cameras) if data["ready"] else None
     if not data["ready"]:
         data["reason"] = "label_budget" if not label_budget else "insufficient_visible_support"
@@ -606,11 +627,12 @@ def _review_interlocks(scene, row, overlay, revision, labels):
             row["interlock"] = {**linked, "pairs": deepcopy(relevant)}
 
 
-def plan_piece_row_views(scene, label, row):
+def plan_piece_row_views(scene, label, row, *, extended=False):
     """Search one native linear row only. Hints never create a split receipt."""
     from cym_row_cameras import suggest_row_cameras
 
     parent, token = _parent(scene, label), _row_id(row)
+    _extended(extended, token, None)
     revision = scene.revision
     original = scene.regions.labels.copy()
     options, _ = propose_piece_rows(scene.v, scene.f, original, parent=parent)
@@ -623,24 +645,34 @@ def plan_piece_row_views(scene, label, row):
     ]
     for hint in hints:
         hint.setdefault("zoom", 1.0)
-    cameras, evidence = suggest_row_cameras(scene, match, existing=reviewable_views(scene, hints))
+    cameras, evidence = suggest_row_cameras(
+        scene,
+        match,
+        existing=reviewable_views(scene, hints),
+        max_views=_MAX_EXTENDED_VIEWS if extended else 4,
+    )
     if revision != scene.revision or not np.array_equal(original, scene.regions.labels):
         raise ValueError("The row changed during view planning")
-    return dict(
-        parent=parent,
-        rowId=token,
-        revision=revision,
-        cameras=cameras,
-        cameraEvidence=evidence,
-    )
+    result = {
+        "parent": parent,
+        "rowId": token,
+        "revision": revision,
+        "cameras": cameras,
+        "cameraEvidence": evidence,
+    }
+    if len(cameras) > 4:
+        result["extended"] = True
+    return result
 
 
-def inspect_piece_rows(scene, label=None, row=None, view_ids=None, arrangement=None):
+def inspect_piece_rows(scene, label=None, row=None, view_ids=None, arrangement=None, *, extended=False):
     """List geometric rows or review an exact row in fresh unfiltered views."""
     scene._piece_row_review = None
     _check_arrangement(arrangement, label)
     parent = _parent(scene, label) if label is not None else None
     if view_ids is None:
+        if extended is not False:
+            raise ValueError("Extended views require a specified native row and fresh cameras")
         if row is not None:
             raise ValueError("Render fresh views before choosing one piece row")
         revision = scene.revision
@@ -656,9 +688,10 @@ def inspect_piece_rows(scene, label=None, row=None, view_ids=None, arrangement=N
     if parent is None:
         raise ValueError("Specify the current parent of the piece row")
     chosen = _row_id(row, arrangement)
-    ids = _review_ids(view_ids, arrangement)
+    _extended(extended, chosen, arrangement)
+    ids = _review_ids(view_ids, arrangement, extended=extended)
     revision, original, history, metadata, _, cameras, _ = _snapshot_views(scene, ids)
-    overlay, data, images = _sample(scene, parent, chosen, cameras, arrangement)
+    overlay, data, images = _sample(scene, parent, chosen, cameras, arrangement, extended=extended)
     if arrangement is None:
         _review_interlocks(scene, data, overlay, revision, original)
     _check_current(scene, ids, revision, original, history, metadata)
@@ -712,6 +745,9 @@ def _parameters(receipt, proposal, prefix, keep, arrangement=None, label=None):
     }
     if arrangement == _CIRCUMFERENTIAL:
         params["arrangement"] = arrangement
+    if receipt.get("extended") is True:
+        _extended(True, params["row_id"], arrangement)
+        params["extended"] = True
     return params
 
 
@@ -740,7 +776,8 @@ def _numbered(revision, prefix, keep):
 def accept_piece_row(scene, proposal, prefix, keep=None, arrangement=None, label=None):
     review = getattr(scene, "_piece_row_review", None)
     params = _parameters(review, proposal, prefix, keep, arrangement, label)
-    revision, _, _, _, _, cameras, _ = _snapshot_views(scene, _review_ids(review["views"], arrangement))
+    ids = _review_ids(review["views"], arrangement, extended=params.get("extended", False))
+    revision, _, _, _, _, cameras, _ = _snapshot_views(scene, ids)
     if (
         revision != review["revision"]
         or cameras != review["cameras"]
@@ -753,12 +790,12 @@ def accept_piece_row(scene, proposal, prefix, keep=None, arrangement=None, label
 
 
 def partition_piece_row(
-    scene, *, parent, row_id, proposal, prefix, keep, cameras, image_hashes, arrangement=None
+    scene, *, parent, row_id, proposal, prefix, keep, cameras, image_hashes, arrangement=None, extended=False
 ):
     """Replay the exact visible ordered row, preserving a used original label."""
     _check_arrangement(arrangement, parent)
     parent, row_id = _parent(scene, parent), _row_id(row_id, arrangement)
-    overlay, data, _ = _sample(scene, parent, row_id, cameras, arrangement)
+    overlay, data, _ = _sample(scene, parent, row_id, cameras, arrangement, extended=extended)
     if data["images"] != image_hashes:
         raise ValueError("The row review images do not match native replay")
     params = _parameters(data, proposal, prefix, keep, arrangement, parent)
@@ -789,6 +826,8 @@ def partition_piece_row(
     reported = _reported_arrangement(row_id, arrangement)
     if reported is not None:
         evidence["arrangement"] = reported
+    if extended:
+        evidence["extended"] = True
     return evidence
 
 
@@ -806,12 +845,17 @@ def verify_review(views, args, data, result, *, camera_arguments=None):
 
     arrangement = args.get("arrangement")
     _check_arrangement(arrangement, args.get("label"))
-    ids = _review_ids(args.get("view_ids"), arrangement)
-    directions = _directions(data.get("cameras"), arrangement)
     row_id = _row_id(args.get("row"), arrangement)
+    extended = _extended(args.get("extended", False), row_id, arrangement)
+    ids = _review_ids(args.get("view_ids"), arrangement, extended=extended)
+    directions = _directions(data.get("cameras"), arrangement, extended=extended)
     reported = _reported_arrangement(row_id, arrangement)
-    if reported is not None:
+    if reported is not None or extended:
         _verify_recorded_cameras(ids, data["cameras"], camera_arguments)
+    if extended and any(
+        camera_arguments[key].get(option) is not None for key in ids for option in ("only", "hide", "clip")
+    ):
+        raise ValueError("Extended row review requires unfiltered recorded cameras")
     min_pieces = 2 if reported == CONTROL_BANK else 3
     if reported == RADIAL_ARMS:
         min_pieces = MIN_RADIAL_ARMS
@@ -827,6 +871,7 @@ def verify_review(views, args, data, result, *, camera_arguments=None):
         type(revision) is not int
         or revision < 0
         or parent != parse_index(args.get("label"))
+        or data.get("extended", False) is not extended
         or data.get("arrangement") != reported
         or _row_id(data.get("rowId"), arrangement) != row_id
         or data.get("views") != ids
@@ -908,6 +953,7 @@ def verify_edit(receipt, args, data):
         data.get("parent") != params["parent"]
         or data.get("rowId") != params["row_id"]
         or data.get("arrangement") != _reported_arrangement(params["row_id"], arrangement)
+        or data.get("extended", False) is not params.get("extended", False)
         or data.get("proposal") != params["proposal"]
         or data.get("keptPiece") != params["keep"]
         or data.get("remainderFaces") != receipt["remainderFaces"]

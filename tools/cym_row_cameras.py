@@ -15,6 +15,9 @@ from cym_views import SIZE, _orbit_angle
 
 _MAX_PROBE_FACE_VISITS = 2_400_000
 _MAX_FULL_VIEWS = 24
+_MAX_EXTENDED_FACE_VISITS = 2_800_000
+_MAX_EXTENDED_FULL_VIEWS = 20
+_MAX_PLAN_VISITS = 30_000
 # Observe nearly along an opening, then add tilt in either in-plane direction.
 _SLOPES = (
     (0.0, 0.0),
@@ -143,6 +146,49 @@ def _plan(observations, threshold, regions, *, exact=True):
     return ()
 
 
+def _extended_plan(observations, threshold, regions):
+    """Find the smallest joint proof within the opt-in six-view budget."""
+    pairs = [(a, b, mask) for a, b, mask, _ in _pair_masks(observations, threshold)]
+    containing = {bit: [item for item in pairs if item[2] & (1 << bit)] for bit in range(regions)}
+    if any(not choices for choices in containing.values()):
+        return ()
+    needed = (1 << regions) - 1
+    regions_by_support = sorted(containing, key=lambda bit: len(containing[bit]))
+    observed_pairs = {(a, b): mask for a, b, mask in pairs}
+    visits = 0
+
+    def search(selected, budget, seen):
+        nonlocal visits
+        if selected in seen or visits >= _MAX_PLAN_VISITS:
+            return ()
+        seen.add(selected)
+        visits += 1
+        covers = 0
+        for pair in combinations(selected, 2):
+            covers |= observed_pairs.get(pair, 0)
+        if covers == needed:
+            return selected
+        missing = next(bit for bit in regions_by_support if not covers & (1 << bit))
+        choices = sorted(
+            containing[missing],
+            key=lambda pair: (len(set(selected) | set(pair[:2])), -(pair[2] & ~covers).bit_count()),
+        )
+        for a, b, _ in choices:
+            expanded = tuple(sorted({*selected, a, b}))
+            if len(expanded) > budget:
+                break
+            result = search(expanded, budget, seen)
+            if result:
+                return result
+        return ()
+
+    for budget in range(2, 7):
+        plan = search((), budget, set())
+        if plan or visits >= _MAX_PLAN_VISITS:
+            return plan
+    return ()
+
+
 def _probe(scene, frame, parents, overlay, regions):
     all_faces = scene.views._face_ids
     vertices, faces = scene.v, scene.f
@@ -172,6 +218,49 @@ def _probe(scene, frame, parents, overlay, regions):
                     observed.append(_Observation(camera, direction, pixels[:regions]))
                 break
     yield observed, _MAX_FULL_VIEWS
+
+
+def _oblique_directions(frame):
+    # Traverse either side of the rods at two inclinations along their
+    # stacking axis. The smaller tilt resolves the two sides of a slot.
+    narrow_cones = (
+        (0, 1, 2, 0.38, 0.10),
+        (1, 0, 2, 0.67, 0.20),
+        (1, 0, 2, 0.67, 0.38),
+        (0, 1, 2, 0.67, 0.10),
+        (0, 1, 2, 0.67, 0.20),
+        (1, 0, 2, 0.38, 0.20),
+        (1, 0, 2, 0.38, 0.38),
+        (0, 1, 2, 0.38, 0.20),
+        (2, 0, 1, 0.67, 0.20),
+        (2, 0, 1, 0.38, 0.20),
+    )
+    for i, j, k, tilt_a, tilt_b in narrow_cones:
+        for sign, a, b in product((1, -1), (-tilt_a, tilt_a), (-tilt_b, tilt_b)):
+            vector = sign * frame[i] + a * frame[j] + b * frame[k]
+            yield vector / np.linalg.norm(vector)
+
+
+def _oblique_probe(scene, frame, parents, overlay, regions):
+    renderer = scene.views
+    vertices, faces = scene.v, scene.f
+    points = np.unique(faces[parents])
+    budget = _MAX_EXTENDED_FACE_VISITS // len(faces)
+    observed = []
+    for direction in _oblique_directions(frame):
+        hint, projected, span = _projected_hint(vertices, points, direction)
+        zoom = hint["zoom"]
+        # A wide frame retains the opposite lane or the lower part of a
+        # deep recess when a tight frame exhausts the real raster budget.
+        for attempt in dict.fromkeys((min(0.8, zoom), min(1.2, zoom))):
+            if budget <= 0:
+                return observed
+            budget -= 1
+            pixels = _visible_pixels(projected, faces, renderer._face_ids, overlay, attempt, span)
+            if pixels is not None and pixels.max(initial=0):
+                camera = {key: hint[key] for key in ("azimuth", "elevation", "focus")}
+                observed.append(_Observation(dict(camera, zoom=attempt), direction, pixels[:regions]))
+    return observed
 
 
 def _shortlist(probes, regions, has_remainder):
@@ -206,11 +295,13 @@ def _verified(observations, plan, pieces, *, preserved=False):
     }
 
 
-def _verify_probes(scene, batches, overlay, observed, keys, count, has_remainder):
+def _verify_probes(scene, batches, overlay, observed, keys, count, has_remainder, *, extended=False):
     regions = count + int(has_remainder)
-    remaining = _MAX_FULL_VIEWS
+    remaining = _MAX_EXTENDED_FULL_VIEWS if extended else _MAX_FULL_VIEWS
     for probes, batch_limit in batches:
-        for index in _shortlist(probes, regions, has_remainder):
+        direct = _extended_plan(probes, 1, regions) if extended else ()
+        shortlist = _shortlist(probes, regions, has_remainder)
+        for index in dict.fromkeys((*direct, *shortlist)):
             camera = probes[index].camera
             key = _camera_key(camera)
             if key in keys:
@@ -231,11 +322,13 @@ def _verify_probes(scene, batches, overlay, observed, keys, count, has_remainder
     return ()
 
 
-def suggest_row_cameras(scene, row, *, existing=()):
-    """Find 2–4 native-visible cameras for an existing linear piece row."""
+def suggest_row_cameras(scene, row, *, existing=(), max_views=4):
+    """Find native-visible cameras for an existing linear piece row."""
     from cym_piece_row_review import _native_row
 
     previous = list(existing)
+    if type(max_views) is not int or max_views not in (4, 6):
+        raise ValueError("Choose a four- or six-view search budget")
     if row.get("arrangement") not in (None, "line", "parallel_array"):
         return previous, {"status": "unsupported_row"}
     if len(scene.f) > _MAX_CAMERA_SCENE_FACES or len(scene.v) > _MAX_CAMERA_SCENE_VERTICES:
@@ -260,6 +353,20 @@ def suggest_row_cameras(scene, row, *, existing=()):
         if frame is not None:
             probes = _probe(scene, frame, original == parent, overlay, regions)
             plan = _verify_probes(scene, probes, overlay, observed, keys, count, positive_remainder)
+            if not plan and max_views == 6:
+                wide = _oblique_probe(scene, frame, original == parent, overlay, regions)
+                plan = _verify_probes(
+                    scene,
+                    [(wide, _MAX_EXTENDED_FULL_VIEWS)],
+                    overlay,
+                    observed,
+                    keys,
+                    count,
+                    positive_remainder,
+                    extended=True,
+                )
+                if not plan:
+                    plan = _extended_plan(observed, _MIN_PIXELS, regions)
             if plan:
                 result = _verified(observed, plan, count)
         if result[1]["status"] == "insufficient_views":

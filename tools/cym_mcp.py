@@ -10,7 +10,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 import numpy as np
 from PIL import Image as PillowImage, ImageOps
-from pydantic import BeforeValidator, Field, StrictInt
+from pydantic import BeforeValidator, Field, StrictBool, StrictInt
 
 from cym_scene import Scene
 
@@ -729,17 +729,20 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         return accept_named_pieces(scene, proposal, groups)
 
     @server.tool(annotations=READ)
-    def plan_piece_row_views(label: Index, row: str) -> dict:
+    def plan_piece_row_views(label: Index, row: str, extended: StrictBool = False) -> dict:
         """Find alternate views for one occluded line or parallel_array from inspect_piece_rows.
         Pass the exact label and rowId. For verified cameras, render them with rotate_model
-        and inspect the row again. This search neither edits nor authorizes a split."""
+        and inspect the row again. Use extended=true for up to six unfiltered views.
+        Set extended on inspect_piece_rows only if the returned plan has extended=true.
+        This search neither edits nor authorizes a split."""
         from cym_piece_row_review import plan_piece_row_views as plan
-        return plan(scene, label, row)
+        return plan(scene, label, row, extended=extended)
 
     @server.tool(annotations=READ, structured_output=False)
     def inspect_piece_rows(label: Index | None = None, row: str | None = None,
                            view_ids: list[str] | None = None,
-                           arrangement: Literal['circumferential'] | None = None):
+                           arrangement: Literal['circumferential'] | None = None,
+                           extended: StrictBool = False):
         """Find rows, parallel banks, circular pieces or connected radial arms.
         For radial_arms verify complete spokes or fins from root fold to free tip.
         These are paint selections on a shared surface. Check context for
@@ -748,12 +751,13 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         circular_pieces use the row ID and omit the arrangement parameter.
         To review one row, supply its row ID, parent label and two to four current unfiltered
         views. Check each piece and any remainder from two directions before numbering.
-        Try plan_piece_row_views for an obscured line or parallel_array.
+        Try plan_piece_row_views with extended=true for an obscured line or parallel_array.
+        Pass extended=true here only for a five or six view linear review.
         Use arrangement='circumferential' only when the user explicitly wants optional
         angular selections on one specified wall label. Review them with 4–8 unfiltered
         orbit views. Circumferential selectors do not establish physical joins."""
         from cym_piece_row_review import inspect_piece_rows as inspect
-        data, images = inspect(scene, label, row, view_ids, arrangement)
+        data, images = inspect(scene, label, row, view_ids, arrangement, extended=extended)
         return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
 
     @server.tool(annotations=EDIT)

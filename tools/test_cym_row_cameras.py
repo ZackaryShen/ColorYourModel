@@ -1,15 +1,22 @@
 """Single-row hints still need an exact native, unfiltered receipt."""
 
 import json
+from base64 import b64encode
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
 import numpy as np
-from cym_piece_row_review import accept_piece_row, inspect_piece_rows
+from cym_piece_row_review import (
+    accept_piece_row,
+    inspect_piece_rows,
+    plan_piece_row_views,
+    verify_edit,
+    verify_review,
+)
 from cym_piece_rows import propose_piece_rows
-from cym_row_cameras import _Observation, _plan, suggest_row_cameras
+from cym_row_cameras import _extended_plan, _Observation, _plan, suggest_row_cameras
 from cym_scene import Scene
 from test_cym_piece_rows import _box, _join
 
@@ -109,3 +116,62 @@ class RowCameraTests(TestCase):
             _Observation({}, np.array([0, -1, 0]), np.array([0, 0, 9])),
         ]
         self.assertEqual(_plan(observations, 9, 3), (0, 1, 2, 3))
+
+    def test_extended_plan_can_need_six_views_for_members_and_remainder(self):
+        directions = np.vstack((np.eye(3), -np.eye(3)))
+        observations = [
+            _Observation({}, toward, pixels)
+            for toward, pixels in zip(directions, np.vstack((np.eye(3), np.eye(3))) * 9, strict=True)
+        ]
+        self.assertFalse(_plan(observations, 9, 3))
+        self.assertEqual(_extended_plan(observations, 9, 3), tuple(range(6)))
+        observations[-1].counts[-1] = 8
+        self.assertFalse(_extended_plan(observations, 9, 3))
+
+    def test_opt_in_extended_review_keeps_all_cameras_and_audits_before_edit(self):
+        scene, row = self.scene()
+        shots = [
+            {"azimuth": az, "elevation": 38.0, "zoom": 1.0, "focus": [0.0, 0.0, 0.0]}
+            for az in (0.0, 52.0, 110.0, 170.0, 233.0, 290.0)
+        ]
+        views = [scene.render(**camera)[1]["view_id"] for camera in shots]
+        with self.assertRaises(ValueError):
+            inspect_piece_rows(scene, 7, row["rowId"], views)
+        with self.assertRaises(ValueError):
+            inspect_piece_rows(scene, 7, row["rowId"], views[:4], extended=True)
+        data, photos = inspect_piece_rows(scene, 7, row["rowId"], views, extended=True)
+        self.assertTrue(data["ready"])
+        self.assertTrue(data["extended"])
+        self.assertEqual(len(photos), 6)
+        camera_calls = dict(zip(views, shots, strict=True))
+        observed = {
+            key: (scene.revision, np.array(scene.frames[key]["camera"]["toward_camera"])) for key in views
+        }
+        args = {"label": 7, "row": row["rowId"], "view_ids": views, "extended": True}
+        result = {"content": [{"type": "image", "data": b64encode(image).decode()} for image in photos]}
+        review = verify_review(observed, args, data, result, camera_arguments=camera_calls)
+        calls = {**camera_calls, views[-1]: {**shots[-1], "clip": [1, 0, 0, 1]}}
+        with self.assertRaisesRegex(ValueError, "unfiltered"):
+            verify_review(observed, args, data, result, camera_arguments=calls)
+        calls = {**camera_calls, views[-1]: {**shots[-1], "zoom": 1.2}}
+        with self.assertRaisesRegex(ValueError, "different camera"):
+            verify_review(observed, args, data, result, camera_arguments=calls)
+        with self.assertRaises(ValueError):
+            verify_review(observed, {**args, "extended": False}, data, result, camera_arguments=camera_calls)
+        edit = accept_piece_row(scene, review["proposal"], "Strip")
+        step = verify_edit(review, {"proposal": review["proposal"], "prefix": "Strip"}, edit)
+        self.assertEqual(scene.steps[-1], step)
+        self.assertIs(step["parameters"]["extended"], True)
+        replay, _ = self.scene()
+        replay.modify("piece_row_split", **step["parameters"])
+        np.testing.assert_array_equal(replay.regions.labels, scene.regions.labels)
+        wrong, _ = self.scene()
+        with self.assertRaises(ValueError):
+            wrong.modify("piece_row_split", **{**step["parameters"], "extended": False})
+
+    def test_extended_planning_preserves_ordinary_visible_receipt(self):
+        scene, row = self.scene()
+        normal = plan_piece_row_views(scene, 7, row["rowId"])
+        expanded = plan_piece_row_views(scene, 7, row["rowId"], extended=True)
+        self.assertEqual(normal, expanded)
+        self.assertNotIn("extended", expanded)

@@ -419,6 +419,38 @@ class OrderedReviewTests(unittest.TestCase):
             self.assertEqual(result["errors"], 1)
             self.assertIn('"pendingRows":[]', (out / "04.txt").read_text())
 
+    def test_pi_replans_occluded_row_with_six_real_images_before_acceptance(self):
+        from io import BytesIO
+
+        from test_cym_piece_row_review import piece_row_fixture
+
+        with TemporaryDirectory() as tmp:
+            mesh, prior = piece_row_fixture(tmp)
+            scene = Scene(mesh, prior=prior)
+            review = Review(scene, Path(tmp))
+            shots = [
+                {"azimuth": az, "elevation": 38.0, "zoom": 1.0, "focus": [0.0, 0.0, 0.0]}
+                for az in (0.0, 52.0, 110.0, 170.0, 233.0, 290.0)
+            ]
+
+            async def trial():
+                await review.overview()
+                # End-on looks along the row hide the middle members.
+                review.rows[1]["cameras"] = [{"azimuth": az, "elevation": 0.0} for az in (90.0, 270.0)]
+                with patch("cym_row_cameras.suggest_row_cameras", return_value=(shots, {"status": "verified"})) as plan:
+                    state, image = await review.inspect_row(1)
+                self.assertEqual(plan.call_args.kwargs["max_views"], 6)
+                self.assertEqual(len(state["views"]), 6)
+                self.assertTrue(state["ready"])
+                with Image.open(BytesIO(image)) as picture:
+                    self.assertEqual(picture.size, (1280, 1920))
+                self.assertEqual(scene.revision, 0)
+                await review.number("Control")
+                self.assertTrue(scene.steps[0]["parameters"]["extended"])
+                self.assertEqual(len(scene.names), 12)
+
+            asyncio.run(trial())
+
     def test_number_a_whole_row_only_after_review(self):
         from test_cym_piece_row_review import piece_row_fixture
 

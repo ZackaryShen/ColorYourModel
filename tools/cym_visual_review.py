@@ -103,8 +103,8 @@ DEFAULT_VIEWS = [[24, 28], [148, 16], [224, -38], [340, -68]]
 
 
 def _card(images, *, named=None, left_title="White geometry"):
-    if not 1 <= len(images) <= 4 or (named is not None and len(named) != len(images)):
-        raise ValueError("Expected one to four native views")
+    if not 1 <= len(images) <= (4 if named is not None else 6) or (named is not None and len(named) != len(images)):
+        raise ValueError("Expected up to four paired or six single views")
     paired = named is not None
     rows = len(images) if paired else (len(images) + 1) // 2
     canvas = Image.new("RGB", (1280, 640 * rows), "#26333d")
@@ -433,10 +433,12 @@ class Review:
         ids, _ = await self.suggested(cameras, "solid")
         data, images = await self.call("inspect_piece_rows", **key, view_ids=ids)
         if not data["ready"] and row.get("arrangement") in ("line", "parallel_array"):
-            plan, _ = await self.call("plan_piece_row_views", **key)
+            plan, _ = await self.call("plan_piece_row_views", **key, extended=True)
             if plan["cameraEvidence"]["status"] == "verified" and plan["cameras"] != cameras:
                 cameras = plan["cameras"]
                 ids, _ = await self.suggested(cameras, "solid")
+                if plan.get("extended") is True:
+                    key["extended"] = True
                 data, images = await self.call("inspect_piece_rows", **key, view_ids=ids)
         views = [[cam["azimuth"], cam["elevation"]] for cam in cameras]
         self.inspected_rows.add(row["rowId"])

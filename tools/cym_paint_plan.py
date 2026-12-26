@@ -142,9 +142,10 @@ a unit unless you can see evidence of independent function or ornament.
 Inspect useful rows first. For each
 row render its suggested cameras using rotate_model with the exact azimuth, elevation,
 focus and zoom. Call inspect_piece_rows(label, row, view_ids) with its parent, rowId and
-fresh views. If a line or parallel_array is occluded, use plan_piece_row_views(label, row)
-for that row. Render its verified cameras and inspect again. A member and the remainder
-may need different pairs among four views. Check each whole instance. When ready, use
+fresh views. If a line or parallel_array is occluded, use plan_piece_row_views(label, row, extended=true).
+Render every verified camera and inspect the row again. Only if the plan returns extended=true,
+pass extended=true with all five or six view IDs. Each member and the remainder can rely on
+different pairs within the set. Check each whole instance. When ready, use
 split_piece_row(proposal, prefix) to number the whole row in one action. Give different
 rows distinct prefixes. Keep the original ID and name for the residual piece. Refresh
 the list after a split before using another row ID. Prefer this over manual batches.
@@ -154,7 +155,8 @@ sets with inspect_named_pieces and use split_named_pieces for whole supported in
 Leave one in the original leaf. Number new names consistently. For a long series, split
 up to eight at a time and re-inspect the remainder on the new revision.
 
-All splits require a fresh preview from two to four unfiltered views at least 30 degrees
+All splits require a fresh preview from two to four unfiltered views (up to six on an extended row).
+Check each part and remainder from at least two directions at least 30 degrees
 apart with both cut and remainder visible. Use the camera hints, close views and opposite
 obliques. Keep each original ID and name. Match its language. Use only split_panel_cuts,
 split_named_pieces, split_piece_row and undo for edits. Check the result in fresh named views from both
