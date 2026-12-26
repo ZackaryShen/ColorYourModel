@@ -179,7 +179,7 @@ def _generate(v, f, labels, *, parent, named):
     }
 
 
-_CURRENT_DETAIL = {"fittings": 3, "plaque": 2}
+_CURRENT_DETAIL = {"fittings": 3, "plaque": 2, "domes": 3}
 
 
 def _current_options(scene, parent, feature=None):

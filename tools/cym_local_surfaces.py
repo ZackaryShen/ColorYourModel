@@ -76,10 +76,12 @@ def reviewable_views(scene, cameras):
     return result
 
 
-def _domes(scene, labels, names, parent):
+def _domes(scene, labels, names, parent, *, detail_version=None):
     from cym_domed_geometry import propose_domed_candidates
 
-    rows, stats = propose_domed_candidates(scene.v, scene.f, labels, parent=parent)
+    rows, stats = propose_domed_candidates(
+        scene.v, scene.f, labels, parent=parent, repair_boundaries=detail_version == 3 and parent in names
+    )
     if parent in names:
         return rows, stats
     # A residual region can span unrelated objects. Only recover entire
@@ -112,13 +114,13 @@ def recovered_details(scene, original, names, parent, children):
     return True
 
 
-def _dome_survey(scene):
+def _dome_survey(scene, *, detail_version):
     # Cap repeated whole-mesh adjacency scans. Scoped queries remain available.
     labels, counts = np.unique(scene.regions.labels, return_counts=True)
     eligible = [int(labels[i]) for i in np.argsort(-counts, kind="stable") if labels[i] and counts[i] >= 22]
     groups, skipped = {}, []
     for parent in eligible[:32]:
-        local, stats = fitting_options(scene, parent, "domes")
+        local, stats = fitting_options(scene, parent, "domes", detail_version=detail_version)
         groups.update(local)
         if stats.get("status") != "ok":
             skipped.append(parent)
@@ -138,8 +140,8 @@ def fitting_options(scene, parent, feature, *, detail_version=None):
     args = (scene.v, scene.f, scene.regions.labels)
     if feature == "domes":
         if parent is None:
-            return _dome_survey(scene)
-        candidates, stats = _domes(scene, scene.regions.labels, scene.names, parent)
+            return _dome_survey(scene, detail_version=detail_version)
+        candidates, stats = _domes(scene, scene.regions.labels, scene.names, parent, detail_version=detail_version)
     else:
         from cym_socket_geometry import propose_socket_candidates
 
@@ -164,7 +166,7 @@ def verify_fits(scene, parent, rows, overlay, chosen, feature, *, detail_version
     if feature == "domes":
         from cym_domed_geometry import validate_domed_constraint as validate
 
-        caps, _ = _domes(scene, scene.regions.labels, scene.names, parent)
+        caps, _ = _domes(scene, scene.regions.labels, scene.names, parent, detail_version=detail_version)
     else:
         from cym_fit_geometry import validate_fit_constraint as validate
 

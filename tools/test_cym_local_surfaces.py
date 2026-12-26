@@ -103,6 +103,10 @@ class LocalSurfaceTests(unittest.TestCase):
         accept_panels(scene, report["proposal"], {"Fastener": 1})
         self.assertTrue(np.array_equal(scene.regions.labels == 2, bands >= 3))
         params = scene.steps[-1]["parameters"]
+        self.assertEqual(params["detail_version"], 3)
+        for version in (2, 3.0, 4):
+            with self.assertRaises(ValueError):
+                self.scene(v, f).modify("panel_cuts", **{**params, "detail_version": version})
         other = self.scene(v, f)
         other.modify("panel_cuts", **params)
         np.testing.assert_array_equal(other.regions.labels, scene.regions.labels)
