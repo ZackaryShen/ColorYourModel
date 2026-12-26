@@ -615,6 +615,8 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
                            feature: Literal['fittings', 'relief', 'domes', 'plaque'] | None = None,
                            boxes: list[tuple[Index, Index, Index, Index]] | None = None):
         """Find separable skins, folded supports and inset panels in named parts.
+        fasciaMethod highlights a recessed front or a rimmed skin. For these use
+        suggestedViews and check each ID separately. oppositeId stays with the rim.
         With no views, list options and suggested [azimuth,elevation]. The alternatives
         count covers nearby bevel variants. squareRimFraction measures how much of
         the rim turns 90° into a sidewall. Pass a label
@@ -682,7 +684,9 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
     def inspect_piece_rows(label: Index | None = None, row: str | None = None,
                            view_ids: list[str] | None = None,
                            arrangement: Literal['circumferential'] | None = None):
-        """Find ordered rows of separate, similar native pieces, optionally within one parent.
+        """Find ordered rows or circles of separate native pieces. Check context for
+        shared supports or spans of a continuous structure before numbering. For
+        circular_pieces use the row ID and omit the arrangement parameter.
         To review one row, supply its row ID, parent label and two to four current unfiltered
         views. Check each piece and any remainder from two directions before numbering.
         Use arrangement='circumferential' only when the user explicitly wants optional

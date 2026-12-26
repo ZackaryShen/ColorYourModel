@@ -36,7 +36,13 @@ Where all three are visible, use the face AWAY from the mechanism as a separate
 selection. Keep its sidewalls with the existing backing. A workingFace row measures the clear side and spaced attachments behind it.
 This workingFace rule only applies to a single skin. Up in the image does NOT mean up in the object.
 Do not invent specific colors. A plain seat, plain wall, or single flat base does not qualify by itself.
-A square rim alone does not count.
+A square rim alone does not count. Two other types of paint surfaces are possible.
+For recessed_fascia, check for a bounded front with an inset or overhang and a
+distinct use in the assembly. It may be one continuous surface with the body.
+For paired_rim_skin, inspect one side of a separately rimmed display or ornament.
+Choose a single coherent face if an independent finish makes sense. Its opposite
+stays with the backing. Never infer a physical joint from a matching boundary.
+Decline ordinary walls, nondescript bases, and panels obscured by another part.
 Prioritize checkTogether over checkSeparately. The two bend_end targets on a single
 continuous support can be separate uprights, feet, legs or arms as defined by load path.
 The bendReference field gives a 3D landmark. "near" aligns along the span with that
@@ -46,10 +52,14 @@ ambiguous keep the geometric split and use numbered roles.
 Keep the middle span as the original role and assign one role name to each end.
 Once you decide on functional sections, leave the inner and outer skins alone.
 For repeated independent controls and prominent trim, inspect rows first. Use row
-with the index at THIS revision. Check every numbered member in both views. If all
-belong to that role, number the entire row with one new singular prefix. When no
+with the index at THIS revision. Check every numbered member in both views. A row
+can be straight or a circle of separate objects. Number only complete, individually
+paintable instances. Skip fragments of continuous rails between intersections and
+rows forming one stationary grille. Shared appearance alone does not imply independence.
+If the instances qualify, number the row with one new singular prefix. When no
 remainder exists, the last piece keeps its original label and name. For a series
-outside a recognized row use pieces. Keep shafts,
+outside a recognized row use pieces. Give each independently moving handle or dial
+its own name with one ready ID, leaving at least one piece in the parent. Keep shafts,
 incidental small fasteners and concentric bearing layers together.
 Choose checks from the listed catalog. Prefer repeated independent controls and moving
 parts over speculative panel skins. For a long row inspect the remaining pieces after a split. A matched_floor_pair captures both surfaces of a recessed bottom supported by
@@ -155,6 +165,10 @@ def _public(row):
             "areaFraction",
             "squareRimFraction",
             "workingFace",
+            "fasciaMethod",
+            "fasciaEvidence",
+            "oppositeId",
+            "physicalJoinVerified",
             "bendReference",
             "surroundingBands",
             "recessRatio",
@@ -243,16 +257,31 @@ class Review:
                     }
                 )
                 continue
-            faces = [r for r in rows if r.get("workingFace") or r["method"] == "matched_floor_pair"]
+            faces = [
+                r
+                for r in rows
+                if r.get("workingFace") or r.get("fasciaMethod") or r["method"] == "matched_floor_pair"
+            ]
             if faces and weight[k] > 0.01:
                 # Overlapping alternatives compete. Prefer a crisp boundary over a wrapping skin.
-                best = min(faces, key=lambda r: r["method"] not in ("matched_floor_pair", "crease_island"))
+                best = min(
+                    faces,
+                    key=lambda r: (
+                        r["method"] != "matched_floor_pair",
+                        not r.get("workingFace"),
+                        r.get("fasciaMethod") != "recessed_fascia",
+                        r["method"] != "crease_island",
+                    ),
+                )
+                choices = [best]
+                if "oppositeId" in best:
+                    choices.extend(r for r in faces if r["id"] == best["oppositeId"])
                 priorities.append(
                     {
                         "label": k,
                         "role": model["names"][str(k)],
                         "share": round(float(weight[k]), 4),
-                        "checkSeparately": [_public(best)],
+                        "checkSeparately": [_public(r) for r in choices],
                     }
                 )
         from cym_island_review import _MAX_PARENT_FACES, _MAX_PIECES
@@ -278,7 +307,7 @@ class Review:
                         "index": index,
                         "label": row["parent"],
                         "count": len(row["pieces"]),
-                        "spacing": row["spacing"],
+                        **{k: row[k] for k in ("spacing", "arrangement", "context") if k in row},
                         "remainderFaces": row["remainderFaces"],
                     }
                 )
@@ -310,16 +339,21 @@ class Review:
         # Indices change when another row is split. The native sequence ID stays stable.
         return [i for i, row in self.rows.items() if row["rowId"] not in self.inspected_rows]
 
+    async def suggested(self, cameras, mode):
+        ids, images = [], []
+        for camera in cameras:
+            view, shots = await self.call("rotate_model", mode=mode, **camera)
+            ids.append(view["view_id"])
+            images.extend(shots)
+        return ids, images
+
     async def inspect_row(self, index):
         if type(index) is not int or index not in self.rows:
             raise ValueError("Choose a listed row on this revision")
         self.review = None
         row = self.rows[index]
-        ids, views = [], []
-        for camera in row["cameras"]:
-            view, _ = await self.call("rotate_model", mode="solid", **camera)
-            ids.append(view["view_id"])
-            views.append([camera["azimuth"], camera["elevation"]])
+        ids, _ = await self.suggested(row["cameras"], "solid")
+        views = [[cam["azimuth"], cam["elevation"]] for cam in row["cameras"]]
         data, images = await self.call(
             "inspect_piece_rows", label=row["parent"], row=row["rowId"], view_ids=ids
         )
@@ -336,6 +370,7 @@ class Review:
             "label": data["parent"],
             "views": views,
             "count": len(data["pieces"]),
+            **{k: row[k] for k in ("arrangement", "context") if k in row},
             "ready": True,
             "hasRemainder": data["hasRemainder"],
         }, _card(images)
@@ -357,6 +392,7 @@ class Review:
         self.review = None
         args = {"label": label}
         views = DEFAULT_VIEWS
+        suggested = None
         if kind == "panels":
             ids = decision.get("ids")
             if (
@@ -366,15 +402,26 @@ class Review:
             ):
                 raise ValueError("Choose a listed set of candidates")
             args["candidates"] = ids
-            first = self.menu[label][ids[0] - 1]
-            views = (_paired_views if first["method"] == "matched_floor_pair" else _oblique)(first["camera"])
-            if len(ids) > 1:
-                views = views[:2] + _oblique(self.menu[label][ids[-1] - 1]["camera"])[:2]
+            # A global shortlist can omit intermediate scoped candidate IDs.
+            by_id = {item["id"]: item for item in self.menu[label]}
+            first = by_id[ids[0]]
+            if first.get("fasciaMethod") and len(ids) == 1 and "views" not in decision:
+                suggested = first.get("suggestedViews")
+            if not suggested:
+                views = (_paired_views if first["method"] == "matched_floor_pair" else _oblique)(
+                    first["camera"]
+                )
+                if len(ids) > 1:
+                    views = views[:2] + _oblique(by_id[ids[-1]]["camera"])[:2]
         elif label not in self.repeats:
             raise ValueError("Choose a listed repeated set")
-        views = _angles(decision.get("views", views))
-        zooms = [_review_zoom(self.scene.views, az, el) for az, el in views]
-        args["view_ids"], _ = await self.render(views, "solid", zooms=zooms)
+        if suggested:
+            views = [[cam["azimuth"], cam["elevation"]] for cam in suggested]
+            args["view_ids"], _ = await self.suggested(suggested, "solid")
+        else:
+            views = _angles(decision.get("views", views))
+            zooms = [_review_zoom(self.scene.views, az, el) for az, el in views]
+            args["view_ids"], _ = await self.render(views, "solid", zooms=zooms)
         tool = "inspect_panel_cuts" if kind == "panels" else "inspect_named_pieces"
         report, images = await self.call(tool, **args)
         if not images:
@@ -388,7 +435,10 @@ class Review:
             card = _card(images)
         else:
             # No applicable proposal. Finishing still needs a current named view.
-            _, named = await self.render(views, "named", zooms=zooms)
+            if suggested:
+                _, named = await self.suggested(suggested, "named")
+            else:
+                _, named = await self.render(views, "named", zooms=zooms)
             card = _card(images, named=named, left_title="Proposal")
         return {"stage": kind, "label": label, "views": views, "choices": [_public(r) for r in rows]}, card
 
@@ -436,7 +486,14 @@ class Review:
         state, card = await self.overview()
         state["applied"] = [g["name"] for g in groups]
         if kind == "panels":
-            evidence = ("method", "workingFace", "bendReference", "surroundingBands", "recessRatio")
+            evidence = (
+                "method",
+                "workingFace",
+                "fasciaMethod",
+                "bendReference",
+                "surroundingBands",
+                "recessRatio",
+            )
             state["acceptedEvidence"] = [
                 {"name": g["name"], **{k: r[k] for k in evidence if k in r}}
                 for g in groups
@@ -567,9 +624,17 @@ def _prompt(review, state, remaining):
             + "\nThe change was applied. Check the new named views. Do not reapply. Finish if correct, undo if wrong, or choose a different inspection."
         )
     if "number" in actions:
+        assessment = state.get("context", {}).get("assessment")
+        if assessment in ("structural_continuation", "common_support"):
+            return (
+                text
+                + "\nThe 3D end contacts suggest a single fixed structure. Skip if these are spans "
+                + "between joints or slats of one grille. Number only with visible independent roles."
+            )
         return (
             text
-            + "\nThis entire row is ready. Use number with a unique prefix, or skip if it spans unrelated parts."
+            + "\nUse number with a unique singular prefix for complete independent instances. "
+            + "Skip hardware fragments, shared stationary structures or unrelated parts."
         )
     if "apply" in actions:
         return (
@@ -578,7 +643,7 @@ def _prompt(review, state, remaining):
         )
     if "finish" not in actions and "panels" in actions:
         first = review.catalog["rankedChecks"][0]
-        ids = [row["id"] for row in first.get("checkTogether") or first["checkSeparately"]]
+        ids = [row["id"] for row in first.get("checkTogether") or first["checkSeparately"][:1]]
         example = {"action": "panels", "label": first["label"], "ids": ids, "why": "Inspect boundary"}
         return (
             text

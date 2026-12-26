@@ -57,9 +57,9 @@ class VisualReviewTests(unittest.TestCase):
                 {"meshSha256": Scene(self.mesh).fingerprint, "labels": [1] * 6, "names": {"1": "Middle"}}
             )
         )
-        stub = patch("cym_panel_review._generate", side_effect=_bends)
-        self.addCleanup(stub.stop)
-        stub.start()
+        self.bends = patch("cym_panel_review._generate", side_effect=_bends)
+        self.addCleanup(self.bends.stop)
+        self.bends.start()
 
     @staticmethod
     def _actions(*items):
@@ -246,8 +246,65 @@ class VisualReviewTests(unittest.TestCase):
         with patch("cym_visual_review._raster_faces", side_effect=[None, None, [1]]):
             self.assertEqual(_review_zoom(Scene(self.mesh).views, 15, 15), 0.5)
 
+    def test_sparse_panel_ids_use_exact_suggested_cameras_one_side_at_a_time(self):
+        from cym_visual_review import _prompt
+        from test_cym_fascia_geometry import _lens
+
+        v, f, labels = _lens()
+        self.mesh.write_text(json.dumps({"vertices": v.tolist(), "faces": f.tolist(), "labels": labels.tolist()}))
+        scene = Scene(self.mesh)
+        scene.names = {7: "Lens"}
+        review = Review(scene, self.mesh.parent)
+
+        async def trial():
+            state, _ = await review.overview()
+            pair = next(c["checkSeparately"] for c in review.catalog["rankedChecks"] if c["label"] == 7)
+            self.assertEqual(len(pair), 2)
+            target = pair[0]["id"]
+            self.assertEqual(pair[1]["oppositeId"], target)
+            prompt = _prompt(review, state, 5)
+            example = json.loads(prompt.split("Example for the first check ")[-1])
+            self.assertEqual(example["ids"], [target])
+            # Remove all other rows. The scoped ID must not be used as an array offset.
+            selected = next(x for x in review.menu[7] if x["id"] == pair[1]["id"])
+            review.menu[7] = [selected]
+            state, _ = await review.inspect({"action": "panels", "label": 7, "ids": [selected["id"]]})
+            self.assertTrue(state["choices"][0]["ready"])
+            self.assertFalse(state["choices"][0]["physicalJoinVerified"])
+            shots = [c["arguments"] for c in review.calls if c["tool"] == "rotate_model"]
+            for camera, actual in zip(selected["suggestedViews"], shots[-2:], strict=True):
+                self.assertEqual(actual, {**camera, "mode": "solid"})
+            await review.apply([{"name": "Visible side", "ids": [selected["id"]]}])
+            self.assertEqual(scene.revision, 1)
+            self.assertIn("Lens", scene.names.values())
+
+        self.bends.stop()
+        asyncio.run(trial())
+
 
 class OrderedReviewTests(unittest.TestCase):
+    def test_linear_context_and_native_circle_survive_a_catalog_refresh(self):
+        from test_cym_piece_row_review import piece_row_fixture
+
+        with TemporaryDirectory() as tmp:
+            mesh, prior = piece_row_fixture(tmp, circle=True)
+            scene = Scene(mesh, prior=prior)
+            review = Review(scene, Path(tmp))
+
+            async def trial():
+                await review.overview()
+                rows = review.catalog["rows"]
+                linear = next(row for row in rows if row["label"] == 7)
+                self.assertIn("assessment", linear["context"])
+                circular = next(row for row in rows if row["label"] == 8)
+                self.assertEqual(circular["arrangement"], "circular_pieces")
+                state, _ = await review.inspect_row(circular["index"])
+                self.assertTrue(state["ready"])
+                await review.number("Rim ornament")
+                self.assertEqual(len(review.catalog["rows"]), 1)
+                self.assertEqual(review.pending_rows(), [1])
+
+            asyncio.run(trial())
     def test_inspect_once_and_skip_a_row_without_authorizing_an_edit(self):
         from test_cym_piece_row_review import piece_row_fixture
 

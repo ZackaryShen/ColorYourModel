@@ -57,7 +57,7 @@ of a plate. Require evidence for a SECOND function. An ordinary top and undersid
 one intact solid do not qualify. A high squareRimFraction means a rectangular edge
 where the surface simply turns into sidewalls. Keep these together unless independent
 evidence shows a separate insert. When a working face has a distinct rim and a
-different role from the backing, separate that surface alone. For a single skin
+different role from the backing, separate that surface alone. For a contact skin
 require workingFace. It measures an unobstructed thin face with separated raised
 mounts on the other side. Verify their role visually before accepting. A plain
 contact surface, even if curved, is not an independent part. Prefer a continuous
@@ -71,6 +71,12 @@ Use bendReference when present. It measures which end aligns with a named landma
 in 3D. Check the landmark's identity, and name the pair relative to it. When an axis
 is unclear use numbered roles. Never derive handedness from screen position.
 Check the surrounding object. A loop or a thin wall alone does not imply a useful part.
+Also check fasciaMethod. For recessed_fascia look for a bounded display, working or
+trim front below an overhang or set back in a housing. For paired_rim_skin inspect
+both sides of a rimmed display or ornament separately. Review each using exactly
+its suggestedViews and a single candidate ID. Keep at most one side separately
+paintable, leaving the other with the rim. A shared edge cannot prove a joint.
+Skip obscured proposals, ordinary walls, and skins lacking an independent use.
 A matched_floor_pair is a recessed bottom with two coaxial rims and external bands.
 Inspect it from outside the base, straight through the opening on the opposite
 side and from an oblique view. Review the entire paired selection together.
@@ -82,7 +88,11 @@ names. Compare overlapping alternatives separately. Slate is the part left behin
 Next look for repeated independent instances. An ordered row of user-operated surfaces,
 moving parts, controls, strings, keys or prominent trim can deserve individual selection.
 When the island inventory includes three or more pieces in a part, run inspect_piece_rows
-without arguments. A row supplies the spatial order. Inspect useful rows first. For each
+without arguments. The menu includes straight rows and circles of separate pieces.
+Read context when available. For structural_continuation or common_support, look for
+spans of one panel cut at each intersection, or slats of one fixed grille. Preserve
+these as a unit unless there is evidence of independent function or ornament.
+Inspect useful rows first. For each
 row render its suggested cameras using rotate_model with the exact azimuth, elevation,
 focus and zoom. Call inspect_piece_rows(label, row, view_ids) with its parent, rowId and
 fresh views. Check that each member really is a full separate instance. When ready, use
