@@ -255,6 +255,19 @@ def _row_interlock(row, pairs, siblings):
     }, relevant
 
 
+def _vote_agreement(members, votes, sizes):
+    """Count complete patches and unions, without authorizing any projected cuts."""
+    exact = contained = 0
+    for ids, _ in members:
+        labels, counts = np.unique(votes[ids], return_counts=True)
+        if len(labels) and labels[0] > 0 and all(
+            sizes[int(label)] == count for label, count in zip(labels, counts, strict=True)
+        ):
+            contained += 1
+            exact += int(len(labels) == 1)
+    return {"exactPieces": exact, "containedPieces": contained, "totalPieces": len(members)}
+
+
 def _summary(scene, parent, labels, arrangement, revision):
     context = {}
     if arrangement == _CIRCUMFERENTIAL:
@@ -290,6 +303,9 @@ def _summary(scene, parent, labels, arrangement, revision):
             radialArms=radial_diagnostics,
         )
     interlocks = {} if arrangement else _interlock_catalog(scene, parent, labels, revision, rows)
+    peer = getattr(scene, "peer", None)
+    if peer is not None and rows:
+        sizes = dict(zip(*np.unique(peer.labels, return_counts=True), strict=True))
     counts = {int(label): int(count) for label, count in zip(*np.unique(labels, return_counts=True))}
     public = []
     for row in rows:
@@ -332,6 +348,8 @@ def _summary(scene, parent, labels, arrangement, revision):
         }
         if row["rowId"] in context:
             data["context"] = context[row["rowId"]]
+        if peer is not None:
+            data["peerAgreement"] = _vote_agreement(row["members"], peer.labels, sizes)
         if row.get("arrangement") == _CIRCULAR_PIECES:
             data["geometryEvidence"] = {
                 field: row[field]

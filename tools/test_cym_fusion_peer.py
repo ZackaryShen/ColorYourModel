@@ -13,6 +13,15 @@ from cym_scene import Scene
 
 
 class FusionPeerTests(unittest.TestCase):
+    def test_row_votes_exclude_spills_background_and_partial_matches(self):
+        from cym_piece_row_review import _vote_agreement
+
+        labels = np.array([9, 9, 2100000100, 17, 19, 19, 0, 19], dtype=np.uint32)
+        sizes = dict(zip(*np.unique(labels, return_counts=True), strict=True))
+        members = [(np.array(ids), {}) for ids in ([0, 1], [2, 3], [4, 5], [6])]
+        evidence = _vote_agreement(members, labels, sizes)
+        self.assertEqual(evidence, {"exactPieces": 1, "containedPieces": 2, "totalPieces": 4})
+
     def setUp(self):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)

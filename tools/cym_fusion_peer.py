@@ -21,10 +21,13 @@ shadow, ordinary sides of a box and guesses about materials. Never apply an enti
 For a convincing cut use use_intersection on ONE named parent with a fresh unique child name.
 First inspect the exact cyan alternatives in the same revision from unfiltered directions
 20-160 degrees apart. Every connected piece must be visible. Recheck and undo spills.
-Also call inspect_piece_rows. Where a row comprises independently usable or removable members,
-prefer split_piece_row over partial peer surfaces. Check every lane with plan_piece_row_views
-(extended=true if needed), rotate_model and inspect_piece_rows. A repeated pattern alone is
-insufficient. Keep printed lettering, welded trim and surface texture together. For other
+Also call inspect_piece_rows. peerAgreement counts how many pieces coincide exactly with
+one whole vote (exactPieces) or a union of whole votes (containedPieces). Prioritize rows
+of distinct functional members with exact agreement. Use plan_piece_row_views(extended=true)
+and inspect_piece_rows on ALL its cameras before deciding even when recesses look occluded.
+If a complete independent rail, bar or control can be selected as a useful child, prefer
+split_piece_row over partial surfaces. Recheck other lanes after a split. Geometry agreement
+alone cannot tell function. Keep printed lettering, welded trim and texture intact. For other
 complete pieces use inspect_named_pieces and split_named_pieces. Preserve each old name.
 After your last edit, inspect_regions and render two NEW whole unfiltered mode=named views
 at least 30 degrees apart without focus or zoom. Submit even if no edit was justified.

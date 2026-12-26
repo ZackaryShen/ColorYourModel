@@ -221,7 +221,7 @@ class _LaneIndex:
 
 
 def _row_context(row):
-    detail = {key: row[key] for key in ("arrangement", "context", "series") if key in row}
+    detail = {key: row[key] for key in ("arrangement", "context", "series", "peerAgreement") if key in row}
     if bank := row.get("controlBankEvidence"):
         detail["anchor"] = {key: value for key, value in bank.items() if key != "bankId"}
     if attached := row.get("dependentControlRows"):
