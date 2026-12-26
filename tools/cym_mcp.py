@@ -600,6 +600,14 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         return inspect(scene.regions, label, limit)
 
     @server.tool(annotations=READ)
+    def inspect_detail_sites(view_id: str, label: Index | None = None) -> dict:
+        """Find promising raised surfaces on a current unfiltered view. Use a site's
+        label and box with plan_detail_views on that same view. These are camera
+        targets only. Empty results do not rule out details at another angle."""
+        from cym_detail_sites import inspect_detail_sites as inspect
+        return inspect(scene, view_id, label=label)
+
+    @server.tool(annotations=READ)
     def plan_detail_views(label: Index, view_id: str, box: tuple[Index, Index, Index, Index]) -> dict:
         """Plan three cameras for a broad raised detail. Center an inclusive
         [left,top,right,bottom] box on it in one current unfiltered view, with a

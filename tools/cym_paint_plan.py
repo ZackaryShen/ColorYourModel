@@ -154,8 +154,11 @@ unfiltered white close-ups after using pick_surface to find the parent and XYZ.
 Keep the ornament near the center of each view. Use 2-3 close-ups from directions
 at least 30 degrees apart, with a clear margin of smooth skin around the entire
 ornament. For a broad flat raised pad with a continuous step choose feature="plaque".
-For a plaque first call plan_detail_views(label, view_id, box) on one fresh unfiltered
-close-up centered on the pad. Render ALL THREE returned cameras exactly with
+Use inspect_detail_sites(view_id) to locate raised-face targets in the current
+unfiltered view. These are camera hints. Reject bevels, individual facets or natural
+bumps. For a plausible plaque use the site's label and box on the same view in
+plan_detail_views(label, view_id, box). You can also center your own box on a pad
+when no site was suggested. Render ALL THREE returned cameras exactly with
 rotate_model. Check the boxes, then inspect with all three new view_ids and their
 projected boxes in order. If off center, re-plan from a better seed view.
 For fine motifs choose "relief". In inspect_panel_cuts include label, view_ids and boxes,
