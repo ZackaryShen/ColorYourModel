@@ -510,6 +510,23 @@ def create_server(scene, *, defer_renames=False, organize_only=False):
         shape = silhouette_cutters(scene, outlines, observations)
         return scene.modify('contact', parents=parents, name=name, angle=angle, **shape)
 
+    if not organize_only:
+        @server.tool(annotations=READ, structured_output=False)
+        def inspect_last_trim():
+            """Review the latest split_silhouettes without changing its geometry.
+
+            Render two current unfiltered views 30–150 degrees apart after the
+            cut. Orange marks the small suggested trim. Blue marks the retained
+            part of the cut. Use the original view pixels for picks. If hidden,
+            follow the camera hints and retry.
+            """
+            from cym_fold_candidates import inspect_last_trim as inspect
+            report, jpeg = inspect(scene)
+            content = [json.dumps(report, allow_nan=False)]
+            if jpeg is not None:
+                content.append(Image(data=jpeg, format='jpeg'))
+            return content
+
     @server.tool(annotations=EDIT)
     def split_contact(parents: list[Index], name: str, kind: Literal['box', 'cylinder'],
                       start: Point, end: Point,
