@@ -145,6 +145,7 @@ class FoldEvidenceTest(unittest.TestCase):
 class FoldReviewTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.scene = SimpleNamespace(
+            references=[],
             v=np.array([[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]]),
             f=np.array([[0, 1, 2], [0, 2, 3], [1, 2, 3]]),
             revision=2, exported=False, peer=None, assembly=None, output=None,
