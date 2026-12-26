@@ -6,7 +6,7 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from cym_patch import native_manifold_edges
+from cym_patch import native_edge_keys, native_manifold_edges
 
 
 _MAX_FACES = 250_000
@@ -22,6 +22,14 @@ _MAX_THICKNESS_WIDTH_RATIO = .27
 _MIN_BOUNDARY_WALL_FRACTION = .75
 _FLAT_DOT = np.cos(np.deg2rad(3.))
 _WALL_DOT = np.sin(np.deg2rad(15.))
+# The plate scan is cheap. Exact T-chain reconstruction is bounded per
+# indexed component before searching boundary endpoint pairs.
+_MAX_SUBDIVIDED_PLATE_FACES = 750_000
+_MAX_SUBDIVIDED_COMPONENTS = 64
+_MAX_SUBDIVIDED_OUTPUT_FACES = 256_000
+_MAX_OPEN_SLOTS = 120_000
+_MAX_ENDPOINT_DEGREE = 24
+_MAX_FIRST_ENDPOINT_PAIRS = 600_000
 
 
 def _graph(a, b, count):
@@ -195,18 +203,13 @@ def _component(vertices, faces, normals, areas, edges, endpoints, selected, sour
                 backArea=back_area, baseFaceCount=int(np.count_nonzero(~used)), layers=layers)
 
 
-def detect_terraces(vertices, faces, labels, *, max_candidates=8):
-    """Infer separate relief levels without changing the mesh or its labels.
-
-    Each result describes one closed component of one existing parent label.
-    Unlisted faces, including uncertain outer walls, remain in the base.
-    World lengths and areas use the input mesh units and their square.
-    """
+def _candidate_limit(max_candidates):
     if isinstance(max_candidates, (bool, np.bool_)) or not 1 <= index(max_candidates) <= 16:
         raise ValueError('Expected 1–16 candidates')
-    max_candidates = index(max_candidates)
-    if len(faces) > _MAX_FACES or len(vertices) > _MAX_VERTICES:
-        return dict(status='mesh_budget_exceeded', candidates=[])
+    return index(max_candidates)
+
+
+def _mesh_arguments(vertices, faces, labels):
     vertices, faces, labels = np.asarray(vertices), np.asarray(faces), np.asarray(labels)
     if (vertices.ndim != 2 or vertices.shape[1] != 3 or vertices.dtype.kind not in 'fiu'
             or not np.isfinite(vertices).all()
@@ -215,6 +218,20 @@ def detect_terraces(vertices, faces, labels, *, max_candidates=8):
             or (len(faces) and (faces.min() < 0 or faces.max() >= len(vertices)
                                 or labels.min() < 0 or labels.max() >= 2**32))):
         raise ValueError('Expected an indexed mesh and one uint32 parent label per face')
+    return vertices, faces, labels
+
+
+def detect_terraces(vertices, faces, labels, *, max_candidates=8):
+    """Infer separate relief levels without changing the mesh or its labels.
+
+    Each result describes one closed component of one existing parent label.
+    Unlisted faces, including uncertain outer walls, remain in the base.
+    World lengths and areas use the input mesh units and their square.
+    """
+    max_candidates = _candidate_limit(max_candidates)
+    if len(faces) > _MAX_FACES or len(vertices) > _MAX_VERTICES:
+        return dict(status='mesh_budget_exceeded', candidates=[])
+    vertices, faces, labels = _mesh_arguments(vertices, faces, labels)
     if not len(faces):
         return dict(status='ok', candidates=[], checkedComponents=0)
     source_precision = np.finfo(vertices.dtype if vertices.dtype.kind == 'f' else np.float64).eps
@@ -267,3 +284,133 @@ def detect_terraces(vertices, faces, labels, *, max_candidates=8):
         candidates.append(dict(parent=int(labels[face_ids[0]]), **result))
     return dict(status='ok', candidates=candidates,
                 checkedComponents=len(estimated), limits={})
+
+
+def _boundary_budget(faces, vertex_count, regular_count):
+    starts, ends = faces.ravel(), faces[:, (1, 2, 0)].ravel()
+    _, first, incidence = np.unique(native_edge_keys(starts, ends),
+                                    return_index=True, return_counts=True)
+    if np.any(incidence > 2) or np.count_nonzero(incidence == 2) != regular_count:
+        return 'inconsistentIncidence'
+    open_slots = first[incidence == 1]
+    if len(open_slots) > _MAX_OPEN_SLOTS:
+        return 'openSlotBudget'
+    incoming = np.bincount(ends[open_slots], minlength=vertex_count)
+    outgoing = np.bincount(starts[open_slots], minlength=vertex_count)
+    degree = incoming + outgoing
+    if degree.max() > _MAX_ENDPOINT_DEGREE or incoming @ outgoing > _MAX_FIRST_ENDPOINT_PAIRS:
+        return 'endpointPairBudget'
+    return None
+
+
+def _restore_subdivided_component(vertices, faces, labels):
+    from cym_subdivision_links import subdivision_links
+    from cym_surface import _face_geometry
+
+    a, b = native_manifold_edges(faces)
+    if len(a) * 2 == faces.size:
+        return [], None
+    reason = _boundary_budget(faces, len(vertices), len(a))
+    if reason is not None:
+        return [], reason
+    # Distinct indexes at one point obscure which physical surface owns a
+    # seam. Require unambiguous native vertices without welding them.
+    if len(np.unique(vertices, axis=0)) != len(vertices):
+        return [], 'coincidentVertexIndexes'
+    long, short = subdivision_links(vertices, faces)
+    if not len(long):
+        return [], None
+    # A coarse slot is covered only if every segment remains in its parent.
+    _, inverse = np.unique(long, return_inverse=True)
+    different = labels[long // 3] != labels[short // 3]
+    allowed = (np.bincount(inverse, weights=different) == 0)[inverse]
+    long, short = long[allowed], short[allowed]
+    if not len(long):
+        return [], None
+    same = labels[a // 3] == labels[b // 3]
+    a, b = np.r_[a[same], long], np.r_[b[same], short]
+    first, second = a // 3, b // 3
+    count, components = connected_components(_graph(first, second, len(faces)), directed=False)
+    covered = np.zeros(faces.size, dtype=bool)
+    covered[np.r_[a, b]] = True
+    closed = np.bincount(components, weights=~covered.reshape(-1, 3).all(axis=1),
+                         minlength=count) == 0
+    repaired = np.unique(components[long // 3])
+    repaired = repaired[closed[repaired]]
+    if not len(repaired):
+        return [], None
+    vertices = vertices.astype(float)
+    normals, area2 = _face_geometry(vertices, faces)
+    areas = area2 / 2
+    proposals = []
+    for key in repaired:
+        selected = np.flatnonzero(components == key)
+        if len(selected) < 12:
+            continue
+        use = components[second] == key
+        side = b[use] % 3
+        row = second[use]
+        # On a T junction the short slot measures the actual shared segment.
+        endpoints = np.column_stack((faces[row, side], faces[row, (side + 1) % 3]))
+        edges = np.searchsorted(selected, np.column_stack((first[use], row)))
+        result = _component(vertices, faces, normals, areas, edges, endpoints, selected,
+                            np.finfo(np.float32).eps)
+        if result is not None:
+            proposals.append(dict(parent=int(labels[selected[0]]), **result))
+    return proposals, None
+
+
+def detect_subdivided_terraces(vertices, faces, labels, *, max_candidates=8):
+    """Inspect a subdivided plate using exact binary T chains as virtual edges.
+
+    Keep native coordinates, face order, and labels. Report only repaired
+    closed surfaces that pass the same geometric evidence as detect_terraces.
+    Each candidate still belongs to only one original parent.
+    """
+    from cym_scene import shell_ids
+
+    max_candidates = _candidate_limit(max_candidates)
+    if len(faces) > _MAX_SUBDIVIDED_PLATE_FACES or len(vertices) > _MAX_VERTICES:
+        return dict(status='mesh_budget_exceeded', candidates=[])
+    vertices, faces, labels = _mesh_arguments(vertices, faces, labels)
+    if not len(faces):
+        return dict(status='ok', candidates=[], checkedComponents=0, limits={})
+    if vertices.dtype != np.float32:
+        with np.errstate(over='ignore'):
+            native = vertices.astype(np.float32)
+        if not np.array_equal(vertices, native):
+            return dict(status='unsupported_vertex_precision', candidates=[])
+        vertices = native
+    shells = shell_ids(vertices, faces)
+    counts = np.bincount(shells)
+    eligible = np.flatnonzero(counts >= 12)
+    if len(eligible) > _MAX_SUBDIVIDED_COMPONENTS:
+        return dict(status='component_budget_exceeded', candidates=[], checkedComponents=0,
+                    limits={'components': len(eligible) - _MAX_SUBDIVIDED_COMPONENTS})
+    order = np.argsort(shells, kind='stable')
+    start = np.r_[0, np.cumsum(counts)]
+    candidates, limits = [], {}
+    total_output_faces = 0
+    for checked, key in enumerate(eligible, 1):
+        if counts[key] > _MAX_FACES:
+            limits['localFaceBudget'] = limits.get('localFaceBudget', 0) + 1
+            continue
+        native_ids = order[start[key]:start[key + 1]]
+        used, inverse = np.unique(faces[native_ids], return_inverse=True)
+        local_faces = inverse.reshape(-1, 3).astype(np.uint32)
+        result, reason = _restore_subdivided_component(vertices[used], local_faces, labels[native_ids])
+        if reason is not None:
+            limits[reason] = limits.get(reason, 0) + 1
+        for proposal in result:
+            if len(candidates) >= max_candidates:
+                return dict(status='candidate_budget_exceeded', candidates=[], checkedComponents=checked,
+                            limits={'candidates': max_candidates})
+            count = sum(len(layer['faces']) for layer in proposal['layers'])
+            if total_output_faces + count > _MAX_SUBDIVIDED_OUTPUT_FACES:
+                return dict(status='output_budget_exceeded', candidates=[], checkedComponents=checked,
+                            limits={'faces': _MAX_SUBDIVIDED_OUTPUT_FACES})
+            total_output_faces += count
+            for layer in proposal['layers']:
+                layer['faces'] = native_ids[layer['faces']].tolist()
+            candidates.append(proposal)
+    return dict(status='ok', candidates=candidates, checkedComponents=len(eligible), limits=limits)
