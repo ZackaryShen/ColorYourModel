@@ -31,7 +31,7 @@ EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=
 
 
 ORGANIZE_TOOLS = {
-    'describe_model', 'reference_image', 'rotate_model', 'inspect_regions', 'inspect_folds',
+    'describe_model', 'reference_image', 'inspect_reference_colors', 'rotate_model', 'inspect_regions', 'inspect_folds',
     'inspect_cross_section', 'query_adjacency', 'region_atlas', 'pick_surface', 'inspect_islands',
     'set_paint_groups', 'revert_preview', 'submit_preview',
 }
@@ -125,6 +125,26 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
             buf = BytesIO()
             im.convert('RGBA').save(buf, format='PNG')
         return Image(data=buf.getvalue(), format='png')
+
+    if scene.references:
+        from functools import lru_cache
+
+        @lru_cache(maxsize=1)
+        def analyze(index, revision):
+            from cym_photo_review import analyze_reference
+            return analyze_reference(scene, index)
+
+        @server.tool(annotations=READ, structured_output=False)
+        def inspect_reference_colors(index: Index, view_ids: list[str] | None = None):
+            """Ground a transparent reference by silhouette AND internal geometric landmarks.
+            Returns original / fitted white mesh / visible evidence, plus optional overlays
+            for 0–2 unfiltered current views. Blue-grey means unknown. chosen is 1-based.
+            leafPct is percent of the entire leaf area. Colors are local to this image.
+            Verify alignment and shading yourself. Hidden faces have no color evidence.
+            Abstention is normal for photographs. This never paints or changes labels."""
+            from cym_photo_review import inspect_reference_colors as inspect
+            data, images = inspect(scene, index, view_ids or [], analyze)
+            return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
 
     @server.tool(annotations=READ, structured_output=False)
     def rotate_model(azimuth: float, elevation: float, mode: Literal['solid', 'labels', 'named', 'gaps', 'grouped'] = 'solid',

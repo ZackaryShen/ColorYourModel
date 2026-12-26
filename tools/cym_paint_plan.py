@@ -193,7 +193,7 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
             task = ADAPTIVE if name == 'base' else RELIEF if name == 'relief' else ''
             expected = dict(inputs=submitted, model='gpt-6.3-astra', editReceipts=VERSION,
                             prompt=prompt_for(task, organize_only=grouping, families=name == 'family',
-                                              keep_parts=keep_parts))
+                                              keep_parts=keep_parts, with_references=bool(images)))
             if base:
                 expected['prior'] = _file(base)
             if keep_parts:

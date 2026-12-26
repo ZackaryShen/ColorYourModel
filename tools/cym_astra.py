@@ -119,10 +119,24 @@ def digest(path):
         return hashlib.file_digest(src, 'sha256').hexdigest()
 
 
-def prompt_for(task, *, organize_only=False, families=False, keep_parts=None):
+REFERENCE_FAMILIES = """
+For each reference call reference_image and inspect_reference_colors. Compare its white
+render to the real details, then check supported leaves from another CYM direction.
+When alignment is correct, use visible color to test whether coherent leaves deserve
+a shared selection. A small repeated accent may matter. Preserve contrasting inserts.
+The image may be a different variant or part. Treat grey unknowns, cast shadows,
+unseen backs, poorly supported leaves and contradictory views as unknown. Local color
+IDs do not match across references. A mixed leaf cannot be repaired by grouping it.
+Report its label for later work. If registration abstains, inspect the image visually
+and rely on geometry. Do not force a match or combine unrelated objects by hue."""
+
+
+def prompt_for(task, *, organize_only=False, families=False, keep_parts=None, with_references=False):
     if not (organize_only or families):
         return PROMPT + task
     review_prompt = FAMILIES if families else ORGANIZE
+    if families and with_references:
+        review_prompt += REFERENCE_FAMILIES
     if keep_parts:
         review_prompt += ('\nThe prefilled fixedParts are whole parts. Preserve each exact member set in '
                           'every replacement. If there are no additional useful groups, inspect the '
@@ -170,7 +184,8 @@ def run(mesh, references, directory, task, *, timeout=420, assembly=None, prior=
            '-c', config+'startup_timeout_sec=60', '-c', config+'tool_timeout_sec=120', '-']
     files = [mesh] if mesh.is_file() else [mesh/k for k in ('v', 'f', 'labels')]
     inputs = files + list(references) + ([assembly] if assembly else [])
-    request_prompt = prompt_for(task, organize_only=organize_only, families=families, keep_parts=keep_parts)
+    request_prompt = prompt_for(task, organize_only=organize_only, families=families,
+                                keep_parts=keep_parts, with_references=bool(references))
     from cym_receipts import VERSION
     meta = dict(editReceipts=VERSION, model='gpt-6.3-astra', effort='medium', prompt=request_prompt,
                 inputs=[dict(file=str(p), sha256=digest(p)) for p in inputs])
