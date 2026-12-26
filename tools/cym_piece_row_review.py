@@ -13,6 +13,7 @@ from cym_interlock import (
     propose_interlock_evidence,
     within_visual_budget,
 )
+from cym_irregular_controls import propose_irregular_controls
 from cym_island_review import _mark, _next_label, _pieces
 from cym_local_surfaces import reviewable_views
 from cym_piece_rows import propose_piece_rows
@@ -118,6 +119,23 @@ def _add_array_rows(previous, arrays):
     return result
 
 
+def _add_periodic_rows(previous, periodic):
+    """Keep the regular and array menu stable when they already cover a periodic row."""
+    result = list(previous)
+    memberships = {}
+    for row in result:
+        pieces = {item["pieceId"] for _, item in row["members"]}
+        memberships.setdefault(row["parent"], []).append(pieces)
+    for row in periodic:
+        pieces = {item["pieceId"] for _, item in row["members"]}
+        candidates = memberships.setdefault(row["parent"], [])
+        if any(len(existing & pieces) >= 0.65 * min(len(existing), len(pieces)) for existing in candidates):
+            continue
+        candidates.append(pieces)
+        result.append(row)
+    return result
+
+
 def _interlock_cache(scene, revision):
     entry = getattr(scene, "_piece_interlocks", None)
     if entry is not None and entry[0] == revision:
@@ -198,9 +216,13 @@ def _summary(scene, parent, labels, arrangement, revision):
         context = row_context(scene.v, scene.f, labels, linear)
         circular, circular_diagnostics = propose_circular_pieces(scene.v, scene.f, labels, parent=parent)
         arrays, array_diagnostics = propose_staggered_pieces(scene.v, scene.f, labels, parent=parent)
-        rows = _add_array_rows(linear + circular, arrays)
+        periodic, periodic_diagnostics = propose_irregular_controls(scene.v, scene.f, labels, parent=parent)
+        rows = _add_periodic_rows(_add_array_rows(linear + circular, arrays), periodic)
         diagnostics = dict(
-            diagnostics, circularPieces=circular_diagnostics, staggeredPieces=array_diagnostics
+            diagnostics,
+            circularPieces=circular_diagnostics,
+            staggeredPieces=array_diagnostics,
+            periodicPieces=periodic_diagnostics,
         )
     interlocks = {} if arrangement else _interlock_catalog(scene, parent, labels, revision, rows)
     counts = {int(label): int(count) for label, count in zip(*np.unique(labels, return_counts=True))}
@@ -216,7 +238,15 @@ def _summary(scene, parent, labels, arrangement, revision):
         data = {
             **{
                 field: row[field]
-                for field in ("rowId", "parent", "arrangement", "spacing", "arrayArrangement", *_ARRAY_FIELDS)
+                for field in (
+                    "rowId",
+                    "parent",
+                    "arrangement",
+                    "spacing",
+                    "periodicEvidence",
+                    "arrayArrangement",
+                    *_ARRAY_FIELDS,
+                )
                 if field in row
             },
             "parentName": scene.names[key],
@@ -280,12 +310,16 @@ def _summary(scene, parent, labels, arrangement, revision):
 
 
 def _native_row(scene, parent, row_id, old_labels):
-    detect = propose_circular_pieces if row_id.startswith("circle-") else propose_piece_rows
-    rows, _ = detect(scene.v, scene.f, old_labels, parent=parent, camera_hints=False)
-    matches = [row for row in rows if row["rowId"] == row_id]
-    if not matches and row_id.startswith("row-"):
-        arrays, _ = propose_staggered_pieces(scene.v, scene.f, old_labels, parent=parent, camera_hints=False)
-        matches = [row for row in arrays if row["rowId"] == row_id]
+    detectors = (
+        (propose_circular_pieces,)
+        if row_id.startswith("circle-")
+        else (propose_piece_rows, propose_staggered_pieces, propose_irregular_controls)
+    )
+    for detect in detectors:
+        rows, _ = detect(scene.v, scene.f, old_labels, parent=parent, camera_hints=False)
+        matches = [row for row in rows if row["rowId"] == row_id]
+        if matches:
+            break
     if len(matches) != 1:
         raise ValueError("Unknown or stale native piece row")
     row = matches[0]

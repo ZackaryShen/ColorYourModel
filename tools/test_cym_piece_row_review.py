@@ -15,6 +15,7 @@ from cym_interlock import propose_interlock_evidence
 from cym_mcp import create_server
 from cym_piece_row_review import (
     _add_array_rows,
+    _add_periodic_rows,
     _row_interlock,
     accept_piece_row,
     inspect_piece_rows,
@@ -28,11 +29,13 @@ from cym_row_context import row_context
 from cym_scene import Scene, mesh_fingerprint
 from test_cym_circular_pieces import _combine, _orbit
 from test_cym_interlock import _torus
+from test_cym_irregular_controls import _CADENCE
+from test_cym_irregular_controls import _row as _periodic_row
 from test_cym_piece_rows import _box, _join
 from test_cym_staggered_pieces import _controls
 
 
-def piece_row_fixture(path, *, count=12, remainder=False, circle=False):
+def piece_row_fixture(path, *, count=12, remainder=False, circle=False, periodic=False):
     """Write a native prior for independent row and MCP integration tests."""
     path = Path(path)
     positions = [(n - (count - 1) / 2) * 1.0 for n in range(count)]
@@ -46,6 +49,11 @@ def piece_row_fixture(path, *, count=12, remainder=False, circle=False):
         circle_part = cv + [0.0, 0.0, 8.0], cf, np.full_like(cl, 8)
         vertices, faces, labels = _combine((vertices, faces, labels), circle_part)
         names["8"] = "Orbit"
+    if periodic:
+        pv, pf, pl = _periodic_row(np.tile(_CADENCE, 3))
+        periodic_part = pv + [0.0, 8.0, 0.0], pf, np.full_like(pl, 9)
+        vertices, faces, labels = _combine((vertices, faces, labels), periodic_part)
+        names["9"] = "Periodic controls"
     vertices = vertices.astype("<f4")
     faces = faces.astype("<u4")
     base = np.ones(len(faces), dtype="<u4")
@@ -169,7 +177,9 @@ class PieceRowReviewTests(unittest.TestCase):
         self.assertEqual(set(self.scene.names.values()), {"Series", *(f"Rail {i}" for i in range(1, 12))})
         replay = self.fresh()
         step = self.scene.steps[-1]
-        replay.modify(step["operation"], **step["parameters"])
+        with patch("cym_piece_row_review.propose_irregular_controls") as periodic:
+            replay.modify(step["operation"], **step["parameters"])
+        periodic.assert_not_called()
         np.testing.assert_array_equal(self.scene.regions.labels, replay.regions.labels)
         self.assertEqual(self.scene.names, replay.names)
         review_args = {"label": 7, "row": report["rowId"], "view_ids": report["views"]}
@@ -197,6 +207,71 @@ class PieceRowReviewTests(unittest.TestCase):
         self.assertEqual(merged["arrayArrangement"], "staggered_array")
         self.assertEqual(merged["laneCenterWorld"], [0, 1, 0])
         self.assertNotIn("arrayEvidence", legacy)
+
+    def test_periodic_menu_preserves_previous_rows_and_disjoint_choices(self):
+        def make(row_id, parent, pieces):
+            return {
+                "rowId": row_id,
+                "parent": parent,
+                "members": [(np.array([i]), {"pieceId": i}) for i in pieces],
+            }
+
+        legacy = make("legacy", 7, range(1, 10))
+        array = make("array", 8, range(1, 10))
+        duplicate = make("duplicate", 7, reversed(range(1, 10)))
+        competing = make("overlap", 8, range(2, 13))
+        disjoint = make("other", 7, range(10, 20))
+        other_parent = make("same ids but other parent", 9, range(1, 10))
+        self.assertEqual(
+            _add_periodic_rows([legacy, array], [duplicate, competing, disjoint, other_parent]),
+            [legacy, array, disjoint, other_parent],
+        )
+
+    def test_periodic_catalog_falls_back_to_one_native_edit_and_replay(self):
+        mesh, prior = piece_row_fixture(self.directory, periodic=True)
+        scene = Scene(mesh, prior=prior)
+        old_labels = scene.regions.labels.copy()
+        menu, images = inspect_piece_rows(scene)
+        self.assertFalse(images)
+        ordinary, periodic = menu["rows"]
+        self.assertEqual(ordinary["parent"], 7)
+        self.assertEqual(periodic["parent"], 9)
+        self.assertEqual(periodic["arrangement"], "periodic_pitches")
+        self.assertEqual(periodic["periodicEvidence"]["completeCycles"], 3)
+        self.assertEqual(menu["diagnostics"]["periodicPieces"]["rows"], 1)
+        self.assertEqual(len(periodic["pieces"]), 16)
+        self.assertEqual(periodic["remainderFaces"], 0)
+        scoped, _ = inspect_piece_rows(scene, 9)
+        self.assertEqual([item["rowId"] for item in scoped["rows"]], [periodic["rowId"]])
+        cameras = {scene.render(**cam)[1]["view_id"]: cam for cam in periodic["cameras"]}
+        args = {"label": 9, "row": periodic["rowId"], "view_ids": list(cameras)}
+        from cym_irregular_controls import propose_irregular_controls
+
+        with patch(
+            "cym_piece_row_review.propose_irregular_controls", wraps=propose_irregular_controls
+        ) as detector:
+            report, images = inspect_piece_rows(scene, **args)
+            detector.assert_called_once()
+            self.assertEqual(detector.call_args.kwargs, {"parent": 9, "camera_hints": False})
+        self.assertTrue(report["ready"])
+        self.assertTrue(all(part["ready"] for part in report["pieces"]))
+        observed = {
+            key: (scene.revision, np.array(scene.frames[key]["camera"]["toward_camera"])) for key in cameras
+        }
+        raw = {"content": [{"type": "image", "data": b64encode(body).decode()} for body in images]}
+        receipt = verify_review(observed, args, report, raw)
+        edit = {"proposal": report["proposal"], "prefix": "Switch"}
+        answer = accept_piece_row(scene, **edit)
+        step = verify_edit(receipt, edit, answer)
+        self.assertEqual(scene.steps, [step])
+        self.assertEqual(answer["changedFaces"], 15 * 12)
+        self.assertEqual(scene.names[9], "Periodic controls")
+        self.assertNotIn("arrangement", step["parameters"])
+        replay = Scene(mesh, prior=prior)
+        replay.modify(step["operation"], **step["parameters"])
+        self.assertEqual(replay.names, scene.names)
+        np.testing.assert_array_equal(replay.regions.labels, scene.regions.labels)
+        np.testing.assert_array_equal(scene.regions.labels[old_labels != 9], old_labels[old_labels != 9])
 
     def test_staggered_menu_numbering_switches_to_linear_and_replays_same_row_ids(self):
         centers = [[x + 0.25 * y, y, 0] for y in range(3) for x in range(6)]
