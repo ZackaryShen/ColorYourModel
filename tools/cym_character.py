@@ -280,8 +280,25 @@ rename_regions and undo for edits. Preserve all sound selections. Inspect final 
 submit even when no split is justified, and state remaining uncertainty in Chinese."""
 
 
+_STRUCTURE = """Look for THROUGH-HOLES and exposed stepped bases inside existing named
+leaves, without inventing either. Inspect the entire plate, then isolate plausible
+parents to find the feature, including turned, tipped and detached pieces.
+For a straight tunnel, e.g. through a grip or for mounting, try inspect_surface_detail
+with kind bore on the housing leaf, no pixel first. A blind socket is not a tunnel.
+For a stepped elongated exterior such as a boot sole, determine the OUTWARD direction
+from actual solid geometry. It can point up, forward or sideways. Render an unfiltered
+view nearly normal to this plane, zoom, pick its broad flat center, check the parent ID,
+then inspect_surface_detail with kind outer_band. Try a better angle if justified.
+Don't use a supporting floor or transfer evidence between bodies. Check orange masks
+in all three insets against blue parent and surrounding grey geometry. Split stable,
+useful details only. Use a new name that describes the actual surface. Inspect the
+result and its remaining parent from a fresh unfiltered angle. Undo any spill.
+Only use split_surface_detail and revert_preview for edits. Preserve all prior names.
+Submit the final labels even if no cut was justified. State limitations in Chinese."""
+
+
 STAGES = {'base': _BASE, 'surface': _SURFACE, 'anatomy': _ANATOMY, 'detail': _DETAIL,
-          'contacts': _CONTACTS,
+          'contacts': _CONTACTS, 'structure': _STRUCTURE,
           'trim': _TRIM, 'compare': _COMPARE, 'accents': _ACCENTS, 'scenery': _SCENERY,
           'cleanup': _CLEANUP, 'retrace': _RETRACE, 'boundaries': _BOUNDARIES, 'wrap': _WRAP,
           'grooves': _GROOVES, 'tailoring': _TAILORING, 'joints': _JOINTS}

@@ -262,6 +262,10 @@ class Scene:
                 from cym_color_review import partition_colors
                 result = partition_colors(self, **params)
                 params = deepcopy(params)
+            elif operation == 'surface_detail':
+                from cym_detail_review import partition_detail
+                result = partition_detail(self, **params)
+                params = deepcopy(params)
             elif operation == 'paint_groups':
                 from cym_paint_groups import validate_groups
                 self.paint_groups = validate_groups(params['groups'], self.names)

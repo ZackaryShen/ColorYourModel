@@ -44,8 +44,11 @@ split_silhouettes on that parent with two nearly perpendicular views, interior p
 and outlines including occluded areas. Undo spills. Re-render after changes.
 Inspect gaps and inspect_unassigned again. Recheck the largest remaining visible pieces
 from a new direction, finish clear omissions including the residual body if coherent,
-and leave ambiguous fragments unnamed. Inspect the final named and labels views.
-Use only propose_parts, claim_regions without planes, split_silhouettes and revert_preview
+and leave ambiguous fragments unnamed. On a named housing with a distinct straight
+through-hole, or a shoe with an exposed stepped sole, inspect_surface_detail can
+isolate a bore or an outer_band. Check all three views and skip uncertain cuts.
+Inspect the final named and labels views.
+Use only propose_parts, claim_regions without planes, split_silhouettes, split_surface_detail and revert_preview
 for edits. Prefer short, specific part names. Do not infer colors without evidence."""
 
 

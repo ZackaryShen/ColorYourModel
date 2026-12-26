@@ -572,6 +572,28 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
 
     if not organize_only:
         @server.tool(annotations=READ, structured_output=False)
+        def inspect_surface_detail(kind: Literal['bore', 'outer_band'], parent: Index,
+                                   view_id: str | None = None, pixel: tuple[Index, Index] | None = None):
+            """Test a local 3D detail inside ONE named leaf. No label changes.
+            bore: straight open channel through the shell. Omit view and pixel for
+            automatic search or pick a pixel looking through the hole center.
+            outer_band: aim a fresh unfiltered view nearly perpendicular to an exposed
+            elongated flat base (e.g. outsole); pick an interior pixel on that face.
+            Inspect the orange candidate versus blue remainder from three directions.
+            Skip occlusion, mixed features, instability and unrelated openings."""
+            from cym_detail_review import inspect_detail
+            data, photos = inspect_detail(scene, kind, parent, view_id, pixel)
+            return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in photos)]
+
+        @server.tool(annotations=EDIT)
+        def split_surface_detail(proposal: str, name: str) -> dict:
+            """Split the last ready inspected surface detail into a NEW named leaf.
+            Keeps the named parent remainder intact. Check from another direction and
+            undo spill. Cannot cross labels or apply an uncertain preview."""
+            from cym_detail_review import accept_detail
+            return accept_detail(scene, proposal, name)
+
+        @server.tool(annotations=READ, structured_output=False)
         def inspect_silhouette_samples(observations: dict[str, list[tuple[Index, Index]]]):
             """Check picks across 2–4 current views BEFORE drawing split_silhouettes.
             Observations use the same pixels as the split. Pink marks source picks.

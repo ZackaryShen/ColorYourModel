@@ -364,6 +364,36 @@ class Views:
             raise ValueError("Expected a byte key per face")
         return np.bincount(labels[frame.ids[frame.ids >= 0]], minlength=256)
 
+    def detail_card(self, direction, focus, radius, keys, colors, *, compare_key=None):
+        """Render a full-depth inset without adding a camera to the live pick history."""
+        if keys.dtype != np.uint8 or keys.shape != (len(self._f),) or not np.isfinite(radius) or radius <= 0:
+            raise ValueError("Invalid detail extent or overlay")
+        x, y, z = direction
+        az = np.degrees(np.arctan2(x, -y))
+        el = np.degrees(np.arctan2(z, np.hypot(x, y)))
+        screen, basis, _, scale = self._project(az, el, 1., focus)
+        zoom = min(80., .36 * SIZE / (scale * radius))
+        screen[:, :2] -= SIZE / 2
+        screen *= zoom
+        screen[:, :2] += SIZE / 2
+        # Bound work for tightly cropped overlapping surfaces.
+        samples = 0
+        for start in range(0, len(self._f), 65536):
+            tri = screen[self._f[start:start + 65536], :2]
+            lo = np.clip(np.ceil(tri.min(axis=1) - .5), 0, SIZE)
+            hi = np.clip(np.floor(tri.max(axis=1) - .5) + 1, 0, SIZE)
+            samples += np.prod(hi - lo, axis=1).sum(dtype=np.float64)
+            if samples > 32_000_000:
+                raise ValueError("Detail viewport exceeds the raster budget")
+        ids, depth = _rasterize(screen, self._f, self._face_ids, None)
+        counts = np.bincount(keys[ids[ids >= 0]], minlength=256)
+        footprint = None
+        if compare_key is not None:
+            inside = self._face_ids[keys == compare_key]
+            projected, _ = _rasterize(screen, self._f, inside, None)
+            footprint = int(np.count_nonzero(projected >= 0))
+        return (_image(ids, depth, self._normals, basis, keys, "labels", colors), counts, footprint)
+
     def label_raster(self, view_id):
         """Return a face raster copy, its row-major visible labels, and a pseudocolor JPEG."""
         frame, labels = self._get_frame(view_id, touch=True)

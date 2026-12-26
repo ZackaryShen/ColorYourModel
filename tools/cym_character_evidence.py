@@ -101,6 +101,7 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
     group_views, edits = [], []
     current_views, terrace_receipt, terrace_edits = {}, None, []
     color_receipt, color_edits = None, []
+    detail_receipt, detail_edits, detail_cameras = None, [], {}
     reviewed_color = required_color_review is None
     measured = inspected = compared = submitted = False
     for expected, event in zip_longest(trace['calls'], _event_calls(path)):
@@ -123,6 +124,17 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             from cym_relief_review import verify_edit
             terrace_edits.append(verify_edit(terrace_receipt, args, data))
             terrace_receipt = None
+        elif tool == 'inspect_surface_detail':
+            detail_receipt = None
+            if data.get('ready') is True:
+                from cym_detail_review import verify_review
+                detail_receipt = verify_review(args, data, result, current_views,
+                                               detail_cameras.get(args.get('view_id')))
+                measured = True
+        elif tool == 'split_surface_detail':
+            from cym_detail_review import verify_edit
+            detail_edits.append(verify_edit(detail_receipt, args, data))
+            detail_receipt = None
         elif tool == 'inspect_color_cuts':
             color_receipt = None
             if data.get('proposal') and image:
@@ -143,6 +155,7 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             if direction is not None:
                 if data.get('view_id') and data.get('filtered') is False:
                     current_views[data['view_id']] = (data.get('revision'), direction)
+                    detail_cameras[data['view_id']] = data['camera']
                 if all(direction @ prev < .99999 for prev in directions):
                     directions.append(direction)
                 measured |= data.get('filtered') is True and any(args.get(key) for key in ('only', 'hide', 'clip'))
@@ -187,6 +200,8 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
         raise ValueError('Inspect the preflight reference cuts before submitting this review')
     if color_edits != [step for step in preview.get('steps', []) if step['operation'] == 'color_cuts']:
         raise ValueError('Replayed reference cuts differ from the visible proposals')
+    if detail_edits != [step for step in preview.get('steps', []) if step['operation'] == 'surface_detail']:
+        raise ValueError('Replayed detail steps differ from the inspected surface')
     if organize_only and edits != preview['steps']:
         raise ValueError('Recorded paint group commands differ from replay steps')
     if organize_only or preview.get('paintGroups'):
