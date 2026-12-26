@@ -149,15 +149,22 @@ def main():
     cli.add_argument(
         "--model", required=True, help="Exact provider/model configured in Pi"
     )
-    cli.add_argument(
+    modes = cli.add_mutually_exclusive_group()
+    modes.add_argument(
         "--local",
         action="store_true",
         help="Inspect local surface details on a verified structural preview",
     )
+    modes.add_argument(
+        "--fusion-peer",
+        type=Path,
+        metavar="PREVIEW",
+        help="Review a geometry vote against the current ungrouped named prior",
+    )
     cli.add_argument(
         "--turns",
         type=int,
-        help="Maximum vision requests including retries (2 to 32, default 12 or 18 for --local)",
+        help="Maximum vision requests including retries (2 to 32, default 12 or 18 for local/fusion)",
     )
     cli.add_argument(
         "--timeout", type=int, default=180, help="Per-request timeout in seconds"
@@ -166,14 +173,19 @@ def main():
     try:
         decide = pi_reviewer(options.model, timeout=options.timeout)
         review, turns = explore, 12
+        inputs = (options.mesh, options.prior)
         if options.local:
             from cym_local_vision import explore_local
 
             review, turns = explore_local, 18
+        elif options.fusion_peer is not None:
+            from cym_fusion_vision import explore_fusion
+
+            review, turns = explore_fusion, 18
+            inputs += (options.fusion_peer,)
         result = asyncio.run(
             review(
-                options.mesh,
-                options.prior,
+                *inputs,
                 options.output,
                 options.model,
                 decide,

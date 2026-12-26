@@ -271,7 +271,7 @@ class Review:
 
         self.areas = _areas(scene.v, scene.f)
 
-    async def call(self, name, **args):
+    async def call(self, name, /, **args):
         raw = await self.server.call_tool(name, args)
         if isinstance(raw, tuple):
             raw = raw[0]
