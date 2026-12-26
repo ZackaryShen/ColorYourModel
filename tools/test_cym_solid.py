@@ -1,11 +1,15 @@
 """OpenSCAD convex clipping volumes in CYM model coordinates."""
+import os
 from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
-from cym_solid import solid_planes, solid_profile
+from cym_solid import _cached_worker_off, _render_off, _render_off_oneshot, solid_planes, solid_profile
+from cym_solid_worker import SolidWorker, SolidWorkerError
 
 
 @unittest.skipUnless(shutil.which('node') and
@@ -105,6 +109,87 @@ class SolidInputTests(unittest.TestCase):
         ]:
             with self.subTest(profile=profile, lo=lo, hi=hi), self.assertRaises(ValueError):
                 solid_profile(profile, lo, hi)
+
+
+@unittest.skipUnless(os.name == 'posix' and shutil.which('node') and
+                     (Path(__file__).resolve().parents[1] / 'node_modules/openscad-wasm').is_dir(),
+                     'Install Node and run npm ci on POSIX to test the OpenSCAD worker')
+class SolidWorkerTests(unittest.TestCase):
+    def setUp(self):
+        self.node = shutil.which('node')
+        self.script = Path(__file__).with_name('cym_solid.mjs').resolve()
+        self.worker = SolidWorker()
+        self.addCleanup(self.worker.close)
+
+    def test_reused_process_returns_identical_native_off(self):
+        profile = {'profile': [[0, 0], [1, 0], [.5, .25], [1, 1], [0, 1]], 'height': 2}
+        box = self.worker.render(self.node, self.script, 'box', None)
+        process = self.worker._process
+        self.assertEqual(box, _render_off_oneshot(self.node, self.script, 'box', None))
+        first = self.worker.render(self.node, self.script, 'profile', profile)
+        second = self.worker.render(self.node, self.script, 'box', None)
+        self.assertIs(self.worker._process, process)
+        self.assertEqual(first, _render_off_oneshot(self.node, self.script, 'profile',
+                                                  '{"profile":[[0,0],[1,0],[0.5,0.25],[1,1],[0,1]],"height":2}'))
+        self.assertEqual(second, box)
+        self.worker.close()
+        self.assertIsNotNone(process.poll())
+
+    def test_timeout_reaps_worker_and_allows_replacement(self):
+        self.worker.render(self.node, self.script, 'box', None)
+        previous = self.worker._process
+        with patch.object(self.worker, '_exchange', side_effect=SolidWorkerError('simulated timeout')):
+            with self.assertRaises(SolidWorkerError):
+                self.worker.render(self.node, self.script, 'box', None)
+        self.assertIsNotNone(previous.poll())
+        self.assertIsNone(self.worker._process)
+        self.assertTrue(self.worker.render(self.node, self.script, 'box', None).startswith('OFF '))
+        self.assertIsNot(self.worker._process, previous)
+
+    def test_transport_deadline_when_worker_never_replies(self):
+        with TemporaryDirectory() as folder:
+            silent = Path(folder) / 'silent.mjs'
+            silent.write_text('setInterval(() => {}, 1000);\n')
+            worker = SolidWorker(timeout=.1)
+            self.addCleanup(worker.close)
+            with self.assertRaises(SolidWorkerError) as error:
+                worker.render(self.node, silent, 'box', None)
+            self.assertIn('timed out', str(error.exception.__cause__))
+            self.assertIsNone(worker._process)
+
+    def test_worker_rejects_source_text_without_returning_previous_off(self):
+        self.worker.render(self.node, self.script, 'box', None)
+        with self.assertRaises(SolidWorkerError):
+            self.worker.render(self.node, self.script, 'profile',
+                               {'profile': [[0, 0], [1, 0], ['cube();', 1]], 'height': 1})
+        self.assertIsNone(self.worker._process)
+
+    def test_exact_cache_and_legacy_fallback(self):
+        _cached_worker_off.cache_clear()
+        self.addCleanup(_cached_worker_off.cache_clear)
+        profile = {'profile': [[0, 0], [1, 0], [0, 1]], 'height': 1}
+        with patch.dict(os.environ, {'CYM_OPENSCAD_ONESHOT': '0'}), \
+                patch('cym_solid._SOLID_WORKER.render', side_effect=SolidWorkerError('simulated disconnect')) as worker, \
+                patch('cym_solid._render_off_oneshot', return_value='legacy OFF') as fallback:
+            self.assertEqual(_render_off('profile', profile), 'legacy OFF')
+            self.assertEqual(_render_off('profile', profile), 'legacy OFF')
+            worker.assert_called_once()
+            fallback.assert_called_once()
+            self.assertEqual(_cached_worker_off.cache_info().maxsize, 64)
+        with patch.dict(os.environ, {'CYM_OPENSCAD_ONESHOT': '1'}), \
+                patch('cym_solid._SOLID_WORKER.render') as worker, \
+                patch('cym_solid._render_off_oneshot', return_value='direct OFF') as fallback:
+            self.assertEqual(_render_off('profile', profile), 'direct OFF')
+            worker.assert_not_called()
+            fallback.assert_called_once()
+
+    def test_unit_shapes_keep_the_existing_template_path(self):
+        with patch('cym_solid._SOLID_WORKER.render') as worker, \
+                patch('cym_solid._render_off_oneshot', return_value='direct OFF') as fallback:
+            self.assertEqual(_render_off('box'), 'direct OFF')
+            self.assertEqual(_render_off('cylinder'), 'direct OFF')
+            worker.assert_not_called()
+            self.assertEqual(fallback.call_count, 2)
 
 
 if __name__ == '__main__':

@@ -6,11 +6,17 @@ from itertools import islice
 import json
 from math import isfinite
 from numbers import Real
+import os
 from pathlib import Path
 import shutil
 import subprocess
 
 import numpy as np
+
+from cym_solid_worker import SolidWorker, SolidWorkerError
+
+
+_SOLID_WORKER = SolidWorker()
 
 
 def _finite_number(value):
@@ -40,10 +46,31 @@ def _render_off(kind, parameters=None):
     node = shutil.which('node')
     if not node or not (script.parents[1] / 'node_modules/openscad-wasm').is_dir():
         raise RuntimeError('Install Node and run npm ci for OpenSCAD solids')
+    payload = json.dumps(parameters, allow_nan=False) if parameters is not None else None
+    # Boxes and cylinders already use the two cached unit templates below.
+    if kind != 'profile' or os.name != 'posix' or os.environ.get('CYM_OPENSCAD_ONESHOT') == '1':
+        return _render_off_oneshot(node, script, kind, payload)
+    return _cached_worker_off(node, script, kind, payload)
+
+
+@lru_cache(maxsize=64)
+def _cached_worker_off(node, script, kind, payload):
+    try:
+        result = _SOLID_WORKER.render(node, script, kind, json.loads(payload) if payload is not None else None)
+    except SolidWorkerError:
+        return _render_off_oneshot(node, script, kind, payload)
+    try:
+        _read_off(result)
+    except RuntimeError:
+        _SOLID_WORKER.close()
+        return _render_off_oneshot(node, script, kind, payload)
+    return result
+
+
+def _render_off_oneshot(node, script, kind, payload):
     try:
         result = subprocess.run([node, str(script), kind], capture_output=True, text=True,
-                                input=json.dumps(parameters, allow_nan=False) if parameters is not None else None,
-                                check=True, timeout=15)
+                                input=payload, check=True, timeout=15)
     except subprocess.CalledProcessError as error:
         raise RuntimeError(f'OpenSCAD solid render failed: {error.stderr.strip()}') from error
     except (OSError, subprocess.TimeoutExpired) as error:
