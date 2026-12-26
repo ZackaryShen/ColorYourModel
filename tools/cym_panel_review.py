@@ -2,6 +2,7 @@
 
 import json
 from base64 import b64decode
+from copy import deepcopy
 from hashlib import sha256
 
 import numpy as np
@@ -23,6 +24,7 @@ from cym_review_views import (
     _view_ids,
 )
 from cym_semantics import _group_color
+from cym_surface_context import describe_surface_context
 from cym_views import SIZE, _image
 
 # Limit the number of simultaneous colors. Overlapping alternatives need separate views.
@@ -262,15 +264,89 @@ def _options(scene, parent, feature=None, *, complete=False):
     return result
 
 
+# Context is advisory. Charge each candidate's parent once per assessment.
+_MAX_SURFACE_MENU = 12
+_MAX_SURFACE_SCOPE = 8
+_MAX_SURFACE_FACE_VISITS = 60_000
+_MAX_SURFACE_CACHE = 64
+
+
+def _surface_priority(row):
+    if "fasciaMethod" in row or "workingFace" in row:
+        return 0
+    if row["method"] == "crease_island" and 0.10 <= row.get("areaFraction", 0.0) <= 0.90:
+        return 1
+    return None
+
+
+def _surface_contexts(scene, groups, *, scoped):
+    eligible = []
+    for parent, options in groups.items():
+        for native, row in options:
+            priority = _surface_priority(row)
+            if priority is not None and "normalWorld" in row:
+                eligible.append((priority, parent, native, row))
+    if not eligible:
+        return {}
+    labels = scene.regions.labels
+    if scoped:
+        counts = {parent: np.count_nonzero(labels == parent) for parent in groups}
+    else:
+        owners, sizes = np.unique(labels, return_counts=True)
+        counts = dict(zip(owners, sizes, strict=True))
+    cached = getattr(scene, "_last_surface_contexts", None)
+    if cached is None or cached[0] != scene.revision:
+        cached = scene.revision, {}
+        scene._last_surface_contexts = cached
+    _, cache = cached
+    limit = _MAX_SURFACE_SCOPE if scoped else _MAX_SURFACE_MENU
+    output = {}
+    examined = visited = 0
+    # Beyond explicit geometry evidence, describe the first substantive face per parent before alternates.
+    eligible.sort(key=lambda item: (
+        item[0], item[3]["id"] != 1, -item[3].get("areaFraction", 0.0), item[1], item[3]["id"],
+    ))
+    for priority, parent, native, row in eligible:
+        if examined >= limit:
+            break
+        count = int(counts.get(parent, 0))
+        if not count or visited + count > _MAX_SURFACE_FACE_VISITS:
+            continue
+        examined += 1
+        visited += count
+        key = parent, row["id"], priority, sha256(_mask_key(native)).digest()
+        if key not in cache:
+            context = describe_surface_context(
+                scene.v,
+                scene.f,
+                labels,
+                parent=parent,
+                native=native,
+                normal=row["normalWorld"],
+                require_compact_planar=priority == 1,
+            )
+            if len(cache) >= _MAX_SURFACE_CACHE:
+                cache.pop(next(iter(cache)))
+            cache[key] = context if context["status"] == "ok" else None
+        if cache[key] is not None:
+            output[parent, row["id"]] = deepcopy(cache[key])
+    return output
+
+
 def panel_summary(scene, parent=None, *, feature=None):
     query = local_request(feature, None, parent, None)
+    revision = scene.revision
     groups, stats = _options(scene, parent, feature, complete=feature == "fittings")
+    contexts = _surface_contexts(scene, groups, scoped=parent is not None) if feature is None else {}
 
-    def summary(row):
+    def summary(label, row):
         if feature in ("fittings", "domes"):
             from cym_local_surfaces import reviewable_views
 
             return {**row, "suggestedViews": reviewable_views(scene, row["suggestedViews"])}
+        context = contexts.get((label, row["id"]))
+        if context is not None:
+            row = {**row, "surfaceContext": context}
         if parent is not None:
             return dict(row)
         # Keep the first pass small enough for a full plate. Scoped requests include 3D anchors.
@@ -285,11 +361,13 @@ def panel_summary(scene, parent=None, *, feature=None):
         {
             "label": k,
             "name": scene.names.get(k),
-            "candidates": [summary(row) for _, row in group],
+            "candidates": [summary(k, row) for _, row in group],
         }
         for k, group in groups.items()
     ]
-    return {"revision": scene.revision, "parents": parents, "diagnostics": stats, **query}
+    if revision != scene.revision:
+        raise ValueError("The preview changed during panel discovery")
+    return {"revision": revision, "parents": parents, "diagnostics": stats, **query}
 
 
 def _overlay(scene, parent, candidates, rows, *, legacy_fascia=False):
@@ -433,6 +511,13 @@ def _sample(scene, parent, candidates, cameras, frames=None, *, query, legacy_fa
     else:
         options = _options(scene, parent, query.get("feature"), complete=complete)[0].get(parent, [])
     overlay, rows = _overlay(scene, parent, candidates, options, legacy_fascia=legacy_fascia)
+    if frames is not None and not query:
+        chosen = {row["id"] for row in rows}
+        source = [(native, row) for native, row in options if row["id"] in chosen]
+        contexts = _surface_contexts(scene, {parent: source}, scoped=True)
+        for row in rows:
+            if (context := contexts.get((parent, row["id"]))) is not None:
+                row["surfaceContext"] = context
     display = overlay
     if parent not in scene.names:
         display = overlay.copy()

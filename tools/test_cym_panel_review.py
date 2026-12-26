@@ -7,10 +7,12 @@ from base64 import b64encode
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 from cym_panel_review import (
+    _surface_contexts,
     accept_panels,
     inspect_panels,
     panel_summary,
@@ -18,6 +20,7 @@ from cym_panel_review import (
     verify_review,
 )
 from cym_scene import Scene
+from cym_surface_context import describe_surface_context
 
 
 def panels(v, f, labels, *, parent=None, named=None):
@@ -44,12 +47,8 @@ class PanelReviewTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "plate.json"
         points = [[x, y, 0] for y in (-1, 1) for x in range(4)]
-        faces = [
-            p for i in range(3) for p in ([i, i + 1, i + 4], [i + 1, i + 5, i + 4])
-        ]
-        self.path.write_text(
-            json.dumps({"vertices": points, "faces": faces, "labels": [1] * 6})
-        )
+        faces = [p for i in range(3) for p in ([i, i + 1, i + 4], [i + 1, i + 5, i + 4])]
+        self.path.write_text(json.dumps({"vertices": points, "faces": faces, "labels": [1] * 6}))
         override = patch("cym_panel_review._generate", side_effect=panels)
         self.addCleanup(override.stop)
         override.start()
@@ -75,6 +74,80 @@ class PanelReviewTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             accept_panels(self.scene, "unsolicited", {"A": 1})
         self.assertFalse(self.scene.steps)
+
+    def test_scoped_and_live_surface_context_share_cache_and_legacy_proof(self):
+        def creases(*args, **kwargs):
+            options, diagnostics = panels(*args, **kwargs)
+            native, facts = options[0]
+            options[0] = native, dict(facts, method="crease_island")
+            return options, diagnostics
+
+        with patch("cym_panel_review._generate", side_effect=creases):
+            with patch("cym_panel_review._surface_contexts", return_value={}):
+                archived, archived_images = self.inspect([1])
+            with patch(
+                "cym_panel_review.describe_surface_context", wraps=describe_surface_context
+            ) as measure:
+                catalog = panel_summary(self.scene)
+                scoped = panel_summary(self.scene, 1)
+                review, images = self.inspect([1])
+                measure.assert_called_once()
+            menu = catalog["parents"][0]["candidates"]
+            self.assertNotIn("surfaceContext", menu[1])
+            context = menu[0]["surfaceContext"]
+            self.assertEqual(context, scoped["parents"][0]["candidates"][0]["surfaceContext"])
+            self.assertEqual(context, review["candidates"][0]["surfaceContext"])
+            self.assertTrue(review["candidates"][0]["ready"])
+            self.assertEqual(review["proposal"], archived["proposal"])
+            self.assertEqual(images, archived_images)
+            self.assertNotIn("surfaceContext", archived["candidates"][0])
+            accept_panels(self.scene, review["proposal"], {"Selected": 1})
+            step = self.scene.steps[-1]
+            self.assertNotIn("surfaceContext", step["parameters"])
+            replay = self.plate()
+            with patch(
+                "cym_panel_review.describe_surface_context", side_effect=AssertionError("advice on replay")
+            ):
+                replay.modify(step["operation"], **step["parameters"])
+            np.testing.assert_array_equal(replay.regions.labels, self.scene.regions.labels)
+
+    def test_surface_context_priority_budget_and_revision_cache(self):
+        labels = np.repeat([1, 2, 3, 4], [75_000, 20, 20, 20])
+        scene = SimpleNamespace(v=None, f=None, revision=0, regions=SimpleNamespace(labels=labels))
+        values = {
+            1: {"fasciaMethod": "recessed_fascia"},
+            2: {"workingFace": {"mounts": 2}},
+            3: {"fasciaMethod": "recessed_fascia"},
+            4: {},
+        }
+        groups = {
+            parent: [
+                (
+                    np.flatnonzero(labels == parent)[:2],
+                    {
+                        "id": 1,
+                        "method": "crease_island",
+                        "areaFraction": 0.25,
+                        "normalWorld": [0, 0, 1],
+                        **facts,
+                    },
+                )
+            ]
+            for parent, facts in values.items()
+        }
+        with (
+            patch("cym_panel_review._MAX_SURFACE_MENU", 2),
+            patch("cym_panel_review.describe_surface_context", return_value={"status": "ok"}) as measure,
+        ):
+            first = _surface_contexts(scene, groups, scoped=False)
+            cached = _surface_contexts(scene, groups, scoped=False)
+            self.assertEqual(list(first), [(2, 1), (3, 1)])
+            self.assertEqual(first, cached)
+            self.assertEqual(measure.call_count, 2)
+            self.assertTrue(all(not call.kwargs["require_compact_planar"] for call in measure.call_args_list))
+            scene.revision += 1
+            _surface_contexts(scene, groups, scoped=False)
+            self.assertEqual(measure.call_count, 4)
 
     def test_open_ends_keep_center_and_undo(self):
         report, images = self.inspect()
@@ -123,14 +196,9 @@ class PanelReviewTests(unittest.TestCase):
 
     def test_trace_and_replay_bind_camera_masks_and_counts(self):
         q, imgs = self.inspect([2])
-        views = {
-            i: (0, np.asarray(self.scene.frames[i]["camera"]["toward_camera"]))
-            for i in self.ids
-        }
+        views = {i: (0, np.asarray(self.scene.frames[i]["camera"]["toward_camera"])) for i in self.ids}
         args = {"label": 1, "view_ids": self.ids, "candidates": [2]}
-        result = {
-            "content": [{"type": "image", "data": b64encode(b).decode()} for b in imgs]
-        }
+        result = {"content": [{"type": "image", "data": b64encode(b).decode()} for b in imgs]}
         receipt = verify_review(views, args, q, result)
         spec = {"proposal": q["proposal"], "names": {"Right": 2}}
         data = accept_panels(self.scene, **spec)
@@ -143,9 +211,7 @@ class PanelReviewTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_review(views, args, dict(q, **{key: val}), result)
         with self.assertRaises(ValueError):
-            verify_review(
-                views, args, q, {"content": list(reversed(result["content"]))}
-            )
+            verify_review(views, args, q, {"content": list(reversed(result["content"]))})
         with self.assertRaises(ValueError):
             verify_edit(receipt, spec, dict(data, changedFaces=0))
         with self.assertRaises(ValueError):
@@ -161,8 +227,7 @@ class PanelReviewTests(unittest.TestCase):
         server = create_server(self.scene, edit_receipts=True)
         readonly = create_server(self.scene, organize_only=True)
         self.assertFalse(
-            {"inspect_panel_cuts", "split_panel_cuts"}
-            & {r.name for r in asyncio.run(readonly.list_tools())}
+            {"inspect_panel_cuts", "split_panel_cuts"} & {r.name for r in asyncio.run(readonly.list_tools())}
         )
 
         def call(name, **args):
