@@ -33,8 +33,8 @@ Keep the prior names for the remainder. Evidence for a functional contact surfac
 * a clean side used for traction, display or operation
 * a reverse carrying a distinct mechanism or mounting members.
 Where all three are visible, use the face AWAY from the mechanism as a separate
-selection. Keep its sidewalls with the existing backing. Compare the two actual
-camera directions. Up in the image does NOT mean up in the object. Do not invent
+selection. Keep its sidewalls with the existing backing. A workingFace row measures the clear side and spaced attachments behind it.
+If that flag is missing, keep a single skin intact. Up in the image does NOT mean up in the object. Do not invent
 specific colors. A plain seat or plain wall, a flat base or the inside of a container
 with no other function does not qualify. A square rim alone does not count.
 Prioritize checkTogether over checkSeparately. The two bend_end targets on a single
@@ -44,8 +44,9 @@ Once you decide on functional sections, leave the inner and outer skins alone.
 For a series of independently operable or decorative parts use pieces. Keep shafts,
 incidental small fasteners and concentric bearing layers together.
 Choose checks from the listed catalog. Prefer repeated independent controls and moving
-parts over speculative panel skins. For a long row inspect the remaining pieces after a split. For checkSeparately
-inspect EACH candidate alone to compare faces. Use the default inspection cameras first.
+parts over speculative panel skins. For a long row inspect the remaining pieces after a split. A matched_floor_pair captures both surfaces of a recessed bottom supported by
+separate collars. Inspect and select the floor as a unit, leaving the walls.
+For checkSeparately inspect each listed candidate alone. Use the default inspection cameras first.
 Use ONLY the decision IDs on the active preview to apply, revisit one if necessary.
 Slate is the remainder of its part. Other surfaces are pale gray.
 Choose ONE of the current allowed actions as strict JSON. Past actions already happened. No code or markup. Each object must contain a
@@ -135,6 +136,9 @@ def _public(row):
             "faceCount",
             "areaFraction",
             "squareRimFraction",
+            "workingFace",
+            "surroundingBands",
+            "recessRatio",
         )
     }
 
@@ -209,13 +213,6 @@ class Review:
         priorities = []
         for k, rows in sorted(self.menu.items(), key=lambda p: -weight[p[0]]):
             ends = [r for r in rows if r["method"] == "bend_end"]
-            faces = [
-                r
-                for r in rows
-                if r["family"] == "sheet"
-                and 0.18 < r["areaFraction"] < 0.56
-                and r.get("squareRimFraction", 1.0) < 0.8
-            ]
             if len(ends) == 2 and ends[0]["family"] == ends[1]["family"]:
                 priorities.append(
                     {
@@ -226,22 +223,18 @@ class Review:
                     }
                 )
                 continue
-            if len(faces) >= 2 and weight[k] > 0.01:
-                pairs = [
-                    (a, b)
-                    for j, a in enumerate(faces)
-                    for b in faces[j + 1 :]
-                    if _camera(*a["camera"])[2] @ _camera(*b["camera"])[2] < -0.45
-                ]
-                if pairs:
-                    priorities.append(
-                        {
-                            "label": k,
-                            "role": model["names"][str(k)],
-                            "share": round(float(weight[k]), 4),
-                            "checkSeparately": [_public(r) for r in pairs[0]],
-                        }
-                    )
+            faces = [r for r in rows if r.get("workingFace") or r["method"] == "matched_floor_pair"]
+            if faces and weight[k] > 0.01:
+                # Overlapping alternatives compete. Prefer a crisp boundary over a wrapping skin.
+                best = min(faces, key=lambda r: r["method"] not in ("matched_floor_pair", "crease_island"))
+                priorities.append(
+                    {
+                        "label": k,
+                        "role": model["names"][str(k)],
+                        "share": round(float(weight[k]), 4),
+                        "checkSeparately": [_public(best)],
+                    }
+                )
         from cym_island_review import _MAX_PARENT_FACES, _MAX_PIECES
 
         repeats = [

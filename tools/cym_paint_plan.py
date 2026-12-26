@@ -57,7 +57,10 @@ of a plate. Require evidence for a SECOND function. An ordinary top and undersid
 one intact solid do not qualify. A high squareRimFraction means a rectangular edge
 where the surface simply turns into sidewalls. Keep these together unless independent
 evidence shows a separate insert. When a working face has a distinct rim and a
-different role from the backing, separate that surface alone. Prefer a continuous
+different role from the backing, separate that surface alone. For a single skin
+require workingFace. It measures an unobstructed thin face with separated raised
+mounts on the other side. Verify their role visually before accepting. A plain
+contact surface, even if curved, is not an independent part. Prefer a continuous
 crease_island over a curved skin that wraps over the rim. Check the surrounding
 attachments. For a bent support spanning different roles, consider both bend_end
 pieces together and keep the middle in place. Reject simple undersides, inner walls,

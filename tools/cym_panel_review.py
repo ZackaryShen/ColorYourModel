@@ -39,6 +39,8 @@ def _options(scene, parent):
     options, stats = _generate(
         scene.v, scene.f, scene.regions.labels, parent=parent, named=scene.names
     )
+    from cym_panel_roles import working_face
+
     by_parent = {}
     for ids, facts in options:
         label = facts["parent"]
@@ -63,6 +65,14 @@ def _options(scene, parent):
             )
             if k in facts
         }
+        if (
+            row.get("family") == "sheet"
+            and 0.18 < row["areaFraction"] < 0.60
+            and row.get("squareRimFraction", 1.0) < 0.80
+        ):
+            evidence = working_face(scene.v, scene.f, scene.regions.labels, label, ids, row["normalWorld"])
+            if evidence:
+                row["workingFace"] = evidence
         if "normalWorld" in row:
             x, y, z = row["normalWorld"]
             row["camera"] = [
