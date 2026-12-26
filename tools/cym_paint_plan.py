@@ -63,7 +63,9 @@ mounts on the other side. Verify their role visually before accepting. A plain
 contact surface, even if curved, is not an independent part. Prefer a continuous
 crease_island over a curved skin that wraps over the rim. Check the surrounding
 attachments. For a bent support spanning different roles, consider both bend_end
-pieces together and keep the middle in place. Reject simple undersides, inner walls,
+pieces together and keep the middle in place. If reviewSeparately is true, there
+is no valid joint cut. Do not split a support just because it bends.
+Reject simple undersides, inner walls,
 fillets, smooth decoration guesses and inner/outer skins of a single structural role.
 Use bendReference when present. It measures which end aligns with a named landmark
 in 3D. Check the landmark's identity, and name the pair relative to it. When an axis

@@ -98,6 +98,13 @@ def _options(scene, parent, feature=None):
             if row["method"] == "bend_end":
                 families.setdefault(row["family"], []).append((ids, row))
         for ends in families.values():
+            if len(ends) == 2:
+                first, second = (ids for ids, _ in ends)
+                remaining = np.count_nonzero(scene.regions.labels == label) - len(first) - len(second)
+                if remaining <= 0 or np.intersect1d(first, second, assume_unique=True).size:
+                    for _, row in ends:
+                        row["reviewSeparately"] = True
+                    continue
             anchor = bend_reference(
                 scene.v, scene.f, scene.regions.labels, scene.names, label, [ids for ids, _ in ends]
             )

@@ -232,7 +232,7 @@ class Review:
         weight = dict(zip(keys, np.bincount(idx.ravel(), weights=self.areas) / self.areas.sum(), strict=True))
         priorities = []
         for k, rows in sorted(self.menu.items(), key=lambda p: -weight[p[0]]):
-            ends = [r for r in rows if r["method"] == "bend_end"]
+            ends = [r for r in rows if r["method"] == "bend_end" and not r.get("reviewSeparately")]
             if len(ends) == 2 and ends[0]["family"] == ends[1]["family"]:
                 priorities.append(
                     {

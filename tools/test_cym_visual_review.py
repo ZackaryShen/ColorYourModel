@@ -12,6 +12,7 @@ import numpy as np
 from cym_pi_review import _assistant, _backend, pi_reviewer
 from cym_scene import Scene
 from cym_visual_review import (
+    Review,
     _angles,
     _oblique,
     _review_zoom,
@@ -78,6 +79,19 @@ class VisualReviewTests(unittest.TestCase):
                 self.mesh, self.prior, self.out, "example/test", self._actions(*actions), turns=len(actions)
             )
         )
+
+    def test_end_checks_never_force_overlapping_or_exhaustive_pairs(self):
+        for left, right in [([0, 1, 2], [3, 4, 5]), ([0, 1], [1, 2])]:
+            with self.subTest(left=left):
+                rows, diag = _bends(None, None, None, parent=1, named={1: "Middle"})
+                cuts = [(np.asarray(ids), row[1]) for row, ids in zip(rows, (left, right), strict=True)]
+                self.out.mkdir(exist_ok=True)
+                review = Review(Scene(self.mesh, prior=self.prior), self.out)
+                with patch("cym_panel_review._generate", return_value=(cuts, diag)):
+                    asyncio.run(review.overview())
+                self.assertNotIn((1, (1, 2)), review.panels)
+                self.assertIn("finish", review.allowed(8))
+                self.assertEqual(len(review.menu[1]), 2)
 
     def test_ranked_checks_require_one_inspection_but_never_force_an_edit(self):
         result = self.review(
