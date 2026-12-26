@@ -38,6 +38,7 @@ impl MeshModel {
             texture_state_dropped: self.texture_state_dropped,
             texture_slot_mapping: self.texture_slot_mapping.clone(),
             segment_names: self.segment_names.clone(),
+            paint_groups: self.paint_groups.clone(),
             next_manual_label: self.next_manual_label,
             hidden_labels: self.hidden_labels.clone(),
             bbox: self.bbox.clone(),
@@ -129,6 +130,9 @@ impl MeshModel {
         let reuse_topology = faces == self.faces
             && vertices == self.vertices
             && parents.iter().enumerate().all(|(i, &p)| i == p as usize);
+        if !reuse_topology {
+            mesh.paint_groups = None;
+        }
         let mut children = (!reuse_topology).then(|| vec![Vec::new(); self.faces.len()]);
         mesh.face_colors.reserve_exact(face_count);
         mesh.segment_labels.reserve_exact(face_count);

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::mesh::face_colors::mix_color;
 use crate::mesh::history::{GradientContext, History, OpKind};
+use crate::threemf::paint_groups::PaintGroups;
 
 /// Bounding box for a mesh
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +24,8 @@ pub struct Segment {
     pub name: String,
     pub color: Option<[u8; 4]>,
     pub face_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint_group: Option<String>,
 }
 
 /// One distinct colour currently present on the model, for the colour
@@ -194,6 +197,8 @@ pub struct MeshModel {
     /// would reattach it to whatever the algorithm happens to call 3 next time.
     pub segment_names: HashMap<u32, String>,
 
+    pub(crate) paint_groups: Option<PaintGroups>,
+
     /// Monotonic high-water mark for manual-segment label allocation.
     ///
     /// Both allocation sites used to derive the next label from
@@ -356,6 +361,7 @@ impl MeshModel {
             segment_labels: Vec::new(),
             segments: HashMap::new(),
             segment_names: HashMap::new(),
+            paint_groups: None,
             next_manual_label: MANUAL_SEGMENT_OFFSET,
             history: History::new(),
             face_kdtree: kiddo::KdTree::new(),
@@ -768,6 +774,13 @@ impl MeshModel {
         }
     }
 
+    pub(crate) fn active_paint_groups(&self) -> Option<&PaintGroups> {
+        let groups = self.paint_groups.as_ref()?;
+        (self.segment_labels.len() == self.faces.len())
+            .then(|| groups.for_labels(&self.segment_labels))
+            .flatten()
+    }
+
     /// Rebuild `self.segments` (segment metadata) from current per-face labels.
     ///
     /// Single source of truth for segment naming/coloring, used by the
@@ -778,6 +791,7 @@ impl MeshModel {
         for &label in &self.segment_labels {
             *label_counts.entry(label).or_insert(0) += 1;
         }
+        let groups = self.active_paint_groups();
         let mut segments: Vec<Segment> = label_counts
             .iter()
             .map(|(&label, &count)| Segment {
@@ -789,6 +803,7 @@ impl MeshModel {
                     .unwrap_or_else(|| Self::default_segment_name(label)),
                 color: (label >= MANUAL_SEGMENT_OFFSET).then(|| Self::manual_label_color(label)),
                 face_count: count,
+                paint_group: groups.and_then(|groups| groups.name_for_label(label)).map(str::to_owned),
             })
             .collect();
         segments.sort_by_key(|s| s.id);

@@ -17,6 +17,7 @@ mod materials;
 pub mod model;
 pub mod opc;
 pub mod paint;
+pub(crate) mod paint_groups;
 pub mod plates;
 mod refine;
 mod source_materials;
@@ -1009,6 +1010,16 @@ fn try_restore(
     mesh.segment_names = state.segment_names;
     mesh.next_manual_label = state.next_manual_label;
     mesh.projection_faces = state.projection_faces;
+
+    let groups_part = paint_groups::part_name(header_index);
+    if part_exists(package, &groups_part) {
+        match package.read_at_most(&groups_part, paint_groups::MAX_SIDECAR_BYTES)
+            .and_then(|bytes| paint_groups::read_engineering(mesh, &bytes, header.fingerprint))
+        {
+            Ok(groups) => mesh.paint_groups = Some(groups),
+            Err(error) => log::warn!("3mf: {groups_part} ignored ({error})"),
+        }
+    }
 
     // In a CYM engineering file, public paint slots encode the current
     // print appearance. The original assignments belong to this sidecar.

@@ -566,6 +566,9 @@ fn write_project(
             entries.push(entry);
         }
         if purpose == ProjectWritePurpose::EngineeringSave {
+            if let Some(entry) = crate::threemf::paint_groups::engineering_entry(i, plate.mesh, fingerprint)? {
+                entries.push(entry);
+            }
             if let Some(entry) =
                 crate::threemf::assembly_hints::engineering_entry(i, plate.mesh, fingerprint)
             {

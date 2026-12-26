@@ -147,6 +147,8 @@ pub fn run_segmentation(
     preserve_manual: bool,
     on_progress: &ProgressFn,
 ) -> Vec<Segment> {
+    // Whole-plate segmentation recycles automatic region IDs.
+    mesh.paint_groups = None;
     let manual: Vec<(usize, u32)> = if preserve_manual {
         mesh.segment_labels
             .iter()
