@@ -19,6 +19,7 @@ from cym_visual_review import (
     Review,
     _angles,
     _explore_verified,
+    _oblique,
     _review_zoom,
 )
 from mcp.server.fastmcp.exceptions import ToolError
@@ -28,6 +29,12 @@ _MAX_FITTING_PARENTS = 6
 _MAX_MANUAL_SCANS = 4
 _MAX_CHECKS = 24
 _MAX_MEMBERS = 6
+_MAX_EMPTY_SCANS = 2
+_MAX_SURFACE_TARGETS = 6
+_SURFACE_AFTER_CHECKS = 2
+_SURFACE_TURNS = 5
+_MIN_SURFACE_FRACTION = .005
+_MAX_DISMISSED = 48
 _ATLAS_LIMIT = 10
 _TILE = 420
 
@@ -53,10 +60,15 @@ after accepting. Undo an incorrect edit.
 Return one JSON object from the current examples. Quote the keys and use a brief visible reason.
 Use the current check index, never the parent label or an index from earlier history. Start
 with inspect and only the index to let CYM frame the details. Add ids or views to refine.
+Use surface with a listed label to get two close-up white and named views of a main surface.
+An empty fittings menu says nothing about curved relief. After checking fittings, look for a
+distinct motif on a surface you have not seen close up. Do not revisit an accepted or skipped
+selection unless genuinely new evidence appears.
 On acceptance use distinct names absent from occupiedNames. Read decision fields from the
 current proposal only. After an edit verify the named view and use the refreshed checks.
 {"action":"look","views":[[0,20],[90,35]],"why":"..."}
 {"action":"scan","label":3,"why":"Look for fittings on this named part"}
+{"action":"surface","label":3,"why":"Look closely at a named surface for a complete raised motif"}
 {"action":"inspect","index":1,"why":"Check the listed candidates together"}
 {"action":"inspect","index":1,"ids":[2],"views":[[0,80],[45,35]],"why":"Check only candidate 2 from new directions"}
 {"action":"accept","parts":[{"id":2,"name":"Recess"}],"why":"..."}
@@ -231,6 +243,20 @@ def _focus_cameras(scene, members, directions):
     return cameras
 
 
+def _same_native(first, second):
+    larger = max(len(first), len(second))
+    return bool(larger and min(len(first), len(second)) >= .85 * larger
+                and len(np.intersect1d(first, second, assume_unique=True)) >= .85 * larger)
+
+
+def _same_orbit(first, second):
+    a = np.array([_camera(*angle)[2] for angle in first])
+    b = np.array([_camera(*angle)[2] for angle in second])
+    dots = a @ b.T
+    cosine = np.cos(np.deg2rad(5.))
+    return bool((dots.max(axis=0) >= cosine).all() and (dots.max(axis=1) >= cosine).all())
+
+
 class LocalReview(Review):
     def __init__(self, scene, directory):
         super().__init__(scene, directory)
@@ -242,12 +268,29 @@ class LocalReview(Review):
         self.proposal = None
         self.targets = []
         self.remaining = 0
+        self.original_labels = set(scene.names)
+        self.surface_views = {}
+        self.surface_seen = set()
+        self.checks_since_surface = 0
+        self.empty_scans = 0
+        self.dismissed = []
+        self.active_members = ()
+        self.last_overview = None
+        self.last_group = None
+        self.repeat_orbit = False
+        self.looks_since_surface = 0
+        self.failed_seeds = {}
+        self.inconclusive_orbit = None
 
     def _clear(self):
         self.review = None
         self.proposal = None
         self.seed_views = []
         self.targets = []
+        self.active_members = ()
+        self.last_group = None
+        self.repeat_orbit = False
+        self.inconclusive_orbit = None
 
     async def _discover(self):
         if self.menu_revision == self.scene.revision:
@@ -259,8 +302,11 @@ class LocalReview(Review):
         )
         self.counts = dict(zip(map(int, labels), map(int, counts), strict=True))
         area = np.bincount(inverse, weights=self.areas)
+        fraction = area / max(area.sum(), 1.e-30)
+        self.area_fraction = dict(zip(map(int, labels), map(float, fraction), strict=True))
         named = [
-            int(labels[i]) for i in np.argsort(-area, kind="stable") if int(labels[i]) in self.scene.names
+            int(labels[i]) for i in np.argsort(-area, kind="stable")
+            if int(labels[i]) in self.original_labels and int(labels[i]) in self.scene.names
         ]
         self.options = []
         self.checked = set()
@@ -285,6 +331,43 @@ class LocalReview(Review):
         if feature == "fittings":
             self.checked.add(label)
 
+    def _available_checks(self):
+        rows = []
+        for group in self.options:
+            members = [(ids, row) for ids, row in group.members
+                       if not any(_same_native(ids, prior) for prior in self.dismissed)]
+            if members:
+                rows.append(_Check(group.feature, group.label, members))
+            if len(rows) == _MAX_CHECKS:
+                break
+        return rows
+
+    def _surface_menu(self):
+        rows = []
+        for label, angles in self.surface_views.items():
+            fraction = self.area_fraction.get(label, 0.)
+            if label not in self.scene.names or label in self.surface_seen or fraction < _MIN_SURFACE_FRACTION:
+                continue
+            pixels = max(angles.values())
+            # A whole torso can dominate the atlas even when a second large
+            # surface still deserves a close-up.
+            rank = np.sqrt(pixels) * min(1., .22 / fraction)
+            rows.append((rank, {"label": label, "name": self.scene.names[label],
+                                "areaFraction": round(fraction, 4)}))
+        rows.sort(key=lambda item: -item[0])
+        return [row for _, row in rows[:_MAX_SURFACE_TARGETS]]
+
+    def _scan_labels(self):
+        scanned = self.checked | {label for _, label in self.manual_scans}
+        visible = [key for key in self.surface_views if key not in scanned and key in self.scene.names]
+        return sorted(visible, key=lambda key: -max(self.surface_views[key].values()))[:4]
+
+    def _remember(self, members):
+        for ids, _ in members:
+            if not any(_same_native(ids, prior) for prior in self.dismissed):
+                self.dismissed.append(ids)
+        self.dismissed = self.dismissed[-_MAX_DISMISSED:]
+
     def _catalog(self):
         return [
             {
@@ -294,7 +377,7 @@ class LocalReview(Review):
                 "feature": group.feature,
                 "candidates": [_public(row) for _, row in group.members],
             }
-            for i, group in enumerate(self.options[:_MAX_CHECKS], 1)
+            for i, group in enumerate(self._available_checks(), 1)
         ]
 
     async def _images(self, cameras, mode):
@@ -312,7 +395,7 @@ class LocalReview(Review):
             images.append(jpeg[0])
         return ids, images
 
-    async def overview(self, *, views=None, cameras=None):
+    async def overview(self, *, views=None, cameras=None, surface=None):
         self._clear()
         await self._discover()
         survey = cameras is None
@@ -328,11 +411,19 @@ class LocalReview(Review):
         _, named = await self._images(cameras, "named")
         numbered, visible = [], []
         for i, (key, jpeg) in enumerate(zip(ids, named, strict=True), 1):
-            if survey:
-                result, _ = await self.call("inspect_detail_sites", view_id=key)
+            if survey or surface is not None:
+                args = {} if surface is None else {"label": surface}
+                result, _ = await self.call("inspect_detail_sites", view_id=key, **args)
                 for site in result["sites"][:2]:
                     self.targets.append({"view": i, "label": site["label"], "box": site["box"]})
             rows, _ = await self.call("region_atlas", view_id=key, limit=_ATLAS_LIMIT)
+            if survey:
+                for row in rows:
+                    if row["label"] in self.original_labels:
+                        seen = self.surface_views.setdefault(row["label"], {})
+                        seen[tuple(views[i - 1])] = row["pixels"]
+                        best = sorted(seen, key=seen.get, reverse=True)[:6]
+                        self.surface_views[row["label"]] = {angle: seen[angle] for angle in best}
             numbered.append(_positions(jpeg, rows))
             visible.append(
                 {
@@ -348,25 +439,64 @@ class LocalReview(Review):
                 }
             )
         self.seed_views = ids
-        return {
+        state = {
             "stage": "overview",
             "revision": self.scene.revision,
             "views": views,
             "atlas": visible,
             "targets": [dict(t, target=i) for i, t in enumerate(self.targets, 1)],
             "fittingParentsScanned": len(self.checked),
-        }, _card(white, numbered, "Named regions")
+        }
+        if surface is not None:
+            state["surveyedSurface"] = {
+                "label": surface, "name": self.scene.names[surface],
+                "visibleViews": [entry["view"] for entry in visible
+                                 if any(row["label"] == surface for row in entry["positions"])],
+            }
+        card = _card(white, numbered, "Named regions")
+        self.last_overview = self.scene.revision, ids, state, card, survey
+        return state, card
+
+    async def _surface(self, label):
+        if type(label) is not int or label not in {row["label"] for row in self._surface_menu()}:
+            raise ValueError("Choose one of the listed surfaces")
+        known = self.surface_views[label]
+        primary = max(known, key=known.get)
+        # Prefer a genuinely different, already visible side of the same
+        # named surface. An oblique view is a fallback when only one side was seen.
+        aim = _camera(*primary)[2]
+        contrast = {p: float(aim @ _camera(*p)[2]) for p in known}
+        others = [p for p in known if contrast[p] <= np.cos(np.deg2rad(30))
+                  and known[p] >= .35 * known[primary]]
+        others.sort(key=lambda p: .4 * known[p] / known[primary] - .6 * contrast[p], reverse=True)
+        orthogonal = sorted(_oblique(primary), key=lambda p: -p[1])
+        native = np.flatnonzero(self.scene.regions.labels == label)
+        cameras = _focus_cameras(
+            self.scene, [(native, {"suggestedViews": [{"zoom": 7.}]})],
+            [primary, (others or orthogonal)[0]],
+        )
+        state, card = await self.overview(cameras=cameras, surface=label)
+        self.surface_seen.add(label)
+        self.checks_since_surface = 0
+        self.looks_since_surface = 0
+        return state, card
+
+    def _reuse_overview(self):
+        if self.last_overview is None:
+            return None
+        revision, ids, state, card, _ = self.last_overview
+        if revision != self.scene.revision or any(view not in self.scene.frames for view in ids):
+            return None
+        if self.review or self.seed_views != ids:
+            return None
+        return state.copy(), card
 
     async def _review_group(self, decision):
-        self._clear()
         index = decision["index"]
-        if (
-            self.menu_revision != self.scene.revision
-            or type(index) is not int
-            or not 1 <= index <= min(len(self.options), _MAX_CHECKS)
-        ):
+        catalog = self._available_checks()
+        if self.menu_revision != self.scene.revision or type(index) is not int or not 1 <= index <= len(catalog):
             raise ValueError("Choose a listed check at this revision")
-        group = self.options[index - 1]
+        group = catalog[index - 1]
         members = group.members
         if "ids" in decision:
             ids = decision["ids"]
@@ -380,6 +510,15 @@ class LocalReview(Review):
                 raise ValueError("Choose distinct candidates from this check")
             members = [(native, row) for native, row in members if row["id"] in ids]
         directions = _angles(decision["views"]) if "views" in decision else None
+        if self.last_group is not None and self.proposal and self.proposal[0] == self.scene.revision:
+            previous, state, card = self.last_group
+            matches = len(previous) == len(members) and all(
+                any(_same_native(ids, seen) for seen, _ in previous) for ids, _ in members
+            )
+            if matches and (directions is None or _same_orbit(directions, state["views"])):
+                self.repeat_orbit = True
+                return {**state, "repeatView": True}, card
+        self._clear()
         cameras = _focus_cameras(self.scene, members, directions)
         ids, white = await self._images(cameras, "solid")
         args = {
@@ -389,7 +528,10 @@ class LocalReview(Review):
             "candidates": [r["id"] for _, r in members],
         }
         report, images = await self.call("inspect_panel_cuts", **args)
-        return self._present(report, white, images, cameras, members=members)
+        state, card = self._present(report, white, images, cameras, members=members)
+        self.last_group = members, state, card
+        self.checks_since_surface += 1
+        return state, card
 
     def _present(self, report, white, images, cameras, *, members=()):
         rows = report["candidates"]
@@ -416,6 +558,7 @@ class LocalReview(Review):
             images = annotated
         ready = {row["id"] for row in rows if row["ready"]}
         self.review = ("proposal",)
+        self.active_members = members
         self.proposal = (report["revision"], report["proposal"], ready, cameras)
         self.seed_views = []
         return {
@@ -451,6 +594,7 @@ class LocalReview(Review):
             used.add(code)
             occupied.add(name_key(name))
         edited, _ = await self.call("split_panel_cuts", proposal=token, names=names)
+        self._remember([(ids, row) for ids, row in self.active_members if row["id"] in used])
         self.edits = len(self.scene.history)
         state, card = await self.overview(cameras=cameras)
         state["applied"] = edited["splits"]
@@ -463,7 +607,11 @@ class LocalReview(Review):
             raise ValueError("Choose a numbered current white view")
         seed = self.seed_views[view - 1]
         local_request(feature, [box], label, [seed])
-        self._clear()
+        key = self.scene.revision, feature, label, seed, tuple(box)
+        cached = self._reuse_overview()
+        if key in self.failed_seeds and cached is not None:
+            state, card = cached
+            return {**state, "planningAbstained": self.failed_seeds[key], "repeatView": True}, card
         if feature == "plaque":
             try:
                 plan, _ = await self.call("plan_detail_views", label=label, view_id=seed, box=box)
@@ -475,8 +623,12 @@ class LocalReview(Review):
         plan = await self._relief_plan(label, seed, box)
         if plan["status"] == "ready":
             return await self._show_orbit(plan, label, "relief")
-        state, card = await self.overview()
+        cached = self._reuse_overview()
+        state, card = cached if cached is not None else await self.overview()
         state["planningAbstained"] = plan["reason"]
+        self.failed_seeds[key] = plan["reason"]
+        if len(self.failed_seeds) > 8:
+            del self.failed_seeds[next(iter(self.failed_seeds))]
         return state, card
 
     async def _relief_plan(self, label, seed, box):
@@ -511,6 +663,7 @@ class LocalReview(Review):
         if plan["parent"] != label or plan["revision"] != self.scene.revision or len(views) != 3:
             raise ValueError("Need three current planned cameras")
         cameras, boxes = [v["camera"] for v in views], [v["box"] for v in views]
+        self._clear()
         ids, white = await self._images(cameras, "solid")
         _, named = await self._images(cameras, "named")
         stage = f"{feature} orbit"
@@ -531,6 +684,10 @@ class LocalReview(Review):
             raise ValueError("Render fresh white views and plan the orbit again")
         boxes = decision.get("boxes", boxes)
         local_request(feature, boxes, label, ids)
+        key = feature, tuple(ids), tuple(map(tuple, boxes))
+        if self.inconclusive_orbit is not None and self.inconclusive_orbit[0] == key:
+            _, state, card = self.inconclusive_orbit
+            return {**state, "repeatView": True}, card
         args = {"label": label, "view_ids": ids, "boxes": boxes, "feature": feature}
         try:
             report, images = await self.call("inspect_panel_cuts", **args)
@@ -548,7 +705,7 @@ class LocalReview(Review):
                 if plan["status"] == "ready":
                     return await self._show_orbit(plan, label, "relief")
             _, named = await self._images(cameras, "named")
-            return {
+            state = {
                 "stage": stage,
                 "label": label,
                 "views": [_az_el(c) for c in cameras],
@@ -556,8 +713,22 @@ class LocalReview(Review):
                 "inconclusive": "No affordable review at this scale." if budget
                 else "No common raised surface. Skip or correct the boxes.",
                 "choices": [1, 2, 3],
-            }, _card(white, named, "Named regions", boxes=boxes)
+            }
+            card = _card(white, named, "Named regions", boxes=boxes)
+            self.inconclusive_orbit = key, state, card
+            return state, card
         return self._present(report, white, images, cameras)
+
+    def _surface_turn(self, remaining):
+        return remaining >= _SURFACE_TURNS and not self.review and bool(self._surface_menu())
+
+    def _reserve_surface(self, remaining):
+        return self._surface_turn(remaining) and (
+            self.checks_since_surface >= _SURFACE_AFTER_CHECKS
+            or (remaining == _SURFACE_TURNS and len(self.history) >= 4 and not self.surface_seen)
+            or (self.empty_scans >= _MAX_EMPTY_SCANS and not self.surface_seen)
+            or self.looks_since_surface >= 2
+        )
 
     def allowed(self, remaining):
         if remaining == 1:
@@ -567,11 +738,14 @@ class LocalReview(Review):
             actions.append("undo")
         if self.proposal and self.proposal[1] and self.proposal[2]:
             actions.append("accept")
-        if remaining >= 3:
+        if self._surface_turn(remaining):
+            actions.append("surface")
+        if remaining >= 3 and not self._reserve_surface(remaining):
             actions.append("look")
-            if self.options:
+            if self._available_checks() and not self.repeat_orbit:
                 actions.append("inspect")
-            if len(self.manual_scans) < _MAX_MANUAL_SCANS and len(self.checked) < len(self.scene.names):
+            if (not self.review and self.empty_scans < _MAX_EMPTY_SCANS
+                    and len(self.manual_scans) < _MAX_MANUAL_SCANS and self._scan_labels()):
                 actions.append("scan")
         if remaining >= 4 and self.seed_views:
             actions.extend(("plaque", "relief"))
@@ -585,6 +759,8 @@ class LocalReview(Review):
         action = decision["action"]
         if action == "inspect":
             return await self._review_group(decision)
+        if action == "surface":
+            return await self._surface(decision["label"])
         if action == "accept":
             return await self._accept(decision["parts"])
         if action in ("plaque", "relief"):
@@ -598,20 +774,38 @@ class LocalReview(Review):
             return await self._orbit_check(decision, action.removesuffix("_check"))
         if action == "scan":
             label = decision["label"]
-            if type(label) is not int or label not in self.scene.names or label in self.checked:
-                raise ValueError("Choose a current named part that has not already been scanned")
-            self._clear()
+            if type(label) is not int or label not in self._scan_labels():
+                raise ValueError("Choose a visible named part from the remaining scans")
             start = len(self.options)
             await self._load("fittings", label)
             self.options = self.options[start:] + self.options[:start]
             self.manual_scans.add((self.scene.revision, label))
-            state, card = await self.overview()
+            found = any(row.label == label for row in self._available_checks())
+            self.empty_scans = 0 if found else self.empty_scans + 1
+            cached = self._reuse_overview()
+            state, card = cached if cached is not None else await self.overview()
             state["scanned"] = label
+            if not found:
+                state["scanResult"] = "no_new_fittings"
             return state, card
+        if action == "skip" and self.proposal:
+            ready = self.proposal[2]
+            self._remember([(ids, row) for ids, row in self.active_members if row["id"] in ready])
         if action == "undo":
             self._clear()
             await self.call("revert_preview", action="undo")
             self.edits = len(self.scene.history)
+            self.dismissed.clear()
+        if action == "look":
+            cached = self._reuse_overview()
+            views = _angles(decision["views"])
+            if cached is not None and self.last_overview[-1] and _same_orbit(views, cached[0]["views"]):
+                self.looks_since_surface += 1
+                state, card = cached
+                if sorted(map(tuple, views)) == sorted(map(tuple, state["views"])):
+                    return {**state, "repeatView": True}, card
+            else:
+                self.looks_since_surface = 0
         return await self.overview(views=decision.get("views"))
 
 
@@ -622,6 +816,7 @@ def validate(decision):
     fields = {
         "look": ({"views"}, set()),
         "scan": ({"label"}, set()),
+        "surface": ({"label"}, set()),
         "inspect": ({"index"}, {"ids", "views"}),
         "accept": ({"parts"}, set()),
         "plaque": ({"label", "view", "box"}, set()),
@@ -650,7 +845,7 @@ def _prompt(review, state, remaining):
     review.remaining = remaining
     actions = review.allowed(remaining)
     data = {
-        "checks": review._catalog(),
+        "checks": review._catalog() if "inspect" in actions else [],
         "current": state,
         "history": review.history[-3:],
         "remaining": remaining,
@@ -660,7 +855,9 @@ def _prompt(review, state, remaining):
         data["occupiedNames"] = list(review.scene.names.values())[-80:]
         data["readyIDs"] = sorted(review.proposal[2])
     if "scan" in actions:
-        data["scanLabels"] = [key for key in review.scene.names if key not in review.checked]
+        data["scanLabels"] = review._scan_labels()
+    if "surface" in actions:
+        data["surfaces"] = review._surface_menu()
     lines = [
         line
         for line in TASK.splitlines()
@@ -681,8 +878,20 @@ def _prompt(review, state, remaining):
     elif "plaque_check" in actions or "relief_check" in actions:
         action = "relief_check" if "relief_check" in actions else "plaque_check"
         lines.append(f"Verify the full orbit. Use {action} without boxes if the three boxes fit.")
+    elif state.get("repeatView"):
+        lines.append("These directions were already shown. Use a different surface, accept a supported proposal, or skip.")
     elif state.get("planningAbstained"):
-        lines.append("Try a clearer seed with visible backing, or finish if the detail remains uncertain.")
+        lines.append("Use a different visible surface or a clearly different box. Finish if no feature is supported.")
+    elif state.get("surveyedSurface"):
+        lines.append(
+            "Use the two close-ups to judge this surface. If you see a complete curved ornament, "
+            "choose relief and box it in the better white view. If it is plain or ambiguous, move on."
+        )
+    elif review._reserve_surface(remaining):
+        lines.append(
+            "Use surface on an unexamined label now. Look for a distinct raised motif across the two "
+            "close-ups. Save the remaining actions for planning, visual checking and a final named check."
+        )
     elif "accept" in actions:
         lines.append("For confirmed details use accept, with one id and one new name per ready item.")
     elif "focus" in actions:
@@ -690,10 +899,13 @@ def _prompt(review, state, remaining):
             "CYM found possible raised surfaces listed as targets. Prefer focus with a target number "
             "to frame a plausible pad automatically. Skip bevels, plain facets and natural bumps."
         )
-    elif not review.review and data["checks"] and "inspect" in actions:
+    elif "surface" in actions:
         lines.append(
-            "Check any remaining clear details. Example action for the first check is inspect with index 1."
+            "A surface close-up can reveal curved motifs that the fittings menu cannot find. "
+            "Use a listed label when fitting checks show no fresh feature."
         )
+    elif not review.review and data["checks"] and "inspect" in actions:
+        lines.append("Choose a fresh check when its candidate could be a complete distinct detail.")
     if "scan" in actions:
         lines.append("Only labels listed in scanLabels may be scanned further.")
     return (

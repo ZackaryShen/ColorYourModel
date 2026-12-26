@@ -433,6 +433,74 @@ class LocalVisionTests(unittest.TestCase):
         self.assertIsNone(review.proposal)
         self.assertEqual(scene.steps, [])
 
+    def test_identical_inspection_reuses_card_and_skip_hides_that_native_group(self):
+        self.sockets()
+
+        def again(data):
+            self.assertTrue(all(item["ready"] for item in data["current"]["choices"]))
+            return self.inspect_sockets(data)
+
+        def dismiss(data):
+            self.assertTrue(data["current"]["repeatView"])
+            self.assertNotIn("inspect", data["allowed"])
+            return self.choice("skip")
+
+        def finish(data):
+            self.assertFalse(any(item["method"] == "native_blind_socket"
+                                 for row in data["checks"] for item in row["candidates"]))
+            return self.choice("finish")
+
+        result = self.scripted(self.inspect_sockets, again, dismiss, finish)
+        self.assertEqual((result["errors"], result["revision"], result["turns"]), (0, 0, 4))
+        examined = [entry for entry in self.calls("inspect_panel_cuts") if "view_ids" in entry]
+        self.assertEqual(len(examined), 1)
+        self.assertFalse(self.calls("split_panel_cuts"))
+
+    def test_surface_budget_prioritizes_medium_visible_parent_and_never_authorizes_edit(self):
+        v, f, _ = _curved_surface("turned branch", grid=70)
+        large = v * 2 + [3.5, 0, .15]
+        self.fixture(np.vstack((v, large)), np.vstack((f, f + len(v))),
+                     np.repeat(np.array([2, 5], dtype=np.uint32), len(f)),
+                     {2: "Medium panel", 5: "Long shell"})
+        scene = Scene(self.mesh, prior=self.prior)
+        self.out.mkdir()
+
+        async def inspect():
+            review = LocalReview(scene, self.out)
+            await review.overview()
+            menu = review._surface_menu()
+            self.assertEqual(menu[0]["label"], 2)
+            review.checks_since_surface = 2
+            self.assertIn("surface", review.allowed(6))
+            self.assertNotIn("scan", review.allowed(6))
+            self.assertNotIn("inspect", review.allowed(6))
+            review.checks_since_surface = 0
+            review.checked.difference_update({2, 5})
+
+            async def empty(feature, label):
+                self.assertEqual(feature, "fittings")
+                review.checked.add(label)
+
+            scene_calls = len(review.calls)
+            with patch.object(review, "_load", side_effect=empty):
+                for label in (2, 5):
+                    scanned, _ = await review.act(self.choice("scan", label=label))
+                    self.assertEqual(scanned["scanResult"], "no_new_fittings")
+            self.assertEqual(len(review.calls), scene_calls)
+            self.assertNotIn("scan", review.allowed(6))
+            state, _ = await review.act(self.choice("surface", label=2))
+            self.assertEqual(state["surveyedSurface"]["label"], 2)
+            self.assertEqual(state["surveyedSurface"]["visibleViews"], [1, 2])
+            self.assertEqual(len(review.seed_views), 2)
+            self.assertNotIn("accept", review.allowed(4))
+            self.assertIn("relief", review.allowed(4))
+            self.assertNotIn(2, [row["label"] for row in review._surface_menu()])
+            self.assertIsNone(review.proposal)
+            self.assertEqual(scene.steps, [])
+            self.assertTrue(all(not scene.frames[view]["filtered"] for view in review.seed_views))
+
+        asyncio.run(inspect())
+
     def test_bad_trace_never_publishes_even_after_a_real_edit(self):
         self.sockets()
 
