@@ -144,7 +144,7 @@ class Scene:
         if grouped:
             if not self.names:
                 raise ValueError('Name at least one leaf before inspecting paint groups')
-            from cym_paint_groups import grouped_colors
+            from cym_paint_groups import full_frame, grouped_colors
             colors, legend = grouped_colors(self.regions.labels, self.names, self.paint_groups)
             params.update(mode='labels', colors=colors)
         if gaps:
@@ -162,7 +162,7 @@ class Scene:
         jpeg, meta = self.views.render(azimuth, elevation, **params)
         if grouped:
             params['mode'] = 'grouped'
-            meta.update(legend=legend, paintGroups=deepcopy(self.paint_groups))
+            meta.update(legend=legend, paintGroups=deepcopy(self.paint_groups), autoFit=full_frame(params))
         if named:
             params['mode'] = 'named'
             meta['legend'] = {label: [name, params['colors'][label]] for label, name in self.names.items()}

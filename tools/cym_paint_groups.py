@@ -49,19 +49,29 @@ def grouped_colors(labels, names, groups):
     return colors, legend
 
 
+def full_frame(params):
+    """Default framing fits both extrema of all projected vertices inside the frame."""
+    return (params.get('zoom', 1) == 1 and params.get('focus') is None
+            and all(params.get(key) is None for key in ('only', 'hide', 'clip')))
+
+
 def verify_group_views(frames, groups, organize_only):
     """Require whole-model evidence for the exact final membership, including abstentions."""
     looks = []
+    # Match the minimum angular baseline used to inspect silhouette constraints.
+    cosine = np.cos(np.deg2rad(30)) + 1e-9
     for frame in frames:
         if (frame.get('mode') != 'grouped' or frame.get('filtered') is not False
-                or frame.get('paintGroups') != groups or not frame.get('content_bounds')):
+                or frame.get('paintGroups') != groups or not frame.get('content_bounds')
+                or frame.get('autoFit') is not True):
             continue
         v = np.asarray(frame['camera']['toward_camera'], dtype=float)
-        if v.shape == (3,) and np.isclose(v @ v, 1) and all(v @ old < .99999 for old in looks):
+        if v.shape == (3,) and np.isclose(v @ v, 1):
             looks.append(v)
-    if len(looks) < (2 if organize_only else 1):
-        raise ValueError('Inspect two unfiltered grouped directions before submitting' if organize_only
-                         else 'Inspect an unfiltered grouped view before submitting')
+    paired = any(a @ b <= cosine for i, a in enumerate(looks) for b in looks[:i])
+    if not looks or (organize_only and not paired):
+        raise ValueError('Inspect two unfiltered grouped views >=30 degrees apart, zoom=1, no focus'
+                         if organize_only else 'Inspect an unfiltered grouped view, zoom=1, no focus')
 
 
 def verify_group_edit(tool, args, data, revision):

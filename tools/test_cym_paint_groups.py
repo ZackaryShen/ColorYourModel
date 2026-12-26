@@ -166,6 +166,9 @@ class PaintGroupTests(unittest.TestCase):
         self.s.modify('paint_groups', groups=self.groups)
         self.s.render(0, 15, mode='grouped')
         self.s.render(360, 15, mode='grouped')
+        self.s.render(1, 15, mode='grouped')
+        self.s.render(90, 15, mode='grouped', zoom=50)
+        self.s.render(130, 25, mode='grouped', focus=[0, 0, 0])
         self.s.render(180, 0, mode='grouped', only=[8])
         self.s.render(75, 0, mode='named')
         with self.assertRaisesRegex(ValueError, 'two unfiltered'):
@@ -184,3 +187,60 @@ class PaintGroupTests(unittest.TestCase):
                 verify_group_edit('set_paint_groups', args, reply | edit, 1)
         with self.assertRaises(ValueError):
             verify_group_edit('revert_preview', {'action': 'reset'}, reply, 1)
+
+    def test_sparse_sole_unknown_gets_a_live_name_and_both_layers_share_ids(self):
+        from cym_export import project_selections
+        labels = np.array([1, 2, 3, 99, 0, 2], dtype=np.uint32)
+        names = {1:'A', 2:'B', 3:'C'}
+        first = [dict(name='Body', members=[1, 2])]
+        second = [dict(name='Paint', members=[1, 3])]
+        projected, titles, assemblies, families = project_selections(
+            labels, names, first, second, group_unassigned=True)
+        self.assertEqual(titles, ['A', 'B', 'C', '待确认'])
+        np.testing.assert_array_equal(projected, [1, 2, 3, 4, 0, 2])
+        self.assertEqual(first, assemblies)
+        self.assertEqual(second, families)
+
+    def test_families_require_identical_per_face_membership_and_names(self):
+        from cym_export import export_preview
+        self.s.render(0, 0, mode='named')
+        self.s.submit(1, 'base')
+        document = json.loads(self.out.read_text())
+        family = self.root / 'family.json'
+        for changed in [dict(labels=document['labels'][::-1]),
+                        dict(names={**document['names'], '1': 'Changed name'})]:
+            family.write_text(json.dumps(document | changed))
+            with self.assertRaisesRegex(ValueError, 'same leaf'):
+                export_preview(self.mesh, self.mesh, self.out, self.root / 'export.3mf',
+                               family_preview=family)
+
+    def test_dual_export_requires_independent_positive_native_readbacks(self):
+        from subprocess import CompletedProcess
+        from cym_export import export_preview
+        self.s.modify('paint_groups', groups=self.groups)
+        self.s.render(0, 0, mode='grouped')
+        self.s.submit(2, 'checked')
+        family = self.root / 'family.json'
+        other = json.loads(self.out.read_text())
+        other['paintGroups'] = [dict(name='Metal', members=[8, 1])]
+        family.write_text(json.dumps(other))
+        target = self.root / 'test.3mf'
+
+        def writer(args, **options):
+            trial, = json.loads(Path(options['env']['CYM_OPERATOR_TRIALS']).read_text())
+            self.assertEqual(trial['paintGroups'], [dict(name='Wheel', members=[1, 2])])
+            self.assertEqual(trial['paintFamilies'], [dict(name='Metal', members=[2, 3])])
+            Path(trial['paintGroupsReadback']).write_text(json.dumps(trial['paintGroups']))
+            if response is not None:
+                Path(trial['paintFamiliesReadback']).write_text(json.dumps(response))
+            Path(trial['project']).write_bytes(b'3mf')
+            return CompletedProcess(args, 0, '1 passed; 0 failed', '')
+
+        with patch('cym_export.subprocess.run', side_effect=writer):
+            for response in (None, [], [dict(name='Wheel', members=[1, 2])]):
+                with self.assertRaisesRegex(RuntimeError, 'readback'):
+                    export_preview(self.mesh, self.mesh, self.out, target, family_preview=family)
+                self.assertFalse(target.exists())
+            response = [dict(name='Metal', members=[3, 2])]
+            export_preview(self.mesh, self.mesh, self.out, target, family_preview=family)
+            self.assertTrue(target.exists())

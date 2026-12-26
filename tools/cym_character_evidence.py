@@ -114,7 +114,10 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
                 measured |= data.get('filtered') is True and any(args.get(key) for key in ('only', 'hide', 'clip'))
                 if data.get('revision') == preview['revision']:
                     if data.get('mode') == 'grouped' and args.get('mode') == 'grouped':
-                        group_views.append(data)
+                        from cym_paint_groups import full_frame
+                        # Pre-autoFit logs still carry the original camera arguments.
+                        if full_frame(args) and data.get('autoFit', True) is True:
+                            group_views.append({**data, 'autoFit': True})
                     inspected |= data.get('mode') in ('labels', 'named')
         elif tool == 'inspect_assembly' and image:
             measured |= any(_positive(part, 'number') and type(part.get('firstFace')) is int

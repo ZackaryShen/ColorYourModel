@@ -13,7 +13,7 @@ from cym_paint_groups import validate_groups
 from cym_scene import Scene
 
 
-def project_labels(labels, names, *, group_unassigned=False):
+def project_labels(labels, names, *, group_unassigned=False, compact=False):
     """The native writer assigns names to consecutive IDs starting at one."""
     if not names and not group_unassigned:
         return labels, []
@@ -46,7 +46,7 @@ def project_labels(labels, names, *, group_unassigned=False):
             translated = np.array([mapping.get(key, group) if key else 0 for key in present],
                                   dtype=np.uint32)[inverse]
             return translated, [*ordered_names, name]
-    if consecutive:
+    if consecutive and not compact:
         return labels, ordered_names
     # Remap bijectively only in the exported copy, preserving every unknown region.
     ordered = named_ids + sorted(unassigned_ids)
@@ -56,30 +56,45 @@ def project_labels(labels, names, *, group_unassigned=False):
 
 
 def project_layers(labels, names, groups, *, group_unassigned=False):
-    """Translate group membership through the exact same sparse-to-native leaf map."""
-    if not groups:
-        return (*project_labels(labels, names, group_unassigned=group_unassigned), [])
+    projected, ordered, mapped, _ = project_selections(
+        labels, names, groups, [], group_unassigned=group_unassigned)
+    return projected, ordered, mapped
 
-    projected, ordered = project_labels(labels, names)
+
+def project_selections(labels, names, groups, families, *, group_unassigned=False):
+    """Both independent layers use the same dense native IDs, including sparse unknowns."""
+    if not groups and not families:
+        return (*project_labels(labels, names, group_unassigned=group_unassigned), [], [])
+
+    projected, ordered = project_labels(labels, names, compact=True)
     by_name = {name: i for i, name in enumerate(ordered, 1)}
     if len(by_name) != len(names):
         raise ValueError('Conflicting named leaves')
-    mapped = [dict(name=row['name'], members=sorted(by_name[names[k]] for k in row['members']))
-              for row in validate_groups(groups, names)]
+
+    def mapped(layer):
+        return [dict(name=row['name'], members=sorted(by_name[names[k]] for k in row['members']))
+                for row in validate_groups(layer, names)]
+
+    assemblies, surfaces = mapped(groups), mapped(families)
+    valid = set(np.unique(projected).tolist())
     if group_unassigned:
-        # Preserve every unknown leaf too. Only the old flat format coalesces labels.
-        unknown = [int(k) for k in np.unique(projected) if k > len(ordered)]
+        # Preserve every unknown leaf. Only the legacy flat export coalesces them.
+        unknown = sorted(k for k in valid if k > len(ordered))
         if unknown:
-            used = {name_key(n) for n in ordered} | {name_key(row['name']) for row in mapped}
+            used = {name_key(n) for n in ordered}
+            used.update(name_key(row['name']) for row in assemblies + surfaces)
             title, suffix = '待确认', 2
             while name_key(title) in used:
                 title = f'待确认 ({suffix})'
                 suffix += 1
-            if len(unknown) > 1:
-                mapped.append(dict(name=title, members=unknown))
-            else:
+            if len(unknown) == 1:
                 ordered.append(title)
-    return projected, ordered, validate_groups(mapped, set(np.unique(projected)))
+            else:
+                for layer in (assemblies, surfaces):
+                    if layer:
+                        layer.append(dict(name=title, members=unknown))
+    return (projected, ordered, validate_groups(assemblies, valid),
+            validate_groups(surfaces, valid))
 
 
 def _check_readback(path, groups, labels):
@@ -95,13 +110,19 @@ def _check_readback(path, groups, labels):
         raise RuntimeError('Native paint group readback differs from the exported selections')
 
 
-def export_preview(native, mesh, preview, output, *, group_unassigned=False):
+def export_preview(native, mesh, preview, output, *, group_unassigned=False, family_preview=None):
     if output.suffix.lower() != '.3mf' or output.exists():
         raise ValueError('Choose a new 3MF path')
     scene = Scene(mesh)
     labels, named, groups, _ = read_layers(preview, scene)
     names = {key: region['name'] for key, region in named.items()}
-    labels, ordered, groups = project_layers(labels, names, groups, group_unassigned=group_unassigned)
+    families = []
+    if family_preview is not None:
+        other, leaves, families, _ = read_layers(family_preview, scene)
+        if leaves != named or not np.array_equal(labels, other):
+            raise ValueError('Both selections must have the same leaf names and per-face IDs')
+    labels, ordered, groups, families = project_selections(
+        labels, names, groups, families, group_unassigned=group_unassigned)
     with TemporaryDirectory(dir=output.parent.resolve()) as folder:
         root = Path(folder)
         geometry = mesh.resolve()
@@ -115,6 +136,9 @@ def export_preview(native, mesh, preview, output, *, group_unassigned=False):
         readback = root/'paint-groups.json'
         if groups:
             trial.update(paintGroups=groups, paintGroupsReadback=str(readback))
+        family_readback = root/'paint-families.json'
+        if families:
+            trial.update(paintFamilies=families, paintFamiliesReadback=str(family_readback))
         request.write_text(json.dumps([trial]))
         env = dict(os.environ, CYM_OPERATOR_TRIALS=str(request))
         result = subprocess.run([str(native.resolve(strict=True)), '--exact',
@@ -125,6 +149,8 @@ def export_preview(native, mesh, preview, output, *, group_unassigned=False):
             raise RuntimeError(f'CYM native export or readback failed: {result.stdout[-600:]}')
         if groups:
             _check_readback(readback, groups, labels)
+        if families:
+            _check_readback(family_readback, families, labels)
         os.link(project, output)
 
 
@@ -132,6 +158,8 @@ if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
     for argument in ('native', 'mesh', 'preview', 'output'):
         cli.add_argument(argument, type=Path)
+    cli.add_argument('--family-preview', type=Path,
+                     help='A separate --families preview of the exact same named faces')
     cli.add_argument('--group-unassigned', action='store_true',
                      help='Group positive unnamed faces under 待确认 in the exported copy')
     export_preview(**vars(cli.parse_args()))
