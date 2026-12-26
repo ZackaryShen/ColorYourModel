@@ -41,7 +41,8 @@ def scad(steps, *, allow_empty=False):
             stack.pop()
         else:
             stack.append(step)
-    start = max((i + 1 for i, step in enumerate(stack) if step['operation'] == 'reset'), default=0)
+    replacements = {'reset', 'shells', 'rim', 'motorcycle'}
+    start = max((i + 1 for i, step in enumerate(stack) if step['operation'] in replacements), default=0)
     lines = ['// CYM search volumes only. Set part to zero to show all.', 'part = 1;']
     count = 0
     for step in stack[start:]:

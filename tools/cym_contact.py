@@ -15,13 +15,17 @@ def contact_samples(scene, observations):
         raise ValueError('Pick the target in 2-8 current views')
     directions, seeds = [], set()
     for view, pixels in observations.items():
-        if view not in scene.frames or not 1 <= len(pixels) <= 16:
-            raise ValueError('Need 1-16 pixels per current view')
+        if view not in scene.frames:
+            raise ValueError(f'View {view!r} is no longer current. Render it again and use the new view_id. '
+                             'Need 1-16 pixels per current view.')
+        if not 1 <= len(pixels) <= 16:
+            raise ValueError(f'Need 1-16 pixels per current view. View {view!r} received {len(pixels)}.')
         directions.append(scene.frames[view]['camera']['toward_camera'])
         for x, y in pixels:
             hit = scene.views.pick(view, x, y)
             if hit is None:
-                raise ValueError('Target sample hit the background')
+                raise ValueError(f'Target sample hit the background in view {view!r} at pixel [{x}, {y}]. '
+                                 'Pick a point inside the visible target.')
             seeds.add(hit['face'])
     # Same-direction zooms do not add depth evidence.
     axes = np.asarray(directions)
@@ -77,8 +81,14 @@ def _profile_faces(vertices, faces, axis, span, profile):
 
 def silhouette_cutters(scene, outlines, observations):
     """Freeze camera geometry before the edit expires the view handles."""
-    if outlines.keys() != observations.keys() or not 2 <= len(outlines) <= 4:
-        raise ValueError('Use the same 2-4 current views for outlines and target samples')
+    if outlines.keys() != observations.keys():
+        outline_only = [view for view in outlines if view not in observations]
+        sample_only = [view for view in observations if view not in outlines]
+        raise ValueError('Use the same 2-4 current views for outlines and target samples. '
+                         f'Only in outlines: {outline_only}; only in samples: {sample_only}.')
+    if not 2 <= len(outlines) <= 4:
+        raise ValueError('Use the same 2-4 current views for outlines and target samples. '
+                         f'Received {len(outlines)} views.')
     seeds = contact_samples(scene, observations)
     cutters = []
     for view, polygon in outlines.items():
@@ -86,7 +96,7 @@ def silhouette_cutters(scene, outlines, observations):
         points = np.asarray(polygon, float)
         if (points.ndim != 2 or points.shape[1] != 2 or not 3 <= len(points) <= 32
                 or not np.isfinite(points).all()):
-            raise ValueError('Supply 3-32 finite pixel pairs per outline')
+            raise ValueError(f'Supply 3-32 finite pixel pairs per outline. Check view {view!r}.')
         profile = (points - camera['center_pixel']) / camera['pixels_per_unit']
         # Right x down points away from the camera. Use a right-handed frame.
         basis = np.array([camera['right'], camera['down'], -np.array(camera['toward_camera'])])
@@ -125,8 +135,11 @@ def _intersect_silhouettes(vertices, faces, cutters, seeds):
         if lost:
             triangles = local[faces[lost[:4]], :2] * cut['pixels_per_unit'] + cut['center_pixel']
             examples = dict(zip(lost, triangles.round(1).tolist()))
+            polygon = np.asarray(cut['profile']) * cut['pixels_per_unit'] + cut['center_pixel']
+            bounds = np.stack((polygon.min(axis=0), polygon.max(axis=0))).round(1).tolist()
             raise ValueError(f'Outline {i} clips sampled triangles {lost}. '
-                             f'Projected corners (pixels): {examples}. Check occlusion or change view.')
+                             f'Projected corners (pixels): {examples}. Outline bounds (pixels): {bounds}. '
+                             'Check occlusion, adjust the outline, or choose another seed or view.')
     return valid
 
 
@@ -149,12 +162,20 @@ def contact_faces(v, f, labels, parents, seeds, angle, kind, **shape):
     else:
         inside = _inside(vertices, solid_planes(kind, **shape))
         valid = inside[f].all(axis=1)
+    seed_in_solid = valid[seeds]
     valid &= np.isin(labels, list(allowed))
     ids = np.flatnonzero(valid)
     normals, area2 = _face_geometry(vertices, f[ids])
-    valid[ids[area2 == 0]] = False
+    degenerate = ids[area2 == 0]
+    valid[degenerate] = False
     if not valid[seeds].all():
-        raise ValueError('A sampled triangle is outside the solid, degenerate or in another parent')
+        outside = [int(face) for face, inside in zip(seeds, seed_in_solid) if not inside]
+        wrong_parent = {int(face): int(labels[face]) for face in seeds if labels[face] not in allowed}
+        degenerate_seeds = np.intersect1d(seeds, degenerate).tolist()
+        raise ValueError('A sampled triangle is outside the solid, degenerate or in another parent. '
+                         f'Outside solid (faces): {outside}. Degenerate (faces): {degenerate_seeds}. '
+                         f'Wrong parent (face to actual label): {wrong_parent}. '
+                         f'Expected parent labels: {sorted(allowed)}.')
 
     # Check incidence on the full mesh before masking out protected neighbors.
     left, right = (edge // 3 for edge in native_manifold_edges(f))

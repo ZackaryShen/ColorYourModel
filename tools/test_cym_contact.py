@@ -145,6 +145,10 @@ class ContactTests(unittest.TestCase):
         self.assertEqual(text.count('linear_extrude(height=5.0)'), 2)
         self.assertNotIn('untrusted text', text)
         self.assertIsNone(scad([edit, undo], allow_empty=True))
+        for op in ('shells', 'rim', 'motorcycle'):
+            replacement = dict(operation=op)
+            self.assertIsNone(scad([edit, replacement], allow_empty=True))
+            self.assertEqual(scad([edit, replacement, undo]), scad([edit]))
         with self.assertRaisesRegex(ValueError, 'No active'):
             scad([edit, reset])
         with self.assertRaises(ValueError):
