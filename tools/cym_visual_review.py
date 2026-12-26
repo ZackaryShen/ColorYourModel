@@ -256,10 +256,13 @@ def _row_priority(item):
 
 
 class Review:
-    def __init__(self, scene, directory):
+    def __init__(self, scene, directory, *, require_initial_inspection=False):
         self.scene = scene
         self.server = create_server(scene, edit_receipts=True)
         self.directory = directory
+        # Published previews must have at least one native 3D observation.
+        # Unit probes may opt out when they only exercise menu ranking.
+        self.require_initial_inspection = require_initial_inspection
         self.review = None
         self.calls = []
         self.history = []
@@ -590,6 +593,12 @@ class Review:
         if remaining == 1:
             return ["finish"]
         actions = ["skip"] if self.review else ["finish"]
+        inspected = any(
+            item.get("action") in {"look", "panels", "pieces", "row"}
+            for item in self.history
+        )
+        if self.require_initial_inspection and not inspected:
+            actions.remove("finish")
         # The overview cannot show whether a ranked surface and the named leaf coincide.
         opening_check = self.panels and not any(
             item["action"] in ("panels", "pieces", "row") for item in self.history
@@ -895,7 +904,9 @@ async def explore(mesh, prior, directory, model, decide, *, turns=12):
         decide,
         turns=turns,
         task=TASK,
-        review_factory=Review,
+        review_factory=lambda scene, directory: Review(
+            scene, directory, require_initial_inspection=True
+        ),
         verify=_verify_structure,
     )
 
