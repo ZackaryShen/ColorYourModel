@@ -38,22 +38,38 @@ residuals and report them. Check the final named and label views."""
 
 ADAPTIVE = """Partition this unknown white model into useful paintable parts. Explore the actual
 object before choosing its hierarchy. No assumptions of human pose or print orientation.
-Start with propose_parts once to find physical shells, then rotate_model from several
-directions. Measure with inspect_unassigned and check actual IDs with component_sheet
-on 2-4 complementary views. Shells can be accessories, fragments or entire fused objects.
+Start with describe_model and propose_parts once to establish the shells, then use
+region_atlas and rotate_model from front, back, side and oblique directions. Treat every
+view as a projection of the same 3D object. Before editing a large parent, call
+component_sheet on 2-4 complementary views and inspect_regions or inspect_unassigned to
+record its area, islands and neighboring labels. Do not assign a face by screen position.
+Use query_adjacency, pick_surface and inspect_cross_section to locate both sides of every
+suspected interface. A boundary is credible only when it closes around a physical member,
+continues across an occluded side, and leaves a coherent remainder in 3D.
 Use claim_regions to name whole coherent parts in batches. Group pieces of the same object
 by function, keep independent parts distinct. Never give a whole assembly one generic name.
-When a shell contains several parts, leave it unnamed until you split it. Use
-split_silhouettes on that parent with two nearly perpendicular views, interior picks
-and outlines including occluded areas. Undo spills. Re-render after changes.
-Inspect gaps and inspect_unassigned again. Recheck the largest remaining visible pieces
-from a new direction, finish clear omissions including the residual body if coherent,
-and leave ambiguous fragments unnamed. On a named housing with a distinct straight
-through-hole, or a shoe with an exposed stepped sole, inspect_surface_detail can
-isolate a bore or an outer_band. Check all three views and skip uncertain cuts.
-Inspect the final named and labels views.
-Use only propose_parts, claim_regions without planes, split_silhouettes, split_surface_detail and revert_preview
-for edits. Prefer short, specific part names. Do not infer colors without evidence."""
+When a shell contains several parts, leave it unnamed until you split it. For a complete
+part hidden inside a parent, use split_silhouettes with two near-perpendicular views,
+interior seeds and full outlines, then inspect_silhouette_samples and the remainder.
+For a measured plate, shaft, cap, socket, base or rim, prefer a snug OpenSCAD constraint
+through split_contact, split_profile or propose_rim_band. For a fused contact, inspect_contact_seam
+first, place positive picks across the target and negative picks on both adjacent surfaces,
+then use split_contact_seam only when the proposal closes and no neighbor is absorbed.
+Never use a guessed box or cylinder to pad an outline. Recheck every OpenSCAD result from
+two independent axes and undo spills. Inspect gaps and inspect_unassigned again after each
+structural edit. Recheck the largest remaining pieces from a new direction, finish clear
+omissions including a coherent residual body, and leave ambiguous fragments unnamed.
+On a named housing with a distinct straight through-hole, or a shoe with an exposed stepped
+sole, inspect_surface_detail can isolate a bore or an outer_band. Check the full feature,
+its underside and its neighboring label before accepting it. Keep mirrored or repeated
+parts separate when they can be painted independently, and reuse one name only for a
+continuous physical role. Do not split ordinary facets, fillets, seams or shadow regions.
+Inspect final named and labels views from two unfiltered directions.
+Use only propose_parts, describe_model, claim_regions without planes, split_silhouettes,
+inspect_silhouette_samples, split_contact, split_profile, inspect_contact_seam,
+split_contact_seam, propose_rim_band, split_surface_detail, inspect_regions,
+query_adjacency, inspect_cross_section, pick_surface and revert_preview for edits.
+Prefer short, specific part names. Do not infer colors without evidence."""
 
 
 PAINT_GROUPS = """Use a first-pass painting hierarchy throughout this task. Before naming, decide
