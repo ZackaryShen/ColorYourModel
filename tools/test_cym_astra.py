@@ -37,6 +37,22 @@ def tool_item(tool, status, result, *, arguments=None):
 
 
 class BackendFailureTests(unittest.TestCase):
+    def test_failed_material_bridge_is_invalid_even_if_a_fallback_preview_exists(self):
+        for message in (
+            "Node and repository dependencies are required for CYM motorcycle fitting",
+            "CYM motorcycle preview failed: Failed to load url " + _PRIVATE_FIXTURE,
+            "CYM motorcycle preview timed out",
+        ):
+            result = node_result()
+            result["content"][0]["text"] = "Error executing tool propose_motorcycle: " + message
+            call = tool_item("propose_motorcycle", "failed", result)
+            self.assertEqual(required_backend_failure(call, result), "CYM motorcycle fitting backend failed")
+            self.assertIsNone(required_backend_failure(dict(call, server="untrusted"), result))
+        result["content"][0]["text"] = "Error executing tool propose_motorcycle: Identify two wheel parts"
+        self.assertIsNone(required_backend_failure(call, result))
+        result["structured_content"] = {"status": "withheld", "reason": "No wheel measurement"}
+        self.assertIsNone(required_backend_failure(call, result))
+
     def test_only_cym_error_envelopes_with_matching_node_fields_are_fatal(self):
         call = tool_item("split_silhouettes", "failed", node_result())
         self.assertEqual(required_backend_failure(call, call["result"]), _NODE_REASON)

@@ -152,7 +152,7 @@ def required_backend_failure(call, result):
         call.get("server") != "cym"
         or call.get("status") not in ("completed", "failed")
         or not isinstance(tool, str)
-        or tool not in _OPENSCAD_TOOLS
+        or (tool not in _OPENSCAD_TOOLS and tool != "propose_motorcycle")
         or not isinstance(result, dict)
         or result.get("structured_content") is not None
     ):
@@ -169,6 +169,14 @@ def required_backend_failure(call, result):
     if not text.startswith(prefix):
         return None
     error = text[len(prefix):].strip()
+    if tool == "propose_motorcycle":
+        if error in {
+            "Node and repository dependencies are required for CYM motorcycle fitting",
+            "CYM motorcycle preview timed out",
+            "Invalid CYM motorcycle label output",
+        } or error.startswith("CYM motorcycle preview failed:"):
+            return "CYM motorcycle fitting backend failed"
+        return None
     if error in _MISSING_OPENSCAD:
         return "Node/OpenSCAD dependencies are unavailable"
     renderer = "OpenSCAD solid render failed: "

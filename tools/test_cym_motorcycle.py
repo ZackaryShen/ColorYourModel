@@ -12,6 +12,21 @@ from cym_motorcycle import (
 
 
 class MotorcycleTest(unittest.TestCase):
+    def test_incomplete_snapshot_detected_before_running_vite(self):
+        from unittest.mock import patch
+
+        repo = self.path.parent
+        fake_script = repo / "tools" / "cym_motorcycle.ts"
+        for source in (fake_script, repo / "node_modules/vite-node/vite-node.mjs"):
+            source.parent.mkdir(parents=True)
+            source.touch()
+        with patch("cym_motorcycle.__file__", str(fake_script.with_suffix(".py"))), \
+                patch("cym_motorcycle.subprocess.run") as run:
+            with self.assertRaisesRegex(RuntimeError, "repository dependencies"):
+                motorcycle(self.vertices, self.faces, np.ones(4, np.uint32), [self.path],
+                           assembly=self.path, view_types=['oblique'], wheel_parts=[3, 4])
+            run.assert_not_called()
+
     def setUp(self):
         self.folder = TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)

@@ -167,7 +167,9 @@ def motorcycle(vertices, faces, labels, references, *, assembly, view_types, whe
     repo = script.parents[1]
     vite = repo / 'node_modules/vite-node/vite-node.mjs'
     node = shutil.which('node')
-    if not node or not vite.exists():
+    sources = repo / 'src/components/Reference'
+    modules = ('geometryPreview.ts', 'motorcycleMaterials.ts', 'motorcycleSurfaces.ts', 'referenceTires.ts')
+    if not node or not all(path.is_file() for path in (script, vite, *(sources / name for name in modules))):
         raise RuntimeError('Node and repository dependencies are required for CYM motorcycle fitting')
     with TemporaryDirectory(prefix='cym-motorcycle-') as folder:
         root = Path(folder)
@@ -182,8 +184,11 @@ def motorcycle(vertices, faces, labels, references, *, assembly, view_types, whe
                 (root / f'{index}.rgba').write_bytes(image.convert('RGBA').tobytes())
         job = {'images': images, 'parts': parts, 'wheelParts': list(wheel_parts)}
         (root / 'job.json').write_text(json.dumps(job), encoding='utf-8')
-        result = subprocess.run([node, str(vite), str(script), folder], cwd=repo,
-                                capture_output=True, text=True, timeout=90)
+        try:
+            result = subprocess.run([node, str(vite), str(script), folder], cwd=repo,
+                                    capture_output=True, text=True, timeout=90, check=False)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError('CYM motorcycle preview timed out') from error
         if result.returncode:
             raise RuntimeError(f'CYM motorcycle preview failed: {result.stderr[-800:]}')
         info = json.loads((root / 'result.json').read_text(encoding='utf-8'))
