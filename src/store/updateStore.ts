@@ -2,6 +2,8 @@ import { create, type StateCreator } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import { invoke } from "@tauri-apps/api/core";
 import { log } from "../utils/logger";
+import { pendingEdits } from "../utils/pendingEdits";
+import { useAppStore } from "./appStore";
 
 /**
  * Update-module session state + persisted prefs (adversarial plan
@@ -22,9 +24,12 @@ import { log } from "../utils/logger";
 
 export type UpdatePhase =
   | "idle" // no dialog
+  | "background" // startup check in flight, no overlay
+  | "notice" // cached result in Help
   | "checking" // network check in flight
   | "available" // newer release found, awaiting user decision
   | "downloading" // installer streaming, progress events arriving
+  | "cancelling" // editor unlocked, downloader still owns its temporary file
   | "ready" // installer on disk, awaiting install confirmation
   | "installing" // installer launched / launching — terminal, dialog locked
   | "error" // last operation failed (manual flows only)
@@ -106,7 +111,7 @@ interface UpdateStore {
   updateNow: () => void;
   cancelDownload: () => void;
   discardAndClose: () => void;
-  installNow: () => void;
+  installNow: (discardUnsaved?: boolean) => Promise<void>;
   skipVersion: () => void;
   neverRemind: () => void;
   later: () => void;
@@ -152,15 +157,40 @@ function mergeUpdatePrefs(persisted: unknown, current: UpdateStore): UpdateStore
   return next;
 }
 
+type Workspace = ReturnType<typeof useAppStore.getState>;
+export function hasUnsavedWork(s: Workspace) {
+  return s.paintDirty || s.tabs.some(tab => tab.dirty);
+}
+
+export function restartBusy(s: Workspace) {
+  return s.isLoading || s.saveBusy || s.importBusy || !!s.pendingImportPath || s.pendingCloseTabId != null;
+}
+
 const createUpdateStore: StateCreator<UpdateStore, [], []> = (set, get) => {
-  /** Shared body of auto + manual checks. `announce` decides whether
-   *  "nothing newer" / "check failed" become visible phases or fall back to
-   *  idle silently (auto checks must never nag about network trouble). */
-  const runCheck = (announce: boolean) => {
-    set({ phase: "checking", errorReason: null, errorFrom: null });
+  let checkId = 0;
+  let cancellation: Promise<unknown> | undefined;
+  async function finishCancellation(discard: boolean) {
+    // A late cancel can otherwise stop the next download, or delete its installer.
+    if (cancellation) await cancellation;
+    cancellation = undefined;
+    if (discard) await invoke("discard_update").catch(e =>
+      log.warn("update", "discard_update failed", { error: String(e) }));
+    set({ phase: "idle", info: null });
+  }
+
+  const runCheck = (phase: "checking" | "background") => {
+    const id = ++checkId;
+    const current = () => checkId === id && (get().phase === "background" || get().phase === "checking");
+    set({ phase, info: null, errorReason: null, errorFrom: null });
     invoke<UpdateCheckResult>("check_update")
       .then((result) => {
+        if (!current()) return;
+        const announce = get().phase === "checking";
         if (result.status === "available") {
+          if (!announce && (!get().autoCheckEnabled || isVersionSkipped(result.latest, get().skippedVersion))) {
+            set({ phase: "idle" });
+            return;
+          }
           set({
             info: {
               current: result.current,
@@ -171,7 +201,7 @@ const createUpdateStore: StateCreator<UpdateStore, [], []> = (set, get) => {
               downloadUrl: result.downloadUrl,
               assetSize: result.assetSize,
             },
-            phase: "available",
+            phase: announce ? "available" : "notice",
           });
           return;
         }
@@ -188,8 +218,9 @@ const createUpdateStore: StateCreator<UpdateStore, [], []> = (set, get) => {
         }
       })
       .catch((e) => {
+        if (!current()) return;
         const reason = `IPC failure: ${String(e)}`;
-        if (announce) set({ phase: "error", errorFrom: "check", errorReason: reason });
+        if (get().phase === "checking") set({ phase: "error", errorFrom: "check", errorReason: reason });
         else {
           log.warn("update", "auto check failed (silent)", { reason });
           set({ phase: "idle" });
@@ -207,19 +238,26 @@ const createUpdateStore: StateCreator<UpdateStore, [], []> = (set, get) => {
     errorFrom: null,
     progress: { received: 0, total: 0 },
 
-    setAutoCheckEnabled: (v) => set({ autoCheckEnabled: v }),
+    setAutoCheckEnabled: (v) => {
+      const { phase } = get();
+      if (!v && (phase === "background" || phase === "notice"))
+        set({ autoCheckEnabled: false, phase: "idle", info: null });
+      else set({ autoCheckEnabled: v });
+    },
 
     startAutoCheck: () => {
-      if (get().phase !== "idle") return;
-      runCheck(false);
+      if (get().phase !== "idle" || !get().autoCheckEnabled) return;
+      runCheck("background");
     },
 
     startManualCheck: () => {
+      if (get().phase === "background") return set({ phase: "checking" });
+      if (get().phase === "notice") return set({ phase: "available" });
       if (!CHECKABLE_PHASES.has(get().phase)) {
         log.info("update", "manual check ignored — updater busy", { phase: get().phase });
         return;
       }
-      runCheck(true);
+      runCheck("checking");
     },
 
     updateNow: () => {
@@ -234,36 +272,46 @@ const createUpdateStore: StateCreator<UpdateStore, [], []> = (set, get) => {
         expectedSize: info.assetSize,
       })
         .then((result) => {
+          if (get().phase === "cancelling") return finishCancellation(result.outcome === "done");
           if (result.outcome === "done") set({ phase: "ready" });
-          else set({ phase: "available" }); // user cancelled — back to the decision point
+          else set({ phase: "available" });
         })
         .catch((e) => {
+          if (get().phase === "cancelling") return finishCancellation(false);
           set({ phase: "error", errorFrom: "download", errorReason: String(e) });
         });
     },
 
     cancelDownload: () => {
       if (get().phase !== "downloading") return;
-      invoke("cancel_update_download").catch((e) =>
+      set({ phase: "cancelling" });
+      cancellation = invoke("cancel_update_download").catch((e) =>
         log.warn("update", "cancel_update_download failed", { error: String(e) }),
       );
-      // The download promise resolves with `cancelled` and updateNow flips the
-      // phase back to available — no optimistic set here, so a stuck cancel
-      // can't fake state the backend disagrees with.
     },
 
     discardAndClose: () => {
       if (get().phase !== "ready") return;
-      set({ phase: "idle" });
-      invoke("discard_update").catch((e) =>
-        log.warn("update", "discard_update failed", { error: String(e) }),
-      );
+      set({ phase: "cancelling" });
+      void finishCancellation(true);
     },
 
-    installNow: () => {
-      if (get().phase !== "ready") return;
+    installNow: async (discardUnsaved = false) => {
+      const { phase, info } = get();
+      if (phase !== "ready" || !info) return;
+      const pending = pendingEdits();
+      if (pending) {
+        try { await pending; }
+        catch (e) {
+          log.warn("update", "restart deferred after edit failed", {error:String(e)});
+          return;
+        }
+      }
+      const workspace = useAppStore.getState();
+      if (get().phase !== "ready" || get().info !== info || restartBusy(workspace)) return;
+      if (hasUnsavedWork(workspace) && (!discardUnsaved || pending)) return;
       set({ phase: "installing" });
-      invoke("install_update")
+      return invoke("install_update")
         .then(() => import("@tauri-apps/api/window"))
         .then(({ getCurrentWindow }) => getCurrentWindow().destroy())
         .catch((e) => {
@@ -287,7 +335,9 @@ const createUpdateStore: StateCreator<UpdateStore, [], []> = (set, get) => {
 
     later: () => set({ phase: "idle" }),
     dismiss: () => set({ phase: "idle" }),
-    setProgress: (received, total) => set({ progress: { received, total } }),
+    setProgress: (received, total) => {
+      if (get().phase === "downloading") set({ progress: { received, total } });
+    },
   };
 };
 

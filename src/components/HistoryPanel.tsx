@@ -1,26 +1,12 @@
-import { captureTabOwnership, isCurrentTabOwnership, isCurrentTabResult } from "../utils/tabCommand";
+import { captureTabOwnership, invokeTab, isCurrentTabOwnership, isCurrentTabResult } from "../utils/tabCommand";
 import { useCallback, useEffect, useState } from "react";
 import { useAppStore } from "../store/appStore";
 import { useT } from "../i18n";
 import { applyHistoryResult, queueHistoryAction } from "../hooks/useHistory";
 import { useTauriCommand } from "../hooks/useTauriCommand";
 import { buildHistoryRows, formatHeaderBytes } from "../utils/historyPanel";
-import type { HistoryEntriesResult, HistoryOpKind } from "../types/mesh";
+import type { HistoryEntriesResult } from "../types/mesh";
 import { log } from "../utils/logger";
-
-/** Row icon per backend wire key (`OpKind::key()`). */
-const KIND_ICON: Record<HistoryOpKind, string> = {
-  paint: "🖌",
-  projection: "▧",
-  gradientBrush: "🖌",
-  gradientFill: "↗",
-  legacyGradientPaint: "🌈",
-  segmentPaint: "🖌",
-  region: "🧵",
-  merge: "🔀",
-  split: "✂️",
-  transform: "📦",
-};
 
 /**
  * Photoshop-style history panel (issue #22): one row per applied operation
@@ -35,11 +21,38 @@ export function HistoryPanel() {
   const t = useT();
   const meshData = useAppStore((s) => s.meshData);
   const historyVersion = useAppStore((s) => s.historyVersion);
+  const economy = useAppStore(s => s.renderQuality === "economy");
+  const zh = useAppStore(s => s.language === "zh");
   const setStatusMessage = useAppStore((s) => s.setStatusMessage);
   const { historyEntries, historyJump } = useTauriCommand();
   const [snapshot, setSnapshot] = useState<{ data: HistoryEntriesResult; owner: ReturnType<typeof captureTabOwnership> } | null>(null);
   const data = snapshot && isCurrentTabOwnership(snapshot.owner) ? snapshot.data : null;
   const [jumping, setJumping] = useState(false);
+  const [hover, setHover] = useState<{ depth: number; left: number; top: number } | null>(null);
+  const [preview, setPreview] = useState<{ depth: number; url: string | null } | null>(null);
+
+  useEffect(() => {
+    setHover(null);
+  }, [historyVersion, snapshot, economy, meshData, jumping]);
+
+  useEffect(() => {
+    setPreview(null);
+    if (!hover || !data || !snapshot || economy || jumping) return;
+    let active = true;
+    const { owner } = snapshot;
+    const timer = window.setTimeout(async () => {
+      if (!active || !isCurrentTabOwnership(owner)) return;
+      const url = await invokeTab<string | null>("history_preview", {
+        current: data.current, target: hover.depth,
+      }, owner.tabId).catch(() => null);
+      if (active && isCurrentTabOwnership(owner))
+        setPreview({ depth: hover.depth, url: typeof url === "string" ? url : null });
+    }, 240);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [hover, data, snapshot, economy, jumping]);
 
   // Refetch whenever the timeline may have moved (version bump) or a model
   // (re)loaded (panel state is per model, resetting on import like the
@@ -80,15 +93,13 @@ export function HistoryPanel() {
   const rows = buildHistoryRows(data?.entries ?? [], data?.current ?? 0);
 
   return (
-    <div style={styles.panel} role="listbox" aria-label={t("history.title")}>
-      <div style={styles.header}>
-        <span style={styles.title}>{t("history.title")}</span>
-        {data && (
+    <div style={styles.panel} role="listbox" aria-label={t("history.title")}
+      onMouseLeave={() => setHover(null)} onWheel={() => setHover(null)}>
+      {data && <div style={styles.header}>
           <span style={styles.headerMeta}>
             {t("history.header", data.current, data.maxDepth, formatHeaderBytes(data.bytes))}
           </span>
-        )}
-      </div>
+      </div>}
       {meshData?.historyDropped && <p role="status" style={{ margin: "6px 10px", fontSize: 12, color: "var(--text-2)" }}>{t("status.historyDropped")}</p>}
       <div style={styles.list}>
         {rows.map((row) => (
@@ -101,12 +112,22 @@ export function HistoryPanel() {
               ...(row.isRedo ? styles.rowRedo : {}),
             }}
             onClick={() => void onJump(row.depth)}
+            onMouseEnter={event => {
+              if (economy || row.isCurrent || jumping) return;
+              const box = event.currentTarget.getBoundingClientRect();
+              setHover({
+                depth: row.depth,
+                left: Math.max(8, box.left - 176),
+                top: Math.max(8, Math.min(box.top - 64, window.innerHeight - 216)),
+              });
+            }}
+            onMouseLeave={() => setHover(null)}
             disabled={!data || row.isCurrent || jumping}
-            title={row.isRedo ? t("history.redoHint") : t("history.undoHint")}
+            title={economy ? (row.isRedo ? t("history.redoHint") : t("history.undoHint")) : undefined}
             role="option"
             aria-selected={row.isCurrent}
           >
-            <span style={styles.icon}>{row.kind ? KIND_ICON[row.kind] ?? "•" : "🏠"}</span>
+            <span style={styles.icon} aria-hidden>{row.isCurrent ? "●" : "○"}</span>
             <span style={styles.rowLabel}>
               {row.kind ? t(`history.op.${row.kind}`) : t("history.pristine")}
             </span>
@@ -119,18 +140,34 @@ export function HistoryPanel() {
           <div style={styles.empty}>{t("history.empty")}</div>
         )}
       </div>
+      {data && hover && preview && hover.depth === preview.depth && !economy && !jumping &&
+        <div role="tooltip" style={{ ...styles.preview, left: hover.left, top: hover.top }}>
+          <strong>{zh ? "第 " + preview.depth + " 步" : "Step " + preview.depth}</strong>
+          {preview.url && (
+            <img src={preview.url} alt={zh ? "面片颜色预览" : "Face colour preview"}
+              width={128} height={128} style={{ display: "block", margin: "auto" }} />
+          )}
+          <span>{preview.url
+            ? (zh ? "仅预览颜色 · 点击跳转" : "Colours only · Click to jump")
+            : (zh ? "无缩略图 · 点击跳转" : "No preview · Click to jump")}</span>
+        </div>}
     </div>
   );
 }
 
 const styles: Record<string, React.CSSProperties> = {
+  preview: {
+    position: "fixed", zIndex: 8, pointerEvents: "none", width: 144, padding: 9,
+    border: "1px solid var(--border)", borderRadius: 9, background: "var(--floating-panel)",
+    boxShadow: "0 5px 14px var(--shadow)", color: "var(--text-2)", fontSize: 11,
+    display: "grid", gap: 4, textAlign: "center",
+  },
   panel: {
-    width: 236,
+    minHeight: "100%",
     display: "flex",
     flexDirection: "column",
     overflow: "hidden",
-    borderLeft: "1px solid var(--border, #444)",
-    background: "var(--bg-root, #1e1e1e)",
+    background: "var(--bg-panel)",
   },
   header: {
     padding: "8px 10px 6px",
@@ -172,7 +209,7 @@ const styles: Record<string, React.CSSProperties> = {
   },
   rowCurrent: {
     background: "var(--bg-elevated, #3a3a3a)",
-    borderColor: "var(--accent, #4a9eff)",
+    border: "1px solid var(--accent-border)",
     fontWeight: 600,
     cursor: "default",
   },

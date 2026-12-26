@@ -1,188 +1,84 @@
-import { useEffect } from "react";
-import { useAppStore } from "../../store/appStore";
+import { useId, useLayoutEffect, useRef } from "react";
+import { WorkspaceIcon } from "../WorkspaceIcon";
+import { useAppStore, type MotionLevel } from "../../store/appStore";
 import { useT } from "../../i18n";
 import { EXPERIMENTAL_FEATURES } from "../../experimentalFeatures";
+import "./preferences.css";
 
-/**
- * Preferences dialog (developer mode): one checkbox per entry of
- * EXPERIMENTAL_FEATURES, persisted through the store's cym-prefs record.
- * Same visual language as ExitConfirmDialog (dark modal, Esc / × / backdrop
- * click to close). No danger actions here, so Esc and the close button are
- * equivalent — toggles apply immediately on change.
- */
-export function PreferencesDialog({ onClose }: { onClose: () => void }) {
+const levels: MotionLevel[] = ["full", "reduced", "off"];
+
+export function PreferencesDialog({ onClose, onReplayGuide }: { onClose: () => void; onReplayGuide?: () => void }) {
   const t = useT();
-  const experimentalFeatures = useAppStore((s) => s.experimentalFeatures);
-  const setExperimentalFeature = useAppStore((s) => s.setExperimentalFeature);
+  const motion = useAppStore(s => s.motionLevel);
+  const guides = useAppStore(s => s.guideEnabled);
+  const tips = useAppStore(s => s.tooltipsEnabled);
+  const experimental = useAppStore(s => s.experimentalFeatures);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const title = useId();
+  const description = useId();
 
-  // Esc closes. Toggles commit on change, so there is no confirm/cancel pair.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+  useLayoutEffect(() => {
+    const node = dialog.current!;
+    const opener = document.activeElement;
+    if (!node.open) {
+      if (typeof node.showModal === "function") node.showModal();
+      else node.open = true;
+    }
+    return () => {
+      node.close?.();
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, []);
 
-  return (
-    <div style={styles.overlay} onClick={onClose}>
-      <div
-        style={styles.dialog}
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("prefs.title")}
-      >
-        <div style={styles.titleRow}>
-          <span style={styles.icon} aria-hidden>
-            ⚙️
-          </span>
-          <div style={styles.header}>{t("prefs.title")}</div>
-          <button
-            className="cym-btn"
-            style={styles.closeBtn}
-            onClick={onClose}
-            title={t("prefs.close")}
-            aria-label={t("prefs.close")}
-          >
-            ×
-          </button>
+  return <dialog className="workspace-preferences" ref={dialog} aria-modal="true" aria-labelledby={title}
+    onCancel={event => { event.preventDefault(); onClose(); }}
+    onClick={event => {
+      if (event.target !== event.currentTarget) return;
+      const rect = event.currentTarget.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom) onClose();
+    }}>
+    <header className="workspace-preferences__header">
+      <WorkspaceIcon name="settings" size={20} />
+      <h2 id={title}>{t("prefs.title")}</h2>
+      <button type="button" className="preferences-close" onClick={onClose} aria-label={t("prefs.close")}>
+        <WorkspaceIcon name="close" size={15} />
+      </button>
+    </header>
+    <div className="workspace-preferences__body">
+      <fieldset className="motion-preference" aria-describedby={description}>
+        <legend><WorkspaceIcon name="motion" />{t("prefs.motion")}</legend>
+        <div className="motion-levels">
+          {levels.map(level => <label key={level}>
+            <input type="radio" name="workspace-motion" value={level} checked={motion === level}
+              onChange={() => useAppStore.getState().setMotionLevel(level)} />
+            <span>{t("prefs.motion." + level)}</span>
+          </label>)}
         </div>
-
-        <div style={styles.sectionTitle}>{t("prefs.experimentalSection")}</div>
-        <div style={styles.sectionHint}>{t("prefs.experimentalHint")}</div>
-
-        <div style={styles.featureList}>
-          {EXPERIMENTAL_FEATURES.map((f) => (
-            <label key={f.id} style={styles.featureRow}>
-              <input
-                type="checkbox"
-                checked={experimentalFeatures[f.id]}
-                onChange={(e) => setExperimentalFeature(f.id, e.target.checked)}
-                style={styles.checkbox}
-              />
-              <span style={styles.featureText}>
-                <span style={styles.featureLabel}>{t(f.labelKey)}</span>
-                <span style={styles.featureHint}>{t(f.hintKey)}</span>
-              </span>
-            </label>
-          ))}
-        </div>
-
-        <div style={styles.btnRow}>
-          <button className="cym-btn" style={styles.btnDone} onClick={onClose}>
-            {t("prefs.done")}
-          </button>
-        </div>
-      </div>
+        <p id={description}>{t("prefs.motionHelp." + motion)}</p>
+      </fieldset>
+      <section className="workspace-preferences__guidance">
+        <h3><WorkspaceIcon name="guide" />{t("prefs.guidance")}</h3>
+        <label className="preference-toggle">
+          <span>{t("prefs.workflows")}<small>{t("prefs.workflowsHint")}</small></span>
+          <input type="checkbox" role="switch" checked={guides} onChange={e => useAppStore.getState().setGuideEnabled(e.currentTarget.checked)} />
+        </label>
+        <label className="preference-toggle">
+          <span>{t("prefs.toolTips")}<small>{t("prefs.toolTipsHint")}</small></span>
+          <input type="checkbox" role="switch" checked={tips} onChange={e => useAppStore.getState().setTooltipsEnabled(e.currentTarget.checked)} />
+        </label>
+        {onReplayGuide && <button type="button" className="preferences-replay" onClick={onReplayGuide}>
+          <WorkspaceIcon name="replay" size={15} />{t("prefs.replay")}
+        </button>}
+      </section>
+      <details className="workspace-preferences__advanced">
+        <summary>{t("prefs.experimentalSection")}<WorkspaceIcon name="chevron" size={14} /></summary>
+        <p>{t("prefs.experimentalHint")}</p>
+        {EXPERIMENTAL_FEATURES.map(f => <label key={f.id} className="preference-toggle">
+          <span>{t(f.labelKey)}<small>{t(f.hintKey)}</small></span>
+          <input type="checkbox" checked={experimental[f.id]} onChange={e => useAppStore.getState().setExperimentalFeature(f.id, e.currentTarget.checked)} />
+        </label>)}
+      </details>
     </div>
-  );
+    <footer><button type="button" onClick={onClose}>{t("prefs.done")}</button></footer>
+  </dialog>;
 }
-
-const styles: Record<string, React.CSSProperties> = {
-  overlay: {
-    position: "fixed",
-    inset: 0,
-    background: "rgba(0,0,0,0.55)",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    zIndex: 1100,
-  },
-  dialog: {
-    width: 440,
-    maxHeight: "80vh",
-    overflowY: "auto",
-    background: "var(--bg-panel, #2d2d2d)",
-    border: "1px solid var(--border, #555)",
-    borderRadius: 10,
-    padding: 16,
-    color: "var(--text-1, #eee)",
-    fontFamily: "inherit",
-    boxShadow: "0 8px 32px rgba(0,0,0,0.45)",
-  },
-  titleRow: {
-    display: "flex",
-    alignItems: "center",
-    gap: 8,
-    marginBottom: 12,
-  },
-  icon: { fontSize: 18 },
-  header: {
-    fontSize: 15,
-    fontWeight: 600,
-    flex: 1,
-  },
-  closeBtn: {
-    width: 24,
-    height: 24,
-    padding: 0,
-    lineHeight: "20px",
-    fontSize: 14,
-    borderRadius: 6,
-    border: "1px solid var(--border, #555)",
-    background: "transparent",
-    color: "var(--text-2, #aaa)",
-    cursor: "pointer",
-  },
-  sectionTitle: {
-    fontSize: 13,
-    fontWeight: 600,
-    color: "var(--text-1, #ddd)",
-    margin: "8px 0 4px",
-  },
-  sectionHint: {
-    fontSize: 12,
-    lineHeight: 1.5,
-    color: "var(--text-3, #888)",
-    marginBottom: 10,
-  },
-  featureList: {
-    display: "flex",
-    flexDirection: "column",
-    gap: 6,
-  },
-  featureRow: {
-    display: "flex",
-    alignItems: "flex-start",
-    gap: 8,
-    padding: "6px 8px",
-    borderRadius: 6,
-    border: "1px solid var(--border, #444)",
-    background: "var(--bg-elevated, #333)",
-    cursor: "pointer",
-  },
-  checkbox: {
-    marginTop: 3,
-    accentColor: "var(--accent, #4a9eff)",
-    cursor: "pointer",
-  },
-  featureText: {
-    display: "flex",
-    flexDirection: "column",
-    gap: 2,
-  },
-  featureLabel: {
-    fontSize: 13,
-    fontWeight: 600,
-    color: "var(--text-1, #ddd)",
-  },
-  featureHint: {
-    fontSize: 11,
-    lineHeight: 1.5,
-    color: "var(--text-3, #888)",
-  },
-  btnRow: {
-    display: "flex",
-    justifyContent: "flex-end",
-    marginTop: 14,
-  },
-  btnDone: {
-    padding: "6px 16px",
-    borderRadius: 6,
-    border: "1px solid var(--border, #555)",
-    background: "var(--bg-elevated, #3a3a3a)",
-    color: "var(--text-1, #ccc)",
-    cursor: "pointer",
-  },
-};

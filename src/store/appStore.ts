@@ -17,7 +17,33 @@ import {
   type ExperimentalFeatureId,
 } from "../experimentalFeatures";
 
-interface AppStore {
+export type MotionLevel = "full" | "reduced" | "off";
+
+interface WorkspacePreferences {
+  motionLevel: MotionLevel;
+  paletteCollapsed: boolean;
+  studioMinimal: boolean;
+  renderQuality: "economy" | "standard" | "high";
+  compactTools: boolean;
+  pinnedTools: PaintTool[];
+  recentFiles: string[];
+  guideEnabled: boolean;
+  tooltipsEnabled: boolean;
+  guideSeen: string[];
+}
+
+interface AppStore extends WorkspacePreferences {
+  setMotionLevel: (level: MotionLevel) => void;
+  setPaletteCollapsed: (collapsed: boolean) => void;
+  setStudioMinimal: (value: boolean) => void;
+  setRenderQuality: (value: WorkspacePreferences["renderQuality"]) => void;
+  setCompactTools: (value: boolean) => void;
+  setPinnedTools: (value: PaintTool[]) => void;
+  rememberFile: (path: string) => void;
+  forgetFile: (path: string) => void;
+  setGuideEnabled: (enabled: boolean) => void;
+  setTooltipsEnabled: (enabled: boolean) => void;
+  markGuideSeen: (id: string) => void;
   // Mesh
   meshData: MeshData | null;
   tabs: TabInfo[];
@@ -66,6 +92,11 @@ interface AppStore {
   /** Segment currently under the cursor (paint view near-highlight / segment
    *  view hover-outline). Null when not hovering a segment. */
   hoveredSegment: number | null;
+  /** Region preview from the inspector, independent of the pointer tool and Fill target. */
+  inspectorHover: number | null;
+  undoLassoPoint: (() => void) | null;
+  clearLassoDraft: (() => void) | null;
+  showViewportDiagnostics: boolean;
   /** Ordered merge multi-selection (issue #16), shared by SegmentsPanel rows
    *  and Viewport Ctrl+click. `mergePicked[0]` is the anchor: the region the
    *  others merge INTO, and the one `selectedSegment` tracks so the existing
@@ -179,7 +210,7 @@ interface AppStore {
   // Actions
   setMeshData: (data: MeshData, preserveProjectPath?: boolean) => void;
   setProjectPath: (path: string | null) => void;
-  updateSegmentLabels: (labels: number[], segments: Segment[], faceColors?: number[]) => void;
+  updateSegmentLabels: (labels: MeshData["segmentLabels"], segments: Segment[], faceColors?: MeshData["faceColors"]) => void;
   /** Write back the colors a paint command just produced into the CANONICAL
    *  `meshData.faceColors`. Mutates in place and deliberately does NOT call
    *  `set()`: the `meshData` object reference must stay identical so CameraFit /
@@ -361,7 +392,7 @@ const LEGACY_THEME_KEY = "cym-theme";
 
 /** Subset of the store that is actually written to disk. Everything else
  *  (mesh data, undo history, transient UI state) is deliberately excluded. */
-interface PersistedPrefs {
+interface PersistedPrefs extends WorkspacePreferences {
   theme: "dark" | "light";
   language: Lang;
   shadingMode: "flat" | "shaded";
@@ -459,6 +490,17 @@ const projectSegments = (segments: Segment[]): Segment[] =>
 function mergePrefs(persisted: unknown, current: AppStore): AppStore {
   const p = (persisted ?? {}) as Partial<PersistedPrefs>;
   const next: AppStore = { ...current };
+
+  if (p.motionLevel === "full" || p.motionLevel === "reduced" || p.motionLevel === "off") next.motionLevel = p.motionLevel;
+  if (typeof p.paletteCollapsed === "boolean") next.paletteCollapsed = p.paletteCollapsed;
+  if (typeof p.studioMinimal === "boolean") next.studioMinimal = p.studioMinimal;
+  if (p.renderQuality === "economy" || p.renderQuality === "standard" || p.renderQuality === "high") next.renderQuality = p.renderQuality;
+  if (typeof p.compactTools === "boolean") next.compactTools = p.compactTools;
+  if (Array.isArray(p.pinnedTools)) next.pinnedTools = [...new Set(p.pinnedTools.filter(t => Object.values(PaintTool).includes(t) && t !== PaintTool.View))];
+  if (Array.isArray(p.recentFiles)) next.recentFiles = [...new Set(p.recentFiles.filter(path => typeof path === "string" && path))].slice(0, 5);
+  if (typeof p.guideEnabled === "boolean") next.guideEnabled = p.guideEnabled;
+  if (typeof p.tooltipsEnabled === "boolean") next.tooltipsEnabled = p.tooltipsEnabled;
+  if (Array.isArray(p.guideSeen)) next.guideSeen = [...new Set(p.guideSeen.filter(id => typeof id === "string"))];
 
   if (p.theme === "dark" || p.theme === "light") next.theme = p.theme;
   if (p.language === "zh" || p.language === "en") next.language = p.language;
@@ -564,12 +606,39 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
   showSavedGradientGuide: false,
   shadingMode: "shaded",
   theme: initialTheme(),
+  motionLevel: "full",
+  paletteCollapsed: false,
+  studioMinimal: false,
+  renderQuality: "standard",
+  compactTools: false,
+  pinnedTools: [],
+  recentFiles: [],
+  guideEnabled: true,
+  tooltipsEnabled: true,
+  guideSeen: [],
+  setMotionLevel: motionLevel => set({ motionLevel }),
+  setPaletteCollapsed: paletteCollapsed => set({ paletteCollapsed }),
+  setStudioMinimal: studioMinimal => set({ studioMinimal }),
+  setRenderQuality: renderQuality => set({ renderQuality }),
+  setCompactTools: compactTools => set({ compactTools }),
+  setPinnedTools: pinnedTools => set({ pinnedTools }),
+  rememberFile: path => set(s => ({ recentFiles: [path, ...s.recentFiles.filter(p => p !== path)].slice(0, 5) })),
+  forgetFile: path => set(s => ({ recentFiles: s.recentFiles.filter(p => p !== path) })),
+  setGuideEnabled: guideEnabled => set({ guideEnabled }),
+  setTooltipsEnabled: tooltipsEnabled => set({ tooltipsEnabled }),
+  markGuideSeen: id => {
+    if (!get().guideSeen.includes(id)) set(s => ({ guideSeen: [...s.guideSeen, id] }));
+  },
 
   currentColor: [255, 0, 0, 255],
 
   segments: [],
   selectedSegment: null,
   hoveredSegment: null,
+  inspectorHover: null,
+  undoLassoPoint: null,
+  clearLassoDraft: null,
+  showViewportDiagnostics: false,
   mergePicked: [],
   hiddenSegments: new Set<number>(),
   viewSelectedRegions: [],
@@ -633,6 +702,11 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
       paintDirty: Boolean(data.tabs?.find(tab => tab.id === data.tabId)?.dirty || previous.tabs.find(tab => tab.id === data.tabId)?.dirty || (data.tabId != null && data.tabId === previous.activeTabId && previous.paintDirty)),
       selectedSegment: null,
       hoveredSegment: null,
+      inspectorHover: null,
+      undoLassoPoint: null,
+      clearLassoDraft: null,
+      segmentView: data.segments.length > 0 && previous.segmentView,
+      segmentViewHint: false,
       pendingPaintResult: null,
       paintSourceHoverFaces: null,
       lastPaintDebug: null,
@@ -750,7 +824,8 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
     ...(context
       ? restoreGradientContext(context)
       : context === null && state.gradientContext
-        ? { gradientContext: null, gradientEnabled: false, showSavedGradientGuide: false }
+        // Undo removes the saved gesture. The next stroke still uses the chosen brush.
+        ? { gradientContext: null, showSavedGradientGuide: false }
         : {}),
   })),
   setSavedGradientGuide: (showSavedGradientGuide) => set({ showSavedGradientGuide }),
@@ -777,7 +852,12 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
   },
   clearMergePicked: () => set({ mergePicked: [] }),
   setMergePicked: (list) => set({ mergePicked: list }),
-  setHiddenSegments: (s) => set({ hiddenSegments: s }),
+  setHiddenSegments: (hiddenSegments) => set(state => {
+    const [picked] = state.mergePicked;
+    const restored = state.mergePicked.length === 1 && state.selectedSegment === null &&
+      state.hiddenSegments.has(picked) && !hiddenSegments.has(picked) && state.segments.some(region => region.id === picked);
+    return { hiddenSegments, selectedSegment: restored ? picked : state.selectedSegment };
+  }),
   setViewSelectedRegions: (v) => set({ viewSelectedRegions: v }),
   setSnapEnabled: (enabled) => set({ snapEnabled: enabled }),
   setSegmentView: (enabled) =>
@@ -944,6 +1024,16 @@ export const useAppStore = create<AppStore>()(
     // importProgress / importStage / lastPaintDebug (transient UI state).
     partialize: (s) => ({
       theme: s.theme,
+      motionLevel: s.motionLevel,
+      paletteCollapsed: s.paletteCollapsed,
+      studioMinimal: s.studioMinimal,
+      renderQuality: s.renderQuality,
+      compactTools: s.compactTools,
+      pinnedTools: s.pinnedTools,
+      recentFiles: s.recentFiles,
+      guideEnabled: s.guideEnabled,
+      tooltipsEnabled: s.tooltipsEnabled,
+      guideSeen: s.guideSeen,
       language: s.language,
       shadingMode: s.shadingMode,
       brushRadius: s.brushRadius,

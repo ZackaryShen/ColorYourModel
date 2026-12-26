@@ -640,7 +640,7 @@ export function ExportDialog({ onClose }: { onClose: () => void }) {
           </p>
         )}
         {exporting && (
-          <div style={styles.progressWrap}>
+          <div className="workspace-progress" role="progressbar" aria-label={t("export.exporting")} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)} style={styles.progressWrap}>
             <div style={{ ...styles.progressBar, width: `${Math.round(progress * 100)}%` }} />
             <span style={styles.progressText}>{Math.round(progress * 100)}%</span>
           </div>
@@ -834,6 +834,6 @@ const styles: Record<string, React.CSSProperties> = {
   },
   btnPrimary: {
     background: "var(--accent, #4a9eff)",
-    color: "#fff",
+    color: "var(--on-accent)",
   },
 };

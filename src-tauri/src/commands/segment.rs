@@ -204,6 +204,7 @@ pub fn finalize_segment(
     tab_id: u64,
     state: State<AppState>,
     segment_label: u32,
+    metadata_only: Option<bool>,
 ) -> Result<FinalizeSegmentResult, String> {
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
@@ -224,7 +225,12 @@ pub fn finalize_segment(
 
     Ok(FinalizeSegmentResult {
         segments,
-        segment_labels: mesh.segment_labels.clone(),
+        // A live brush has already received every edited (face, label) pair.
+        segment_labels: if metadata_only.unwrap_or(false) {
+            Vec::new()
+        } else {
+            mesh.segment_labels.clone()
+        },
     })
 }
 
@@ -549,7 +555,7 @@ pub(crate) fn reset_mesh_state(mesh: &mut MeshModel) {
     mesh.history.clear();
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reset_segmentation(tab_id: u64, state: State<AppState>) -> Result<SegmentResult, String> {
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;

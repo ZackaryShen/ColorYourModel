@@ -293,7 +293,7 @@ pre.mermaid.mermaid-offline::after {
 </blockquote>
 <h2 id="what-is-this-software-for">What is this software for?</h2>
 <p>The 3D-printing community is full of &quot;white models&quot; — single-colour STL files that are just a pile of unstructured triangles, with no &quot;regions&quot; and no colour. Colouring such a model in a slicer means clicking thousands of tiny triangles one by one — hopeless for anything detailed.</p>
-<p><strong>ColorYourModel (CYM) turns that into a few clicks</strong>: it first segments the mesh into meaningful regions (helmet, skin, base…), you paint region by region, and the final export is a standards-compliant 3MF carrying per-region colours — the slicer (Snapmaker Orca / OrcaSlicer) opens it as a fully configured multi-material job, no manual filament mapping.</p>
+<p><strong>ColorYourModel (CYM)</strong> divides the mesh into numbered regions based on surface geometry. Pick a colour, click a region and export the coloured 3MF. Check the filament assignments in your slicer.</p>
 <table>
 <thead>
 <tr>
@@ -329,9 +329,9 @@ pre.mermaid.mermaid-offline::after {
 <p>Download: <a href="https://github.com/ZackaryShen/ColorYourModel/releases">GitHub Releases</a>. v0.1.2 ships Windows installers, Linux packages and a macOS universal dmg (unsigned).</p>
 </blockquote>
 <h2 id="interface-overview">Interface overview</h2>
-<p>The window has five parts: the <strong>left toolbar</strong> (import/export, 10 tools, undo/redo), the <strong>viewport</strong> (the 3D model), the <strong>right panels</strong> (Regions, Brush Settings, Color), the <strong>bottom status bar</strong> (hints / tool / face count / language / theme), plus a <strong>shortcut hint bar</strong> along the bottom edge of the viewport.</p>
+<p>Choose a tool on the <strong>left</strong>, adjust its settings <strong>above the model</strong> and pick colours from the <strong>bottom palette</strong>. The right side shows regions and history. File actions, undo, redo and export are at the top. The status bar shows hints and the face count.</p>
 <p><img src="../../samples/manual/01-interface.png" alt="CYM interface after importing a white model"></p>
-<p><em>The interface after import: left toolbar, viewport (a 500K-face cartoon white model), the three right-hand panels (Regions / Brush Settings / Color), and the status bar.</em></p>
+<p><em>Import example from an earlier release. Some panels in these screenshots have since moved.</em></p>
 <h2 id="0-top-menu-bar-new-in-v011">0. Top menu bar (new in v0.1.1)</h2>
 <p>A classic three-menu bar now sits at the top of the window:</p>
 <ul>
@@ -341,18 +341,18 @@ pre.mermaid.mermaid-offline::after {
 </ul>
 <h2 id="1-importing-a-model">1. Importing a model</h2>
 <ol>
-<li>Click the <strong>📂</strong> button (top-left) and pick a model file.</li>
-<li>A large model (1.5M faces) loads in ~3–4 seconds behind a progress bar; the status bar shows the total face count when done.</li>
+<li>Choose Import model on the welcome screen or in the File menu. Use <code>⌘O</code> on Mac or <code>Ctrl+O</code> on Windows and Linux to open the picker.</li>
+<li>After import, check the total face count in the status bar.</li>
 </ol>
 <p>You can also drop one file onto the window. Drops use the same import and progress feedback as the file picker. Each mesh opens as a new plate. Opening a 3MF loads its project, with a confirmation when it would replace your current work.</p>
-<p>Import is the whole load — <strong>the model comes in with no regions</strong> (one big region). That is deliberate: the model is browsable immediately, and segmentation is something you start explicitly in section 4. You can already paint right away — Fill&#39;s normal click works radius-bounded without regions.</p>
+<p>You can inspect and paint a plain model immediately. Some files already contain regions. To divide the model again, follow section 4.</p>
 <p><strong>About formats</strong>:</p>
 <ul>
 <li>Open 3MF projects or import STL, OBJ, PLY, glTF/GLB, FBX and USD meshes. FBX and USD require Blender 4.5 or newer. <a href="exporting.html#exchange-meshes-with-design-tools">Formats, units and colours</a></li>
 <li>Sphere-like STLs (&quot;same-latitude rings sharing axis coordinates&quot;) used to crash the import; fixed well before v0.1.0.</li>
 </ul>
 <h2 id="2-brushes-and-shortcuts">2. Brushes and shortcuts</h2>
-<p>The 10 tools in the left toolbar are <strong>mutually exclusive</strong> (the active one gets a blue outline). Hover any button for a Chinese tooltip; brush, spray and smart brush also show their live radius and strength there.</p>
+<p>Only one tool is active at a time. Hover over a button for a hint. Tools with keyboard shortcuts show the key beside their name.</p>
 <table>
 <thead>
 <tr>
@@ -419,18 +419,23 @@ pre.mermaid.mermaid-offline::after {
 <tr>
 <td>🌱</td>
 <td>Seed</td>
-<td>Drop seed points, driven from the Seed panel</td>
+<td>Use automatic fusion or place seeds for manual growth</td>
 <td>See section 4</td>
 </tr>
 </tbody></table>
-<p><strong>Brush Settings</strong> (right panel): <strong>Radius</strong> 0.5–200 mm, <strong>Strength</strong> 10%–100%, <strong>Falloff</strong> (Smooth / Linear / Step — note &quot;Step&quot; actually paints about half the shown radius), <strong>Shading</strong> (Flat = exact WYSIWYG colour; Shaded = keeps form lighting so you can read the shape).</p>
-<p><strong>Color panel</strong> (right): current-colour swatch + HEX + the system colour picker (any colour), plus the <strong>AMS palette</strong> of 15 common colours. Palette slots map to filament slots at export time (section 5).</p>
-<p><strong>Used colours</strong> (colour panel, under the AMS palette): every colour actually present on the model, most-used first. Hover for <code>#hex · faces · regions</code>; <strong>click to set it as the current colour</strong> — brush/fill can use it immediately, so reusing a colour mixed many operations ago no longer means digging through history or retyping HEX. The list refreshes after paint/fill/undo/redo (250 ms debounce); the never-painted default grey appears as its own dashed-border swatch. Hidden until the model has at least one custom colour.Hovering a swatch also draws an outline around every face carrying that colour on the model — across regions — so you can see where it lives before picking it.</p>
-<p><strong>Replace colour</strong> (colour panel, under the used colours, #29): one click replaces EVERY region that used a colour. Click the <strong>From</strong> swatch to pick a source (from the used-colours list or the current colour), the <strong>To</strong> swatch for a target (used colours + AMS palette + current colour) — the colour is the lookup key, and every region carrying it is swapped in one go, nothing missed. Before applying you get a live dry-run count — &quot;Will change 12,483 faces · 3 region(s) from #8B4513 to #FF0000&quot; — and an explicit <strong>Apply</strong> button; <strong>one Ctrl+Z restores it all</strong>, Ctrl+Y re-applies. Two guard rails: identical source/target disables the button, and the unpainted default grey is refused as a source (it would silently repaint every untouched face). Colours only — regions, names and labels are untouched, and what you see is what exports.</p>
+<p><strong>Brush radius</strong> appears above the model. Drag the slider or click the number and enter 0.5–200 mm with up to two decimal places. In the field, ↑ and ↓ adjust it by 0.1 mm. Enter confirms and Esc restores the previous value. If the number is invalid, clicking the model asks you to correct it before painting. For a solid brush, use <strong>Parameters</strong> to adjust strength and falloff.</p>
+<p>The <strong>bottom palette</strong> shows the current colour, its hex value and AMS swatches. Click the arrow to fold or expand it. Verify the filament mapping at export (section 5).</p>
+<p>Open <strong>Used colours</strong> in the palette to see the colours, face counts and region counts on the model. Hover to locate a colour or click to use it again.</p>
+<p><strong>Replace colour</strong> (bottom palette → colour management): one click replaces EVERY region that used a colour. Click the <strong>From</strong> swatch to pick a source (from the used-colours list or the current colour), the <strong>To</strong> swatch for a target (used colours + AMS palette + current colour) — the colour is the lookup key, and every region carrying it is swapped in one go, nothing missed. Before applying you get a live dry-run count — &quot;Will change 12,483 faces · 3 region(s) from #8B4513 to #FF0000&quot; — and an explicit <strong>Apply</strong> button; <strong>one Ctrl+Z restores it all</strong>, Ctrl+Y re-applies. Two guard rails: identical source/target disables the button, and the unpainted default grey is refused as a source (it would silently repaint every untouched face). Colours only — regions, names and labels are untouched, and what you see is what exports.</p>
+<h3 id="gradients-and-previews">Gradients and previews</h3>
+<p>Select Brush or Fill and enable Gradient. Click the gradient strip in the bottom palette to edit two to eight stops. Pick a swatch and click <strong>+</strong> to append it. Use the chevron to collapse the palette.</p>
+<p>Drag with Brush to follow a path or with Fill to set a direction. The ring shows the radius at the surface. A dashed line on a wide stroke marks an approximate preview. The result may differ around narrow gaps and folds. Release before undoing. You can paint the next stroke immediately. Save and export wait for pending edits.</p>
+<p>Choose <strong>Display settings → Render quality → Eco</strong> to reduce preview work. Choose <strong>Preferences → Interface motion → Off</strong> to skip transitions. Both preserve saved colours.</p>
+<p>With View, hold <code>⌘</code> on macOS or <code>Ctrl</code> on Windows and Linux to select multiple regions on the model. Press <code>H</code> to hide or reveal them and <code>Esc</code> to clear the selection. In Image projection, use <strong>Inspect source image</strong> to zoom by double-clicking, drag to pan, press <code>0</code> to reset and <code>Esc</code> to return.</p>
 <h3 id="undo--redo">Undo / redo</h3>
-<p>Painting, erasing, manual regions and lasso all share one undo timeline (managed by the backend): <strong>Ctrl+Z</strong> undo, <strong>Ctrl+Y</strong> or <strong>Ctrl+Shift+Z</strong> redo, or the ↶ / ↷ toolbar buttons. One whole drag stroke is one entry — never dozens. Note that <strong>🗑 Reset partition and Reset are NOT undoable</strong> (both first ask through an in-app confirmation dialog — Cancel touches nothing).</p>
-<p><strong>History panel</strong> (View → History panel): lists every operation Photoshop-style — &quot;Original state&quot; on top, then each operation in order (icon + name + touched-face count). The current state is highlighted; clicking a row ABOVE it jumps straight back, clicking a greyed row BELOW re-applies up to there — <strong>one click lands on that exact state</strong>, no Ctrl+Z mashing. The header shows the retained depth and memory (e.g. &quot;Step 12 / 50 · 3.4 MB&quot;): the backend keeps at most 50 steps / 256 MB and silently evicts the oldest, so the panel tells you how much room is left. Loading a new model resets the panel together with the timeline.</p>
-<h3 id="shortcut-table-every-shortcut-in-this-release">Shortcut table (every shortcut in this release)</h3>
+<p>Painting, erasing, manual segmentation and lasso share one history. A drag counts as one step. Release before undoing and any pending strokes finish first. <strong>Resetting regions clears paint and history. Save first.</strong></p>
+<p>Open <strong>History</strong> on the right to review the steps. Select an earlier step to go back or a later one to redo it.</p>
+<h3 id="common-shortcuts">Common shortcuts</h3>
 <table>
 <thead>
 <tr>
@@ -440,24 +445,24 @@ pre.mermaid.mermaid-offline::after {
 </tr>
 </thead>
 <tbody><tr>
-<td><code>Alt</code> (hold)</td>
-<td>Any tool active</td>
-<td>Temporarily rotate the camera (release returns to the tool)</td>
+<td>Hold <code>⌥</code> or <code>Alt</code></td>
+<td>While using a tool</td>
+<td>Orbit temporarily. Release to resume the tool.</td>
 </tr>
 <tr>
-<td><code>Ctrl+Wheel</code></td>
-<td>Brush/spray/smart/eraser hovering the model</td>
-<td>Resize the brush (0.5–200 mm), live in the status bar</td>
+<td><code>⌃</code> or <code>Ctrl</code> + wheel</td>
+<td>Over the model</td>
+<td>Resize the brush. On Mac use Control.</td>
 </tr>
 <tr>
-<td><code>Ctrl+Z</code></td>
-<td>Global (except while typing)</td>
-<td>Undo; with the lasso, pops the last point while a loop is open</td>
+<td><code>⌘Z</code> / <code>Ctrl+Z</code></td>
+<td>Outside text fields</td>
+<td>Undo. With an open lasso, remove the last point first.</td>
 </tr>
 <tr>
-<td><code>Ctrl+Y</code> / <code>Ctrl+Shift+Z</code></td>
-<td>Global</td>
-<td>Redo (no per-point redo for open lasso loops)</td>
+<td><code>⇧⌘Z</code> / <code>Ctrl+Y</code> / <code>Ctrl+Shift+Z</code></td>
+<td>macOS / Windows / Linux</td>
+<td>Redo</td>
 </tr>
 <tr>
 <td><code>Backspace</code></td>
@@ -475,23 +480,23 @@ pre.mermaid.mermaid-offline::after {
 <td>Close the region (at least 3 points)</td>
 </tr>
 <tr>
-<td><code>Esc</code> / <code>Backspace</code></td>
-<td>Seed tool</td>
-<td>Clear all placed seeds and exit eraser mode</td>
+<td><code>Backspace</code></td>
+<td>Seed</td>
+<td>Clear placed seeds and leave erase mode</td>
 </tr>
 <tr>
 <td><code>Esc</code></td>
-<td>Seed panel open</td>
-<td>Closes the panel <strong>and clears all placed seeds</strong>, returning to the View tool (the panel&#39;s × does the same; closing never keeps seeds)</td>
+<td>Seed panel</td>
+<td>Keep placed seeds, close the panel and return to View</td>
 </tr>
 <tr>
-<td><code>Ctrl+Shift+L</code></td>
-<td>Global</td>
-<td>Toggle the debug log panel (🐞)</td>
+<td><code>⇧⌘L</code> / <code>Ctrl+Shift+L</code></td>
+<td>Outside text fields</td>
+<td>Toggle the debug log</td>
 </tr>
 </tbody></table>
 <blockquote>
-<p>Tools themselves have <strong>no</strong> number-key shortcuts — switch tools via the toolbar. Undo shortcuts are inert while you type in a text field.</p>
+<p>Press <code>V</code> for View, <code>G</code> for Fill, <code>B</code> for Brush, <code>S</code> for Smart brush, <code>I</code> for Eyedropper, <code>E</code> for Eraser or <code>L</code> for Lasso.</p>
 </blockquote>
 <h2 id="3-camera-and-interaction">3. Camera and interaction</h2>
 <p>CYM uses an <strong>orthographic camera</strong>: zooming changes the view scale, not perspective — the model never distorts, which makes checking paint coverage easy.</p>
@@ -543,7 +548,7 @@ pre.mermaid.mermaid-offline::after {
 </ul>
 <p>The gizmo area is isolated from paint / lasso / wheel input — a slip on it never paints the model.</p>
 <h2 id="4-smart-segmentation">4. Smart segmentation</h2>
-<p>Segmentation starts from the <strong>🌱 seed tool</strong>: click 🌱 in the toolbar and a draggable <strong>Seed panel</strong> pops over the model (drag the title bar to move, double-click it or press 📍 to reset, close with × or <code>Esc</code> — note closing also clears any placed seeds).</p>
+<p>Choose <strong>Seed</strong> under the segmentation tools. The panel docks on the right by default. Drag its title to float it, then double-click the title or click Reset to dock it again. Close it with × or <code>Esc</code> to keep the placed seeds. Use <code>Backspace</code> in Seed to clear them.</p>
 <p><img src="../../samples/manual/02-seed-panel.png" alt="The Seed panel, Auto (fuse) tab"></p>
 <p><em>The Seed panel&#39;s Auto (fuse) tab: mode tabs, eye-detection entries, per-layer solo buttons, the fold-threshold slider and &quot;Fuse &amp; generate&quot;.</em></p>
 <pre class="mermaid">flowchart TD
@@ -583,23 +588,23 @@ pre.mermaid.mermaid-offline::after {
 </blockquote>
 <h3 id="manual-grow--fine-control">Manual (grow) — fine control</h3>
 <ol>
-<li><strong>Click the model to place seeds</strong> (each green dot = one future region); <code>Backspace</code>/<code>Esc</code> clears all, and <strong>🩹 Eraser mode</strong> deletes a single seed on click.</li>
-<li>Or let the panel suggest them: <strong>💡 Suggest seeds</strong> (saliency-based; tunable count 2–40, curvature weight, concavity weight), <strong>🟦 Planar seeds</strong> (flat-patch detection), <strong>👁 MultiView</strong> (multi-angle consensus). Suggestions appear as magenta ghosts — click near one to accept it.</li>
+<li><strong>Click the model to place seeds.</strong> Each green dot starts one region. In <strong>Erase mode</strong> click a seed to remove it, or press <code>Backspace</code> to clear all seeds.</li>
+<li>Choose <strong>Suggest seeds</strong> and click the suggested positions on the model. Planar, multi-view and cross-section detection and weight controls start hidden. Enable them individually under <strong>Preferences → Experimental features</strong>.</li>
 <li>Set the <strong>Barrier angle</strong> (10–90°, default 45°: adjacent faces whose normals differ more stop the growth), optionally tick <strong>Optimize (merge tiny regions)</strong>, then <strong>🌱 Grow</strong>.</li>
 <li>Patches no seed claims fall to the nearest seed.</li>
 </ol>
-<p><strong>Eye detection</strong> (two entries at the bottom of the panel):</p>
+<p><strong>Eye detection</strong> starts hidden. Enable it under <strong>Preferences → Experimental features</strong> to show both actions in manual mode.</p>
 <ul>
-<li><strong>👁 Auto eye detect</strong>: scans the whole mesh for symmetric eye bumps and regions them — no prerequisites.</li>
+<li><strong>Auto eye detect</strong> searches the whole mesh for symmetrical eye shapes and divides the detected area. You can start without a preselected region.</li>
 <li><strong>👁 Eye detect</strong>: decomposes the <strong>currently selected region</strong> into globe / sclera / eyelid / socket sub-regions. Requires a selected region first — fuse once, then use <strong>🖱 Pick a partition</strong> to click the eye-area region on the model.</li>
 </ul>
 <h3 id="regions-panel-right--refining">Regions panel (right) — refining</h3>
 <p>Fuse/grow results are a starting point; the <strong>Regions</strong> panel cleans up:</p>
 <ul>
-<li><strong>Select</strong>: click a list entry, or click a region on the model (highlight in the viewport).</li>
-<li><strong>Merge</strong>: <code>Ctrl+click</code> multi-select (first pick is the survivor), then merge.</li>
-<li><strong>Rename</strong>: double-click an entry.</li>
-<li><strong>Visibility</strong> (#24): in the View/nav tool, the region under the cursor glows in realtime (same as Fill); <strong>Ctrl+click</strong> selects it (outline marks, multi-select accumulates), and <strong>H</strong> toggles the selection&#39;s visibility in one go (selection retained, so H flips back); the row&#39;s 👁 toggles too (dimmed row = hidden; display-only — hidden regions still export, never enter the undo timeline). Header buttons: one-click <strong>show-all / hide-all</strong> plus a hidden count; <strong>Alt+click the eye = isolate</strong> (show only this region). Hidden regions cannot be picked, painted, or hovered — the cursor reaches through them; <strong>a single click on empty space or Esc blurs the selection</strong>. Split / re-cut / merge output starts visible.</li>
+<li><strong>Select</strong> a row on the right. To pick on the model, switch to View and click a region while holding <code>⌘</code> on macOS or <code>Ctrl</code> on Windows and Linux. Press <code>Esc</code> to clear the selection.</li>
+<li><strong>Merge</strong> regions by holding the same modifier as you select them. The first region survives. Choose <strong>Preview merge</strong> to check the result before committing.</li>
+<li><strong>Rename</strong> a region by double-clicking its name.</li>
+<li><strong>Visibility</strong> can be toggled with the eye icon in each row. In View, press <code>H</code> to hide or reveal the selected regions. Hidden regions remain in the export.</li>
 <li><strong>Split</strong>: re-cut an oversized region along its internal creases (default threshold 30°).</li>
 <li><strong>Re-cut</strong>: re-run a whole algorithm inside one region (the fix for tubular limbs convex decomposition can&#39;t cut); 8 algorithms, see section 6.</li>
 <li><strong>Reset</strong>: wipe all regions and paint (<strong>not undoable</strong>; an in-app confirmation dialog appears — Cancel or <code>Esc</code> touches nothing, only <strong>Confirm reset</strong> runs).</li>
@@ -622,9 +627,9 @@ pre.mermaid.mermaid-offline::after {
 <p><strong>Mesh exports</strong> write the active plate. OBJ carries up to 256 face colours and opacity levels in a companion MTL. PLY, glTF/GLB, FBX and USD can store painted meshes. STL stores geometry. Save the project to keep all plates and edit history. <a href="exporting.html#exchange-meshes-with-design-tools">Mesh export details</a></p>
 <h2 id="auto-update-new-in-v011">Auto-update (new in v0.1.1)</h2>
 <ul>
-<li><strong>Startup check</strong> (Windows): 4 seconds after launch the app silently checks GitHub Releases once per session; offline, rate-limited or timed-out checks never surface. A newer release pops a dialog: <strong>Update now / Later / Skip this version / Never remind</strong>.</li>
-<li><strong>Manual check</strong>: Help → Check for updates… — every outcome gets explicit feedback (up to date / error with retry).</li>
-<li><strong>The update itself</strong> (Windows): streamed to a temp folder with progress (cancellable, 30 s stall detection), then the official installer runs passively (progress bar + automatic relaunch, current-user rights, no UAC).</li>
+<li>With startup checks enabled, the app looks for updates in the background. It defers checks while importing or saving. A dot beside Help signals a new version. You can keep working.</li>
+<li>Open <strong>Help</strong> and choose <strong>Check for updates</strong> to check or retry. When a newer release is known, select <strong>Update available</strong> with the version number instead. You can skip the release or turn off startup checks.</li>
+<li>On <strong>Windows</strong> you can cancel the download. If any tab has unsaved changes, return to the editor and save first. Discarding changes to install will lose that work.</li>
 <li><strong>Toggle</strong>: About → &quot;check for updates on startup&quot; reverses &quot;Never remind&quot; at any time.</li>
 <li><strong>macOS / Linux</strong>: the dialog links to the GitHub releases page for a manual download.</li>
 </ul>
@@ -685,7 +690,7 @@ pre.mermaid.mermaid-offline::after {
 </ul>
 
     </article>
-    <details class="toc" open><summary>On this page</summary><ul><li class="toc-h2"><a href="#what-is-this-software-for">What is this software for?</a></li><li class="toc-h2"><a href="#interface-overview">Interface overview</a></li><li class="toc-h2"><a href="#0-top-menu-bar-new-in-v011">0. Top menu bar (new in v0.1.1)</a></li><li class="toc-h2"><a href="#1-importing-a-model">1. Importing a model</a></li><li class="toc-h2"><a href="#2-brushes-and-shortcuts">2. Brushes and shortcuts</a></li><li class="toc-h3"><a href="#undo--redo">Undo / redo</a></li><li class="toc-h3"><a href="#shortcut-table-every-shortcut-in-this-release">Shortcut table (every shortcut in this release)</a></li><li class="toc-h2"><a href="#3-camera-and-interaction">3. Camera and interaction</a></li><li class="toc-h3"><a href="#viewport-gizmo-new-in-v011">Viewport gizmo (new in v0.1.1)</a></li><li class="toc-h2"><a href="#4-smart-segmentation">4. Smart segmentation</a></li><li class="toc-h3"><a href="#auto-fuse--the-recommended-first-stop">Auto (fuse) — the recommended first stop</a></li><li class="toc-h3"><a href="#manual-grow--fine-control">Manual (grow) — fine control</a></li><li class="toc-h3"><a href="#regions-panel-right--refining">Regions panel (right) — refining</a></li><li class="toc-h2"><a href="#5-exporting-3mf">5. Exporting 3MF</a></li><li class="toc-h2"><a href="#auto-update-new-in-v011">Auto-update (new in v0.1.1)</a></li><li class="toc-h2"><a href="#6-experimental-features-and-current-limitations">6. Experimental features and current limitations</a></li><li class="toc-h3"><a href="#experimental">Experimental</a></li><li class="toc-h3"><a href="#known-limitations-v011">Known limitations (v0.1.1)</a></li><li class="toc-h3"><a href="#feedback">Feedback</a></li><li class="toc-h2"><a href="#appendix-status-bar-language-theme">Appendix: status bar, language, theme</a></li></ul></details>
+    <details class="toc" open><summary>On this page</summary><ul><li class="toc-h2"><a href="#what-is-this-software-for">What is this software for?</a></li><li class="toc-h2"><a href="#interface-overview">Interface overview</a></li><li class="toc-h2"><a href="#0-top-menu-bar-new-in-v011">0. Top menu bar (new in v0.1.1)</a></li><li class="toc-h2"><a href="#1-importing-a-model">1. Importing a model</a></li><li class="toc-h2"><a href="#2-brushes-and-shortcuts">2. Brushes and shortcuts</a></li><li class="toc-h3"><a href="#gradients-and-previews">Gradients and previews</a></li><li class="toc-h3"><a href="#undo--redo">Undo / redo</a></li><li class="toc-h3"><a href="#common-shortcuts">Common shortcuts</a></li><li class="toc-h2"><a href="#3-camera-and-interaction">3. Camera and interaction</a></li><li class="toc-h3"><a href="#viewport-gizmo-new-in-v011">Viewport gizmo (new in v0.1.1)</a></li><li class="toc-h2"><a href="#4-smart-segmentation">4. Smart segmentation</a></li><li class="toc-h3"><a href="#auto-fuse--the-recommended-first-stop">Auto (fuse) — the recommended first stop</a></li><li class="toc-h3"><a href="#manual-grow--fine-control">Manual (grow) — fine control</a></li><li class="toc-h3"><a href="#regions-panel-right--refining">Regions panel (right) — refining</a></li><li class="toc-h2"><a href="#5-exporting-3mf">5. Exporting 3MF</a></li><li class="toc-h2"><a href="#auto-update-new-in-v011">Auto-update (new in v0.1.1)</a></li><li class="toc-h2"><a href="#6-experimental-features-and-current-limitations">6. Experimental features and current limitations</a></li><li class="toc-h3"><a href="#experimental">Experimental</a></li><li class="toc-h3"><a href="#known-limitations-v011">Known limitations (v0.1.1)</a></li><li class="toc-h3"><a href="#feedback">Feedback</a></li><li class="toc-h2"><a href="#appendix-status-bar-language-theme">Appendix: status bar, language, theme</a></li></ul></details>
   </main>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>

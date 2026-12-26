@@ -1,3 +1,4 @@
+import { selectRegion } from "../store/regionSelection";
 import { invokeTab, isCurrentTabResult, carryTabResult } from "../utils/tabCommand";
 import { useAppStore } from "../store/appStore";
 import { useT } from "../i18n";
@@ -40,12 +41,10 @@ export function usePaintTool() {
   const ownsCurrentTab = () => { const state = useAppStore.getState(); return state.activeTabId === tabId && state.tabEpoch === tabEpoch; };
   const invoke = <T,>(command: string, args?: Record<string, unknown>) => invokeTab<T>(command, args, tabId);
   const activeTool = useAppStore((s) => s.activeTool);
-  const brushRadius = useAppStore((s) => s.brushRadius);
   const brushStrength = useAppStore((s) => s.brushStrength);
   const brushFalloff = useAppStore((s) => s.brushFalloff);
   const currentColor = useAppStore((s) => s.currentColor);
   const setStatusMessage = useAppStore((s) => s.setStatusMessage);
-  const setSelectedSegment = useAppStore((s) => s.setSelectedSegment);
 
   const fillSegment = async (
     faceId: number,
@@ -58,7 +57,7 @@ export function usePaintTool() {
     if (segmentId === undefined) return null;
 
     // Select this segment visually
-    setSelectedSegment(segmentId);
+    selectRegion(segmentId, "replace");
     log.info("usePaintTool", `fillSegment: face ${faceId} → segment ${segmentId}`);
 
     try {
@@ -90,9 +89,10 @@ export function usePaintTool() {
 
   const paintFace = async (
     faceId: number,
-    opts?: { wholeRegion?: boolean; hoveredSegment?: number | null; strokeId?: number | null }
+    opts?: { wholeRegion?: boolean; radius?: number; hoveredSegment?: number | null; strokeId?: number | null }
   ): Promise<PaintOutcome | null> => {
     if (!ownsCurrentTab()) return null;
+    const brushRadius = opts?.radius ?? useAppStore.getState().brushRadius;
     log.debug("usePaintTool", `paintFace(${faceId})`, { tool: activeTool, color: currentColor });
     try {
       let result: PaintResult;

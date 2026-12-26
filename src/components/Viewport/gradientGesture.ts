@@ -72,7 +72,7 @@ interface GradientPointerHandlers {
   brushRadius: () => number;
   start: (event: PointerEvent) => GradientGesture | null;
   sample: (point: ClientPoint) => GradientHit | null;
-  preview: (gesture: GradientGesture | null) => void;
+  preview: (gesture: GradientGesture | null, reason?: "cancel") => void;
   commit: (job: GradientPaintJob) => void;
   invalidFill: () => void;
 }
@@ -102,13 +102,14 @@ function sampleMovement(active: ActiveGesture, point: ClientPoint, sample: Gradi
 export function bindGradientPointer(canvas: HTMLCanvasElement, handlers: GradientPointerHandlers): () => void {
   let active: ActiveGesture | null = null;
 
-  function clear() {
+  function endPreview(reason?: "cancel") {
     if (!active) return;
     const { pointerId } = active;
     active = null;
-    handlers.preview(null);
+    handlers.preview(null, reason);
     if (canvas.hasPointerCapture?.(pointerId)) canvas.releasePointerCapture(pointerId);
   }
+  const clear = () => endPreview("cancel");
 
   const down = (event: PointerEvent) => {
     if (active || event.button !== 0 || !handlers.isCurrent()) return;
@@ -137,7 +138,7 @@ export function bindGradientPointer(canvas: HTMLCanvasElement, handlers: Gradien
     event.stopImmediatePropagation();
     const current = handlers.isCurrent();
     const job = current ? finishGradientGesture(active.gesture, sampleMovement(active, event, handlers.sample)) : null;
-    clear();
+    endPreview(job ? undefined : "cancel");
     if (job) handlers.commit(job);
     else if (current) handlers.invalidFill();
   };

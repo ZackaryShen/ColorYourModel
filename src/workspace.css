@@ -1,0 +1,74 @@
+.workspace {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg-root);
+  color: var(--text-1);
+  font: 13px/1.45 system-ui, -apple-system, "PingFang SC", "Segoe UI", sans-serif;
+  accent-color: var(--accent);
+  -webkit-font-smoothing: antialiased;
+}
+.workspace :is(button, select, input) { font-family: inherit; }
+.workspace :focus-visible { outline: 2px solid var(--accent-border); outline-offset: -2px; }
+.workspace-main {
+  flex: 1 1 0;
+  display: grid;
+  grid-template-columns: clamp(150px, 13.5vw, 194px) minmax(0, 1fr) clamp(244px, 20vw, 292px);
+  min-height: 0;
+}
+.workspace-rail, .workspace-inspector, .workspace-studio {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.workspace-rail, .workspace-inspector { background: var(--bg-panel); }
+.workspace-rail { border-right: 1px solid var(--border-strong); overflow: auto; }
+.workspace-inspector { border-left: 1px solid var(--border-strong); }
+.workspace-studio { position: relative; background: radial-gradient(ellipse at 48% 38%, var(--canvas-light), var(--bg-canvas) 65%, var(--canvas-edge)); }
+/* Keep in-canvas controls below the brush and colour popovers. */
+.workspace-viewport { flex: 1 1 0; min-height: 0; position: relative; isolation: isolate; overflow: hidden; }
+.inspector-tabs {
+  display: flex; flex: none; padding: 3px; gap: 2px; margin: 13px 14px 3px;
+  border-radius: 8px; background: var(--bg-root);
+}
+.inspector-tabs button {
+  flex: 1; padding: 5px 8px; border: 0; border-radius: 6px; background: transparent;
+  color: var(--text-2); font-size: 12px; cursor: pointer;
+}
+.inspector-tabs button[aria-selected="true"] {
+  color: var(--text-1); font-weight: 600; background: var(--control-face);
+  box-shadow: 0 1px 3px var(--shadow), inset 0 1px var(--control-rim);
+}
+.inspector-body { flex: 1; min-height: 0; overflow: auto; }
+.workspace-documents { flex: 1; min-width: 0; padding-inline: 12px; display: flex; justify-content: center; }
+.plate-tabs { display: flex; min-width: 0; max-width: 100%; align-items: center; gap: 3px; padding: 2px; overflow-x: auto; scrollbar-width: thin; }
+.plate-tab { display: flex; align-items: center; flex: none; border-radius: 7px; }
+.plate-tab[data-active="true"] { background: var(--bg-elevated); }
+.plate-tab button { border: 0; background: transparent; color: var(--text-2); padding: 4px 7px; font-size: 12px; }
+.plate-tab [role="tab"] { max-width: 190px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.plate-tab [role="tab"] svg { vertical-align: -2px; margin-right: 6px; }
+.plate-tab[data-active="true"] [role="tab"] { color: var(--text-1); font-weight: 600; }
+.plate-tab button:last-child:not([role="tab"]) { border-radius: 5px; font-size: 15px; margin-right: 2px; }
+.plate-tab button:hover { background: var(--bg-hover); }
+.plate-tab input { max-width: 150px; }
+.visually-hidden { position: absolute; padding: 0; margin: -1px; border: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.workspace-status {
+  flex: none; display: flex; align-items: center; gap: 12px; padding: 3px 10px;
+  min-width: 0; font-size: 11px; color: var(--text-2); background: var(--bg-root); border-top: 1px solid var(--border-strong);
+}
+.status-message, .status-hint { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status-message { flex: 1; }
+.status-hint { max-width: 36vw; color: var(--text-3); }
+.status-metric, .status-actions { flex: none; white-space: nowrap; }
+.status-actions { display: flex; gap: 2px; }
+.status-actions button { min-width: 28px; height: 24px; border: 0; border-radius: 3px; background: transparent; color: var(--text-2); font-size: 13px; }
+.status-actions button:hover, .status-actions [aria-pressed="true"] { background: var(--bg-hover); color: var(--text-1); }
+@media (max-width: 1050px) {
+  .workspace-main { grid-template-columns: 145px minmax(0, 1fr) 234px; }
+  .workspace-status { gap: 8px; }
+  .status-hint { max-width: 30vw; }
+}
+
+.status-actions button { display: inline-grid; place-items: center; }

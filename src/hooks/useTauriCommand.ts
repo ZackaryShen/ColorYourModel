@@ -1,3 +1,5 @@
+import { selectRegion } from "../store/regionSelection";
+import { queueHistoryAction } from "./useHistory";
 import { decodeMeshResponse } from "../utils/meshResponse";
 import { invoke as rawInvoke } from "@tauri-apps/api/core";
 import { invokeTab, carryTabResult, isCurrentTabResult } from "../utils/tabCommand";
@@ -8,6 +10,9 @@ import type { ExportSelection, TextureMappingRequest } from "../types/export";
 import type { GeometryExportFormat } from "../types/modelFormats";
 import type { SegmentationAlgorithm, SplitMethod, SplitResult } from "../types/segment";
 import { log } from "../utils/logger";
+
+// Hard-surface starting angle shared by one-click partitioning and the seed editor.
+export const DEFAULT_FUSE_ANGLE = 5;
 
 export type PaintSourceGroup =
   | { source: [number, number, number, number]; faces: number }
@@ -31,7 +36,6 @@ export function useTauriCommand() {
   // flips it so the backend's `manual:*` segment-progress events render as a
   // visible stage bar instead of a frozen click.
   const setLoading = guarded(useAppStore((s) => s.setLoading));
-  const setSelectedSegment = guarded(useAppStore((s) => s.setSelectedSegment));
   const clearMergePicked = guarded(useAppStore((s) => s.clearMergePicked));
   const setSegmentMetadata = guarded(useAppStore((s) => s.setSegmentMetadata));
   const resetHistory = guarded(useAppStore(s => s.resetHistory));
@@ -80,12 +84,22 @@ export function useTauriCommand() {
    * autoSegmentV2 hook this DOES return the (neutral) face-colour buffer so the frontend repaints
    * back to grey in one shot — no model reload needed.
    */
-  const resetSegmentation = async (): Promise<void> => {
+  const resetSegmentation = async (): Promise<boolean> => {
+    let applied = false;
+    await queueHistoryAction(async () => {
+      await clearPlate();
+      applied = owned();
+    });
+    return applied;
+  };
+
+  const clearPlate = async () => {
     try {
       setStatusMessage(t("cmd.reset.working"));
       const result = await invoke<SegmentResult>("reset_segmentation");
       if (!isCurrentTabResult(result)) return;
       useAppStore.getState().syncProjectionOwnership(false);
+      useAppStore.getState().clearLassoDraft?.();
       // faceColors length matches meshData.faceColors, so the store guard passes
       // and the canvas repaints to neutral grey.
       updateSegmentLabels(result.segmentLabels, result.segments, result.faceColors);
@@ -93,6 +107,14 @@ export function useTauriCommand() {
       // construction (issue #16); the panel's prune effect would also catch
       // this, but clearing here keeps the rule next to the other resets.
       clearMergePicked();
+      useAppStore.setState({
+        inspectorHover: null, hoveredSegment: null, selectedSegment: null, hiddenSegments: new Set(),
+        gradientContext: null, hasGradientPaint: false, showSavedGradientGuide: false,
+        paintSourceHoverFaces: null, pendingPaintResult: null,
+        viewSelectedRegions: [], segmentView: false, segmentViewHint: false,
+        planarRegions: [], multiviewRegions: [], crossSectionRegions: [], eyeRegions: [],
+        seedPoints: [], suggestedSeeds: [], seedEraseMode: false, seedPickMode: false,
+      });
       resetHistory();
       setStatusMessage(t("cmd.reset.done"));
     } catch (e) {
@@ -238,7 +260,7 @@ export function useTauriCommand() {
       });
       if (!isCurrentTabResult(result)) return;
       updateSegmentLabels(result.segmentLabels, result.segments, result.faceColors);
-      setSelectedSegment(result.label);
+      if (owned()) selectRegion(result.label, "replace");
       markHistoryDirty();
       setStatusMessage(t("cmd.manual.done", result.segments.length));
       // REFUTE-driven (iteration 7, problem 3c1): surface a clear success popup
@@ -516,17 +538,18 @@ export function useTauriCommand() {
   const finalizeSegment = async (segmentLabel: number) => {
     try {
       const result = await invoke<{
-        segments: any[];
+        segments: Segment[];
         segmentLabels: number[];
-      }>("finalize_segment", { segmentLabel });
-
-      updateSegmentLabels(result.segmentLabels, result.segments);
+      }>("finalize_segment", { segmentLabel, metadataOnly: true });
+      if (result.segmentLabels.length) updateSegmentLabels(result.segmentLabels, result.segments);
+      else setSegmentMetadata(result.segments);
       setStatusMessage(t("cmd.finalizeSegment.done", result.segments.length));
       log.info("useTauriCommand", "finalizeSegment complete", {
         segments: result.segments.length,
       });
     } catch (e) {
       log.error("useTauriCommand", "finalizeSegment failed", { error: String(e) });
+      setStatusMessage(t("paint.error", String(e)));
     }
   };
 
@@ -544,6 +567,7 @@ export function useTauriCommand() {
       setStatusMessage(t("cmd.resegment.working"));
       const result = await invoke<SegmentResult>("resegment_region", { label, algorithm });
       updateSegmentLabels(result.segmentLabels, result.segments);
+      markHistoryDirty();
       setStatusMessage(t("cmd.resegment.done", result.segments.length));
       return result;
     } catch (e) {
@@ -574,6 +598,7 @@ export function useTauriCommand() {
       const payload = seeds.map((s) => ({ point: [s.x, s.y, s.z], face_index: s.faceIndex }));
       const result = await invoke<SegmentResult>("seed_grow", { seeds: payload, barrierDeg, optimizer });
       updateSegmentLabels(result.segmentLabels, result.segments, result.faceColors);
+      markHistoryDirty();
       setStatusMessage(t("seed.done", result.segments.length));
       return result;
     } catch (e) {
@@ -847,17 +872,20 @@ export function useTauriCommand() {
    * are exposed here.
    */
   const fuseSegmentation = async (
-    cutThreshold: number = 1,
+    cutThreshold: number = 2,
     minRegionFaces: number = 0,
-    // 2° matches the SeedPanel slider default: sculpted figures spread their
-    // part folds over sub-5° edges, so 15° here produced one giant region.
-    dihedralDeg: number = 2,
+    dihedralDeg: number = DEFAULT_FUSE_ANGLE,
     eyeFaceIndices?: number[][]
   ): Promise<SegmentResult> => {
     log.info(
       "useTauriCommand",
       `fuseSegmentation(cutThreshold=${cutThreshold}, minRegionFaces=${minRegionFaces}, dihedralDeg=${dihedralDeg}, eyeSets=${eyeFaceIndices?.length ?? 0})`
     );
+    const state = useAppStore.getState();
+    if (!owned() || state.isLoading || state.importBusy || state.saveBusy || state.pendingImportPath || state.pendingCloseTabId != null) {
+      throw new Error(t("toolbar.operationInProgress"));
+    }
+    useAppStore.setState({ isLoading: true, loadingKind: "segment", segmentProgress: 0, segmentStage: "fuse:planar" });
     try {
       setStatusMessage(t("cmd.fuse.working"));
       // The backend parameter is `eye_face_indices` (snake_case). Tauri 2
@@ -872,12 +900,16 @@ export function useTauriCommand() {
         eyeFaceIndices: eyeFaceIndices ?? [],
       });
       updateSegmentLabels(result.segmentLabels, result.segments, result.faceColors);
+      markHistoryDirty();
       setStatusMessage(t("cmd.fuse.done", result.segments.length));
+      if (owned() && result.segments.length) state.requestSegmentViewHint();
       return result;
     } catch (e) {
       log.error("useTauriCommand", "fuseSegmentation failed", { error: String(e) });
       setStatusMessage(t("cmd.fuse.failed", tErr(e)));
       throw e;
+    } finally {
+      setLoading(false);
     }
   };
 

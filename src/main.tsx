@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
 import "./theme.css";
+import "./workspaceMotion.css";
 
 // Measurement escape hatch for the Phase 0 gates (Gate 0a, instrument
 // calibration). StrictMode double-invokes every useMemo factory in

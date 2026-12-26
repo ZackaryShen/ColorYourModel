@@ -1,0 +1,117 @@
+/* Native dialogs and React portals may sit outside .workspace. The root holds
+   the effective preference, including the OS Reduce Motion setting. */
+.workspace-tool[aria-pressed="true"], .region-row[data-selected="true"] {
+  box-shadow: inset 3px 0 var(--accent-text), inset 0 1px var(--control-rim);
+}
+
+@keyframes cym-progress-spin {
+  to { transform: rotate(1turn); }
+}
+@keyframes cym-progress-sweep {
+  from { transform: translateX(-175%); }
+  to { transform: translateX(175%); }
+}
+
+@keyframes cym-panel-arrive {
+  from { opacity: .38; translate: 0 var(--panel-offset, -5px); scale: .985; }
+  to { opacity: 1; translate: 0 0; scale: 1; }
+}
+@keyframes cym-modal-arrive {
+  from { opacity: .4; translate: 0 7px; scale: .98; }
+  to { opacity: 1; translate: 0 0; scale: 1; }
+}
+@keyframes cym-inspector-arrive {
+  from { opacity: .55; translate: 4px 0; }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes cym-feedback-appear {
+  from { opacity: .72; }
+  to { opacity: 1; }
+}
+
+html[data-motion="full"] {
+  --ease-arrive: cubic-bezier(.16, 1, .3, 1);
+  --ease-control: cubic-bezier(.22, .75, .28, 1);
+
+  & .workspace-progress__spinner { animation: cym-progress-spin 900ms linear infinite; }
+  & .workspace-progress__indeterminate { animation: cym-progress-sweep 1400ms ease-in-out infinite; }
+
+  & :is(.workspace-tool, .region-row, .plate-tab, .inspector-tabs button, .viewport-display button,
+        .colour-dock__actions button, .seed-visibility-toggle) {
+    transition: background-color 135ms var(--ease-control), color 115ms ease-out;
+  }
+  & :is(.workspace-tool > svg, .region-eye > svg, .region-pick > .region-dot, .colour-dock__swatch > span) {
+    transition: scale 155ms var(--ease-arrive);
+  }
+  & :is(.workspace-tool, .region-eye, .region-pick, .colour-dock__swatch):enabled:active > :is(svg, .region-dot, span:only-child) {
+    scale: .88;
+    transition: scale 65ms ease-out;
+  }
+  & .workspace-tool-group-title > svg {
+    transition: transform 180ms var(--ease-arrive);
+  }
+  & .gradient-settings__toggle input::after { transition: transform 180ms var(--ease-arrive); }
+  & .gradient-settings__toggle input { transition: background-color 145ms var(--ease-control); }
+  & .colour-dock__swatch { transition: box-shadow 145ms var(--ease-control); }
+
+  & :is(.options-popover, .workspace-header [role="menu"], .viewport-display-popup) {
+    animation: cym-panel-arrive 180ms var(--ease-arrive);
+    transform-origin: center top;
+  }
+  & .options-popover.opens-above { --panel-offset: 5px; transform-origin: center bottom; }
+  & :is(dialog[open], [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]) {
+    animation: cym-modal-arrive 210ms var(--ease-arrive);
+  }
+  & :is(.inspector-body:not([hidden]), .region-operations) {
+    animation: cym-inspector-arrive 165ms var(--ease-arrive);
+  }
+  & :is(.toolbar-tooltip, .workspace-command-hint, .status-feedback) {
+    animation: cym-feedback-appear 115ms ease-out;
+  }
+}
+
+/* Reset component-owned inline progress transitions too. Reduced mode opts
+   specific feedback back into short colour/opacity changes; off is immediate. */
+html:is([data-motion="reduced"], [data-motion="off"]) {
+  & *, & *::before, & *::after, & ::backdrop {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
+html[data-motion="reduced"] {
+  & :is(.workspace-tool, .region-row, .plate-tab, .inspector-tabs button, .viewport-display button,
+        .seed-visibility-toggle, .colour-dock__actions button, .gradient-settings__toggle input) {
+    transition: background-color 75ms ease-out, color 75ms ease-out !important;
+  }
+  & :is(.options-popover, .workspace-header [role="menu"], .viewport-display-popup, dialog[open],
+        [role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"], .status-feedback) {
+    animation: cym-feedback-appear 80ms ease-out !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .workspace-tool[aria-pressed="true"], .colour-dock__swatch[aria-pressed="true"],
+  .region-row[data-selected="true"], .plate-tab[data-active="true"] {
+    outline: 1px solid Highlight;
+    outline-offset: -2px;
+  }
+  .workspace .workspace-tool:focus-visible, .colour-dock .colour-dock__swatch:focus-visible,
+  .region-row button:focus-visible, .plate-tab:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: 0;
+  }
+}
+
+/* A newly chosen swatch or tool settles once, including keyboard selection. */
+@keyframes cym-selection-settle {
+  0% { transform: scale(.84); }
+  62% { transform: scale(1.07); }
+  100% { transform: scale(1); }
+}
+html[data-motion="full"] :is(.workspace-tool[aria-pressed="true"] > svg, .colour-dock__swatch[aria-pressed="true"] > span) {
+  animation: cym-selection-settle 225ms var(--ease-control);
+}
+html[data-motion="full"] .preference-toggle input[role="switch"]::before {
+  transition: transform 165ms var(--ease-arrive);
+}

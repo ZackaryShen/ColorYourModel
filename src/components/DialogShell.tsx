@@ -1,3 +1,4 @@
+import { WorkspaceIcon } from "./WorkspaceIcon";
 import { useEffect } from "react";
 import type { ReactNode } from "react";
 
@@ -10,13 +11,13 @@ import type { ReactNode } from "react";
  */
 export function DialogShell({
   onCancel,
-  icon,
+  icon = <WorkspaceIcon name="warning" size={21} />,
   title,
   body,
   children,
 }: {
   onCancel: () => void;
-  icon: string;
+  icon?: ReactNode;
   title: string;
   body: string;
   children: ReactNode;
@@ -40,6 +41,7 @@ export function DialogShell({
         onClick={(e) => e.stopPropagation()}
         role="alertdialog"
         aria-modal="true"
+        aria-label={title}
       >
         <div style={styles.titleRow}>
           <span style={styles.icon} aria-hidden>
@@ -84,7 +86,7 @@ const styles: Record<string, React.CSSProperties> = {
   overlay: {
     position: "fixed",
     inset: 0,
-    background: "rgba(0,0,0,0.55)",
+    background: "var(--overlay-bg)",
     display: "flex",
     alignItems: "center",
     justifyContent: "center",

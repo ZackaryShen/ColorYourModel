@@ -16,7 +16,16 @@ import {
   type Params,
   type SourcePreview,
 } from "./projection";
+import { StudioButton, StudioZoom } from "../Reference/Studio";
+import { WorkspaceIcon } from "../WorkspaceIcon";
 import "./projection.css";
+
+const gestureIcons = {
+  move: <path d="M3 12h18M12 3v18M9 6l3-3 3 3m-6 12 3 3 3-3M6 9l-3 3 3 3m12-6 3 3-3 3" />,
+  rotate: <path d="M4 10a8 8 0 1 1 1.4 7M4 4v6h6" />,
+  scale: <path d="M4 14v6h6m4-16h6v6M4 20l16-16" />,
+  orbit: <><circle cx="12" cy="12" r="7" /><ellipse cx="12" cy="12" rx="11" ry="4" transform="rotate(-25 12 12)" /></>,
+};
 
 function readProjectionMesh<T>(response: ArrayBuffer) {
   const mesh = decodeMeshResponse(response) as (MeshData & { details: T }) | null;
@@ -60,6 +69,7 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
   const currentJob = useRef(0);
   const [binding, setBinding] = useState<Awaited<ReturnType<typeof getBinding>> | null>(null);
   const [source, setSource] = useState<Source>({ preset: "oak" });
+  const [zoomSource, setZoomSource] = useState(false);
   const [image, setImage] = useState<SourcePreview | null>(null);
   const span = Math.max(...mesh.bbox.max.map((v, i) => v - mesh.bbox.min[i]));
   const scaleMax = Math.log(clampProjectionWidth(Math.max(0.02, span * 2)));
@@ -79,6 +89,13 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
   const [placed, setPlaced] = useState(false);
   const [gesture, setGesture] = useState<Gesture>("move");
   const [view, setView] = useState<"raw" | "baked">("baked");
+  const [comparing, setComparing] = useState(false);
+  const visibleView = comparing ? (view === "raw" ? "baked" : "raw") : view;
+  useEffect(() => {
+    const release = () => setComparing(false);
+    window.addEventListener("blur", release);
+    return () => window.removeEventListener("blur", release);
+  }, []);
   const [preview, setPreview] = useState<BakePreview | null>(null);
   const [drawn, setDrawn] = useState<MeshData | null>(null);
   const [working, setWorking] = useState(false);
@@ -91,6 +108,7 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
   const invalidate = () => {
     if (currentJob.current) cancelJob(currentJob.current);
     currentJob.current = 0;
+    setComparing(false);
     setPreview(null);
     setDrawn(null);
     setError("");
@@ -196,7 +214,7 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
     };
   }, [binding, image, params, placed, retry, tab]);
 
-  const canApply = preview && view === "baked" && drawn === preview.converted && !saving && !renderError;
+  const canApply = preview && !comparing && view === "baked" && drawn === preview.converted && !saving && !renderError;
   const apply = async (keepOpen: boolean) => {
     const jobId = currentJob.current;
     if (!canApply || !jobId || applying.current) return;
@@ -261,9 +279,16 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
         <button
           key={choice}
           className="cym-btn"
+          disabled={saving}
           aria-pressed={selected === choice}
           onClick={() => onSelect(choice)}
         >
+          {choice in gestureIcons && (
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              {gestureIcons[choice as Gesture]}
+            </svg>
+          )}
           {text}
         </button>
       ))}
@@ -276,12 +301,23 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
       aria-modal="true"
       aria-labelledby="projection-title"
       className="projection-dialog"
-      onKeyDown={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key.toLowerCase() === "c" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey &&
+            !e.nativeEvent.isComposing && preview && !saving) {
+          e.preventDefault();
+          setComparing(true);
+        }
+      }}
+      onKeyUp={(e) => {
+        if (e.key.toLowerCase() === "c") setComparing(false);
+      }}
       onCancel={(e) => {
         e.preventDefault();
         if (!applying.current) onClose();
       }}
     >
+      {zoomSource && image && <StudioZoom title={fileName || label("投影素材", "Source image")} image={image} zh={zh} close={() => setZoomSource(false)}/>}
       {drag && (
         <div
           className="projection-drag-preview"
@@ -294,8 +330,21 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
         </div>
       )}
       <header>
+        <WorkspaceIcon name="projection" size={20} />
         <h2 id="projection-title">{title}</h2>
         <span>{useAppStore.getState().tabs.find((t) => t.id === tab)?.name}</span>
+        <button className="cym-btn" disabled={saving} onClick={onClose}>
+          {label("取消", "Cancel")}
+        </button>
+        {params.mode === "local" && (
+          <button className="cym-btn" disabled={!canApply} onClick={() => void apply(true)}>
+            {label("应用并继续", "Apply and continue")}
+          </button>
+        )}
+        <button className="cym-btn projection-apply" disabled={!canApply} onClick={() => void apply(false)}>
+          <WorkspaceIcon name="check" />
+          {saving ? label("正在应用…", "Applying…") : label("应用到当前盘", "Apply to plate")}
+        </button>
       </header>
       <div className="projection-body">
         <section className="projection-scene">
@@ -305,10 +354,29 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
                 ["raw", label("原图效果", "Original image")],
                 ["baked", label("烘焙结果", "Baked colors")],
               ],
-              view,
-              setView,
+              visibleView,
+              choice => { setComparing(false); setView(choice); },
             )}
-            {working && <span role="status">{label("正在烘焙…", "Baking…")}</span>}
+            <button className="cym-btn projection-compare" disabled={!preview || saving}
+              aria-pressed={comparing} aria-keyshortcuts="C"
+              onPointerDown={e => {
+                if (e.button !== 0) return;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setComparing(true);
+              }}
+              onLostPointerCapture={() => setComparing(false)}
+              onPointerUp={() => setComparing(false)}
+              onPointerCancel={() => setComparing(false)}
+              onClick={e => {
+                if (!e.detail) setView(view === "raw" ? "baked" : "raw");
+              }}>
+              <WorkspaceIcon name="split" />
+              {label("按住对比", "Hold to compare")} <kbd aria-hidden="true">C</kbd>
+            </button>
+            <button className="cym-btn projection-fit" onClick={() => canvas.current?.resetView()}
+              title={label("重置视图", "Reset view")} aria-label={label("重置视图", "Reset view")}>
+              <WorkspaceIcon name="fit" size={18} />
+            </button>
           </div>
           {binding && (
             <ProjectionCanvas
@@ -319,15 +387,37 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
               placed={placed}
               autoPlace={!binding.model.hasProjectionPaint && !continued}
               source={image}
-              result={view === "baked" ? (preview?.converted ?? null) : null}
-              gesture={saving ? "orbit" : gesture}
+              result={preview?.converted ?? null}
+              showBaked={visibleView === "baked"}
+              previewLabel={label("三维投影预览", "3D projection preview")}
+              gesture={saving || comparing ? "orbit" : gesture}
               onTransform={transform}
               onDraw={setDrawn}
               onError={setRenderError}
             />
           )}
+          {params.mode === "local" && (
+            <div className="projection-tools">
+              {buttons(
+                [
+                  ["move", label("移动", "Move")],
+                  ["rotate", label("旋转", "Rotate")],
+                  ["scale", label("缩放", "Scale")],
+                  ["orbit", label("查看", "Orbit")],
+                ],
+                gesture,
+                setGesture,
+              )}
+            </div>
+          )}
           <small>
-            {continued && !placed && params.mode === "local" ? (
+            {working ? (
+              <span role="status" aria-label={label("正在烘焙…", "Baking…")}>
+                {label("正在烘焙，当前显示原图效果…", "Baking… Original image shown until ready.")}
+              </span>
+            ) : view === "raw" && preview ? (
+              label("切换至烘焙结果，确认后即可应用。", "Switch to Baked colors to review and apply.")
+            ) : continued && !placed && params.mode === "local" ? (
               <span role="status">
                 {label(
                   "上一处已应用。点击模型或拖入材质，放置下一处。",
@@ -342,6 +432,9 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
                 "点击模型或拖入材质，放置下一处。",
                 "Click the model or drag a material to place the next image.",
               )
+            ) : gesture === "rotate" && placed && params.mode === "local" ? (
+              label("拖动顶部圆柄旋转图案，或用右侧滑条调整方向。",
+                "Drag the round handle to rotate, or use the orientation slider.")
             ) : gesture === "scale" && placed && params.mode === "local" ? (
               label(
                 "拖动外框角点缩放图案，也可用右侧滑条。",
@@ -351,16 +444,19 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
               label("拖动旋转视图，滚轮缩放。", "Drag to orbit. Scroll to zoom.")
             ) : (
               label(
-                "点击模型重新放置图案，或将材质拖到表面。选择「查看」可绕转模型。",
-                "Click the model to place the image, or drag a material onto its surface. Choose Orbit to inspect.",
+                "点击模型放置 · 拖动图案移动 · 角点缩放 · 圆柄旋转 · Alt + 拖动查看",
+                "Click to place · Drag to move · Corners resize · Round handle rotates · Alt + drag to orbit",
               )
             )}
           </small>
         </section>
         <fieldset disabled={saving || !!bindingError} className="projection-settings">
-          <h3>{label("投影素材", "Source image")}</h3>
-          <button className="cym-btn projection-file" onClick={chooseFile}>
-            {fileName || label("选择 PNG / JPEG…", "Choose PNG / JPEG…")}
+          <h3><WorkspaceIcon name="projection" />{label("投影素材", "Source image")}
+            <StudioButton name="zoomIn" label={label("放大查看素材", "Inspect source image")} disabled={!image} run={() => setZoomSource(true)}/>
+          </h3>
+          <button className="cym-btn projection-file" onClick={chooseFile} title={fileName ?? undefined} aria-pressed={!!fileName}>
+            <WorkspaceIcon name="export" />
+            <span>{fileName || label("选择 PNG / JPEG…", "Choose PNG / JPEG…")}</span>
           </button>
           <div className="projection-materials">
             {materials.map(([id, cn, en]) => (
@@ -409,10 +505,12 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
               >
                 <img alt="" draggable={false} src={materialUrls[`../../../assets/projection/${id}.png`]} />
                 <span>{label(cn, en)}</span>
+                {"preset" in source && source.preset === id &&
+                  <WorkspaceIcon name="check" className="projection-selected" size={13} />}
               </button>
             ))}
           </div>
-          <h3>{label("覆盖方式", "Coverage")}</h3>
+          <h3><WorkspaceIcon name="sliders" />{label("覆盖方式", "Coverage")}</h3>
           {buttons(
             [
               ["local", label("局部投影", "Local decal")],
@@ -421,18 +519,7 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
             params.mode,
             (mode) => transform({ mode }),
           )}
-          {params.mode === "local" ? (
-            buttons(
-              [
-                ["move", label("移动", "Move")],
-                ["rotate", label("旋转", "Rotate")],
-                ["scale", label("缩放", "Scale")],
-                ["orbit", label("查看", "Orbit")],
-              ],
-              gesture,
-              setGesture,
-            )
-          ) : (
+          {params.mode === "whole" && (
             <label>
               <input
                 type="checkbox"
@@ -514,8 +601,8 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
           )}
         </fieldset>
       </div>
-      <footer>
-        {failure && <span role="alert">{failure}</span>}
+      {failure && <footer>
+        <span role="alert">{failure}</span>
         {error && image && !bindingError && (
           <button
             className="cym-btn"
@@ -527,18 +614,7 @@ export function ProjectionDialog({ tab, mesh, axes, onClose, applying }: Props) 
             {label("重试", "Retry")}
           </button>
         )}
-        <button className="cym-btn" disabled={saving} onClick={onClose}>
-          {label("取消", "Cancel")}
-        </button>
-        {params.mode === "local" && (
-          <button className="cym-btn" disabled={!canApply} onClick={() => void apply(true)}>
-            {label("应用并继续", "Apply and continue")}
-          </button>
-        )}
-        <button className="cym-btn projection-apply" disabled={!canApply} onClick={() => void apply(false)}>
-          {saving ? label("正在应用…", "Applying…") : label("应用到当前盘", "Apply to plate")}
-        </button>
-      </footer>
+      </footer>}
     </dialog>
   );
 }

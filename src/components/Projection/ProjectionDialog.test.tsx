@@ -13,10 +13,12 @@ vi.mock("./ProjectionCanvas", () => ({
   ProjectionCanvas: forwardRef(function TestCanvas(
     {
       result,
+      showBaked,
       onDraw,
       onTransform,
     }: {
       result: MeshData | null;
+      showBaked: boolean;
       onDraw: (mesh: MeshData) => void;
       onTransform: (patch: object, place: boolean) => void;
     },
@@ -24,8 +26,8 @@ vi.mock("./ProjectionCanvas", () => ({
   ) {
     useImperativeHandle(ref, () => ({ placeAt }));
     useEffect(() => {
-      if (result) onDraw(result);
-    }, [result, onDraw]);
+      if (result && showBaked) onDraw(result);
+    }, [result, showBaked, onDraw]);
     useEffect(() => {
       if (autoPlace) onTransform({}, true);
     }, []);
@@ -112,6 +114,37 @@ it("discards a delayed bake when the material changes, then applies only the dis
   const prepares = calls.filter(([cmd]) => cmd === "prepare_projection");
   const jobId = (prepares[1][1] as { jobId: number }).jobId;
   expect(calls.filter(([cmd]) => cmd === "apply_projection")).toEqual([["apply_projection", { jobId }]]);
+});
+
+it("temporarily compares the original with the bake without rebaking or applying the wrong view", async () => {
+  start();
+  await waitFor(() => expect(respond).toHaveLength(1));
+  await act(async () => respond[0](result));
+  const dialog = screen.getByRole("dialog");
+  fireEvent.keyDown(dialog, { key: "c", metaKey: true });
+  expect(button("Baked colors").getAttribute("aria-pressed")).toBe("true");
+  fireEvent.keyDown(dialog, { key: "c" });
+  expect(button("Original image").getAttribute("aria-pressed")).toBe("true");
+  expect(button("Apply to plate").disabled).toBe(true);
+  fireEvent.keyUp(dialog, { key: "c" });
+  expect(button("Baked colors").getAttribute("aria-pressed")).toBe("true");
+  expect(button("Apply to plate").disabled).toBe(false);
+  fireEvent.click(button("Original image"));
+  fireEvent.keyDown(dialog, { key: "c" });
+  expect(button("Baked colors").getAttribute("aria-pressed")).toBe("true");
+  expect(button("Apply to plate").disabled).toBe(true);
+  fireEvent.blur(window);
+  expect(button("Original image").getAttribute("aria-pressed")).toBe("true");
+  expect(respond).toHaveLength(1);
+});
+
+it("shows that the original is still displayed until baking finishes", async () => {
+  start();
+  await waitFor(() => expect(respond).toHaveLength(1));
+  expect(screen.getByRole("status", { name: "Baking…" }).textContent).toContain("Original image");
+  expect(button("Hold to compare").disabled).toBe(true);
+  await act(async () => respond[0](result));
+  expect(button("Hold to compare").disabled).toBe(false);
 });
 
 it("releases the source and cancels an in-flight bake on dismissal", async () => {

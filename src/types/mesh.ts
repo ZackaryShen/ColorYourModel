@@ -168,11 +168,11 @@ export interface HistoryResult {
   hasProjectionPaint?: boolean;
   applied: boolean;
   full: boolean;
-  faces: number[];
-  colors: number[];
+  faces: number[] | Uint32Array;
+  colors: number[] | Uint8Array;
   segments: Segment[] | null;
-  segmentLabels: number[] | null;
-  faceColors: number[] | null;
+  segmentLabels: MeshData["segmentLabels"] | null;
+  faceColors: MeshData["faceColors"] | null;
   canUndo: boolean;
   canRedo: boolean;
   gradientContext?: GradientPaintContext | null;

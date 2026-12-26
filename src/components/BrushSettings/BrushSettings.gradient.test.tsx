@@ -57,6 +57,7 @@ it("restores the saved fill and ordered palette when the project opens", () => {
 
   expect(useAppStore.getState().activeTool).toBe(PaintTool.Fill);
   expect(screen.getByRole("checkbox", { name: "Gradient" })).toHaveProperty("checked", true);
+  fireEvent.click(screen.getByRole("button", { name: "Colour stops" }));
   expect(screen.getByLabelText("Colour stop 1")).toHaveProperty("value", "#eb414b");
   expect(screen.getByLabelText("Colour stop 2")).toHaveProperty("value", "#00b0f0");
   const showDirection = screen.getByRole("button", { name: "Show saved direction" });
@@ -76,4 +77,47 @@ it("identifies restored legacy paint without opening a guessed tool or direction
   expect(screen.getByRole("status").textContent).toContain("Gradient colours restored");
   expect(useAppStore.getState().activeTool).toBe(PaintTool.View);
   expect(screen.queryByRole("button", { name: "Show saved direction" })).toBeNull();
+});
+
+it("shows the radius directly and limits expanded parameters to those consumed by the tool", () => {
+  render(<BrushSettings />);
+  const radius = screen.getByRole("slider", { name: "Radius" });
+  fireEvent.change(radius, { target: { value: "19.5" } });
+  expect(useAppStore.getState().brushRadius).toBe(19.5);
+  fireEvent.click(screen.getByRole("button", { name: "Parameters" }));
+  fireEvent.change(screen.getByRole("slider", { name: "Strength" }), { target: { value: "0.45" } });
+  fireEvent.change(screen.getByRole("combobox", { name: "Falloff" }), { target: { value: "linear" } });
+  expect(useAppStore.getState()).toMatchObject({ brushStrength: 0.45, brushFalloff: "linear" });
+  act(() => useAppStore.getState().setActiveTool(PaintTool.Spray));
+  fireEvent.click(screen.getByRole("button", { name: "Parameters" }));
+  expect(screen.queryByRole("combobox", { name: "Falloff" })).toBeNull();
+  act(() => useAppStore.getState().setActiveTool(PaintTool.Eyedropper));
+  expect(screen.queryByRole("slider")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Flat" })).toBeNull();
+});
+
+it("guides a click to fill a partition and keeps the local radius available for unassigned faces", () => {
+  const segments = [{ id: 12, name: "Region 1", color: null, faceCount: 2 }];
+  useAppStore.setState({ activeTool: PaintTool.Fill, meshData: { ...mesh, faceCount: 2, segments } });
+  render(<BrushSettings />);
+  expect(screen.getByText("Click a region to fill it")).toBeTruthy();
+  expect(screen.queryByRole("slider")).toBeNull();
+  act(() => useAppStore.setState({ meshData: { ...mesh, faceCount: 3, segments } }));
+  expect(screen.getByRole("slider")).toBeTruthy();
+});
+
+it("clears the obsolete path after undoing the first stroke but keeps the brush ready", () => {
+  const s = useAppStore.getState();
+  s.setGradientEnabled(true);
+  s.setBrushRadius(9.5);
+  const ramp = useAppStore.getState().gradientStops;
+  s.rememberGradientContext({
+    tool:PaintTool.Brush, points:[{faceId:1,point:[0,0,0]}], stops:ramp, radius:9.5, wholeRegion:false,
+  });
+  s.setSavedGradientGuide(true);
+  s.restoreHistoryGradient(null, false);
+  expect(useAppStore.getState()).toMatchObject({
+    gradientContext:null, hasGradientPaint:false, showSavedGradientGuide:false,
+    activeTool:PaintTool.Brush, gradientEnabled:true, brushRadius:9.5, gradientStops:ramp,
+  });
 });

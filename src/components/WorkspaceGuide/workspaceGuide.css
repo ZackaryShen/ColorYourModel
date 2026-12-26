@@ -1,0 +1,77 @@
+.workspace-guide {
+  flex: 0 1 auto;
+  min-height: 0;
+  min-width: 0;
+  max-height: min(51%, 290px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  box-sizing: border-box;
+  margin: 5px 8px 8px;
+  padding: 9px 11px;
+  color: var(--text-1);
+  background: var(--floating-panel, var(--bg-panel));
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 7px 24px var(--shadow), inset 0 1px var(--control-rim);
+  font-size: 12px;
+}
+.workspace-guide h2 { font-size: 14px; line-height: 1.35; margin: 0; }
+.workspace-guide p { margin: 0; line-height: 1.5; color: var(--text-2); }
+.workspace-guide__heading, .workspace-guide footer {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.workspace-guide__heading { color: var(--text-3); font-size: 11px; font-weight: 600; }
+.workspace-guide__heading span { display: inline-flex; align-items: center; gap: 6px; }
+.workspace-guide__lesson { display: grid; grid-template-columns: 57px 1fr; align-items: center; gap: 3px 7px; margin: 4px 0 8px; }
+.workspace-guide__lesson p { grid-column: 1 / -1; }
+.workspace-guide button {
+  font: inherit; cursor: pointer; background: transparent; color: var(--text-2);
+  border: 0; border-radius: 5px; line-height: 1.35; padding: 4px 7px;
+}
+.workspace-guide button:hover { background: var(--bg-hover); color: var(--text-1); }
+.workspace-guide__steps { display: flex; gap: 2px; border-block: 1px solid var(--border); padding-block: 6px; }
+.workspace-guide__steps button { flex: 1 1 0; display: grid; place-items: center; gap: 3px; padding-inline: 2px; font-size: 10px; }
+.workspace-guide__steps button[aria-current="step"] { background: var(--bg-active); color: var(--accent-text); font-weight: 650; }
+@media (max-height: 660px) {
+  .workspace-guide--tour .workspace-guide__lesson { grid-template-columns: 38px 1fr; }
+  .workspace-guide--tour .workspace-guide__steps svg { display: none; }
+  .workspace-guide--tour .workspace-guide__steps { padding-block: 4px; }
+  .workspace-inspector:has(.workspace-guide--tour) .region-heading { padding-block: 8px; }
+  .workspace-inspector:has(.workspace-guide--tour) .region-row { min-height: 30px; }
+}
+.workspace-guide footer { margin-top: 8px; gap: 3px; }
+.workspace-guide__choices { display: flex; gap: 5px; margin-bottom: 7px; }
+.workspace-guide__choices button, .workspace-guide .workspace-guide__locate {
+  color: var(--accent-text); font-weight: 600; padding-inline: 5px;
+}
+.workspace-guide__choices button { background: var(--bg-active); flex: auto; }
+.workspace-guide button:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }
+.workspace-guide .workspace-guide__primary { padding-inline: 13px; color: var(--on-accent); background: var(--accent); font-weight: 650; }
+.workspace-guide--tip { padding-block: 7px; }
+.workspace-guide--tip .workspace-guide__heading button { font-size: 17px; line-height: 1; padding: 3px 6px; }
+.workspace-guide--tip p { margin-top: 4px; }
+.workspace-guide--tip footer { justify-content: flex-end; margin-top: 4px; }
+.workspace-guide--tip footer button { font-size: 11px; }
+.guide-preview { display: block; width: 100%; height: auto; }
+.guide-shadow { fill: var(--shadow); }
+.guide-top { fill: var(--control-face); stroke: var(--text-3); }
+.guide-side { fill: var(--bg-active); stroke: var(--text-3); }
+.guide-front { fill: var(--bg-elevated); stroke: var(--text-3); }
+.guide-seams, .guide-stroke, .guide-click { stroke: var(--accent-text); }
+.guide-filled, .guide-decal-base { fill: var(--accent); }
+.guide-decal-ink { fill: var(--on-accent); }
+.guide-click { stroke: var(--on-accent); }
+html[data-motion="full"] .workspace-guide { animation: guide-arrive 180ms ease-out; }
+html[data-motion="full"] .guide-seams path, html[data-motion="full"] .guide-stroke {
+  stroke-dasharray: 100; animation: guide-trace 950ms ease-in-out;
+}
+html[data-motion="full"] .guide-filled { animation: guide-fill 650ms ease-out; }
+html[data-motion="full"] .guide-click { transform-box: fill-box; transform-origin: center; animation: guide-tap 760ms ease-out; }
+html[data-motion="full"] .guide-decal { animation: guide-arrive 600ms ease-out; }
+html[data-motion="reduced"] .workspace-guide { animation: guide-fill 100ms linear !important; }
+html[data-motion="off"] .workspace-guide, html[data-motion="off"] .workspace-guide * { animation: none; }
+@keyframes guide-arrive { from { transform: translateY(4px); opacity: 0; } to { transform: none; opacity: 1; } }
+@keyframes guide-trace { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
+@keyframes guide-fill { from { opacity: 0; } to { opacity: 1; } }
+@keyframes guide-tap { from { transform: scale(.35); } to { transform: scale(1); } }

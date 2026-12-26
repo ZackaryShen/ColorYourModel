@@ -1,5 +1,6 @@
 /// Face color management utilities
 pub mod face_colors;
+pub(crate) mod index_mask;
 /// Unified undo/redo history for colour and label mutations
 pub mod history;
 /// KD-Tree spatial index utilities
@@ -15,3 +16,4 @@ pub(crate) mod exchange_gltf;
 pub(crate) mod exchange_obj;
 pub(crate) mod exchange_ply;
 pub mod projection;
+pub(crate) mod subdivision;

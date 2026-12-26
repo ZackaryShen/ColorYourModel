@@ -1,0 +1,49 @@
+.brush-options {
+  position: relative;
+  z-index: 5;
+  box-sizing: border-box;
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-height: 42px;
+  padding: 6px 12px;
+  background: var(--bg-panel);
+  color: var(--text-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+.brush-options__name { color: var(--text-1); display: inline-flex; align-items: center; gap: 7px; font-size: 13px; }
+.brush-options > .gradient-settings { margin-inline-start: auto; }
+.brush-options__radius, .brush-options__parameter { display: flex; align-items: center; gap: 6px; }
+.brush-options__radius { padding-left: 9px; border-left: 1px solid var(--border); }
+.brush-options input[type="range"] { width: clamp(54px, 6vw, 104px); margin: 0; accent-color: var(--accent-text); cursor: pointer; }
+.brush-mm {
+  position: relative; display: inline-flex; align-items: center; gap: 4px;
+  padding: 0 6px 0 2px; min-height: 24px; box-sizing: border-box;
+  background: var(--bg-hover); border-radius: 6px; cursor: text;
+  font-variant-numeric: tabular-nums; color: var(--text-2); font-size: 11px;
+}
+.brush-mm input {
+  background: transparent; border: none; width: 6.1ch; padding: 0;
+  font: inherit; font-size: 12px; color: var(--text-1); text-align: right;
+}
+.brush-mm input:focus-visible { outline: none; }
+.brush-mm:focus-within { outline: 2px solid var(--accent-text); background: var(--bg-panel); }
+.brush-mm:has([aria-invalid="true"]) { outline-color: var(--danger-border); }
+.brush-mm__error {
+  position: absolute; top: calc(100% + 8px); left: 50%; transform: translateX(-50%);
+  width: max-content; max-width: 210px; padding: 6px 10px;
+  color: var(--text-1); background: var(--bg-panel); border: 1px solid var(--danger-border);
+  border-radius: 7px; box-shadow: 0 3px 10px var(--shadow); pointer-events: none;
+}
+.brush-options__button, .brush-options select {
+  font: inherit; font-size: 11px; color: var(--text-2); padding: 4px 7px;
+  border-radius: 5px; border: 1px solid var(--border); background: var(--bg-panel); cursor: pointer;
+}
+.brush-options__button:hover { background: var(--bg-hover); }
+.brush-options__button[aria-expanded="true"] { background: var(--bg-active); color: var(--text-1); }
+.brush-options__parameter + .brush-options__parameter { margin-top: 10px; }
+.brush-options__parameter input[type="range"], .brush-options__parameter select { flex: 1; }
+.brush-options__notice { font-size: 11px; color: var(--text-2); }

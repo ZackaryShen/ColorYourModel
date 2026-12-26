@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor, fireEvent } from "@testing-library/react";
+import { act, render, screen, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { SeedPanel } from "./SeedPanel";
 import { DialogShell } from "./DialogShell";
@@ -7,6 +7,9 @@ import { useState } from "react";
 import { useAppStore } from "../store/appStore";
 import { DEFAULT_EXPERIMENTAL_FEATURES } from "../experimentalFeatures";
 import type { SeedPoint } from "../types/mesh";
+import { registerHistoryScheduler } from "../hooks/useHistory";
+import { registerEditDrain } from "../utils/pendingEdits";
+import { createSerialPaintQueue } from "./Viewport/paintQueue";
 
 // ── Tauri `invoke` mock with call capture ──────────────────────────
 // `vi.hoisted` lets the vi.mock factory reference the same mock instance.
@@ -22,7 +25,7 @@ const { mockInvoke, calls } = vi.hoisted(() => {
         { point: [7, 8, 9], faceIndex: 30 },
       ];
     }
-    if (cmd === "seed_grow") {
+    if (cmd === "seed_grow" || cmd === "fuse_segmentation") {
       return {
         segments: [{ label: 0, name: "r0", color: "#ffffff" }],
         segmentLabels: [0, 0, 1],
@@ -61,9 +64,39 @@ beforeEach(() => {
 });
 
 const suggestBtn = () => screen.getByRole("button", { name: /推荐种子/ });
-// Exact name: the segment-mode tab「🌱 手动（生长）」also contains 生长, so a
+// Exact name: the segment-mode tab「手动（生长）」also contains 生长, so a
 // bare /生长/ regex matches two buttons and throws getMultipleElementsFound.
-const growBtn = () => screen.getByRole("button", { name: "🌱 生长" });
+const growBtn = () => screen.getByRole("button", { name: "生长" });
+
+it.each(["fuse_segmentation", "seed_grow"])("finishes %s before a later reset even when a brush is pending", async (cmd) => {
+  const queue = createSerialPaintQueue<() => Promise<void>>((job) => job());
+  const unload = registerEditDrain(queue.whenIdle);
+  const detach = registerHistoryScheduler(queue.enqueueAction);
+  let release!: () => void;
+  queue.enqueue(() => new Promise<void>((done) => { release = done; }));
+  try {
+    useAppStore.setState({
+      segmentMode: cmd === "seed_grow" ? "manual" : "auto",
+      seedPoints: [{ x: 1, y: 2, z: 3, faceIndex: 10 }],
+    });
+    render(<SeedPanel />);
+    fireEvent.click(cmd === "seed_grow" ? growBtn() : screen.getByRole("button", { name: "融合生成" }));
+    fireEvent.click(screen.getByRole("button", { name: /清空分区/ }));
+    fireEvent.click(screen.getByRole("button", { name: "确认清空" }));
+    const order = () => calls.map((c) => c.cmd).filter((name) => name === cmd || name === "reset_segmentation");
+    expect(order()).toEqual([]);
+    await act(async () => {
+      release();
+      await queue.whenIdle();
+    });
+    expect(order()).toEqual([cmd, "reset_segmentation"]);
+    expect(useAppStore.getState().seedPoints).toEqual([]);
+  } finally {
+    release();
+    unload();
+    detach();
+  }
+});
 
 describe("SeedPanel.onGrow — iter60/61/63 回归（建议种子 → 生成 一步到位）", () => {
   it("只有 suggestedSeeds（无 accepted seedPoints）也能生长", async () => {
@@ -83,6 +116,7 @@ describe("SeedPanel.onGrow — iter60/61/63 回归（建议种子 → 生成 一
       expect(calls.some((c) => c.cmd === "seed_grow")).toBe(true)
     );
 
+    expect(useAppStore.getState().canUndo).toBe(true);
     const grow = calls.find((c) => c.cmd === "seed_grow")!;
     const payload = (grow.args as { seeds: { point: number[]; face_index: number }[] })
       .seeds;
@@ -248,7 +282,7 @@ describe("SeedPanel.onClose — iteration 66「无法退出」修复", () => {
     });
 
     render(<SeedPanel />);
-    const closeBtn = screen.getByRole("button", { name: /关闭 Seed 面板/ });
+    const closeBtn = screen.getByRole("button", { name: /关闭种子面板/ });
     await user.click(closeBtn);
 
     // activeTool 切走 → SeedPanel 会被条件渲染自动卸载
@@ -303,11 +337,11 @@ describe("SeedPanel experimental gates (Preferences)", () => {
 
   it("default (all gates off) hides detectors and weight sliders, keeps 推荐/生长", () => {
     render(<SeedPanel />);
-    expect(screen.queryByRole("button", { name: "🟦 平面种子" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "👁 多视角" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "✂️ 截面" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "👁 自动识别眼睛" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "👁 眼睛识别" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "平面种子" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "多视角" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "截面" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "自动识别眼睛" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "眼睛识别" })).toBeNull();
     expect(screen.queryByRole("button", { name: /点选分区/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "全部显示" })).toBeNull();
     expect(screen.queryByText("显著性·曲率")).toBeNull();
@@ -315,7 +349,7 @@ describe("SeedPanel experimental gates (Preferences)", () => {
     expect(suggestBtn()).toBeTruthy();
     expect(growBtn()).toBeTruthy();
     // The eraser toggle is a KEPT feature, relabelled per user feedback.
-    expect(screen.getByRole("button", { name: "🩹 启用种子擦除" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "启用种子擦除" })).toBeTruthy();
   });
 
   it("opting in renders the detector rows and the weight sliders", () => {
@@ -327,15 +361,22 @@ describe("SeedPanel experimental gates (Preferences)", () => {
       seedEyeDetect: true,
     });
     render(<SeedPanel />);
-    expect(screen.getByRole("button", { name: "🟦 平面种子" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "👁 多视角" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "✂️ 截面" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "👁 自动识别眼睛" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "👁 眼睛识别" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "平面种子" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "多视角" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "截面" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "自动识别眼睛" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "眼睛识别" })).toBeTruthy();
     expect(screen.getByRole("button", { name: /点选分区/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: "全部显示" })).toBeTruthy();
     expect(screen.getByText("显著性·曲率")).toBeTruthy();
     expect(screen.getByText("显著性·凹度")).toBeTruthy();
+  });
+
+  it("offers solo and restore when just the planar detector is enabled", () => {
+    setFeatures({ seedDetectPlanar: true });
+    render(<SeedPanel />);
+    expect(screen.getByTitle("只显 Layer 1 平面")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "全部显示" })).toBeTruthy();
   });
 
   it("hidden weight sliders degrade recommend_seeds to default weights (no leak)", async () => {

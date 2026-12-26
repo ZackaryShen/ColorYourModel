@@ -4,6 +4,7 @@ use crate::export::project_state::{
     MAX_PERSISTED_HISTORY_BYTES,
 };
 use crate::mesh::history::RawEntry;
+use crate::mesh::index_mask::IndexMask;
 use crate::paint::gradient::{hit_point, GradientHit};
 use parry3d::{bounding_volume::Aabb, math::Vector, partitioning::Bvh};
 use std::sync::{atomic::AtomicBool, OnceLock};
@@ -24,6 +25,53 @@ impl std::fmt::Display for ProjectionApplyError {
 }
 
 impl std::error::Error for ProjectionApplyError {}
+
+// Brush splits keep all existing IDs. Store only the parents with
+// additional children instead of allocating one vector per original face.
+enum Children {
+    All(Vec<Vec<u32>>),
+    Split {
+        items: HashMap<u32, Vec<u32>>,
+        mask: IndexMask,
+        tree: Box<OnceLock<(Bvh, Vec<u32>)>>,
+    },
+}
+
+impl Children {
+    fn split(count: usize) -> Self {
+        Self::Split {
+            items: HashMap::new(),
+            mask: IndexMask::new(count),
+            tree: Box::default(),
+        }
+    }
+
+    fn add(&mut self, parent: u32, id: u32) {
+        match self {
+            Self::All(all) => all[parent as usize].push(id),
+            Self::Split { items, mask, .. } => {
+                mask.insert(parent);
+                items.entry(parent).or_insert_with(|| vec![parent]).push(id);
+            }
+        }
+    }
+
+    #[inline]
+    fn unchanged(&self, id: u32) -> bool {
+        matches!(self, Self::Split {mask, ..} if !mask.contains(id))
+    }
+
+    fn ids<'a>(&'a self, parent: &'a u32) -> &'a [u32] {
+        match self {
+            Self::All(items) => &items[*parent as usize],
+            Self::Split { .. } if self.unchanged(*parent) => std::slice::from_ref(parent),
+            Self::Split { items, .. } => items
+                .get(parent)
+                .map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(parent)),
+        }
+    }
+}
 
 impl MeshModel {
     fn projection_metadata(&self) -> MeshModel {
@@ -98,14 +146,65 @@ impl MeshModel {
         covered: &[bool],
         cancelled: &AtomicBool,
     ) -> Result<(MeshModel, bool), ProjectionApplyError> {
+        if covered.len() != faces.len()
+            || face_colors.len() != faces.len()
+            || !covered.iter().any(|&hit| hit)
+        {
+            return Err(ProjectionApplyError::Invalid(
+                "Invalid or empty projection".into(),
+            ));
+        }
+        self.remap_surface(
+            vertices,
+            faces,
+            parents,
+            Some((face_colors, covered)),
+            &mut [],
+            cancelled,
+        )
+    }
+
+    pub(crate) fn for_brush(
+        &self,
+        surface: &crate::mesh::subdivision::Refined,
+        hits: &mut [GradientHit],
+    ) -> Result<MeshModel, String> {
+        self.remap_surface(
+            &surface.vertices,
+            &surface.faces,
+            &surface.parents,
+            None,
+            hits,
+            &AtomicBool::new(false),
+        )
+        .map(|(mesh, _)| mesh)
+        .map_err(|err| match err {
+            ProjectionApplyError::HistoryBudget => {
+                "Brush refinement exceeds the undo history budget".into()
+            }
+            ProjectionApplyError::Invalid(message) => message,
+        })
+    }
+
+    // Both tools inherit parent state and saved hits. A brush records its own
+    // history entry only after sampling the new surface.
+    fn remap_surface(
+        &self,
+        vertices: &[[f32; 3]],
+        faces: &[[u32; 3]],
+        parents: &[u32],
+        projection: Option<(&[[u8; 4]], &[bool])>,
+        hits: &mut [GradientHit],
+        cancelled: &AtomicBool,
+    ) -> Result<(MeshModel, bool), ProjectionApplyError> {
         use ProjectionApplyError::Invalid;
         let check = || crate::mesh::texture::check_cancelled(cancelled).map_err(Invalid);
         check()?;
         let face_count = faces.len();
-        if self.history.undo_depth() >= self.history.max_depth() {
+        if projection.is_some() && self.history.undo_depth() >= self.history.max_depth() {
             return Err(ProjectionApplyError::HistoryBudget);
         }
-        if [parents.len(), covered.len(), face_colors.len()] != [face_count; 3]
+        if parents.len() != face_count
             || self.face_colors.len() != self.faces.len()
             || self.segment_labels.len() != self.faces.len()
             || !(self.source_material_slots.is_empty()
@@ -120,16 +219,19 @@ impl MeshModel {
                 "Projection topology or per-face state is invalid".into(),
             ));
         }
-        if !covered.iter().any(|&hit| hit) {
-            return Err(Invalid("Projection covers no faces".into()));
-        }
         let mut mesh = self.projection_metadata();
         mesh.vertices = vertices.to_vec();
         mesh.faces = faces.to_vec();
         let reuse_topology = faces == self.faces
             && vertices == self.vertices
             && parents.iter().enumerate().all(|(i, &p)| i == p as usize);
-        let mut children = (!reuse_topology).then(|| vec![Vec::new(); self.faces.len()]);
+        let mut children = (!reuse_topology).then(|| {
+            if projection.is_some() {
+                Children::All(vec![Vec::new(); self.faces.len()])
+            } else {
+                Children::split(self.faces.len())
+            }
+        });
         mesh.face_colors.reserve_exact(face_count);
         mesh.segment_labels.reserve_exact(face_count);
         if !self.source_material_slots.is_empty() {
@@ -145,19 +247,34 @@ impl MeshModel {
             underpaint: Some(Vec::new()),
             gradient_context: None,
         };
-        for (child, &parent) in parents.iter().enumerate() {
+        let start = if projection.is_none() {
+            mesh.face_colors.extend_from_slice(&self.face_colors);
+            mesh.segment_labels.extend_from_slice(&self.segment_labels);
+            mesh.source_material_slots
+                .extend_from_slice(&self.source_material_slots);
+            mesh.paint_sources.clone_from(&self.paint_sources);
+            mesh.texture_paint_blends
+                .clone_from(&self.texture_paint_blends);
+            mesh.projection_faces.clone_from(&self.projection_faces);
+            mesh.gradient_faces.clone_from(&self.gradient_faces);
+            self.faces.len()
+        } else {
+            0
+        };
+        for (child, &parent) in parents.iter().enumerate().skip(start) {
             if child % 1024 == 0 {
                 check()?;
             }
             let id = child as u32;
             let original = self.face_colors[parent as usize];
-            let hit = covered[child];
+            let color =
+                projection.and_then(|(colors, covered)| covered[child].then(|| colors[child]));
+            let hit = color.is_some();
             let was_owned = self.projection_faces.contains(&parent);
             if let Some(children) = &mut children {
-                children[parent as usize].push(id);
+                children.add(parent, id);
             }
-            mesh.face_colors
-                .push(if hit { face_colors[child] } else { original });
+            mesh.face_colors.push(color.unwrap_or(original));
             mesh.segment_labels
                 .push(self.segment_labels[parent as usize]);
             if let Some(&slot) = self.source_material_slots.get(parent as usize) {
@@ -193,104 +310,33 @@ impl MeshModel {
                 }
             }
         }
-        if children
-            .as_ref()
-            .is_some_and(|values| values.iter().any(Vec::is_empty))
-        {
+        if matches!(&children, Some(Children::All(all)) if all.iter().any(Vec::is_empty)) {
             return Err(Invalid("Projection dropped a parent face".into()));
         }
-        let mut undo = Vec::with_capacity(self.history.undo_depth() + 1);
-        let mut wire_bytes = 8 + entry_wire_len(&action);
-        let tree = OnceLock::new();
-        for old in self.history.applied_entries() {
-            check()?;
-            let Some(children) = &children else {
-                let entry = old.as_raw();
-                wire_bytes += entry_wire_len(&entry);
-                if wire_bytes > MAX_PERSISTED_HISTORY_BYTES {
-                    return Err(ProjectionApplyError::HistoryBudget);
-                }
-                undo.push(entry);
-                continue;
-            };
-            let count = |face: u32| children[face as usize].len();
-            let expanded_colors: usize = old.colors.iter().map(|&(f, _)| count(f)).sum();
-            let expanded_labels: usize = old.labels.iter().map(|&(f, _)| count(f)).sum();
-            let expanded_gradients: usize = old.gradients.iter().map(|&(f, _)| count(f)).sum();
-            let expanded_toggles: usize = old.projection_toggles.iter().map(|&f| count(f)).sum();
-            // Check the payload before allocating. Even a small source entry can
-            // expand thousands of times when all its recorded faces are coarse.
-            let brush_count = old
-                .underpaint
-                .iter()
-                .flatten()
-                .map(|(f, _)| count(*f))
-                .sum();
-            let brush_bytes: usize = old
-                .underpaint
-                .iter()
-                .flatten()
-                .map(|(f, value)| count(*f) * underpaint_wire_len(value))
-                .sum();
-            let payload = brush_bytes
-                + expanded_colors * 8
-                + expanded_labels * 8
-                + expanded_gradients * GRADIENT_RECORD_BYTES
-                + expanded_toggles * 4;
-            if wire_bytes + payload > MAX_PERSISTED_HISTORY_BYTES {
-                return Err(ProjectionApplyError::HistoryBudget);
-            }
-            let mut entry = RawEntry {
-                underpaint: old
-                    .underpaint
-                    .as_ref()
-                    .map(|v| expand(v, children, brush_count)),
-                kind: old.kind,
-                stroke_id: old.stroke_id,
-                colors: expand(&old.colors, children, expanded_colors),
-                labels: expand(&old.labels, children, expanded_labels),
-                gradients: expand(&old.gradients, children, expanded_gradients),
-                projection_toggles: old
-                    .projection_toggles
-                    .iter()
-                    .flat_map(|&f| children[f as usize].iter().copied())
-                    .collect(),
-                gradient_context: old.gradient_context.clone(),
-            };
-            if let Some(context) = &mut entry.gradient_context {
-                for hit in &mut context.points {
-                    check()?;
-                    hit.face_id = child_at_hit(*hit, &mesh, parents, children, &tree)?;
-                }
-            }
-            wire_bytes += entry_wire_len(&entry);
-            if wire_bytes > MAX_PERSISTED_HISTORY_BYTES {
-                return Err(ProjectionApplyError::HistoryBudget);
-            }
-            undo.push(entry);
-        }
-        undo.push(action);
-        if !can_persist_undo_states(
-            &undo,
+        mesh.history = remap_history(
+            &self.history,
             &mesh,
-            self.history.byte_budget(),
-            wire_bytes,
-            MAX_PERSISTED_HISTORY_BYTES,
+            parents,
+            children.as_ref(),
+            projection.map(|_| action),
+            hits,
             cancelled,
-        )? {
-            return Err(ProjectionApplyError::HistoryBudget);
-        }
-        mesh.history = self
-            .history
-            .projection_history(undo)
-            .ok_or(ProjectionApplyError::HistoryBudget)?;
-        if reuse_topology {
+        )?;
+        if projection.is_none() {
+            mesh.segments.clone_from(&self.segments);
+            for &parent in &parents[start..] {
+                if let Some(segment) = mesh.segments.get_mut(&self.segment_labels[parent as usize])
+                {
+                    segment.face_count += 1;
+                }
+            }
+        } else if reuse_topology {
             mesh.segments.clone_from(&self.segments);
         } else if !self.segments.is_empty() {
             mesh.rebuild_segments();
         }
         check()?;
-        if !reuse_topology {
+        if !reuse_topology && projection.is_some() {
             mesh.compute_normals();
             mesh.compute_bbox();
             mesh.build_projection_indices_cancellable(check)?;
@@ -328,6 +374,153 @@ impl MeshModel {
         std::mem::swap(&mut self.face_adjacency, &mut prior.face_adjacency);
         self.vertex_incidence = std::mem::take(&mut prior.vertex_incidence);
     }
+}
+
+fn remap_history(
+    history: &History,
+    mesh: &MeshModel,
+    parents: &[u32],
+    children: Option<&Children>,
+    action: Option<RawEntry>,
+    hits: &mut [GradientHit],
+    cancelled: &AtomicBool,
+) -> Result<History, ProjectionApplyError> {
+    let check =
+        || crate::mesh::texture::check_cancelled(cancelled).map_err(ProjectionApplyError::Invalid);
+    let mut undo = Vec::with_capacity(history.undo_depth() + 1);
+    let mut wire_bytes = 8 + action.as_ref().map_or(0, entry_wire_len);
+    let tree = OnceLock::new();
+    if let Some(children) = children {
+        for hit in hits {
+            hit.face_id = child_at_hit(*hit, mesh, parents, children, &tree)?;
+        }
+    }
+    for old in history.applied_entries() {
+        check()?;
+        let Some(children) = children else {
+            let entry = old.as_raw();
+            wire_bytes += entry_wire_len(&entry);
+            if wire_bytes > MAX_PERSISTED_HISTORY_BYTES {
+                return Err(ProjectionApplyError::HistoryBudget);
+            }
+            undo.push(entry);
+            continue;
+        };
+        let count = |face: u32| children.ids(&face).len();
+        let expanded_colors: usize = old.colors.iter().map(|&(f, _)| count(f)).sum();
+        let expanded_labels: usize = old.labels.iter().map(|&(f, _)| count(f)).sum();
+        let expanded_gradients: usize = old.gradients.iter().map(|&(f, _)| count(f)).sum();
+        let expanded_toggles: usize = old.projection_toggles.iter().map(|&f| count(f)).sum();
+        // Check the payload before allocating. Even a small source entry can
+        // expand thousands of times when all its recorded faces are coarse.
+        let brush_count = old
+            .underpaint
+            .iter()
+            .flatten()
+            .map(|(f, _)| count(*f))
+            .sum();
+        let brush_bytes: usize = old
+            .underpaint
+            .iter()
+            .flatten()
+            .map(|(f, value)| count(*f) * underpaint_wire_len(value))
+            .sum();
+        let payload = brush_bytes
+            + expanded_colors * 8
+            + expanded_labels * 8
+            + expanded_gradients * GRADIENT_RECORD_BYTES
+            + expanded_toggles * 4;
+        if wire_bytes + payload > MAX_PERSISTED_HISTORY_BYTES {
+            return Err(ProjectionApplyError::HistoryBudget);
+        }
+        let mut entry = RawEntry {
+            underpaint: old
+                .underpaint
+                .as_ref()
+                .map(|v| expand(v, children, brush_count)),
+            kind: old.kind,
+            stroke_id: old.stroke_id,
+            colors: expand(&old.colors, children, expanded_colors),
+            labels: expand(&old.labels, children, expanded_labels),
+            gradients: expand(&old.gradients, children, expanded_gradients),
+            projection_toggles: old
+                .projection_toggles
+                .iter()
+                .flat_map(|f| children.ids(f).iter().copied())
+                .collect(),
+            gradient_context: old.gradient_context.clone(),
+        };
+        if let Some(context) = &mut entry.gradient_context {
+            for hit in &mut context.points {
+                check()?;
+                hit.face_id = child_at_hit(*hit, mesh, parents, children, &tree)?;
+            }
+        }
+        wire_bytes += entry_wire_len(&entry);
+        if wire_bytes > MAX_PERSISTED_HISTORY_BYTES {
+            return Err(ProjectionApplyError::HistoryBudget);
+        }
+        undo.push(entry);
+    }
+    if let Some(action) = action {
+        undo.push(action);
+    }
+    if !can_persist_undo_states(
+        &undo,
+        mesh,
+        history.byte_budget(),
+        wire_bytes,
+        MAX_PERSISTED_HISTORY_BYTES,
+        cancelled,
+    )? {
+        return Err(ProjectionApplyError::HistoryBudget);
+    }
+    history
+        .projection_history(undo)
+        .ok_or(ProjectionApplyError::HistoryBudget)
+}
+
+pub(super) struct BrushChildren(Children);
+
+/// Remap the current stroke first. A no-op never expands the undo stack.
+pub(super) fn map_brush_hits(
+    mesh: &MeshModel,
+    parents: &[u32],
+    hits: &mut [GradientHit],
+) -> Result<BrushChildren, String> {
+    let start = mesh.faces.len() - parents.len();
+    let mut children = Children::split(start);
+    for (index, &id) in parents.iter().enumerate() {
+        children.add(id, (start + index) as u32);
+    }
+    let tree = OnceLock::new();
+    for hit in hits {
+        hit.face_id = child_at_hit(*hit, mesh, parents, &children, &tree)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(BrushChildren(children))
+}
+
+pub(super) fn split_history(
+    mesh: &MeshModel,
+    parents: &[u32],
+    children: &BrushChildren,
+) -> Result<History, String> {
+    remap_history(
+        &mesh.history,
+        mesh,
+        parents,
+        Some(&children.0),
+        None,
+        &mut [],
+        &AtomicBool::new(false),
+    )
+    .map_err(|err| match err {
+        ProjectionApplyError::HistoryBudget => {
+            "Brush refinement exceeds the undo history budget".into()
+        }
+        ProjectionApplyError::Invalid(message) => message,
+    })
 }
 
 // Undo moves live gradient and brush records into redo. Check every reachable
@@ -423,15 +616,21 @@ fn can_persist_undo_states(
     Ok(true)
 }
 
-fn expand<T: Copy>(records: &[(u32, T)], children: &[Vec<u32>], count: usize) -> Vec<(u32, T)> {
-    let mut result = Vec::with_capacity(count);
-    for &(parent, value) in records {
-        result.extend(
-            children[parent as usize]
-                .iter()
-                .map(|&child| (child, value)),
-        );
+fn expand<T: Copy>(records: &[(u32, T)], children: &Children, count: usize) -> Vec<(u32, T)> {
+    if count == records.len() && matches!(children, Children::Split { .. }) {
+        return records.to_vec();
     }
+    let mut result = Vec::with_capacity(count);
+    let mut start = 0;
+    for (i, &(parent, value)) in records.iter().enumerate() {
+        if children.unchanged(parent) {
+            continue;
+        }
+        result.extend_from_slice(&records[start..i]);
+        start = i + 1;
+        result.extend(children.ids(&parent).iter().map(|&child| (child, value)));
+    }
+    result.extend_from_slice(&records[start..]);
     result
 }
 
@@ -439,38 +638,64 @@ fn child_at_hit(
     hit: GradientHit,
     mesh: &MeshModel,
     parents: &[u32],
-    children: &[Vec<u32>],
-    tree: &OnceLock<Bvh>,
+    children: &Children,
+    tree: &OnceLock<(Bvh, Vec<u32>)>,
 ) -> Result<u32, ProjectionApplyError> {
+    let tree = match children {
+        Children::All(_) => tree,
+        Children::Split { tree, .. } => tree.as_ref(),
+    };
     let parent = hit.face_id;
-    let own = &children[parent as usize];
+    let own = children.ids(&parent);
     if own.len() == 1 {
         return Ok(own[0]);
     }
     let contains = |id: u32| hit_point(mesh, GradientHit { face_id: id, ..hit }).is_ok();
-    let found = if own.len() <= 32 {
-        own.iter().copied().find(|&id| contains(id))
-    } else {
-        let tree = tree.get_or_init(|| {
-            Bvh::from_iter(
-                Default::default(),
-                mesh.faces
-                    .iter()
-                    .map(|face| {
-                        Aabb::from_points(
-                            face.map(|v| Vector::from_array(mesh.vertices[v as usize])),
+    let found =
+        if own.len() <= 32 || (matches!(children, Children::Split { .. }) && own.len() < 1024) {
+            own.iter().copied().find(|&id| contains(id))
+        } else {
+            let (bvh, ids) = tree.get_or_init(|| {
+                // For a fine stroke only index the children of replaced triangles.
+                let ids: Vec<u32> = match children {
+                    Children::Split { items, .. } => items.values().flatten().copied().collect(),
+                    Children::All(_) => Vec::new(),
+                };
+                let len = if ids.is_empty() {
+                    mesh.faces.len()
+                } else {
+                    ids.len()
+                };
+                let bvh = Bvh::from_iter(
+                    Default::default(),
+                    (0..len).map(|i| {
+                        let id = ids.get(i).copied().unwrap_or(i as u32);
+                        (
+                            i,
+                            Aabb::from_points(
+                                mesh.faces[id as usize]
+                                    .map(|v| Vector::from_array(mesh.vertices[v as usize])),
+                            ),
                         )
-                    })
-                    .enumerate(),
-            )
-        });
-        let pt = Vector::from_array(hit.point);
-        let margin = 1.0e-5 + pt.abs().max_element() * f32::EPSILON * 4.;
-        let query = Aabb::new(pt - Vector::splat(margin), pt + Vector::splat(margin));
-        tree.intersect_aabb(&query)
-            .filter(|&id| parents[id as usize] == parent && contains(id))
-            .min()
-    };
+                    }),
+                );
+                (bvh, ids)
+            });
+            let pt = Vector::from_array(hit.point);
+            let margin = 1.0e-5 + pt.abs().max_element() * f32::EPSILON * 4.;
+            let query = Aabb::new(pt - Vector::splat(margin), pt + Vector::splat(margin));
+            bvh.intersect_aabb(&query)
+                .map(|i| ids.get(i as usize).copied().unwrap_or(i))
+                .filter(|&id| {
+                    let same = if ids.is_empty() {
+                        parents[id as usize] == parent
+                    } else {
+                        own.binary_search(&id).is_ok()
+                    };
+                    same && contains(id)
+                })
+                .min()
+        };
     found.ok_or_else(|| {
         ProjectionApplyError::Invalid(
             "Cannot locate saved gradient hit on subdivided surface".into(),

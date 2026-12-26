@@ -1,3 +1,5 @@
+mod brush_indices;
+mod brush_patch;
 mod projected;
 pub use projected::ProjectionApplyError;
 
@@ -709,7 +711,11 @@ impl MeshModel {
     /// Compute face normals
     pub fn compute_normals(&mut self) {
         self.vertex_incidence.take();
-        self.normals = self
+        self.normals = self.face_normals().collect();
+    }
+
+    pub(crate) fn face_normals(&self) -> impl ExactSizeIterator<Item = [f32; 3]> + '_ {
+        self
             .faces
             .iter()
             .map(|face| {
@@ -730,7 +736,6 @@ impl MeshModel {
                     [0.0, 0.0, 1.0]
                 }
             })
-            .collect();
     }
 
     /// Compute bounding box
@@ -1051,6 +1056,22 @@ impl MeshModel {
             return;
         }
         let ramp_id = intern_gradient_ramp(&mut self.gradient_ramps, &context.stops);
+        if std::env::var_os("CYM_GRADIENT_REFERENCE").is_none()
+            && !self.tracks_projection_edits()
+            && updates.windows(2).all(|w| w[0].0 < w[1].0)
+        {
+            let mut colors = Vec::with_capacity(updates.len());
+            let mut samples = Vec::new();
+            for &(face, sample) in updates {
+                let color = &mut self.face_colors[face as usize];
+                colors.push((face, std::mem::replace(color, sample.rgba())));
+                if let Some(prev) = self.gradient_faces.insert(face, GradientSample { ramp_id, ..sample }) {
+                    samples.push((face, prev));
+                }
+            }
+            self.history.record_gradient(colors, samples, context);
+            return;
+        }
         self.record_paint_edit_with_context(
             context.kind(),
             None,
@@ -1392,15 +1413,6 @@ impl MeshModel {
             .face_kdtree
             .within_unsorted::<kiddo::SquaredEuclidean>(point, widened * widened);
         results.iter().map(|item| item.item as u32).collect()
-    }
-
-    /// Account for the whole mesh when a paint query falls back to a linear scan.
-    pub(crate) fn face_radius_scan_cost(&self) -> usize {
-        if self.face_kdtree_degraded {
-            self.faces.len()
-        } else {
-            0
-        }
     }
 
     /// Face indices of the K nearest face centers to `point` (candidate set

@@ -1,3 +1,4 @@
+import { WorkspaceIcon } from "./WorkspaceIcon";
 import { useEffect } from "react";
 import { useAppStore } from "../store/appStore";
 import { useT } from "../i18n";
@@ -37,7 +38,7 @@ export function ImportErrorDialog() {
       >
         <div style={styles.titleRow}>
           <span style={styles.icon} aria-hidden>
-            ⚠️
+            <WorkspaceIcon name="warning" size={20} />
           </span>
           <div style={styles.header}>{t("dialog.importFailedTitle")}</div>
         </div>

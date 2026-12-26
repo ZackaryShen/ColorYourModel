@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { SegmentsPanel } from "./SegmentsPanel";
+import { Toolbar } from "./Toolbar";
 import { useAppStore } from "../../store/appStore";
 
 // ── Tauri `invoke` mock with call capture (same pattern as SeedPanel) ──
@@ -17,6 +17,7 @@ const { mockInvoke, calls } = vi.hoisted(() => {
   return { mockInvoke, calls };
 });
 
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 
 const resetStore = () => {
@@ -44,12 +45,13 @@ beforeEach(() => {
 // Promise bypassed the sync guard and the reset ran unasked. The flow must
 // go through the in-app ResetConfirmDialog (phase contract in
 // utils/resetGate); these tests deliberately do NOT mock window.confirm.
-describe("SegmentsPanel.onResetSegmentation — issue #28 in-app confirm", () => {
+describe("Toolbar whole-plate reset — issue #28 in-app confirm", () => {
   it("点「重置」 → 先弹应用内确认框，确认后才调 reset_segmentation", async () => {
     const user = userEvent.setup();
-    render(<SegmentsPanel />);
+    render(<Toolbar onProjection={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "分区工具" }));
 
-    await user.click(screen.getByRole("button", { name: "重置" }));
+    await user.click(screen.getByRole("button", { name: "重置分区" }));
 
     // The click itself must not wipe anything — the dialog gates it.
     expect(calls.some((c) => c.cmd === "reset_segmentation")).toBe(false);
@@ -67,9 +69,10 @@ describe("SegmentsPanel.onResetSegmentation — issue #28 in-app confirm", () =>
 
   it("取消确认 → 不发任何命令，对话框关闭", async () => {
     const user = userEvent.setup();
-    render(<SegmentsPanel />);
+    render(<Toolbar onProjection={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "分区工具" }));
 
-    await user.click(screen.getByRole("button", { name: "重置" }));
+    await user.click(screen.getByRole("button", { name: "重置分区" }));
     expect(screen.getByText("清空所有分区")).toBeTruthy();
 
     await user.click(screen.getByRole("button", { name: "取消" }));
@@ -92,8 +95,9 @@ describe("SegmentsPanel.onResetSegmentation — issue #28 in-app confirm", () =>
     });
 
     try {
-      render(<SegmentsPanel />);
-      await user.click(screen.getByRole("button", { name: "重置" }));
+      render(<Toolbar onProjection={vi.fn()} />);
+      await user.click(screen.getByRole("button", { name: "分区工具" }));
+      await user.click(screen.getByRole("button", { name: "重置分区" }));
       await user.click(screen.getByRole("button", { name: "确认清空" }));
 
       // The settled transition fires in the finally branch regardless of
@@ -107,4 +111,28 @@ describe("SegmentsPanel.onResetSegmentation — issue #28 in-app confirm", () =>
       mockInvoke.mockImplementation(prevImpl);
     }
   });
+});
+
+it("applies reset after the last queued gradient and clears its saved guide", async () => {
+  const { registerHistoryScheduler } = await import("../../hooks/useHistory");
+  const user = userEvent.setup();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release=resolve; });
+  const off = registerHistoryScheduler(async action => { await gate; await action(); });
+  try {
+    render(<Toolbar onProjection={vi.fn()}/>);
+    await user.click(screen.getByRole("button",{name:"分区工具"}));
+    await user.click(screen.getByRole("button",{name:"重置分区"}));
+    await user.click(screen.getByRole("button",{name:"确认清空"}));
+    expect(calls.filter(c=>c.cmd==="reset_segmentation")).toHaveLength(0);
+    useAppStore.setState({hasGradientPaint:true,showSavedGradientGuide:true});
+    release();
+    await waitFor(()=>expect(calls.filter(c=>c.cmd==="reset_segmentation")).toHaveLength(1));
+    await waitFor(()=>expect(useAppStore.getState()).toMatchObject({
+      hasGradientPaint:false,gradientContext:null,showSavedGradientGuide:false,
+    }));
+  } finally {
+    release();
+    off();
+  }
 });

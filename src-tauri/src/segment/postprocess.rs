@@ -202,10 +202,32 @@ pub(crate) fn split_connected_components(
     labels: &[u32],
     crease: Option<(&[[f32; 3]], f32)>,
 ) -> Vec<u32> {
+    split_from_faces(mesh, labels, crease, 0..mesh.faces.len())
+}
+
+// With a single target label the walk cannot enter another region. Use the
+// original graph and face order so concave/convex crease tests stay identical.
+pub(crate) fn split_from_faces(
+    mesh: &MeshModel,
+    labels: &[u32],
+    crease: Option<(&[[f32; 3]], f32)>,
+    starts: impl IntoIterator<Item = usize>,
+) -> Vec<u32> {
+    split_while(mesh, labels, crease, starts, || false).expect("uninterrupted split")
+}
+
+pub(crate) fn split_while(
+    mesh: &MeshModel,
+    labels: &[u32],
+    crease: Option<(&[[f32; 3]], f32)>,
+    starts: impl IntoIterator<Item = usize>,
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<u32>> {
+    let mut processed = 0;
     let n = mesh.faces.len();
     let mut out = vec![u32::MAX; n];
     let mut next = 0u32;
-    for start in 0..n {
+    for start in starts {
         if out[start] != u32::MAX {
             continue;
         }
@@ -213,6 +235,10 @@ pub(crate) fn split_connected_components(
         let mut q = vec![start as u32];
         out[start] = next;
         while let Some(cur) = q.pop() {
+            if processed & 1023 == 0 && cancelled() {
+                return None;
+            }
+            processed += 1;
             let node = petgraph::graph::NodeIndex::new(cur as usize);
             for edge in mesh.face_adjacency.edges(node) {
                 let nb = if edge.source() == node {
@@ -235,7 +261,7 @@ pub(crate) fn split_connected_components(
         }
         next += 1;
     }
-    out
+    Some(out)
 }
 
 /// Signed crease strength (in degrees) across the shared edge of two adjacent

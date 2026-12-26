@@ -35,33 +35,16 @@ pub struct ResegmentResult {
     pub region_count: u32,
 }
 
-/// Re-run `algorithm` on the faces of `label` only, replacing that region with
-/// the resulting sub-regions.
-pub fn resegment_region(
-    mesh: &mut MeshModel,
-    label: u32,
-    algorithm: &SegmentationAlgorithm,
-    progress: &ProgressFn,
-) -> Result<ResegmentResult, String> {
-    if !mesh.segments.contains_key(&label) {
-        return Err(format!("Segment {} does not exist", label));
-    }
-
-    // 1. Collect the faces of the target region.
-    let region_faces: Vec<u32> = (0..mesh.segment_labels.len() as u32)
-        .filter(|&i| mesh.segment_labels[i as usize] == label)
-        .collect();
-    if region_faces.is_empty() {
-        return Err(format!("Segment {} has no faces", label));
-    }
-
+/// Copy only geometry in the selected region. The preview can release the
+/// plate lock before building adjacency and running the chosen algorithm.
+pub(crate) fn region_geometry(mesh: &MeshModel, region_faces: &[u32]) -> MeshModel {
     // 2. Build a sub-mesh containing only those faces (and their vertices).
     //    Vertex indices are re-numbered into the compact sub-mesh; global
     //    coordinates are preserved so geometric algorithms behave identically.
     let mut old_to_new: HashMap<u32, u32> = HashMap::new();
     let mut new_vertices: Vec<[f32; 3]> = Vec::with_capacity(region_faces.len());
     let mut new_faces: Vec<[u32; 3]> = Vec::with_capacity(region_faces.len());
-    for &f in &region_faces {
+    for &f in region_faces {
         let tri = mesh.faces[f as usize];
         let mut new_tri = [0u32; 3];
         for (slot, &v) in tri.iter().enumerate() {
@@ -82,12 +65,23 @@ pub fn resegment_region(
     sub.vertices = new_vertices;
     sub.faces = new_faces;
     sub.segment_labels = vec![0u32; region_faces.len()];
-    sub.compute_normals();
-    sub.build_adjacency();
+    sub
+}
 
+pub(crate) fn classify_region(
+    sub: &mut MeshModel,
+    algorithm: &SegmentationAlgorithm,
+    progress: &ProgressFn,
+    checkpoint: impl Fn() -> Result<(), String>,
+) -> Result<u32, String> {
+    sub.compute_normals();
+    checkpoint()?;
+    sub.build_adjacency();
+    checkpoint()?;
     // 3. Run the chosen algorithm on the sub-mesh only. `preserve_manual` is
     //    false because the sub-mesh is a single region (label 0).
-    let _ = run_segmentation(&mut sub, algorithm, false, progress);
+    let _ = run_segmentation(sub, algorithm, false, progress);
+    checkpoint()?;
 
     // 4. Count distinct sub-labels produced (labels are 0-based and contiguous).
     let mut max_sub = 0u32;
@@ -102,6 +96,32 @@ pub fn resegment_region(
             "no further subdivision produced (the region stays whole)".to_string(),
         );
     }
+
+    Ok(k)
+}
+
+/// Re-run `algorithm` on the faces of `label` only, replacing that region with
+/// the resulting sub-regions.
+pub fn resegment_region(
+    mesh: &mut MeshModel,
+    label: u32,
+    algorithm: &SegmentationAlgorithm,
+    progress: &ProgressFn,
+) -> Result<ResegmentResult, String> {
+    if !mesh.segments.contains_key(&label) {
+        return Err(format!("Segment {} does not exist", label));
+    }
+
+    // 1. Collect the faces of the target region.
+    let region_faces: Vec<u32> = (0..mesh.segment_labels.len() as u32)
+        .filter(|&i| mesh.segment_labels[i as usize] == label)
+        .collect();
+    if region_faces.is_empty() {
+        return Err(format!("Segment {} has no faces", label));
+    }
+
+    let mut sub = region_geometry(mesh, &region_faces);
+    let k = classify_region(&mut sub, algorithm, progress, || Ok(()))?;
 
     // 5. Allocate one fresh manual label per sub-region. Allocating through
     //    `alloc_manual_label` keeps the new labels unique and clear of the

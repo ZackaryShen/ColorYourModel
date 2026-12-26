@@ -10,7 +10,7 @@
 
 The 3D-printing community is full of "white models" — single-colour STL files that are just a pile of unstructured triangles, with no "regions" and no colour. Colouring such a model in a slicer means clicking thousands of tiny triangles one by one — hopeless for anything detailed.
 
-**ColorYourModel (CYM) turns that into a few clicks**: it first segments the mesh into meaningful regions (helmet, skin, base…), you paint region by region, and the final export is a standards-compliant 3MF carrying per-region colours — the slicer (Snapmaker Orca / OrcaSlicer) opens it as a fully configured multi-material job, no manual filament mapping.
+**ColorYourModel (CYM)** divides the mesh into numbered regions based on surface geometry. Pick a colour, click a region and export the coloured 3MF. Check the filament assignments in your slicer.
 
 | Good fit | Poor fit |
 |----------|----------|
@@ -32,11 +32,11 @@ flowchart LR
 
 ## Interface overview
 
-The window has five parts: the **left toolbar** (import/export, 10 tools, undo/redo), the **viewport** (the 3D model), the **right panels** (Regions, Brush Settings, Color), the **bottom status bar** (hints / tool / face count / language / theme), plus a **shortcut hint bar** along the bottom edge of the viewport.
+Choose a tool on the **left**, adjust its settings **above the model** and pick colours from the **bottom palette**. The right side shows regions and history. File actions, undo, redo and export are at the top. The status bar shows hints and the face count.
 
 ![CYM interface after importing a white model](../../../samples/manual/01-interface.png)
 
-*The interface after import: left toolbar, viewport (a 500K-face cartoon white model), the three right-hand panels (Regions / Brush Settings / Color), and the status bar.*
+*Import example from an earlier release. Some panels in these screenshots have since moved.*
 
 ## 0. Top menu bar (new in v0.1.1)
 
@@ -48,12 +48,12 @@ A classic three-menu bar now sits at the top of the window:
 
 ## 1. Importing a model
 
-1. Click the **📂** button (top-left) and pick a model file.
-2. A large model (1.5M faces) loads in ~3–4 seconds behind a progress bar; the status bar shows the total face count when done.
+1. Choose Import model on the welcome screen or in the File menu. Use `⌘O` on Mac or `Ctrl+O` on Windows and Linux to open the picker.
+2. After import, check the total face count in the status bar.
 
 You can also drop one file onto the window. Drops use the same import and progress feedback as the file picker. Each mesh opens as a new plate. Opening a 3MF loads its project, with a confirmation when it would replace your current work.
 
-Import is the whole load — **the model comes in with no regions** (one big region). That is deliberate: the model is browsable immediately, and segmentation is something you start explicitly in section 4. You can already paint right away — Fill's normal click works radius-bounded without regions.
+You can inspect and paint a plain model immediately. Some files already contain regions. To divide the model again, follow section 4.
 
 **About formats**:
 
@@ -62,7 +62,7 @@ Import is the whole load — **the model comes in with no regions** (one big reg
 
 ## 2. Brushes and shortcuts
 
-The 10 tools in the left toolbar are **mutually exclusive** (the active one gets a blue outline). Hover any button for a Chinese tooltip; brush, spray and smart brush also show their live radius and strength there.
+Only one tool is active at a time. Hover over a button for a hint. Tools with keyboard shortcuts show the key beside their name.
 
 | Icon | Tool | Behaviour | Notes |
 |------|------|-----------|-------|
@@ -75,38 +75,48 @@ The 10 tools in the left toolbar are **mutually exclusive** (the active one gets
 | 🧹 | Eraser | Strips colour back to the default base | Affected by radius only — the strength slider does nothing here (erase is a hard reset, no falloff) |
 | ✂️ | Segment brush | Drag across faces, release to create a new region | The primary manual segmentation tool; good for patching fuse results |
 | 📍 | Lasso | Click vertices to enclose an area, close at the start point (cyan snap hint) | The boundary follows the surface shortest path, hugging the geometry; see section 4 |
-| 🌱 | Seed | Drop seed points, driven from the Seed panel | See section 4 |
+| 🌱 | Seed | Use automatic fusion or place seeds for manual growth | See section 4 |
 
-**Brush Settings** (right panel): **Radius** 0.5–200 mm, **Strength** 10%–100%, **Falloff** (Smooth / Linear / Step — note "Step" actually paints about half the shown radius), **Shading** (Flat = exact WYSIWYG colour; Shaded = keeps form lighting so you can read the shape).
+**Brush radius** appears above the model. Drag the slider or click the number and enter 0.5–200 mm with up to two decimal places. In the field, ↑ and ↓ adjust it by 0.1 mm. Enter confirms and Esc restores the previous value. If the number is invalid, clicking the model asks you to correct it before painting. For a solid brush, use **Parameters** to adjust strength and falloff.
 
-**Color panel** (right): current-colour swatch + HEX + the system colour picker (any colour), plus the **AMS palette** of 15 common colours. Palette slots map to filament slots at export time (section 5).
+The **bottom palette** shows the current colour, its hex value and AMS swatches. Click the arrow to fold or expand it. Verify the filament mapping at export (section 5).
 
-**Used colours** (colour panel, under the AMS palette): every colour actually present on the model, most-used first. Hover for `#hex · faces · regions`; **click to set it as the current colour** — brush/fill can use it immediately, so reusing a colour mixed many operations ago no longer means digging through history or retyping HEX. The list refreshes after paint/fill/undo/redo (250 ms debounce); the never-painted default grey appears as its own dashed-border swatch. Hidden until the model has at least one custom colour.Hovering a swatch also draws an outline around every face carrying that colour on the model — across regions — so you can see where it lives before picking it.
+Open **Used colours** in the palette to see the colours, face counts and region counts on the model. Hover to locate a colour or click to use it again.
 
-**Replace colour** (colour panel, under the used colours, #29): one click replaces EVERY region that used a colour. Click the **From** swatch to pick a source (from the used-colours list or the current colour), the **To** swatch for a target (used colours + AMS palette + current colour) — the colour is the lookup key, and every region carrying it is swapped in one go, nothing missed. Before applying you get a live dry-run count — "Will change 12,483 faces · 3 region(s) from #8B4513 to #FF0000" — and an explicit **Apply** button; **one Ctrl+Z restores it all**, Ctrl+Y re-applies. Two guard rails: identical source/target disables the button, and the unpainted default grey is refused as a source (it would silently repaint every untouched face). Colours only — regions, names and labels are untouched, and what you see is what exports.
+**Replace colour** (bottom palette → colour management): one click replaces EVERY region that used a colour. Click the **From** swatch to pick a source (from the used-colours list or the current colour), the **To** swatch for a target (used colours + AMS palette + current colour) — the colour is the lookup key, and every region carrying it is swapped in one go, nothing missed. Before applying you get a live dry-run count — "Will change 12,483 faces · 3 region(s) from #8B4513 to #FF0000" — and an explicit **Apply** button; **one Ctrl+Z restores it all**, Ctrl+Y re-applies. Two guard rails: identical source/target disables the button, and the unpainted default grey is refused as a source (it would silently repaint every untouched face). Colours only — regions, names and labels are untouched, and what you see is what exports.
+
+### Gradients and previews
+
+Select Brush or Fill and enable Gradient. Click the gradient strip in the bottom palette to edit two to eight stops. Pick a swatch and click **+** to append it. Use the chevron to collapse the palette.
+
+Drag with Brush to follow a path or with Fill to set a direction. The ring shows the radius at the surface. A dashed line on a wide stroke marks an approximate preview. The result may differ around narrow gaps and folds. Release before undoing. You can paint the next stroke immediately. Save and export wait for pending edits.
+
+Choose **Display settings → Render quality → Eco** to reduce preview work. Choose **Preferences → Interface motion → Off** to skip transitions. Both preserve saved colours.
+
+With View, hold `⌘` on macOS or `Ctrl` on Windows and Linux to select multiple regions on the model. Press `H` to hide or reveal them and `Esc` to clear the selection. In Image projection, use **Inspect source image** to zoom by double-clicking, drag to pan, press `0` to reset and `Esc` to return.
 
 ### Undo / redo
 
-Painting, erasing, manual regions and lasso all share one undo timeline (managed by the backend): **Ctrl+Z** undo, **Ctrl+Y** or **Ctrl+Shift+Z** redo, or the ↶ / ↷ toolbar buttons. One whole drag stroke is one entry — never dozens. Note that **🗑 Reset partition and Reset are NOT undoable** (both first ask through an in-app confirmation dialog — Cancel touches nothing).
+Painting, erasing, manual segmentation and lasso share one history. A drag counts as one step. Release before undoing and any pending strokes finish first. **Resetting regions clears paint and history. Save first.**
 
-**History panel** (View → History panel): lists every operation Photoshop-style — "Original state" on top, then each operation in order (icon + name + touched-face count). The current state is highlighted; clicking a row ABOVE it jumps straight back, clicking a greyed row BELOW re-applies up to there — **one click lands on that exact state**, no Ctrl+Z mashing. The header shows the retained depth and memory (e.g. "Step 12 / 50 · 3.4 MB"): the backend keeps at most 50 steps / 256 MB and silently evicts the oldest, so the panel tells you how much room is left. Loading a new model resets the panel together with the timeline.
+Open **History** on the right to review the steps. Select an earlier step to go back or a later one to redo it.
 
-### Shortcut table (every shortcut in this release)
+### Common shortcuts
 
 | Keys | Context | Action |
 |------|---------|--------|
-| `Alt` (hold) | Any tool active | Temporarily rotate the camera (release returns to the tool) |
-| `Ctrl+Wheel` | Brush/spray/smart/eraser hovering the model | Resize the brush (0.5–200 mm), live in the status bar |
-| `Ctrl+Z` | Global (except while typing) | Undo; with the lasso, pops the last point while a loop is open |
-| `Ctrl+Y` / `Ctrl+Shift+Z` | Global | Redo (no per-point redo for open lasso loops) |
+| Hold `⌥` or `Alt` | While using a tool | Orbit temporarily. Release to resume the tool. |
+| `⌃` or `Ctrl` + wheel | Over the model | Resize the brush. On Mac use Control. |
+| `⌘Z` / `Ctrl+Z` | Outside text fields | Undo. With an open lasso, remove the last point first. |
+| `⇧⌘Z` / `Ctrl+Y` / `Ctrl+Shift+Z` | macOS / Windows / Linux | Redo |
 | `Backspace` | Lasso tool | Remove the last placed point |
 | `Esc` | Lasso tool | Cancel the open loop |
 | `Enter` | Lasso tool | Close the region (at least 3 points) |
-| `Esc` / `Backspace` | Seed tool | Clear all placed seeds and exit eraser mode |
-| `Esc` | Seed panel open | Closes the panel **and clears all placed seeds**, returning to the View tool (the panel's × does the same; closing never keeps seeds) |
-| `Ctrl+Shift+L` | Global | Toggle the debug log panel (🐞) |
+| `Backspace` | Seed | Clear placed seeds and leave erase mode |
+| `Esc` | Seed panel | Keep placed seeds, close the panel and return to View |
+| `⇧⌘L` / `Ctrl+Shift+L` | Outside text fields | Toggle the debug log |
 
-> Tools themselves have **no** number-key shortcuts — switch tools via the toolbar. Undo shortcuts are inert while you type in a text field.
+> Press `V` for View, `G` for Fill, `B` for Brush, `S` for Smart brush, `I` for Eyedropper, `E` for Eraser or `L` for Lasso.
 
 ## 3. Camera and interaction
 
@@ -145,7 +155,7 @@ The gizmo area is isolated from paint / lasso / wheel input — a slip on it nev
 
 ## 4. Smart segmentation
 
-Segmentation starts from the **🌱 seed tool**: click 🌱 in the toolbar and a draggable **Seed panel** pops over the model (drag the title bar to move, double-click it or press 📍 to reset, close with × or `Esc` — note closing also clears any placed seeds).
+Choose **Seed** under the segmentation tools. The panel docks on the right by default. Drag its title to float it, then double-click the title or click Reset to dock it again. Close it with × or `Esc` to keep the placed seeds. Use `Backspace` in Seed to clear them.
 
 ![The Seed panel, Auto (fuse) tab](../../../samples/manual/02-seed-panel.png)
 
@@ -179,24 +189,24 @@ Lower = finer, higher = coarser. Too fragmented? Raise it and fuse again. Not sp
 
 ### Manual (grow) — fine control
 
-1. **Click the model to place seeds** (each green dot = one future region); `Backspace`/`Esc` clears all, and **🩹 Eraser mode** deletes a single seed on click.
-2. Or let the panel suggest them: **💡 Suggest seeds** (saliency-based; tunable count 2–40, curvature weight, concavity weight), **🟦 Planar seeds** (flat-patch detection), **👁 MultiView** (multi-angle consensus). Suggestions appear as magenta ghosts — click near one to accept it.
+1. **Click the model to place seeds.** Each green dot starts one region. In **Erase mode** click a seed to remove it, or press `Backspace` to clear all seeds.
+2. Choose **Suggest seeds** and click the suggested positions on the model. Planar, multi-view and cross-section detection and weight controls start hidden. Enable them individually under **Preferences → Experimental features**.
 3. Set the **Barrier angle** (10–90°, default 45°: adjacent faces whose normals differ more stop the growth), optionally tick **Optimize (merge tiny regions)**, then **🌱 Grow**.
 4. Patches no seed claims fall to the nearest seed.
 
-**Eye detection** (two entries at the bottom of the panel):
+**Eye detection** starts hidden. Enable it under **Preferences → Experimental features** to show both actions in manual mode.
 
-- **👁 Auto eye detect**: scans the whole mesh for symmetric eye bumps and regions them — no prerequisites.
+- **Auto eye detect** searches the whole mesh for symmetrical eye shapes and divides the detected area. You can start without a preselected region.
 - **👁 Eye detect**: decomposes the **currently selected region** into globe / sclera / eyelid / socket sub-regions. Requires a selected region first — fuse once, then use **🖱 Pick a partition** to click the eye-area region on the model.
 
 ### Regions panel (right) — refining
 
 Fuse/grow results are a starting point; the **Regions** panel cleans up:
 
-- **Select**: click a list entry, or click a region on the model (highlight in the viewport).
-- **Merge**: `Ctrl+click` multi-select (first pick is the survivor), then merge.
-- **Rename**: double-click an entry.
-- **Visibility** (#24): in the View/nav tool, the region under the cursor glows in realtime (same as Fill); **Ctrl+click** selects it (outline marks, multi-select accumulates), and **H** toggles the selection's visibility in one go (selection retained, so H flips back); the row's 👁 toggles too (dimmed row = hidden; display-only — hidden regions still export, never enter the undo timeline). Header buttons: one-click **show-all / hide-all** plus a hidden count; **Alt+click the eye = isolate** (show only this region). Hidden regions cannot be picked, painted, or hovered — the cursor reaches through them; **a single click on empty space or Esc blurs the selection**. Split / re-cut / merge output starts visible.
+- **Select** a row on the right. To pick on the model, switch to View and click a region while holding `⌘` on macOS or `Ctrl` on Windows and Linux. Press `Esc` to clear the selection.
+- **Merge** regions by holding the same modifier as you select them. The first region survives. Choose **Preview merge** to check the result before committing.
+- **Rename** a region by double-clicking its name.
+- **Visibility** can be toggled with the eye icon in each row. In View, press `H` to hide or reveal the selected regions. Hidden regions remain in the export.
 - **Split**: re-cut an oversized region along its internal creases (default threshold 30°).
 - **Re-cut**: re-run a whole algorithm inside one region (the fix for tubular limbs convex decomposition can't cut); 8 algorithms, see section 6.
 - **Reset**: wipe all regions and paint (**not undoable**; an in-app confirmation dialog appears — Cancel or `Esc` touches nothing, only **Confirm reset** runs).
@@ -225,9 +235,9 @@ The exported 3MF is verified end-to-end: imported into Snapmaker Orca (U1), mach
 
 ## Auto-update (new in v0.1.1)
 
-- **Startup check** (Windows): 4 seconds after launch the app silently checks GitHub Releases once per session; offline, rate-limited or timed-out checks never surface. A newer release pops a dialog: **Update now / Later / Skip this version / Never remind**.
-- **Manual check**: Help → Check for updates… — every outcome gets explicit feedback (up to date / error with retry).
-- **The update itself** (Windows): streamed to a temp folder with progress (cancellable, 30 s stall detection), then the official installer runs passively (progress bar + automatic relaunch, current-user rights, no UAC).
+- With startup checks enabled, the app looks for updates in the background. It defers checks while importing or saving. A dot beside Help signals a new version. You can keep working.
+- Open **Help** and choose **Check for updates** to check or retry. When a newer release is known, select **Update available** with the version number instead. You can skip the release or turn off startup checks.
+- On **Windows** you can cancel the download. If any tab has unsaved changes, return to the editor and save first. Discarding changes to install will lose that work.
 - **Toggle**: About → "check for updates on startup" reverses "Never remind" at any time.
 - **macOS / Linux**: the dialog links to the GitHub releases page for a manual download.
 

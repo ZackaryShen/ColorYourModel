@@ -62,38 +62,38 @@ const CUBE = 0.8; // cube edge (46px) — half-extent 0.4
 // vertex in the default view — each running exactly along its cube edge
 // (origin → adjacent vertex, one edge long) with the letter just past the
 // end. Lines are depth-test-free overlays drawn on top; an axis whose edge
-// lies on the far side is dimmed to 35% instead of being occluded.
+// lies on the far side is dimmed instead of being occluded.
 const TRIAD_CORNER = new THREE.Vector3(-CUBE / 2, -CUBE / 2, CUBE / 2);
 const AXIS_LINE_LEN = CUBE; // one cube edge
 const AXIS_LABEL_AT = 1.02; // from the corner, just past the adjacent vertex
-const AXIS_DIM_ALPHA = 0.6;
-const AXIS_R = 0.035; // rod radius (~2px on screen) — lines alone read too faint
+const AXIS_DIM_ALPHA = 0.32;
+const AXIS_R = 0.018;
 // Outer guard ring: a thin FIXED screen-space circle framing the whole
 // widget. Hidden by default; fades in as soon as the pointer enters the
 // circle — the whole disc inside is the drag surface.
-const RING_R = 1.44;
-const RING_W = 0.02;
-const RING_OPACITY = 0.35;
+const RING_R = 1.17;
+const RING_W = 0.018;
+const RING_OPACITY = 0.24;
 const DRAG_THRESHOLD_PX = 4;
 const ROT_SPEED = 0.008; // rad per CSS px of drag
 const SNAP_DURATION = 0.28; // seconds
 
 const THEME = {
   dark: {
-    cube: "#34383f",
-    edge: "#22252a",
-    faceBg: "#3d424b",
-    faceBorder: "#22252a",
-    faceText: "#e8eaed",
-    hover: "#7ab0ff",
+    cube: "#444e5b",
+    edge: "#28313f",
+    faceBg: "#596573",
+    faceBorder: "#3d4756",
+    faceText: "#f3f7fc",
+    hover: "#a7d5ff",
   },
   light: {
-    cube: "#e9eaec",
-    edge: "#b7bcc4",
-    faceBg: "#f2f3f5",
-    faceBorder: "#b7bcc4",
-    faceText: "#2f3237",
-    hover: "#2f7de1",
+    cube: "#d4dce4",
+    edge: "#96a4b3",
+    faceBg: "#ffffff",
+    faceBorder: "#d9e1ea",
+    faceText: "#334254",
+    hover: "#99ceff",
   },
 } as const;
 
@@ -113,35 +113,40 @@ function makeFaceTexture(label: string, pal: GizmoPalette): THREE.CanvasTexture 
   canvas.width = 128;
   canvas.height = 128;
   const ctx = canvas.getContext("2d")!;
-  ctx.fillStyle = pal.faceBg;
+  const background = ctx.createLinearGradient(0, 0, 22, 128);
+  background.addColorStop(0, pal.faceBg);
+  background.addColorStop(1, pal.faceBorder);
+  ctx.fillStyle = background;
   ctx.fillRect(0, 0, 128, 128);
-  ctx.strokeStyle = pal.faceBorder;
-  ctx.lineWidth = 4;
-  ctx.strokeRect(0, 0, 128, 128);
   // Shrink long direction words (BOTTOM/FRONT) so they stay inside the face.
-  const px = label.length >= 5 ? 30 : 42;
-  ctx.font = `bold ${px}px "Segoe UI", Arial, sans-serif`;
+  const px = label.length >= 5 ? 28 : 39;
+  ctx.font = `600 ${px}px "Inter", "PingFang SC", "Segoe UI", sans-serif`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillStyle = pal.faceText;
-  ctx.fillText(label, 64, 66);
+  ctx.fillText(label, 64, 66, 118);
   const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 4;
   return tex;
 }
 
 function makeHeadTexture(label: string, color: string): THREE.CanvasTexture {
-  // Orca-style bare letter at the line end (no circle backing).
   const canvas = document.createElement("canvas");
   canvas.width = 64;
   canvas.height = 64;
   const ctx = canvas.getContext("2d")!;
-  ctx.font = 'bold 38px "Segoe UI", Arial, sans-serif';
+  ctx.beginPath();
+  ctx.arc(32, 32, 30, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ctx.font = 'bold 40px "Segoe UI", Arial, sans-serif';
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillStyle = color;
-  ctx.fillText(label, 32, 34);
+  ctx.fillStyle = "#172033";
+  ctx.fillText(label, 32, 35);
   const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = 4;
   return tex;
 }
@@ -164,6 +169,7 @@ const _q = new THREE.Quaternion();
 const _dq = new THREE.Quaternion();
 const _ray = new THREE.Raycaster();
 const _ndc = new THREE.Vector2();
+const _cap = new THREE.Vector3();
 const AXIS_DIRS = GIZMO_AXES.map((a) => new THREE.Vector3(...a.worldDir));
 
 export function ViewGizmo() {
@@ -205,11 +211,14 @@ export function ViewGizmo() {
       const inside = isPointerInGizmo(e.clientX, e.clientY, gl.domElement, r);
       controls.enabled = !inside;
       if (e.target === gl.domElement) {
+        const wasInside = pointerInsideCircle.current;
         pointerInsideCircle.current =
           Math.hypot(e.clientX - (r.left + r.width - GIZMO_MARGIN_X), e.clientY - (r.top + r.height - GIZMO_MARGIN_Y)) <= ringPx;
+        if (pointerInsideCircle.current !== wasInside) invalidate();
       }
     };
     const onLeave = () => {
+      if (pointerInsideCircle.current) invalidate();
       pointerInsideCircle.current = false;
     };
     parent.addEventListener("pointerdown", sync, true);
@@ -350,17 +359,10 @@ function GizmoContent({
 
   // Click-pick targets: the 6 face planes + the 3 triad arrow heads.
   const pickables = useRef<(THREE.Mesh | THREE.Sprite)[]>([]);
-  const addPickable = useCallback(
+  const addPickable = useMemo(() => [...GIZMO_FACES, ...GIZMO_AXES].map((_, index) =>
     (el: THREE.Mesh | THREE.Sprite | null) => {
-      if (el) pickables.current.push(el);
-    },
-    []
-  );
-  useEffect(() => {
-    return () => {
-      pickables.current = [];
-    };
-  }, []);
+      if (el) pickables.current[index] = el;
+    }), []);
 
   // ── camera ops ──
   const orbitBy = useCallback(
@@ -423,13 +425,30 @@ function GizmoContent({
       // the grab disc (not only over the cube) — everything inside is
       // grabbable. Flag maintained by ViewGizmo's DOM capture listener.
       const target = pointerInsideCircle.current ? RING_OPACITY : 0;
-      ringOpacityRef.current += (target - ringOpacityRef.current) * Math.min(1, delta * 14);
+      if (ringOpacityRef.current !== target) {
+        const fullMotion = document.documentElement.dataset.motion === "full";
+        ringOpacityRef.current = fullMotion && Math.abs(target - ringOpacityRef.current) > .003
+          ? ringOpacityRef.current + (target - ringOpacityRef.current) * Math.min(1, delta * 14)
+          : target;
+        if (ringOpacityRef.current !== target) invalidate();
+      }
       ringRef.current.visible = ringOpacityRef.current > 0.01;
       if (ringMatRef.current) ringMatRef.current.opacity = ringOpacityRef.current;
     }
     // ImGuizmo far-side dimming (see isAxisEdgeVisible): dim an axis whose
     // cube edge lies on the far side instead of letting it occlude.
+    _q.copy(mainCamera.quaternion).invert();
     for (let i = 0; i < GIZMO_AXES.length; i++) {
+      // A receding axis can project right across a face label. Keep its
+      // clickable letter just outside the projected cube in that case.
+      const cap = pickables.current[GIZMO_FACES.length + i];
+      if (cap) {
+        _cap.copy(TRIAD_CORNER).addScaledVector(AXIS_DIRS[i], AXIS_LABEL_AT).applyQuaternion(_q);
+        if (Math.hypot(_cap.x, _cap.y) < .39) _cap.copy(AXIS_DIRS[i]).applyQuaternion(_q);
+        _cap.z = 0;
+        _cap.setLength(.84);
+        cap.position.copy(_cap).applyQuaternion(mainCamera.quaternion);
+      }
       const visible = isAxisEdgeVisible(
         TRIAD_CORNER,
         AXIS_DIRS,
@@ -440,12 +459,12 @@ function GizmoContent({
       const alpha = visible ? 1 : AXIS_DIM_ALPHA;
       (axisArt.rods[i].material as THREE.MeshBasicMaterial).opacity = alpha;
       const view = GIZMO_AXES[i].posView;
-      axisArt.spriteMats[i].opacity = alpha;
+      axisArt.spriteMats[i].opacity = visible ? 1 : .79;
       axisArt.spriteMats[i].color.set(hover?.view === view ? pal.hover : "#ffffff");
     }
     const a = animRef.current;
     if (!a) return;
-    a.t = Math.min(1, a.t + delta / SNAP_DURATION);
+    a.t = document.documentElement.dataset.motion === "full" ? Math.min(1, a.t + delta / SNAP_DURATION) : 1;
     const e = a.t * a.t * (3 - 2 * a.t); // smoothstep
     _q.copy(a.from).slerp(a.to, e);
     _dq.copy(a.from).invert().premultiply(_q); // _dq = _q * from⁻¹
@@ -545,7 +564,7 @@ function GizmoContent({
       {GIZMO_FACES.map((f, i) => (
         <mesh
           key={`face-${i}`}
-          ref={addPickable}
+          ref={addPickable[i]}
           position={new THREE.Vector3(...f.normal).multiplyScalar(CUBE / 2 + 0.006)}
           quaternion={faceQuats[i]}
           userData={{ viewIndex: f.viewIndex }}
@@ -558,7 +577,7 @@ function GizmoContent({
             setHover((h) => (h?.view === f.viewIndex ? null : h));
           }}
         >
-          <planeGeometry args={[0.72, 0.72]} />
+          <planeGeometry args={[0.76, 0.76]} />
           <meshBasicMaterial
             map={faceTextures[i] ?? null}
             color={hover?.view === f.viewIndex ? pal.hover : "#ffffff"}
@@ -578,8 +597,8 @@ function GizmoContent({
 
       {/* Axis triad welded to the cube's fixed corner (ImGuizmo port): each
           axis runs exactly along its cube edge as a depth-free overlay rod,
-          with the bare letter just past the adjacent vertex; far-side axes
-          dim to 60% (see useFrame). Letter sprites stay clickable for the
+          with the labelled cap just past the adjacent vertex. Far-side rods
+          are dimmed (see useFrame). Letter sprites stay clickable for the
           axis-view snap. */}
       {GIZMO_AXES.map((axis, i) => {
         const view = axis.posView;
@@ -587,9 +606,10 @@ function GizmoContent({
           <group key={axis.label}>
             <primitive object={axisArt.rods[i]} />
             <sprite
-              ref={addPickable}
+              ref={addPickable[GIZMO_FACES.length + i]}
               position={TRIAD_CORNER.clone().addScaledVector(AXIS_DIRS[i], AXIS_LABEL_AT)}
-              scale={0.26}
+              scale={0.29}
+              renderOrder={999}
               material={axisArt.spriteMats[i]}
               userData={{ viewIndex: view }}
               onPointerMove={(e) => {

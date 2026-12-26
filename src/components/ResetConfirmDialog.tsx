@@ -31,7 +31,6 @@ export function ResetConfirmDialog({
   return createPortal(
     <DialogShell
       onCancel={running ? () => {} : onCancel}
-      icon="⚠️"
       title={t("reset.confirmTitle")}
       body={t("segments.resetConfirm")}
     >

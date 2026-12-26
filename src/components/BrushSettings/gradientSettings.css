@@ -1,5 +1,7 @@
 .gradient-settings {
-  margin-bottom: 9px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   color: var(--text-2);
 }
@@ -12,9 +14,17 @@
 }
 
 .gradient-settings__toggle input {
-  margin: 0;
-  accent-color: var(--accent);
+  appearance: none; position: relative; flex: none; width: 26px; height: 16px; margin: 0;
+  border: 1px solid var(--border); border-radius: 9px; background: var(--bg-elevated); cursor: pointer;
 }
+.gradient-settings__toggle input::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px;
+  border-radius: 50%; background: var(--text-2); box-shadow: 0 1px 2px var(--shadow);
+}
+.gradient-settings__toggle input:checked { background: var(--accent); border-color: var(--accent-border); }
+.gradient-settings__toggle input:checked::after { transform: translateX(10px); background: var(--on-accent); }
+.gradient-settings__toggle input:disabled { opacity: .55; cursor: default; }
+@media (forced-colors: active) { .gradient-settings__toggle input { appearance: auto; } .gradient-settings__toggle input::after { display: none; } }
 
 .gradient-settings p {
   margin: 2px 0 0;
@@ -22,61 +32,59 @@
 
 .gradient-settings__stops {
   min-width: 0;
-  padding: 7px;
-  margin: 4px 0 0;
-  border: 1px solid var(--border);
+  padding: 0;
+  margin: 0;
+  border: none;
   border-radius: 6px;
 }
 
+.gradient-settings__ramp {
+  display:flex; align-items:center; gap:12px; padding:2px 0 9px 6px;
+  border-bottom:1px solid var(--border);
+}
 .gradient-settings__preview {
-  height: 14px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
+  flex:1; position:relative; display:flex; align-items:center; justify-content:space-between;
+  height:10px; border:1px solid var(--border); border-radius:6px;
 }
-
-.gradient-settings ol {
-  padding: 0;
-  margin: 6px 0;
-  display: grid;
-  gap: 3px;
+.gradient-settings__preview i {
+  width:12px; height:12px; box-shadow:0 1px 3px var(--shadow);
+  border:2px solid #f9f9fb; border-radius:50%; margin:0 -7px;
 }
-
-.gradient-settings li {
-  display: flex;
-  align-items: center;
-  gap: 4px;
+.gradient-settings__stops ol {
+  padding:0; margin:7px 0; display:grid; gap:2px;
 }
-
-.gradient-settings li label {
-  display: flex;
-  align-items: center;
-  flex: 1;
-  gap: 6px;
-  font-variant-numeric: tabular-nums;
+.gradient-settings__stops li {
+  display:flex; align-items:center; gap:3px; padding:3px; border-radius:7px;
 }
-
-.gradient-settings input[type="color"] {
-  width: 32px;
-  height: 25px;
-  padding: 1px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-panel);
-  cursor: pointer;
+.gradient-settings__stops li:is(:hover,:focus-within) { background:var(--bg-hover); }
+.gradient-settings__stops li label {
+  display:flex; align-items:center; flex:1; gap:9px; cursor:pointer;
+  font:500 12px ui-monospace,monospace; color:var(--text-1);
 }
-
-.gradient-settings button {
-  min-height: 24px;
-  min-width: 24px;
-  padding: 0 4px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  color: var(--text-1);
-  background: var(--bg-elevated);
+.gradient-settings__stops li small { font:500 11px system-ui; color:var(--text-3); margin-left:auto; padding-right:6px; }
+.gradient-settings__stops input[type="color"] {
+  appearance:none; width:29px; height:27px; padding:2px; box-sizing:border-box;
+  border:1px solid var(--border); border-radius:7px; background:var(--bg-panel); cursor:pointer;
 }
-
-.gradient-settings__add {
-  width: 100%;
+.gradient-settings__stops input::-webkit-color-swatch-wrapper { padding:0; }
+.gradient-settings__stops input::-webkit-color-swatch { border:none; border-radius:4px; }
+.gradient-settings__stops button {
+  display:inline-flex; align-items:center; justify-content:center; gap:6px;
+  min-height:27px; min-width:27px; padding:0 5px; cursor:pointer;
+  border:1px solid transparent; border-radius:6px;
+  color:var(--text-2); background:none; font:inherit;
+}
+.gradient-settings__stops button:disabled { opacity:.37; cursor:default; }
+.gradient-settings__stops button:hover:enabled { color:var(--text-1); background:var(--bg-active); }
+.gradient-up { transform:rotate(-90deg); }
+.gradient-down { transform:rotate(90deg); }
+.gradient-settings__stops :is(.gradient-settings__add,.gradient-settings__saved-guide) {
+  width:100%; min-height:30px; border-color:var(--border); background:var(--bg-elevated);
+}
+.gradient-settings__add i { height:12px; width:12px; border-radius:50%; border:1px solid var(--control-rim); }
+@media (max-width:820px) {
+  .gradient-settings__stops li small { display:none; }
+  .gradient-settings__stops li label { gap:4px; }
 }
 
 .gradient-settings__saved-guide {
@@ -91,3 +99,6 @@
 .gradient-settings__notice {
   margin: 0 0 8px;
 }
+
+.gradient-settings__edit { display: inline-flex; align-items: center; gap: 5px; }
+.gradient-settings__edit span { width: 36px; height: 11px; border-radius: 4px; border: 1px solid var(--border); }

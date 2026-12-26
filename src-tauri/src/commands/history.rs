@@ -12,19 +12,22 @@ use crate::commands::mesh::AppState;
 use crate::mesh::history::GradientContext;
 use crate::mesh::model::Segment;
 
-/// Above this many faces the incremental path stops being worth it.
-///
-/// Not a GPU-upload argument — a sparse patch is still cheaper to upload than a
-/// whole buffer. The binding cost is the IPC hop: Tauri serialises the payload
-/// as JSON, so 50 000 faces plus their colours is already several megabytes of
-/// text to encode, ship and parse. Past that, sending the buffers the frontend
-/// would rebuild anyway is both simpler and faster.
-///
-/// Known limitation: below the threshold the frontend patches with a single
-/// `addUpdateRange` spanning `[min, max]`, so a two-face delta at opposite ends
-/// of the model still re-uploads everything between them. Chunking that range
-/// is frontend work (S2) and does not change the contract here.
-const MAX_INCREMENTAL_FACES: usize = 50_000;
+// In the binary format a colour delta costs 8 bytes per changed face.
+// Full labels + RGBA cost 8 bytes per model face and rebuild the inspector.
+fn full_history_patch(total: usize, changed: usize, labels_changed: bool, binary: bool) -> bool {
+    labels_changed || (!binary && changed > (total / 4).clamp(50_000, 250_000))
+}
+
+#[test]
+fn wide_brush_undo_stays_incremental_on_large_meshes() {
+    assert!(!full_history_patch(1_879_325, 78_130, false, false));
+    assert!(full_history_patch(80_000, 78_130, false, false));
+    for binary in [false, true] {
+        assert!(full_history_patch(1_879_325, 1, true, binary));
+    }
+    assert!(!full_history_patch(1_879_325, 250_001, false, true));
+    assert!(!full_history_patch(1_879_325, 1_879_325, false, true));
+}
 
 /// The result of an undo or redo.
 ///
@@ -100,7 +103,12 @@ enum Direction {
     Redo,
 }
 
-fn step(tab_id: u64, state: State<AppState>, dir: Direction) -> Result<HistoryResult, String> {
+fn step(
+    tab_id: u64,
+    state: State<AppState>,
+    dir: Direction,
+    binary: bool,
+) -> Result<HistoryResult, String> {
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
 
@@ -129,6 +137,7 @@ fn step(tab_id: u64, state: State<AppState>, dir: Direction) -> Result<HistoryRe
         outcome.colors,
         outcome.labels_changed,
         outcome.kind.is_gradient(),
+        binary,
     );
     mesh_guard.commit_if(result.applied);
     Ok(result)
@@ -137,7 +146,7 @@ fn step(tab_id: u64, state: State<AppState>, dir: Direction) -> Result<HistoryRe
 /// Assemble the wire result for a timeline move. Undo, redo and jump differ
 /// only in WHICH entries were applied — the payload semantics are shared:
 /// `labels_changed` recomputes segment metadata, and past
-/// [`MAX_INCREMENTAL_FACES`] the whole-buffer form wins on IPC cost.
+/// the [`full_history_patch`] threshold the whole-buffer form wins on IPC cost.
 fn history_result(
     mesh: &mut crate::mesh::model::MeshModel,
     what: &str,
@@ -146,11 +155,16 @@ fn history_result(
     colors: Vec<[u8; 4]>,
     labels_changed: bool,
     restore_gradient_context: bool,
+    binary: bool,
 ) -> HistoryResult {
-    if faces.iter().any(|face| mesh.gradient_faces.get(face).is_some_and(|sample| sample.ramp_id == 0)) {
+    if faces.iter().any(|face| {
+        mesh.gradient_faces
+            .get(face)
+            .is_some_and(|sample| sample.ramp_id == 0)
+    }) {
         mesh.recover_gradient_ramps();
     }
-    let full = labels_changed || faces.len() > MAX_INCREMENTAL_FACES;
+    let full = full_history_patch(mesh.faces.len(), faces.len(), labels_changed, binary);
 
     if labels_changed {
         // Segment metadata is derived from labels, so it has to be recomputed
@@ -184,14 +198,101 @@ fn history_result(
     }
 }
 
-#[tauri::command]
-pub fn undo(tab_id: u64, state: State<AppState>) -> Result<HistoryResult, String> {
-    step(tab_id, state, Direction::Undo)
+// Interleave no JSON numbers with geometry. Existing clients still receive
+// the original object when they omit the binary capability.
+fn history_response(
+    mut result: HistoryResult,
+    binary: Option<bool>,
+) -> Result<tauri::ipc::Response, String> {
+    use tauri::ipc::{InvokeResponseBody, Response};
+    if !binary.unwrap_or(false) || !result.applied {
+        let json = serde_json::to_string(&result).map_err(|e| e.to_string())?;
+        return Ok(Response::new(InvokeResponseBody::Json(json)));
+    }
+    let (ids, rgba) = if result.full {
+        (
+            result.segment_labels.take().unwrap_or_default(),
+            result.face_colors.take().unwrap_or_default(),
+        )
+    } else {
+        (
+            std::mem::take(&mut result.faces),
+            std::mem::take(&mut result.colors),
+        )
+    };
+    debug_assert_eq!(ids.len() * 4, rgba.len());
+    let metadata = serde_json::to_vec(&result).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(8 + ids.len() * 8 + metadata.len());
+    bytes.extend_from_slice(b"CYH1");
+    bytes.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+    for id in ids {
+        bytes.extend_from_slice(&id.to_le_bytes());
+    }
+    bytes.extend_from_slice(&rgba);
+    bytes.extend_from_slice(&metadata);
+    Ok(Response::new(bytes))
 }
 
-#[tauri::command]
-pub fn redo(tab_id: u64, state: State<AppState>) -> Result<HistoryResult, String> {
-    step(tab_id, state, Direction::Redo)
+#[test]
+fn history_buffers_roundtrip_full_and_incremental_shapes() {
+    use tauri::ipc::{InvokeResponseBody, IpcResponse};
+    for full in [true, false] {
+        let mut r = HistoryResult::empty(false, true);
+        r.applied = true;
+        r.full = full;
+        r.gradient_context = Some(None);
+        if full {
+            r.segments = Some(Vec::new());
+            r.segment_labels = Some(vec![0, 9]);
+            r.face_colors = Some(vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        } else {
+            r.faces = vec![0, 9];
+            r.colors = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        }
+        assert!(matches!(
+            history_response(r.clone(), None).unwrap().body().unwrap(),
+            InvokeResponseBody::Json(_)
+        ));
+        let InvokeResponseBody::Raw(bytes) =
+            history_response(r, Some(true)).unwrap().body().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(&bytes[..4], b"CYH1");
+        assert_eq!(&bytes[4..16], &[2, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0]);
+        assert_eq!(&bytes[16..24], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let metadata: serde_json::Value = serde_json::from_slice(&bytes[24..]).unwrap();
+        assert_eq!(metadata["full"], full);
+        assert_eq!(metadata["canRedo"], true);
+        assert_eq!(
+            metadata.get("gradientContext"),
+            Some(&serde_json::Value::Null)
+        );
+    }
+}
+
+#[tauri::command(async)]
+pub fn undo(
+    tab_id: u64,
+    binary: Option<bool>,
+    state: State<AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    history_response(
+        step(tab_id, state, Direction::Undo, binary.unwrap_or(false))?,
+        binary,
+    )
+}
+
+#[tauri::command(async)]
+pub fn redo(
+    tab_id: u64,
+    binary: Option<bool>,
+    state: State<AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    history_response(
+        step(tab_id, state, Direction::Redo, binary.unwrap_or(false))?,
+        binary,
+    )
 }
 
 /// Stack state without touching it, for enabling the toolbar buttons on load.
@@ -271,21 +372,152 @@ pub fn history_entries(
     })
 }
 
+const PREVIEW_SIDE: u32 = 128;
+
+/// Fixed three-quarter view of the target's face colours. A tiny z-buffer
+/// avoids creating a second WebGL scene or sending model geometry over IPC.
+fn preview_pixels(mesh: &crate::mesh::model::MeshModel, target: usize) -> Option<Vec<u8>> {
+    use nalgebra::Vector3;
+    let colors = mesh.history.preview_colors(target, &mesh.face_colors)?;
+    let side = PREVIEW_SIDE as usize;
+    let mut pixels = vec![0; side * side * 4];
+    let mut depth = vec![f32::NEG_INFINITY; side * side];
+    let min = Vector3::from(mesh.bbox.min);
+    let max = Vector3::from(mesh.bbox.max);
+    let center = (max + min) / 2.;
+    let scale = (side - 4) as f32 / (max - min).norm().max(1e-6);
+    let toward = Vector3::new(0.4f32, -1., 0.4).normalize();
+    let right = Vector3::z().cross(&toward).normalize();
+    let up = toward.cross(&right);
+    let project = |id: u32| {
+        let p = (Vector3::from(*mesh.vertices.get(id as usize)?) - center) * scale;
+        let mid = side as f32 / 2.;
+        Some(Vector3::new(
+            mid + p.dot(&right),
+            mid - p.dot(&up),
+            p.dot(&toward),
+        ))
+    };
+    // Cap overdraw on overlapping geometry while holding the workspace read lock.
+    let mut budget = 1_000_000usize;
+    for (&[a, b, c], color) in mesh.faces.iter().zip(colors) {
+        let (a, b, c) = (project(a)?, project(b)?, project(c)?);
+        let u = b - a;
+        let v = c - a;
+        let normal = u.cross(&v);
+        if normal.z.abs() < 1e-6 {
+            continue;
+        }
+        let light = 0.62 + 0.38 * normal.normalize().dot(&Vector3::new(0.36, 0.48, 0.8)).abs();
+        let bounds = |a: f32, b: f32, c: f32| {
+            (a.min(b).min(c) as usize)..(a.max(b).max(c).ceil() as usize).min(side)
+        };
+        let xs = bounds(a.x, b.x, c.x);
+        let ys = bounds(a.y, b.y, c.y);
+        budget = budget.checked_sub(xs.len() * ys.len())?;
+        for y in ys {
+            for x in xs.clone() {
+                let dx = x as f32 + 0.5 - a.x;
+                let dy = y as f32 + 0.5 - a.y;
+                let s = (dx * v.y - dy * v.x) / normal.z;
+                let t = (dy * u.x - dx * u.y) / normal.z;
+                if s < 0. || t < 0. || s + t > 1. {
+                    continue;
+                }
+                let z = a.z + s * u.z + t * v.z;
+                let i = y * side + x;
+                if z <= depth[i] {
+                    continue;
+                }
+                depth[i] = z;
+                for channel in 0..3 {
+                    pixels[4 * i + channel] = (color[channel] as f32 * light) as u8;
+                }
+                pixels[4 * i + 3] = 255;
+            }
+        }
+    }
+    Some(pixels)
+}
+
+#[test]
+fn history_preview_renders_the_requested_colour_and_leaves_live_faces_untouched() {
+    use crate::mesh::{history::OpKind, model::MeshModel};
+    let mut mesh = MeshModel::new();
+    mesh.vertices = vec![[0., 0., 0.], [1., 0., 0.], [0., 0., 1.]];
+    mesh.faces = vec![[0, 1, 2]];
+    mesh.face_colors = vec![[0, 0, 255, 255]];
+    mesh.compute_bbox();
+    mesh.history
+        .record(OpKind::Paint, None, &[(0, [255, 0, 0, 255])], &[]);
+    let preview = preview_pixels(&mesh, 0).unwrap();
+    assert!(preview.chunks_exact(4).any(|p| p[0] > 100 && p[2] == 0));
+    assert_eq!(mesh.face_colors[0], [0, 0, 255, 255]);
+    assert_eq!(mesh.history.undo_depth(), 1);
+    mesh.face_colors.resize(131_073, [0; 4]);
+    assert!(preview_pixels(&mesh, 0).is_none());
+}
+
+#[tauri::command]
+pub async fn history_preview(
+    target: usize,
+    current: usize,
+    tab_id: u64,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use image::ImageEncoder;
+    let pixels = {
+        let guard = state.lock_mesh(tab_id)?;
+        let mesh = guard.as_ref().ok_or("No mesh loaded")?;
+        if mesh.history.undo_depth() != current {
+            return Ok(None);
+        }
+        preview_pixels(mesh, target)
+    };
+    let Some(pixels) = pixels else {
+        return Ok(None);
+    };
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            &pixels,
+            PREVIEW_SIDE,
+            PREVIEW_SIDE,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(Some(format!(
+        "data:image/png;base64,{}",
+        STANDARD.encode(png)
+    )))
+}
+
 /// Jump to state `target` (issue #22): applies every skipped step in ONE
 /// call and returns the patch for the final state — the union of all touched
 /// faces with their final colours, full-payload whenever labels moved,
 /// exactly like a single undo/redo would produce.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn history_jump(
     target: usize,
     tab_id: u64,
+    binary: Option<bool>,
     state: State<AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    let result = jump(target, tab_id, state, binary.unwrap_or(false))?;
+    history_response(result, binary)
+}
+
+fn jump(
+    target: usize,
+    tab_id: u64,
+    state: State<AppState>,
+    binary: bool,
 ) -> Result<HistoryResult, String> {
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
 
-    let Some(out) = mesh.seek_edit(target)
-    else {
+    let Some(out) = mesh.seek_edit(target) else {
         return Ok(HistoryResult::empty(
             mesh.history.can_undo(),
             mesh.history.can_redo(),
@@ -300,6 +532,7 @@ pub fn history_jump(
         out.colors,
         out.labels_changed,
         true,
+        binary,
     );
     mesh_guard.commit_if(result.applied);
     Ok(result)

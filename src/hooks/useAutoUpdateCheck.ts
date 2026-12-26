@@ -28,28 +28,35 @@ export function useAutoUpdateCheck() {
 
     let retries = 0;
     let timer: number | undefined;
+    // A manual check fulfils this launch's request, even if dismissed before the timer fires.
+    const stop = () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+      unsubscribe();
+    };
+    const unsubscribe = useUpdateStore.subscribe(s => {
+      if (s.phase !== "idle" || !s.autoCheckEnabled) stop();
+    });
 
     const tryCheck = () => {
       const { autoCheckEnabled, phase } = useUpdateStore.getState();
-      if (!shouldAutoCheckNow({ isDev: false, autoCheckEnabled })) return;
+      if (!shouldAutoCheckNow({ isDev: false, autoCheckEnabled })) return stop();
       // If the user opened the updater themselves, never fight its state machine.
-      if (phase !== "idle") return;
+      if (phase !== "idle") return stop();
       // Import / fuse / lasso-finalize all spin isLoading; prompting over them
       // is exactly the interruption the plan promised to avoid.
-      if (useAppStore.getState().isLoading) {
+      const workspace = useAppStore.getState();
+      if (workspace.isLoading || workspace.importBusy || workspace.saveBusy) {
         retries += 1;
         if (retries <= BUSY_RETRY_LIMIT) {
           log.info("update", "startup busy — deferring update check", { retries });
           timer = window.setTimeout(tryCheck, BUSY_RETRY_MS);
-        }
+        } else stop();
         return;
       }
       useUpdateStore.getState().startAutoCheck();
     };
 
     timer = window.setTimeout(tryCheck, AUTO_CHECK_DELAY_MS);
-    return () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-    };
+    return stop;
   }, []);
 }

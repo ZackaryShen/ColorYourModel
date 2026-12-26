@@ -24,3 +24,11 @@ it('Escape while renaming leaves the original name unchanged', () => {
   expect(actions.renameTab).not.toHaveBeenCalled();
   expect(screen.getByRole('tab', {name:'One'})).toBeTruthy();
 });
+
+it('reaches another plate with the arrow keys without closing or renaming it', () => {
+  render(<TabBar />);
+  fireEvent.keyDown(screen.getByRole('tab', { name: 'One' }), { key: 'ArrowRight' });
+  expect(actions.switchTab).toHaveBeenCalledWith(2);
+  expect(actions.closeTab).not.toHaveBeenCalled();
+  expect(actions.renameTab).not.toHaveBeenCalled();
+});

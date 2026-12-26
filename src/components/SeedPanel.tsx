@@ -1,87 +1,57 @@
+import { WorkspaceIcon } from "./WorkspaceIcon";
 import { listenViewportKeydown } from "../utils/viewportKeyboard";
-import { isCurrentTabResult } from "../utils/tabCommand";
-import { useEffect, useRef, useState } from "react";
+import { isCurrentTabResult, captureTabOwnership, isCurrentTabOwnership } from "../utils/tabCommand";
+import { queueHistoryAction } from "../hooks/useHistory";
+import { faceSeed } from "../utils/faceSeed";
+import { useEffect, useRef, useState, type RefObject } from "react";
+import { useSeedDock } from "./useSeedDock";
+import "./seedPanel.css";
 import { useAppStore } from "../store/appStore";
 import { PaintTool, SeedPoint } from "../types/mesh";
-import { useTauriCommand } from "../hooks/useTauriCommand";
+import { DEFAULT_FUSE_ANGLE, useTauriCommand } from "../hooks/useTauriCommand";
 import { useT } from "../i18n";
 import { log } from "../utils/logger";
 import { resetGateTransition, type ResetPhase } from "../utils/resetGate";
 import { ResetConfirmDialog } from "./ResetConfirmDialog";
 
-const POS_KEY = "cym.seedPanelPos";
+type FuseDebugPayload = {
+  channels?: {
+    planar?: number;
+    multiview?: number;
+    dihedral?: number;
+    eye?: number;
+  };
+  rawComponents?: number;
+  cutThreshold?: number;
+  minRegionFaces?: number;
+  edgeTotal?: number;
+  edgeCut?: number;
+  planarVoteEdges?: number;
+  planarCutVotes?: number;
+  multiviewVoteEdges?: number;
+  multiviewCutVotes?: number;
+  dihedralCutVotes?: number;
+  eyeCutVotes?: number;
+  regionSizeMin?: number;
+  regionSizeMax?: number;
+  regionSizeMedian?: number;
+  regionsBeforeMerge?: number;
+  regionsAfterMerge?: number;
+  mergePasses?: number;
+  minFaces?: number;
+  tinyRegionsBeforeMerge?: number;
+};
+
 // In-code defaults for the significance weights. When the weight-slider rows
 // are hidden (experimental seedWeightSliders off), onRecommend degrades to
 // these instead of leaking pre-hide slider values — same discipline as the
 // P0 effectiveResegKind derivation.
 const DEFAULT_CURV_WEIGHT = 1.0;
 const DEFAULT_CONC_WEIGHT = 1.0;
-const PANEL_WIDTH = 360;
-const PANEL_HEIGHT_ESTIMATE = 580; // fallback when the DOM has not measured yet
-const PANEL_MARGIN = 16;
-
-/// At-rest anchor (iteration 79): bottom-right with a sensible inset. The
-/// bottom-of-window placement was wrong on tall / multi-monitor windows — the
-/// panel always ended up in the lower-mid area, which on a 4K display is well
-/// away from where the user is currently looking (which is the model, dead
-/// centre). Bottom-right anchors near the action area but never hides the
-/// canvas centre.
-const DEFAULT_POS = (): { x: number; y: number } => {
-  const w = window.innerWidth;
-  const h = window.innerHeight;
-  // Prefer the right edge, leaving a small inset so the close button is not
-  // under the OS scrollbar/chrome. If the window is so narrow the panel
-  // wouldn't fit, fall back to the centred x.
-  const x = Math.max(
-    PANEL_MARGIN,
-    Math.round(w - PANEL_WIDTH - PANEL_MARGIN),
-  );
-  const y = Math.max(PANEL_MARGIN, Math.round(h - PANEL_HEIGHT_ESTIMATE - PANEL_MARGIN));
-  return { x, y };
-};
-
-function loadPos(panelEl?: HTMLElement | null): { x: number; y: number } {
-  try {
-    const raw = localStorage.getItem(POS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as { x?: number; y?: number };
-      if (typeof parsed.x === "number" && typeof parsed.y === "number") {
-        return clampPos(parsed.x, parsed.y, panelEl);
-      }
-    }
-  } catch {
-    /* corrupt entry — fall through to default */
-  }
-  return DEFAULT_POS();
-}
-
-function clampPos(
-  x: number,
-  y: number,
-  panelEl?: HTMLElement | null,
-): { x: number; y: number } {
-  // Measure the live panel when available so a saved corner never escapes a
-  // later-shrunken window AND a tall panel never overflows the bottom. When
-  // the DOM hasn't measured yet (first paint), fall back to the static
-  // PANEL_WIDTH/PANEL_HEIGHT_ESTIMATE so the layout doesn't jump.
-  const rect = panelEl?.getBoundingClientRect();
-  const w = rect?.width ?? PANEL_WIDTH;
-  const h = rect?.height ?? PANEL_HEIGHT_ESTIMATE;
-  const maxX = Math.max(PANEL_MARGIN, window.innerWidth - w - PANEL_MARGIN);
-  const maxY = Math.max(PANEL_MARGIN, window.innerHeight - h - PANEL_MARGIN);
-  return {
-    x: Math.min(Math.max(PANEL_MARGIN, x), maxX),
-    y: Math.min(Math.max(PANEL_MARGIN, y), maxY),
-  };
-}
 
 /// Seeded-watershed control panel (iteration 50). Shown while the Seed tool is
 /// active. The user places seed points on the mesh (handled in Viewport), and
 /// this panel tunes the barrier angle, toggles the optimizer, and triggers grow.
-///
-/// Drift history: iteration 78 — panel is now a movable / draggable overlay
-/// (title bar = drag handle; double-click title = reset position) so users can
-/// move it out of the way of the 3D viewport they are trying to inspect.
 ///
 /// Drift history: iteration 78 — adds a "Pick a partition" sub-mode
 /// (mutually exclusive with the existing erase sub-mode). While ON, clicking a
@@ -89,7 +59,8 @@ function clampPos(
 /// auto-exits pick mode — the direct in-context path for "select this region
 /// and run eye detect", replacing the old "open SegmentsPanel and click a
 /// row" detour.
-export function SeedPanel() {
+export function SeedPanel({viewport}: {viewport?: RefObject<HTMLDivElement>} = {}) {
+  const dock = useSeedDock(viewport);
   const t = useT();
   const seedPoints = useAppStore((s) => s.seedPoints);
   const clearSeedPoints = useAppStore((s) => s.clearSeedPoints);
@@ -99,10 +70,6 @@ export function SeedPanel() {
   const setSeedPickMode = useAppStore((s) => s.setSeedPickMode);
   const segmentMode = useAppStore((s) => s.segmentMode);
   const setSegmentMode = useAppStore((s) => s.setSegmentMode);
-  // The global ProgressBar overlay only renders while `isLoading` is true; the
-  // fuse sets it so its `segment-progress` events (Toolbar listener → store)
-  // drive a visible stage bar instead of a silent wait.
-  const setLoading = useAppStore((s) => s.setLoading);
   const suggestedSeeds = useAppStore((s) => s.suggestedSeeds);
   const setSuggestedSeeds = useAppStore((s) => s.setSuggestedSeeds);
   const clearSuggestedSeeds = useAppStore((s) => s.clearSuggestedSeeds);
@@ -188,55 +155,12 @@ export function SeedPanel() {
   // DEFAULT is a different trade — the floor stays 0°, so sculpted-figure
   // users can still dial back to 2-3° (the slider hint teaches exactly that).
   // See segment::godzilla_soft_fold_feasibility / fuse_floor_e2e.
-  const [dihedralDeg, setDihedralDeg] = useState(5);
+  const [dihedralDeg, setDihedralDeg] = useState(DEFAULT_FUSE_ANGLE);
 
-  // ── Drag-to-move (iteration 78) ────────────────────────────────────────
-  // Position is a React state so styles/persistence see the final value, but
-  // we drive the actual motion via direct DOM writes + a window listener so
-  // the panel tracks the cursor at full frame rate without React re-renders.
-  // Persistence happens once on pointerup, not on every move.
-  //
-  // Iteration 79: live drag clamp uses the panel's *measured* rect width/height
-  // (not `window.innerWidth-200 / window.innerHeight-80` like before), so a
-  // tall panel can never drift past the bottom of a short window and a wide
-  // one past the right.
-  const panelRef = useRef<HTMLDivElement | null>(null);
-  const [pos, setPos] = useState<{ x: number; y: number }>(() =>
-    loadPos(null),
-  );
 
-  // Iteration 80: stash the most recent `fuse-debug` payload (emitted by
-  // `fuse_segmentation`) on a module-scoped slot so the post-fuse status
-  // message can read it. We avoid putting it in component state to keep the
-  // listener registration side-effect free.
+  const fuseDetails = useRef<FuseDebugPayload | null>(null);
+  const fuseOwner = useRef<ReturnType<typeof captureTabOwnership> | null>(null);
   useEffect(() => {
-    type FuseDebugPayload = {
-      channels?: {
-        planar?: number;
-        multiview?: number;
-        dihedral?: number;
-        eye?: number;
-      };
-      rawComponents?: number;
-      cutThreshold?: number;
-      minRegionFaces?: number;
-      edgeTotal?: number;
-      edgeCut?: number;
-      planarVoteEdges?: number;
-      planarCutVotes?: number;
-      multiviewVoteEdges?: number;
-      multiviewCutVotes?: number;
-      dihedralCutVotes?: number;
-      eyeCutVotes?: number;
-      regionSizeMin?: number;
-      regionSizeMax?: number;
-      regionSizeMedian?: number;
-      regionsBeforeMerge?: number;
-      regionsAfterMerge?: number;
-      mergePasses?: number;
-      minFaces?: number;
-      tinyRegionsBeforeMerge?: number;
-    };
     let unlisten: (() => void) | null = null;
     let cancelled = false;
     (async () => {
@@ -244,6 +168,7 @@ export function SeedPanel() {
         const { listen } = await import("@tauri-apps/api/event");
         if (cancelled) return;
         const h = await listen<FuseDebugPayload>("fuse-debug", (e) => {
+          if (cancelled || !fuseOwner.current || !isCurrentTabOwnership(fuseOwner.current)) return;
           const p = e.payload;
           // Iteration 82: ship the structured breakdown into the in-app
           // debug-log ring buffer (renders in the purple DebugLogViewer
@@ -263,12 +188,10 @@ export function SeedPanel() {
             `merge[before=${p.regionsBeforeMerge} after=${p.regionsAfterMerge} passes=${p.mergePasses} tiny=${p.tinyRegionsBeforeMerge} minFaces=${p.minFaces}] ` +
             `cutThreshold=${p.cutThreshold} minRegionFaces=${p.minRegionFaces}`;
           log.info("fuse-debug", msg, p);
-          // Latest-write-wins; the post-fuse status is read after `await fuse...`
-          // resolves.
-          (window as unknown as { __lastFuseDebug?: FuseDebugPayload }).__lastFuseDebug =
-            p;
+          fuseDetails.current = p;
         });
-        unlisten = h;
+        if (cancelled) h();
+        else unlisten = h;
       } catch {
         /* non-Tauri context (unit tests): ignore */
       }
@@ -278,184 +201,6 @@ export function SeedPanel() {
       if (unlisten) unlisten();
     };
   }, []);
-  const dragRef = useRef<{
-    pointerId: number;
-    startClientX: number;
-    startClientY: number;
-    startPanelX: number;
-    startPanelY: number;
-  } | null>(null);
-  const [dragging, setDragging] = useState(false);
-
-  // Live dimensions of the panel, refreshed on every render once it has
-  // mounted. Falls back to the static PANEL_* constants until then.
-  const liveRect = panelRef.current?.getBoundingClientRect();
-  const liveW = liveRect?.width ?? PANEL_WIDTH;
-  const liveH = liveRect?.height ?? PANEL_HEIGHT_ESTIMATE;
-  const clampLive = (x: number, y: number) => {
-    const maxX = Math.max(
-      PANEL_MARGIN,
-      window.innerWidth - liveW - PANEL_MARGIN,
-    );
-    const maxY = Math.max(
-      PANEL_MARGIN,
-      window.innerHeight - liveH - PANEL_MARGIN,
-    );
-    return {
-      x: Math.min(Math.max(PANEL_MARGIN, x), maxX),
-      y: Math.min(Math.max(PANEL_MARGIN, y), maxY),
-    };
-  };
-
-  // First-mount re-clamp (iteration 79). Position was computed from the
-  // static PANEL_* fallback constants; once the panel mounts and React commits
-  // the real DOM, re-clamp against the measured rect so the saved corner
-  // does not leak past the actual panel right/bottom.
-  useEffect(() => {
-    if (!panelRef.current) return;
-    const r = panelRef.current.getBoundingClientRect();
-    if (r.width === liveW && r.height === liveH && liveRect) {
-      // Already using live dimensions; nothing to do.
-      return;
-    }
-    setPos((prev) => {
-      const next = clampLive(prev.x, prev.y);
-      if (next.x === prev.x && next.y === prev.y) return prev;
-      try {
-        localStorage.setItem(POS_KEY, JSON.stringify(next));
-      } catch {
-        /* ignore */
-      }
-      return next;
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [liveW, liveH]);
-
-  useEffect(() => {
-    const onMove = (e: PointerEvent) => {
-      const ds = dragRef.current;
-      if (!ds || e.pointerId !== ds.pointerId) return;
-      const dx = e.clientX - ds.startClientX;
-      const dy = e.clientY - ds.startClientY;
-      const nx = Math.min(
-        Math.max(PANEL_MARGIN, ds.startPanelX + dx),
-        Math.max(PANEL_MARGIN, window.innerWidth - liveW - PANEL_MARGIN),
-      );
-      const ny = Math.min(
-        Math.max(PANEL_MARGIN, ds.startPanelY + dy),
-        Math.max(PANEL_MARGIN, window.innerHeight - liveH - PANEL_MARGIN),
-      );
-      const el = panelRef.current;
-      if (el) {
-        el.style.left = `${nx}px`;
-        el.style.top = `${ny}px`;
-        el.style.transform = "none";
-      }
-    };
-    const onUp = (e: PointerEvent) => {
-      const ds = dragRef.current;
-      if (!ds || e.pointerId !== ds.pointerId) return;
-      const el = panelRef.current;
-      if (el) {
-        const rect = el.getBoundingClientRect();
-        const final = clampLive(rect.left, rect.top);
-        setPos(final);
-        try {
-          localStorage.setItem(POS_KEY, JSON.stringify(final));
-        } catch {
-          /* private mode etc — not critical */
-        }
-      }
-      dragRef.current = null;
-      setDragging(false);
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
-    return () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
-    };
-  }, [liveW, liveH]);
-
-  // Re-clamp on viewport resize so a saved position never escapes the window
-  // when the user shrinks the browser after re-opening the app. Iteration 79:
-  // rAF-throttled so a fast resize doesn't fire 30 setState calls per second,
-  // and uses the live panel rect (so a recently-grown or shrunk panel is
-  // measured, not assumed to be the static default).
-  useEffect(() => {
-    let raf = 0;
-    const onResize = () => {
-      if (raf) return;
-      raf = window.requestAnimationFrame(() => {
-        raf = 0;
-        setPos((prev) => {
-          const next = clampLive(prev.x, prev.y);
-          if (next.x === prev.x && next.y === prev.y) return prev;
-          try {
-            localStorage.setItem(POS_KEY, JSON.stringify(next));
-          } catch {
-            /* ignore */
-          }
-          return next;
-        });
-      });
-    };
-    window.addEventListener("resize", onResize);
-    return () => {
-      if (raf) window.cancelAnimationFrame(raf);
-      window.removeEventListener("resize", onResize);
-    };
-  }, [liveW, liveH]);
-
-  const onTitlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return; // left button only
-    // Don't capture if the user is interacting with the close/reset buttons —
-    // those are positioned inside the title row but use a child-stop propagation.
-    if ((e.target as HTMLElement).closest("button")) return;
-    const rect = panelRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    dragRef.current = {
-      pointerId: e.pointerId,
-      startClientX: e.clientX,
-      startClientY: e.clientY,
-      startPanelX: rect.left,
-      startPanelY: rect.top,
-    };
-    setDragging(true);
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      /* not critical */
-    }
-    e.preventDefault();
-  };
-
-  const resetPosition = () => {
-    // Iteration 79: anchor the panel using its measured rect when available,
-    // so reset always lands the panel *fully visible* in the current window.
-    // Without this, a panel that's wider than the assumed PANEL_WIDTH (e.g.
-    // after font-size scaling) would reset to a clipped or out-of-bounds
-    // position on tall / multi-monitor setups.
-    const def = clampLive(
-      window.innerWidth - liveW - PANEL_MARGIN,
-      window.innerHeight - liveH - PANEL_MARGIN,
-    );
-    setPos(def);
-    try {
-      localStorage.setItem(POS_KEY, JSON.stringify(def));
-    } catch {
-      /* ignore */
-    }
-    const el = panelRef.current;
-    if (el) {
-      el.style.left = `${def.x}px`;
-      el.style.top = `${def.y}px`;
-      el.style.transform = "none";
-    }
-    log.info("SeedPanel", "panel position reset", def);
-  };
 
   // ── Sub-mode toggles (iteration 78) ────────────────────────────────────
   // Pick and Erase are mutually exclusive — turning one on auto-clears the
@@ -657,71 +402,44 @@ export function SeedPanel() {
   // partition is still just seeds". The backend runs both detectors with the
   // panel defaults and fuses their face sets; only cutThreshold is exposed
   // (1 = a cut must outvote keep; ties merge to suppress over-splitting).
+  const readFuseDetails = () => fuseDetails.current;
   const onFuse = async () => {
+    fuseOwner.current = captureTabOwnership();
+    fuseDetails.current = null;
     setFusing(true);
-    // Surface the backend's fuse:* progress events on the global ProgressBar
-    // overlay (Viewport) — without this flag the overlay stays hidden and the
-    // ~40s fuse looks like a frozen app.
-    setLoading(true);
     log.info("SeedPanel", "onFuse click", {
       eyeRegions: eyeRegions.length,
     });
     try {
-      // Iteration 79: feed any user-confirmed eye regions into the fuse as a
-      // 5th channel. Without this the eye-region boundary lines on the
-      // viewport are *visualisation only* — on the next fuse or seedGrow run
-      // the eye faces get merged into whatever neighbour wins the
-      // geodesic-nearest race. With this, every perimeter edge of an eye
-      // region votes cut (weight 1000, same magnitude as the dihedral
-      // backbone), so the eye region stays its own manual label even when the
-      // fuse pass would otherwise absorb it.
-      const eyeSets = eyeRegions.map((r) => r.faceIndices);
-      // Iteration 84: cut-threshold default raised 1 → 2 (true majority on the
-      // weak channels). On this model the dominant cutters are the weighted
-      // dihedral/eye channels (WEIGHT = 1000), which ignore this threshold, so
-      // the visible de-fragmentation comes from the rewritten tiny-region merge
-      // in fuse.rs — not from this number. Kept at 2 per the "C" plan so a lone
-      // planar/multiview vote (weight 1) still never cuts on its own.
-      const result = await fuseSegmentation(2, 0, dihedralDeg, eyeSets);
-      if (!isCurrentTabResult(result)) return;
-      log.info("SeedPanel", "onFuse done", {
-        segments: result.segments.length,
-        eyeChannels: eyeSets.length,
+      // Reserve this click before a later reset. Earlier strokes can
+      // split eye regions, so read the protected faces at execution.
+      await queueHistoryAction(async () => {
+        if (!fuseOwner.current || !isCurrentTabOwnership(fuseOwner.current)) return;
+        const eyeSets = useAppStore.getState().eyeRegions.map((r) => r.faceIndices);
+        const result = await fuseSegmentation(2, 0, dihedralDeg, eyeSets);
+        if (!isCurrentTabResult(result)) return;
+        log.info("SeedPanel", "onFuse done", {
+          segments: result.segments.length,
+          eyeChannels: eyeSets.length,
+        });
+        const fuseLast = readFuseDetails();
+        if (fuseLast) {
+          const c = fuseLast.channels || {};
+          const ec = fuseLast.edgeTotal ?? 0;
+          const cut = fuseLast.edgeCut ?? 0;
+          const min = fuseLast.regionSizeMin ?? 0;
+          const med = fuseLast.regionSizeMedian ?? 0;
+          const mx = fuseLast.regionSizeMax ?? 0;
+          setStatusMessage(
+            t("seed.fuseDetail", result.segments.length, c.planar ?? 0, c.multiview ?? 0, c.dihedral ?? 0, c.eye ?? 0, cut, ec, min, med, mx),
+          );
+        }
       });
-      // Iteration 80: help the user debug the common "fuse produced 500 regions
-      // on a smooth model" failure by surfacing the channel + cut breakdown
-      // the backend emitted on `fuse-debug`. Most of the time the answer is
-      // "raise min_region_faces" (the sliver slider below) rather than
-      // tweaking the algorithms themselves.
-      const fuseLast = (window as unknown as { __lastFuseDebug?: {
-        channels?: { planar?: number; multiview?: number; dihedral?: number; eye?: number };
-        edgeTotal?: number;
-        edgeCut?: number;
-        regionSizeMin?: number;
-        regionSizeMax?: number;
-        regionSizeMedian?: number;
-      } }).__lastFuseDebug;
-      if (fuseLast && typeof fuseLast === "object") {
-        const c = fuseLast.channels || {};
-        const ec = fuseLast.edgeTotal ?? 0;
-        const cut = fuseLast.edgeCut ?? 0;
-        const min = fuseLast.regionSizeMin ?? 0;
-        const med = fuseLast.regionSizeMedian ?? 0;
-        const mx = fuseLast.regionSizeMax ?? 0;
-        setStatusMessage(
-          t("seed.fuseDetail", result.segments.length, c.planar ?? 0, c.multiview ?? 0, c.dihedral ?? 0, c.eye ?? 0, cut, ec, min, med, mx),
-        );
-      }
-      // Partition just landed — if the user is staring at the paint view,
-      // offer the one-click jump to the segment view instead of hoping they
-      // notice the top-right toggle. No-op when the segment view is already
-      // on (the store refuses to raise it then).
-      useAppStore.getState().requestSegmentViewHint();
     } catch {
       // error already surfaced via status message in fuseSegmentation
     } finally {
+      fuseOwner.current = null;
       setFusing(false);
-      setLoading(false);
     }
   };
 
@@ -736,19 +454,12 @@ export function SeedPanel() {
   };
 
   const onResetAll = async () => {
+    const owner = captureTabOwnership();
     setResetPhase((p) => resetGateTransition(p, "confirm"));
     log.info("SeedPanel", "onResetAll confirmed");
     try {
-      await resetSegmentation();
-      // 视口残留清理:前端持有的算法层/种子瞬态数据都清掉,BoundaryLines 立刻消失
-      clearPlanarRegions();
-      clearMultiviewRegions();
-      clearCrossSectionRegions();
-      clearEyeRegions();
-      clearSeedPoints();
-      clearSuggestedSeeds();
-      setSeedEraseMode(false);
-      setSeedPickMode(false);
+      const applied = await resetSegmentation();
+      if (!applied || !isCurrentTabOwnership(owner)) return;
       setStatusMessage(t("seed.resetAllDone"));
     } catch {
       // status already surfaced via useTauriCommand
@@ -758,6 +469,24 @@ export function SeedPanel() {
   };
 
   const onGrow = async () => {
+    const owner = captureTabOwnership();
+    setGrowing(true);
+    try {
+      await queueHistoryAction(async () => {
+        if (isCurrentTabOwnership(owner)) await runGrow();
+      });
+    } catch (e) {
+      if (!isCurrentTabOwnership(owner)) return;
+      const msg = e instanceof Error ? e.message : String(e);
+      log.error("SeedPanel", "seedGrow failed", { error: msg });
+      setStatusMessage(t("seed.growFailedPanel", msg));
+    } finally {
+      setGrowing(false);
+    }
+  };
+
+  const runGrow = async () => {
+    const {seedPoints, suggestedSeeds, eyeRegions, meshData} = useAppStore.getState();
     log.info("SeedPanel", "onGrow click", {
       seedPoints: seedPoints.length,
       suggested: suggestedSeeds.length,
@@ -765,27 +494,8 @@ export function SeedPanel() {
       barrierDeg,
       optimizer,
     });
-    // Iteration 60+63: the user may have only clicked "建议种子" (which fills
-    // `suggestedSeeds`) and never clicked the model to accept them into
-    // `seedPoints`. Grow directly from the suggestions so "建议种子 → 生成"
-    // works in one shot. Previously onGrow early-returned on
-    // `seedPoints.length === 0`, silently doing nothing.
-    //
-    // Iteration 63: do NOT drop suggestions once any manual seed exists.
-    // The user's workflow is "推荐先生成一次了，我再手动微调" — after the AI
-    // generates once, the ghost markers must still participate when the user
-    // adds more manual seeds and re-grows. They are two views of the same
-    // working set. To grow with only manual seeds, the user explicitly clicks
-    // "Clear suggestions" first.
-    //
-    // Iteration 79: also include one auto-seed per detected EyeRegion (anchor
-    // at the median face of the region). Without this, seedGrow's geodesic
-    // nearest-seed Voronoi would happily reassign every eye face to the
-    // nearest body / face seed — that's exactly the "eye regions vanish after
-    // grow" failure mode the user reported. An eye-region seed reserves its
-    // label the same way a manual click would, so the eye boundary lines on
-    // the viewport survive the grow without surprising the user with extra
-    // ghost markers they have to click-and-accept.
+    // Retain suggestions alongside manual seeds. Reserve each detected
+    // eye with one interior seed so neighbouring regions cannot absorb it.
     const eyeSeeds: SeedPoint[] = eyeRegions
       .map((r): SeedPoint | null => {
         if (!r.faceIndices.length) return null;
@@ -794,32 +504,7 @@ export function SeedPanel() {
         // emits), which is enough to anchor Dijkstra without falling on a
         // boundary edge.
         const f = r.faceIndices[Math.floor(r.faceIndices.length / 2)];
-        const md = meshData;
-        if (!md) return null;
-        // meshData.faces / vertices are flat float arrays: each face is 3
-        // consecutive vertex indices, each vertex is xyz. Index into the flat
-        // arrays the same way `MeshModel::face_centroid` does on the backend.
-        const i = f * 3;
-        const v0 = md.faces[i];
-        const v1 = md.faces[i + 1];
-        const v2 = md.faces[i + 2];
-        const j0 = v0 * 3;
-        const j1 = v1 * 3;
-        const j2 = v2 * 3;
-        const vs = md.vertices;
-        if (
-          j0 + 2 >= vs.length ||
-          j1 + 2 >= vs.length ||
-          j2 + 2 >= vs.length
-        ) {
-          return null;
-        }
-        return {
-          x: (vs[j0] + vs[j1] + vs[j2]) / 3,
-          y: (vs[j0 + 1] + vs[j1 + 1] + vs[j2 + 1]) / 3,
-          z: (vs[j0 + 2] + vs[j1 + 2] + vs[j2 + 2]) / 3,
-          faceIndex: f,
-        };
+        return faceSeed(meshData, f);
       })
       .filter((s): s is SeedPoint => s !== null);
 
@@ -839,32 +524,16 @@ export function SeedPanel() {
       setStatusMessage(t("seed.needOne"));
       return;
     }
-    setGrowing(true);
     setStatusMessage(
       t("seed.growPrep", seeds.length, seedPoints.length, suggestedSeeds.length, eyeSeeds.length, barrierDeg, String(optimizer)),
     );
-    try {
-      const result = await seedGrow(seeds, barrierDeg, optimizer);
-      if (!isCurrentTabResult(result)) return;
-      log.info("SeedPanel", "onGrow done", {
-        segments: result.segments.length,
-        movedFaces: result.segmentLabels.length,
-      });
-      setStatusMessage(t("seed.done", result.segments.length));
-      // Iteration 61: do NOT clear ghost suggestions on grow success. The
-      // user's workflow is "推荐先生成一次了，我再手动微调" — after the AI
-      // generates once, they want the ghost markers to remain visible as
-      // reference so they can keep adding manual seeds (or click more
-      // suggestions) and grow again. Clearing was hiding the very reference
-      // markers the user needed to fine-tune. They can be cleared explicitly
-      // via the "Clear suggestions" button.
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      log.error("SeedPanel", "seedGrow failed", { error: msg });
-      setStatusMessage(t("seed.growFailedPanel", msg));
-    } finally {
-      setGrowing(false);
-    }
+    const result = await seedGrow(seeds, barrierDeg, optimizer);
+    if (!isCurrentTabResult(result)) return;
+    log.info("SeedPanel", "onGrow done", {
+      segments: result.segments.length,
+      movedFaces: result.segmentLabels.length,
+    });
+    setStatusMessage(t("seed.done", result.segments.length));
   };
 
   // The body of the hint switches based on whichever view / overlay / sub-mode
@@ -886,46 +555,40 @@ export function SeedPanel() {
 
   return (
     <div
-      ref={panelRef}
-      style={{
-        ...styles.panel,
-        left: pos.x,
-        top: pos.y,
-        transform: "none",
-        boxShadow: dragging
-          ? "0 12px 36px rgba(0,0,0,0.55)"
-          : "0 4px 20px rgba(0,0,0,0.4)",
+      className="seed-editor"
+      ref={dock.panel}
+      onKeyDown={event => {
+        if (event.key === "Escape" && resetPhase === "idle" && !event.nativeEvent.isComposing && !event.defaultPrevented) {
+          event.preventDefault();
+          event.stopPropagation();
+          closePanel();
+        }
       }}
     >
       <div
-        onPointerDown={onTitlePointerDown}
-        onDoubleClick={resetPosition}
-        style={{
-          ...styles.titleRow,
-          cursor: dragging ? "grabbing" : "grab",
-          userSelect: "none",
-        }}
+        className="seed-editor__handle"
+        {...dock.handle}
         title={t("seed.pickPanelTitle")}
       >
-        <span style={styles.title}>🌱 {t("tool.seed")}</span>
-        <button
-          onClick={resetPosition}
-          style={styles.resetBtn}
+        <span style={styles.title}><WorkspaceIcon name="seed" /> {t("toolName.seed")}</span>
+        {dock.floating && <button
+          onClick={dock.reset}
+          className="seed-editor__dock"
           title={t("seed.panelResetTitle")}
           aria-label={t("seed.panelResetTitle")}
         >
           {t("seed.panelReset")}
-        </button>
+        </button>}
         <button
           onClick={closePanel}
-          style={styles.closeBtn}
+          className="seed-editor__close"
           title={t("seed.closeTitle")}
           aria-label={t("seed.closeTitle")}
         >
-          ×
+          <WorkspaceIcon name="close" size={16} />
         </button>
       </div>
-      <div style={styles.hint}>{hint}</div>
+      <div className="seed-editor__body" key={segmentMode}>
 
       {/* Iteration B: explicit two-technique switcher. `auto` = fuse (global
           edge-vote, one click, no seeds); `manual` = grow (geodesic watershed
@@ -939,18 +602,18 @@ export function SeedPanel() {
           style={{ ...styles.modeTab, ...(segmentMode === "auto" ? styles.modeTabActive : {}) }}
           title={t("seed.modeAutoTitle")}
         >
-          🧩 {t("seed.modeAuto")}
+          {t("seed.modeAuto")}
         </button>
         <button
           onClick={() => setSegmentMode("manual")}
           style={{ ...styles.modeTab, ...(segmentMode === "manual" ? styles.modeTabActive : {}) }}
           title={t("seed.modeManualTitle")}
         >
-          🌱 {t("seed.modeManual")}
+          {t("seed.modeManual")}
         </button>
       </div>
-      <div style={styles.modeHint}>
-        {segmentMode === "auto" ? t("seed.modeAutoHint") : t("seed.modeManualHint")}
+      <div className="seed-editor__hint">
+        {segmentMode === "auto" ? t("seed.modeAutoHint") : hint}
       </div>
 
       {segmentMode === "manual" && (
@@ -965,7 +628,7 @@ export function SeedPanel() {
           }}
           title={t("seed.eraseHint")}
         >
-          🩹 {t("seed.eraseMode")}
+          {t("seed.eraseMode")}
         </button>
         {showEyeDetect && (
           <button
@@ -976,7 +639,7 @@ export function SeedPanel() {
             }}
             title={seedPickMode ? t("seed.pickModeActive") : t("seed.pickMode")}
           >
-            {seedPickMode ? "✓" : "🖱"} {t("seed.pickMode")}
+            {t("seed.pickMode")}
           </button>
         )}
       </div>
@@ -1029,7 +692,7 @@ export function SeedPanel() {
         </>
       )}
 
-      <div style={styles.row}>
+      <div className="seed-editor__suggest">
         <button onClick={onRecommend} disabled={recommending} style={styles.grow}>
           {recommending ? "…" : t("seed.suggest")}
         </button>
@@ -1050,14 +713,15 @@ export function SeedPanel() {
         <button
           onClick={togglePlanarRegionsVisible}
           disabled={planarRegions.length === 0}
+          className="seed-visibility-toggle"
           style={{
             ...styles.toggle,
-            background: planarRegionsVisible ? "#1e3a5f" : "#2a2a2a",
-            color: planarRegionsVisible ? "#22d3ee" : "#888",
+            background: planarRegionsVisible ? "var(--bg-active)" : "transparent",
+            color: planarRegionsVisible ? "var(--text-1)" : "var(--text-3)",
           }}
           title={t(planarRegionsVisible ? "seed.hide" : "seed.show")}
         >
-          {planarRegionsVisible ? "👁" : "🚫"} {planarRegions.length}
+          <WorkspaceIcon name={planarRegionsVisible ? "eye" : "eyeOff"} size={14} /> {planarRegions.length}
         </button>
         <button
           onClick={clearPlanarRegions}
@@ -1078,14 +742,15 @@ export function SeedPanel() {
         <button
           onClick={toggleMultiviewRegionsVisible}
           disabled={multiviewRegions.length === 0}
+          className="seed-visibility-toggle"
           style={{
             ...styles.toggle,
-            background: multiviewRegionsVisible ? "#5f3a1e" : "#2a2a2a",
-            color: multiviewRegionsVisible ? "#fb923c" : "#888",
+            background: multiviewRegionsVisible ? "var(--bg-active)" : "transparent",
+            color: multiviewRegionsVisible ? "var(--text-1)" : "var(--text-3)",
           }}
           title={t(multiviewRegionsVisible ? "seed.hide" : "seed.show")}
         >
-          {multiviewRegionsVisible ? "👁" : "🚫"} {multiviewRegions.length}
+          <WorkspaceIcon name={multiviewRegionsVisible ? "eye" : "eyeOff"} size={14} /> {multiviewRegions.length}
         </button>
         <button
           onClick={clearMultiviewRegions}
@@ -1106,14 +771,15 @@ export function SeedPanel() {
         <button
           onClick={toggleCrossSectionRegionsVisible}
           disabled={crossSectionRegions.length === 0}
+          className="seed-visibility-toggle"
           style={{
             ...styles.toggle,
-            background: crossSectionRegionsVisible ? "#3a5f1e" : "#2a2a2a",
-            color: crossSectionRegionsVisible ? "#84cc16" : "#888",
+            background: crossSectionRegionsVisible ? "var(--bg-active)" : "transparent",
+            color: crossSectionRegionsVisible ? "var(--text-1)" : "var(--text-3)",
           }}
           title={t(crossSectionRegionsVisible ? "seed.hide" : "seed.show")}
         >
-          {crossSectionRegionsVisible ? "👁" : "🚫"} {crossSectionRegions.length}
+          <WorkspaceIcon name={crossSectionRegionsVisible ? "eye" : "eyeOff"} size={14} /> {crossSectionRegions.length}
         </button>
         <button
           onClick={clearCrossSectionRegions}
@@ -1136,7 +802,7 @@ export function SeedPanel() {
           disabled={detectingEye}
           style={{
             ...styles.grow,
-            background: "#2a1a4a",
+            background: "var(--accent)",
           }}
           title={t("seed.eyeAutoTitle")}
         >
@@ -1164,14 +830,15 @@ export function SeedPanel() {
         <button
           onClick={toggleEyeRegionsVisible}
           disabled={eyeRegions.length === 0}
+          className="seed-visibility-toggle"
           style={{
             ...styles.toggle,
-            background: eyeRegionsVisible ? "#3a1e5f" : "#2a2a2a",
-            color: eyeRegionsVisible ? "#c084fc" : "#888",
+            background: eyeRegionsVisible ? "var(--bg-active)" : "transparent",
+            color: eyeRegionsVisible ? "var(--text-1)" : "var(--text-3)",
           }}
           title={t(eyeRegionsVisible ? "seed.hide" : "seed.show")}
         >
-          {eyeRegionsVisible ? "👁" : "🚫"} {eyeRegions.length}
+          <WorkspaceIcon name={eyeRegionsVisible ? "eye" : "eyeOff"} size={14} /> {eyeRegions.length}
         </button>
         <button
           onClick={clearEyeRegions}
@@ -1193,9 +860,9 @@ export function SeedPanel() {
           style={{
             marginTop: 6,
             padding: "6px 10px",
-            background: "#3b0a14",
-            color: "#fecaca",
-            border: "1px solid #f87171",
+            background: "var(--bg-elevated)",
+            color: "var(--text-2)",
+            border: "1px solid var(--border)",
             borderRadius: 6,
             fontSize: 12,
             lineHeight: 1.4,
@@ -1205,55 +872,20 @@ export function SeedPanel() {
         </div>
       )}
 
-      {/* Solo / all toggles — quick way to show only one layer */}
-      <div style={styles.row}>
-        <button
-          onClick={() => setOnlyVisible(null)}
-          style={styles.miniBtn}
-          title={t("seed.showAll")}
-        >
-          {t("seed.showAll")}
-        </button>
-        {showPlanarDetect && (
-          <button
-            onClick={() => setOnlyVisible("planar")}
-            disabled={planarRegions.length === 0}
-            style={{ ...styles.miniBtn, color: "#22d3ee" }}
-            title={t("seed.soloPlanar")}
-          >
-            🟦
-          </button>
-        )}
-        {showMultiviewDetect && (
-          <button
-            onClick={() => setOnlyVisible("multiview")}
-            disabled={multiviewRegions.length === 0}
-            style={{ ...styles.miniBtn, color: "#fb923c" }}
-            title={t("seed.soloMultiview")}
-          >
-            👁
-          </button>
-        )}
-        {showCrossSectionDetect && (
-          <button
-            onClick={() => setOnlyVisible("crosssection")}
-            disabled={crossSectionRegions.length === 0}
-            style={{ ...styles.miniBtn, color: "#84cc16" }}
-            title={t("seed.soloCrossSection")}
-          >
-            ✂️
-          </button>
-        )}
-        <button
-          onClick={() => setOnlyVisible("eye")}
-          disabled={eyeRegions.length === 0}
-          style={{ ...styles.miniBtn, color: "#c084fc" }}
-          title={t("seed.soloEye")}
-        >
-          👁
-        </button>
-      </div>
       </>
+      )}
+      {(showEyeDetect || (segmentMode === "manual" && (showPlanarDetect || showMultiviewDetect || showCrossSectionDetect))) && (
+        <div style={{ ...styles.row, flexWrap: "wrap" }}>
+          <button onClick={() => setOnlyVisible(null)} style={styles.miniBtn}>{t("seed.showAll")}</button>
+          {([
+            ["planar", showPlanarDetect && segmentMode === "manual", planarRegions.length, "seed.soloPlanar"],
+            ["multiview", showMultiviewDetect && segmentMode === "manual", multiviewRegions.length, "seed.soloMultiview"],
+            ["crosssection", showCrossSectionDetect && segmentMode === "manual", crossSectionRegions.length, "seed.soloCrossSection"],
+            ["eye", showEyeDetect, eyeRegions.length, "seed.soloEye"],
+          ] as const).map(([channel, enabled, count, label]) => enabled && (
+            <button key={channel} title={t(label)} onClick={() => setOnlyVisible(channel)} disabled={!count} style={styles.miniBtn}>{t(label)}</button>
+          ))}
+        </div>
       )}
 
       {segmentMode === "auto" && (
@@ -1356,25 +988,13 @@ export function SeedPanel() {
           {resetPhase === "running" ? "…" : t("seed.clearAll")}
         </button>
       </div>
+      </div>
     </div>
   );
 }
 
 const styles: Record<string, React.CSSProperties> = {
-  panel: {
-    position: "fixed",
-    background: "var(--bg-panel, #2d2d2d)",
-    border: "1px solid var(--border, #555)",
-    borderRadius: 10,
-    padding: "12px 14px",
-    color: "var(--text-1, #eee)",
-    fontSize: 12,
-    width: 360,
-    maxWidth: "92vw",
-    boxShadow: "0 4px 20px rgba(0,0,0,0.4)",
-    zIndex: 30,
-  },
-  title: { fontWeight: 700, fontSize: 13, marginBottom: 4 },
+  title: { display: "flex", alignItems: "center", flex: 1, gap: 6, fontWeight: 700, fontSize: 13, marginBottom: 4 },
   modeTabs: {
     display: "flex",
     gap: 6,
@@ -1385,73 +1005,23 @@ const styles: Record<string, React.CSSProperties> = {
     padding: "6px 8px",
     border: "1px solid var(--border, #555)",
     borderRadius: 6,
-    background: "#2a2a2a",
-    color: "#aaa",
+    background: "transparent",
+    color: "var(--text-2)",
     cursor: "pointer",
     fontSize: 12,
     fontWeight: 600,
   },
   modeTabActive: {
-    borderColor: "var(--accent, #4a9eff)",
-    background: "#3a5a7a",
-    color: "#fff",
+    border: "1px solid var(--accent, #4a9eff)",
+    background: "var(--accent)",
+    color: "var(--on-accent)",
     boxShadow: "inset 0 0 0 1px var(--accent, #4a9eff)",
   },
-  modeHint: {
-    fontSize: 11,
-    lineHeight: 1.35,
-    color: "#9aa",
-    background: "#22262b",
-    border: "1px solid #3a3f47",
-    borderRadius: 6,
-    padding: "5px 8px",
-    marginBottom: 8,
-  },
-  titleRow: {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "space-between",
-    marginBottom: 4,
-    gap: 6,
-  },
-  closeBtn: {
-    width: 22,
-    height: 22,
-    border: "1px solid var(--border, #555)",
-    borderRadius: 11,
-    background: "transparent",
-    color: "var(--text-2, #ccc)",
-    cursor: "pointer",
-    fontSize: 14,
-    lineHeight: "20px",
-    padding: 0,
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    flexShrink: 0,
-  },
-  resetBtn: {
-    width: 22,
-    height: 22,
-    border: "1px solid var(--border, #555)",
-    borderRadius: 11,
-    background: "transparent",
-    color: "var(--text-2, #ccc)",
-    cursor: "pointer",
-    fontSize: 10,
-    lineHeight: "20px",
-    padding: 0,
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    flexShrink: 0,
-  },
-  hint: { color: "var(--text-3, #aaa)", fontSize: 11, lineHeight: 1.5, marginBottom: 8 },
   // Acceptance round 4 feedback #1: rows were packed tight (6px) — widen to
   // 10px so the panel breathes; mode tabs and the header keep their own
   // rhythm.
   row: { display: "flex", alignItems: "center", gap: 8, marginBottom: 10 },
-  label: { flex: "0 0 auto", whiteSpace: "nowrap" },
+  label: { flex: "0 1 auto", overflowWrap: "anywhere" },
   val: { flex: "0 0 auto", width: 32, textAlign: "right", color: "var(--text-2, #ccc)" },
   buttonRow: { display: "flex", gap: 8, marginTop: 10 },
   // The destructive reset row sits alone at the very bottom (both modes) —
@@ -1461,9 +1031,9 @@ const styles: Record<string, React.CSSProperties> = {
     flex: 1,
     padding: "8px 10px",
     borderRadius: 6,
-    border: "1px solid #a78bfa",
-    background: "linear-gradient(90deg, #7c3aed, #2563eb)",
-    color: "#fff",
+    border: "1px solid var(--accent)",
+    background: "var(--accent)",
+    color: "var(--on-accent)",
     cursor: "pointer",
     fontSize: 13,
     fontWeight: 700,
@@ -1472,9 +1042,9 @@ const styles: Record<string, React.CSSProperties> = {
     flex: 1,
     padding: "6px 10px",
     borderRadius: 6,
-    border: "1px solid #ff4d4f",
+    border: "1px solid var(--danger-border)",
     background: "transparent",
-    color: "#ff4d4f",
+    color: "var(--danger-border)",
     cursor: "pointer",
     fontSize: 12,
     fontWeight: 600,
@@ -1485,7 +1055,7 @@ const styles: Record<string, React.CSSProperties> = {
     borderRadius: 6,
     border: "1px solid var(--accent, #4a9eff)",
     background: "var(--accent, #4a9eff)",
-    color: "#fff",
+    color: "var(--on-accent)",
     cursor: "pointer",
     fontSize: 13,
   },
@@ -1506,7 +1076,6 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 12,
     minWidth: 56,
     textAlign: "center",
-    transition: "background 0.15s, color 0.15s",
   },
   miniBtn: {
     padding: "4px 8px",
@@ -1533,13 +1102,13 @@ const styles: Record<string, React.CSSProperties> = {
     fontWeight: 500,
   },
   subModeActiveErase: {
-    borderColor: "#ff4d4f",
-    color: "#ff4d4f",
-    background: "rgba(255, 77, 79, 0.08)",
+    border: "1px solid var(--danger-border)",
+    color: "var(--danger-border)",
+    background: "var(--bg-active)",
   },
   subModeActivePick: {
-    borderColor: "#c084fc",
-    color: "#c084fc",
-    background: "rgba(192, 132, 252, 0.10)",
+    border: "1px solid var(--accent-text)",
+    color: "var(--accent-text)",
+    background: "var(--bg-active)",
   },
 };

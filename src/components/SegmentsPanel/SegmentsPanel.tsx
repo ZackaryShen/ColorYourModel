@@ -1,729 +1,378 @@
-import { isCurrentTabResult } from "../../utils/tabCommand";
-import { Fragment, useEffect, useRef, useState } from "react";
+import { selectRegion } from "../../store/regionSelection";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useAppStore } from "../../store/appStore";
 import { useTauriCommand } from "../../hooks/useTauriCommand";
+import { queueHistoryAction } from "../../hooks/useHistory";
 import { useSegmentMerge } from "../../hooks/useSegmentMerge";
 import { useT } from "../../i18n";
 import { segmentColorHex } from "../../utils/segmentPalette";
-import { displaySegmentName } from "../../utils/segmentLabel";
+import { MANUAL_SEGMENT_OFFSET } from "../../hooks/usePaintTool";
+import { displaySegmentName, isDefaultSegmentName } from "../../utils/segmentLabel";
 import { toggleHiddenLabels, isolateLabel, pruneHiddenLabels } from "../../utils/segmentVisibility";
-import { resetGateTransition, type ResetPhase } from "../../utils/resetGate";
-import { ResetConfirmDialog } from "../ResetConfirmDialog";
-import {
-  buildAlgorithm,
-  DEFAULT_ALGORITHM_PARAMS,
-  ALGORITHM_KINDS,
-  type AlgorithmKind,
-  type AlgorithmParams,
-} from "../../types/segment";
+import { captureTabOwnership, isCurrentTabOwnership } from "../../utils/tabCommand";
+import { listenViewportKeydown } from "../../utils/viewportKeyboard";
+import { shortcutLabel } from "../../utils/shortcuts";
+import { ALGORITHM_KINDS, buildAlgorithm, DEFAULT_ALGORITHM_PARAMS, type AlgorithmKind } from "../../types/segment";
+import type { Segment } from "../../types/mesh";
+import { WorkspaceIcon } from "../WorkspaceIcon";
+import { RegionPreview, type PreviewRequest } from "./RegionPreview";
+import { useRegionCopy } from "./regionCopy";
+import "./regions.css";
 
 export function SegmentsPanel() {
+  const epoch = useAppStore(s => s.tabEpoch);
+  return <RegionInspector key={epoch} />;
+}
+
+// Model hover changes at pointer speed. Update only the two affected rows.
+function useRegionList(rows: Segment[], hidden: Set<number>) {
+  const list = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const root = list.current;
+    if (!root) return;
+    let previous: Element | null = null;
+    function mark(id: number | null) {
+      previous?.removeAttribute("data-hovered");
+      previous = id == null || hidden.has(id) ? null : root!.querySelector(`[data-region="${id}"]`);
+      previous?.setAttribute("data-hovered", "true");
+    }
+    mark(useAppStore.getState().hoveredSegment);
+    const unsubscribe = useAppStore.subscribe((now, last) => {
+      if (now.hoveredSegment !== last.hoveredSegment) mark(now.hoveredSegment);
+    });
+    return () => { unsubscribe(); previous?.removeAttribute("data-hovered"); };
+  }, [rows, hidden]);
+  return list;
+}
+
+function RegionInspector() {
   const t = useT();
-  const segments = useAppStore((s) => s.segments);
-  const selectedSegment = useAppStore((s) => s.selectedSegment);
-  const setSelectedSegment = useAppStore((s) => s.setSelectedSegment);
-  const setStatusMessage = useAppStore((s) => s.setStatusMessage);
-  // Merge multi-select lives in the store (issue #16) so the viewport's
-  // Ctrl+click and these rows drive ONE picked list; this hook owns the
-  // merge-segments call and the collapse-to-anchor aftercare.
-  const { picked, merging, mergePicked } = useSegmentMerge();
-  const setMergePicked = useAppStore((s) => s.setMergePicked);
-  const clearMergePicked = useAppStore((s) => s.clearMergePicked);
-  const toggleMergePicked = useAppStore((s) => s.toggleMergePicked);
-  const { renameSegment, splitSegment, resegmentRegion, resetSegmentation } = useTauriCommand();
-  const isLoaded = useAppStore((s) => s.isLoaded);
-  // Issue #24: per-region visibility. View state only — hidden regions still
-  // export, never enter the undo timeline, and are skipped by picking.
-  const hiddenSegments = useAppStore((s) => s.hiddenSegments);
-  const setHiddenSegments = useAppStore((s) => s.setHiddenSegments);
-
-  // Eye toggle for one row, honouring the panel's two selection mechanisms:
-  // Alt+click isolates the row (hides everything else); otherwise a row in
-  // the merge multi-selection toggles the WHOLE selection (net toggle).
-  // Every visibility change funnels through here so the spec's rule holds in
-  // ONE place: hiding the viewport-selected region clears the selection —
-  // the panel and the viewport must never disagree about what is on screen.
-  const applyHidden = (next: Set<number>) => {
-    setHiddenSegments(next);
-    if (selectedSegment !== null && next.has(selectedSegment)) {
-      setSelectedSegment(null);
+  const copy = useRegionCopy();
+  const segments = useAppStore(s => s.segments);
+  const zh = useAppStore(s => s.language === "zh");
+  const [searching, setSearching] = useState(false);
+  const [query, setQuery] = useState("");
+  const [order, setOrder] = useState("id");
+  const searchLabel = zh ? "查找分区" : "Find regions";
+  function closeSearch() {
+    setSearching(false);
+    setQuery("");
+    setOrder("id");
+  }
+  const visibleRows = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    const rows = segments.filter(seg => {
+      const number = seg.id >= MANUAL_SEGMENT_OFFSET ? seg.id - MANUAL_SEGMENT_OFFSET + 1 : seg.id + 1;
+      return !term || displaySegmentName(seg.name, t).toLowerCase().includes(term) || String(number) === term.replace(/^#/, "");
+    });
+    if (order === "faces") rows.sort((a,b) => b.faceCount - a.faceCount || a.id-b.id);
+    if (order === "name") {
+      const collator = new Intl.Collator(zh ? "zh" : "en", { numeric: true });
+      rows.sort((a,b) => collator.compare(displaySegmentName(a.name,t),displaySegmentName(b.name,t)));
     }
-  };
-
-  const onEyeClick = (e: React.MouseEvent, segId: number) => {
-    e.stopPropagation();
-    if (e.altKey) {
-      applyHidden(isolateLabel(segments.map((sg) => sg.id), segId));
-      setStatusMessage(t("segments.isolateDone", segId));
-      return;
-    }
-    const group = picked.includes(segId) ? picked : [segId];
-    applyHidden(toggleHiddenLabels(hiddenSegments, group));
-  };
-
-  // Which row has its split form open, and the crease threshold for it. Kept
-  // local like the edit/merge state: a split acts on one region the user points
-  // at, and widening the store selection would collide with the merge multi-select
-  // that already lives there.
-  const [splitFor, setSplitFor] = useState<number | null>(null);
-  const [splitThreshold, setSplitThreshold] = useState(30);
-  const [splitting, setSplitting] = useState(false);
-
-  // Which row has its re-segment form open, the algorithm + k chosen for it, and
-  // an in-flight flag. Mirrors the split form but drives `resegmentRegion`, which
-  // re-runs a full segmentation algorithm *inside* the selected region only.
-  const [resegmentFor, setResegmentFor] = useState<number | null>(null);
-  const [resegKind, setResegKind] = useState<AlgorithmKind>("concavity");
-  const [resegK, setResegK] = useState(6);
-  const [resegmenting, setResegmenting] = useState(false);
-
-  // Which row is in edit mode, and the text being typed. Held here rather than
-  // per-row so only one row can ever be open: two open editors would both
-  // commit on blur and race each other's backend calls.
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [draft, setDraft] = useState("");
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  // Guards the blur handler. Committing on blur is what makes "click away to
-  // save" work, but Enter and Escape also remove focus, so without this the
-  // commit would run a second time against a row that is already closed.
-  const closingRef = useRef(false);
-  // Issue #28: destructive reset is gated by the in-app confirm dialog,
-  // whose lifecycle this phase state drives (see utils/resetGate).
-  const [resetPhase, setResetPhase] = useState<ResetPhase>("idle");
-
-  // B2 (iteration 57): "I don't like the auto-segment, let me start over."
-  // Destructive (no undo — the reset clears the backend history stack too),
-  // so the confirm is non-negotiable. Issue #28: that guard is the in-app
-  // ResetConfirmDialog driven by utils/resetGate — window.confirm resolves
-  // async in the Tauri WebView, so the old sync guard never bailed and the
-  // wipe ran unasked.
-  const openResetConfirm = () => {
-    setResetPhase((p) => resetGateTransition(p, "request"));
-  };
-
-  const onResetSegmentation = async () => {
-    setResetPhase((p) => resetGateTransition(p, "confirm"));
-    try {
-      await resetSegmentation();
-    } catch {
-      // error already surfaced via status message in the hook
-    } finally {
-      setResetPhase((p) => resetGateTransition(p, "settled"));
-    }
-  };
-
+    return rows;
+  }, [segments, query, order, zh, t]);
+  const mesh = useAppStore(s => s.meshData);
+  const segmentView = useAppStore(s => s.segmentView);
+  const version = useAppStore(s => s.historyVersion);
+  const [surfaces, setSurfaces] = useState(new Map<number,number>());
   useEffect(() => {
-    if (editingId !== null) {
-      inputRef.current?.focus();
-      inputRef.current?.select();
-    }
-  }, [editingId]);
-
-  // A row can disappear underneath an open editor (undo dissolves a lasso
-  // region, a re-run renumbers everything). Leaving the editor open would let
-  // the next commit target a label that no longer means the same thing.
-  useEffect(() => {
-    if (editingId !== null && !segments.some((s) => s.id === editingId)) {
-      setEditingId(null);
-    }
-  }, [segments, editingId]);
-
-  // Same hazard for the merge selection: a merge, an undo or a re-run can
-  // dissolve a picked region, and sending its label to the backend afterwards
-  // fails the existence check — or worse, hits a label that has been reissued.
-  // (The viewport's MergeBar prunes by the same rule.)
-  useEffect(() => {
-    const live = picked.filter((id) => segments.some((s) => s.id === id));
-    if (live.length !== picked.length) setMergePicked(live);
-  }, [segments, picked, setMergePicked]);
-
-  // Issue #24 (field feedback): a Ctrl-multi-selection needs a way OUT —
-  // Esc clears it (blur), like every other modal-ish selection here.
-  // Issue #28: while the reset confirm dialog is engaged, Esc belongs to
-  // the dialog — it must not also wipe the in-progress merge selection.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (resetPhase !== "idle") return;
-      if (picked.length > 0) setMergePicked([]);
+    if (segmentView || !mesh || !segments.length) return;
+    const {segmentLabels: labels, faceColors: rgba} = mesh;
+    if (!labels || !rgba) return;
+    let i = 0, mixed = 0;
+    const result = new Map<number,number>();
+    const scan = () => {
+      const end = Math.min(i+50000,labels.length);
+      for (; i < end; i++) {
+        const id = labels[i], offset = 4*i;
+        const color = rgba[offset]*65536 + rgba[offset+1]*256 + rgba[offset+2];
+        const old = result.get(id);
+        if (old === undefined) result.set(id,color);
+        else if (old !== color && old !== -1) {
+          result.set(id,-1);
+          if (++mixed === segments.length) break;
+        }
+      }
+      if (mixed < segments.length && i < labels.length) timer = window.setTimeout(scan, 0);
+      else setSurfaces(result);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [picked, resetPhase]);
-
-  // Issue #24: a hidden label that no longer exists (merge / reset / undo
-  // rewrote the partition) must not hide a future region reusing the label.
-  useEffect(() => {
-    const live = new Set(segments.map((sg) => sg.id));
-    const next = pruneHiddenLabels(hiddenSegments, live);
-    if (next.size !== hiddenSegments.size) setHiddenSegments(next);
-  }, [segments, hiddenSegments, setHiddenSegments]);
-
-  // The open split form must also close if its region vanishes underneath it.
-  useEffect(() => {
-    if (splitFor !== null && !segments.some((s) => s.id === splitFor)) {
-      setSplitFor(null);
-    }
-  }, [segments, splitFor]);
-
-  // Same hazard for the re-segment form: a re-run, undo, or merge can dissolve
-  // the targeted region; the form must not keep pointing at a stale label.
-  useEffect(() => {
-    if (resegmentFor !== null && !segments.some((s) => s.id === resegmentFor)) {
-      setResegmentFor(null);
-    }
-  }, [segments, resegmentFor]);
-
-  const target = picked.length >= 2 ? segments.find((s) => s.id === picked[0]) : undefined;
-
-  // Ctrl+click toggles the row inside the shared ordered merge set (anchor
-  // semantics handled by the store action); a plain click re-anchors the
-  // selection to that one row, or deselects when it is already the only pick.
-  const toggle = (id: number, additive: boolean) => {
-    if (!additive) {
-      const single = picked.length === 1 && picked[0] === id;
-      if (single) {
-        clearMergePicked();
-        setSelectedSegment(null);
-      } else {
-        setMergePicked([id]);
-        setSelectedSegment(id);
-      }
-      return;
-    }
-    toggleMergePicked(id);
+    let timer = window.setTimeout(scan, 80);
+    return () => window.clearTimeout(timer);
+  }, [mesh, segmentView, version, segments]);
+  const swatch = (id:number) => {
+    const color = surfaces.get(id);
+    const mixed = !segmentView && color === -1;
+    const background = segmentView ? segmentColorHex(id) : color == null ? "var(--control-face)" :
+      mixed ? "linear-gradient(135deg,#6891aa 48%,#edc99e 52%)" : "#" + color.toString(16).padStart(6,"0");
+    const title = segmentView ? copy.region : mixed ? (zh ? "多种表面色" : "Multiple surface colours") : copy.surface + (color == null ? "" : " · "+background.toUpperCase());
+    return <i className="region-dot" data-surface={!segmentView} style={{background}} title={title}/>;
   };
+  const selected = useAppStore(s => s.selectedSegment);
+  const hidden = useAppStore(s => s.hiddenSegments);
+  const list = useRegionList(visibleRows, hidden);
+  const isLoaded = useAppStore(s => s.isLoaded);
+  const busy = useAppStore(s => s.isLoading || s.importBusy || s.saveBusy);
+  const { picked, merging, mergePicked } = useSegmentMerge();
+  const pickedSet = useMemo(() => new Set(picked), [picked]);
+  const { renameSegment, splitSegment, resegmentRegion } = useTauriCommand();
+  const [editing, setEditing] = useState<number | null>(null);
+  const [draft, setDraft] = useState("");
+  const input = useRef<HTMLInputElement>(null);
+  const closing = useRef(false);
+  const [angle, setAngle] = useState(30);
+  const [recutFor, setRecutFor] = useState<number | null>(null);
+  const [kind, setKind] = useState<AlgorithmKind>("concavity");
+  const [targetCount, setTargetCount] = useState(6);
+  const [working, setWorking] = useState(false);
+  const [preview, setPreview] = useState<(PreviewRequest & {mesh: typeof mesh; version: number}) | null>(null);
+  const openPreview = (request: PreviewRequest) => setPreview({ ...request, mesh, version });
+  useEffect(() => { setPreview(null); }, [mesh,version,selected,busy]);
+  const single = picked.length < 2 && selected !== null && !hidden.has(selected)
+    ? segments.find(s => s.id === selected) : undefined;
+  const anchor = picked.length > 1 ? segments.find(s => s.id === picked[0]) : undefined;
+  const disabled = busy || working || merging;
 
-  const runSplit = async (id: number) => {
-    if (splitting) return;
-    setSplitting(true);
-    const result = await splitSegment(id, { type: "crease", thresholdDeg: splitThreshold });
-      if (!isCurrentTabResult(result)) return;
-    setSplitting(false);
-    setSplitFor(null);
-    if (!result) return;
-    setStatusMessage(t("segments.splitDone", result.movedFaces));
-    // The kept piece may have been re-labelled (an auto region is promoted to the
-    // manual namespace on split), so reselect it rather than the now-stale id.
-    setSelectedSegment(result.keptLabel);
-  };
+  useLayoutEffect(() => {
+    const id = editing ?? picked[picked.length - 1] ?? selected;
+    const root = list.current;
+    const row = root?.querySelector<HTMLElement>(`[data-region="${id}"]`);
+    if (!row || !root) return;
+    const bounds = root.getBoundingClientRect(), box = row.getBoundingClientRect();
+    if (box.bottom > bounds.bottom) root.scrollTop += box.bottom - bounds.bottom;
+    else if (box.top < bounds.top) root.scrollTop += box.top - bounds.top;
+  }, [list, selected, editing, picked, recutFor]);
 
-  // Human-readable label for an algorithm kind, reused from the intelligent
-  // segmentation panel's i18n keys (explicit literals keep t() type-safe).
-  const ALGO_LABELS: Record<AlgorithmKind, string> = {
-    curvatureKMeans: t("segmentPanel.algo.curvatureKMeans"),
-    shapeDiameter: t("segmentPanel.algo.shapeDiameter"),
-    dihedral: t("segmentPanel.algo.dihedral"),
-    sdfGraphCut: t("segmentPanel.algo.sdfGraphCut"),
-    concavity: t("segmentPanel.algo.concavity"),
-    convexDecomposition: t("segmentPanel.algo.convexDecomposition"),
-    curveSkeleton: t("segmentPanel.algo.curveSkeleton"),
-    fhGraph: t("segmentPanel.algo.fhGraph"),
-  };
-  const algoLabel = (k: AlgorithmKind): string => ALGO_LABELS[k];
+  useEffect(() => {
+    if (editing !== null) {
+      input.current?.focus();
+      input.current?.select();
+    }
+  }, [editing]);
 
-  const runResegment = async (id: number) => {
-    if (resegmenting) return;
-    setResegmenting(true);
+  useEffect(() => {
+    const state = useAppStore.getState();
+    const live = new Set(segments.map(s => s.id));
+    const nextHidden = pruneHiddenLabels(state.hiddenSegments, live);
+    if (nextHidden.size !== state.hiddenSegments.size) state.setHiddenSegments(nextHidden);
+    const nextPicked = state.mergePicked.filter(id => live.has(id));
+    if (nextPicked.length !== state.mergePicked.length) {
+      const anchor = nextPicked[0];
+      useAppStore.setState({ mergePicked: nextPicked, selectedSegment: anchor != null && !nextHidden.has(anchor) ? anchor : null });
+    }
+    const nextViewSelection = state.viewSelectedRegions.filter(id => live.has(id));
+    if (nextViewSelection.length !== state.viewSelectedRegions.length) state.setViewSelectedRegions(nextViewSelection);
+    if (state.inspectorHover !== null && !live.has(state.inspectorHover)) useAppStore.setState({ inspectorHover: null });
+    if (!nextPicked.length && state.selectedSegment !== null && !live.has(state.selectedSegment)) state.setSelectedSegment(null);
+  }, [segments]);
+  useEffect(() => () => { useAppStore.setState({ inspectorHover: null }); }, []);
+  useEffect(() => {
+    if (selected !== editing) setEditing(null);
+    if (selected !== recutFor || picked.length > 1) setRecutFor(null);
+  }, [selected, editing, recutFor, picked.length]);
+  useEffect(() => listenViewportKeydown(e => {
+    if (e.key !== "Escape") return;
+    const state = useAppStore.getState();
+    if (state.activeTool === "lasso" && state.undoLassoPoint) return;
+    if (!state.mergePicked.length && !state.viewSelectedRegions.length && state.selectedSegment === null) return;
+    useAppStore.setState({ mergePicked: [], selectedSegment: null, viewSelectedRegions: [] });
+    state.setStatusMessage(t("segments.selectionCleared"));
+  }), [t]);
+
+  function pick(id: number, additive: boolean) {
+    selectRegion(id, additive ? "additive" : "row");
+  }
+
+  function visibility(next: Set<number>) {
+    const state = useAppStore.getState();
+    state.setHiddenSegments(next);
+    if (state.selectedSegment !== null && next.has(state.selectedSegment)) state.setSelectedSegment(null);
+    if (state.inspectorHover !== null && next.has(state.inspectorHover)) useAppStore.setState({ inspectorHover: null });
+  }
+
+  function isolate(id: number) {
+    visibility(isolateLabel(segments.map(s => s.id), id));
+    useAppStore.getState().setStatusMessage(t("segments.isolateDone", id));
+  }
+
+  function beginEdit(region: Segment) {
+    useAppStore.setState({ selectedSegment: region.id, mergePicked: [region.id], viewSelectedRegions: [] });
+    closing.current = false;
+    setDraft(displaySegmentName(region.name, t));
+    setEditing(region.id);
+  }
+
+  function finishEdit(region: Segment, save: boolean) {
+    if (closing.current) return;
+    closing.current = true;
+    setEditing(null);
+    // Leaving an untouched default name keeps it translatable after a language switch.
+    if (save && draft !== displaySegmentName(region.name, t)) void renameSegment(region.id, draft);
+  }
+
+  async function split(id: number) {
+    if (disabled) return;
+    const owner = captureTabOwnership();
+    setWorking(true);
     try {
-      // Start from the default algorithm params and override the one field the
-      // chosen algorithm reads as "k" (block count, hull count, or angle).
-      const params = JSON.parse(
-        JSON.stringify(DEFAULT_ALGORITHM_PARAMS)
-      ) as AlgorithmParams;
-      switch (resegKind) {
-        case "dihedral":
-          params.dihedral.angleThreshold = resegK;
-          break;
-        case "shapeDiameter":
-          params.shapeDiameter.k = resegK;
-          break;
-        case "curvatureKMeans":
-          params.curvatureKMeans.k = resegK;
-          break;
-        case "sdfGraphCut":
-          params.sdfGraphCut.k = resegK;
-          break;
-        case "concavity":
-          params.concavity.k = resegK;
-          break;
-        case "convexDecomposition":
-          params.convexDecomposition.maxHulls = resegK;
-          break;
-        case "curveSkeleton":
-          params.curveSkeleton.maxHulls = resegK;
-          break;
-        case "fhGraph":
-          // The re-segment dialog reuses its single `k` slider; map it onto the
-          // FH scale (granularity) parameter.
-          params.fhGraph.scale = resegK / 10;
-          break;
-      }
-      const algorithm = buildAlgorithm(resegKind, params);
-      const result = await resegmentRegion(id, algorithm);
-      if (!isCurrentTabResult(result)) return;
-      if (!result) return;
-      setStatusMessage(t("segments.resegmentDone", result.segments.length));
-      // The target label no longer exists; clear the (now stale) selection.
-      setSelectedSegment(null);
-    } catch {
-      // error already surfaced by useTauriCommand via status message
+      await queueHistoryAction(async () => {
+        const live = useAppStore.getState();
+        if (!isCurrentTabOwnership(owner) || live.isLoading || live.importBusy || live.saveBusy || !live.segments.some(s => s.id === id)) return;
+        const result = await splitSegment(id, { type: "crease", thresholdDeg: angle });
+        if (!result || !isCurrentTabOwnership(owner)) return;
+        const state = useAppStore.getState();
+        state.setStatusMessage(t("segments.splitDone", result.movedFaces));
+        if (state.selectedSegment === id || state.selectedSegment === null) {
+          useAppStore.setState({ selectedSegment: result.keptLabel, mergePicked: [result.keptLabel] });
+        }
+      });
     } finally {
-      setResegmenting(false);
-      setResegmentFor(null);
+      setWorking(false);
     }
-  };
+  }
 
-  const beginEdit = (id: number, current: string) => {
-    closingRef.current = false;
-    setDraft(current);
-    setEditingId(id);
-  };
+  function recutParameters() {
+    const algorithm = buildAlgorithm(kind, DEFAULT_ALGORITHM_PARAMS);
+    if (algorithm.type === "dihedral") algorithm.angleThreshold = targetCount;
+    else if (algorithm.type === "fhGraph") algorithm.scale = targetCount / 10;
+    else if ("maxHulls" in algorithm) algorithm.maxHulls = targetCount;
+    else algorithm.k = targetCount;
+    return algorithm;
+  }
 
-  const commit = async (id: number) => {
-    if (closingRef.current) return;
-    closingRef.current = true;
-    setEditingId(null);
-    await renameSegment(id, draft);
-  };
+  async function recut(id: number) {
+    if (disabled) return;
+    const owner = captureTabOwnership();
+    const algorithm = recutParameters();
+    setWorking(true);
+    try {
+      await queueHistoryAction(async () => {
+        const live = useAppStore.getState();
+        if (!isCurrentTabOwnership(owner) || live.isLoading || live.importBusy || live.saveBusy || !live.segments.some(s => s.id === id)) return;
+        // Rust lends the mesh to the segmentation worker until the result returns.
+        useAppStore.setState({ isLoading: true, loadingKind: "segment", segmentStage: "recut", segmentProgress: 0 });
+        try {
+          const result = await resegmentRegion(id, algorithm);
+          if (!isCurrentTabOwnership(owner)) return;
+          const state = useAppStore.getState();
+          state.setStatusMessage(t("segments.resegmentDone", result.segments.length));
+          if (state.selectedSegment === id) useAppStore.setState({ selectedSegment: null, mergePicked: [] });
+          setRecutFor(null);
+        } catch {
+          // The command reports its localised error. Retain parameters for retry.
+        } finally {
+          if (isCurrentTabOwnership(owner)) useAppStore.getState().setLoading(false);
+        }
+      });
+    } finally {
+      setWorking(false);
+    }
+  }
 
-  const cancel = () => {
-    closingRef.current = true;
-    setEditingId(null);
-  };
+  function toggleAll() {
+    visibility(hidden.size ? new Set() : new Set(segments.map(s => s.id)));
+  }
 
-  if (segments.length === 0) {
-    return (
-      <div style={styles.container}>
-        <div style={styles.header}>{t("segments.title")}</div>
-        <div style={styles.empty}>{t(isLoaded ? "segments.emptyLoaded" : "segments.empty")}</div>
-      </div>
-    );
+  if (!isLoaded && !segments.length) {
+    return <section className="region-intro" aria-label={t("segments.title")}>
+      <WorkspaceIcon name="geometry" size={32}/>
+      <h2>{zh ? "按分区上色" : "Colour by region"}</h2>
+      <p>{zh ? <>在这里选中分区，<br/>隐藏、合并或继续细分。</> : "Select regions here to hide, merge or split them."}</p>
+      <span>{copy.import} <kbd>{shortcutLabel("import")}</kbd></span>
+    </section>;
   }
 
   return (
-    <div style={styles.container}>
-      <div style={{ ...styles.header, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-        <span>{t("segments.title")} ({segments.length})</span>
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          {hiddenSegments.size > 0 && (
-            <span style={{ color: "var(--text-3, #888888)", fontSize: 11 }}>
-              {t("segments.hiddenCount", hiddenSegments.size)}
-            </span>
-          )}
-          <button
-            onClick={() =>
-              applyHidden(
-                hiddenSegments.size > 0
-                  ? new Set<number>()
-                  : new Set(segments.map((sg) => sg.id))
-              )
-            }
-            disabled={segments.length === 0}
-            title={t("segments.toggleAll")}
-            style={styles.visBtn}
-          >
-            {hiddenSegments.size > 0 ? t("segments.showAll") : t("segments.hideAll")}
-          </button>
-          <button
-            onClick={openResetConfirm}
-            disabled={!isLoaded || segments.length === 0}
-            title={t("segments.resetHint")}
-            style={styles.resetBtn}
-          >
-            {t("segments.reset")}
-          </button>
-        </div>
-      </div>
-      <div style={styles.list}>
-        {segments.map((seg) => {
-          const editing = editingId === seg.id;
-          const pickIndex = picked.indexOf(seg.id);
-          const splitOpen = splitFor === seg.id && !editing;
-          const resegOpen = resegmentFor === seg.id && !editing;
-          return (
-            <Fragment key={seg.id}>
-              <div
-                onClick={(e) => {
-                  if (editing) return;
-                  toggle(seg.id, e.ctrlKey || e.metaKey);
-                }}
-                onDoubleClick={() => beginEdit(seg.id, seg.name)}
-                title={t("segments.renameHint")}
-                style={{
-                  ...styles.item,
-                  ...(selectedSegment === seg.id ? styles.itemActive : {}),
-                  ...(pickIndex >= 0 ? styles.itemPicked : {}),
-                  // Issue #24: a hidden row dims — the region is still in the
-                  // model and still exports, it is just not on screen.
-                  ...(hiddenSegments.has(seg.id) ? styles.itemHidden : {}),
-                }}
-              >
-                <button
-                  className="cym-btn"
-                  onClick={(e) => onEyeClick(e, seg.id)}
-                  title={t("segments.eyeHint")}
-                  style={{
-                    ...styles.eyeBtn,
-                    ...(hiddenSegments.has(seg.id) ? styles.eyeHidden : {}),
-                  }}
-                >
-                  {hiddenSegments.has(seg.id) ? "🚫" : "👁"}
-                </button>
-                <div
-                  style={{
-                    ...styles.colorDot,
-                    // Keyed by label, matching what the segment view paints. The
-                    // list index would drift the moment a label is missing from
-                    // the 0..N run, which is the normal case.
-                    backgroundColor: segmentColorHex(seg.id),
-                  }}
-                />
-                {editing ? (
-                  <input
-                    ref={inputRef}
-                    value={draft}
-                    onChange={(e) => setDraft(e.target.value)}
-                    onClick={(e) => e.stopPropagation()}
-                    onBlur={() => void commit(seg.id)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void commit(seg.id);
-                      } else if (e.key === "Escape") {
-                        e.preventDefault();
-                        cancel();
-                      }
-                      // Painting shortcuts live on window; a keystroke meant for
-                      // this field must not also switch tools.
+    <section className="region-inspector" aria-label={t("segments.title")}>
+      <header className="region-heading">
+        <h2>{t("workspace.regionCount", segments.length)}</h2>
+        {!!hidden.size && <small>{t("segments.hiddenCount", hidden.size)}</small>}
+        {!!segments.length && <button title={t("segments.toggleAll")} onClick={toggleAll}>{t(hidden.size ? "segments.showAll" : "segments.hideAll")}</button>}
+        {!!segments.length && <button className="find-region" title={searchLabel} aria-label={searchLabel} aria-expanded={searching}
+          onClick={() => searching ? closeSearch() : setSearching(true)}><WorkspaceIcon name={searching ? "close" : "search"} size={15}/></button>}
+      </header>
+      {searching && !!segments.length && <div className="region-search" onKeyDown={e => {
+        if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+          e.preventDefault(); e.stopPropagation();
+          e.currentTarget.parentElement?.querySelector<HTMLButtonElement>(".find-region")?.focus();
+          closeSearch();
+        }
+      }}>
+        <input type="search" autoFocus aria-label={searchLabel} placeholder={zh ? "名称或编号" : "Name or number"} value={query} onChange={e => setQuery(e.target.value)}/>
+        <select aria-label={zh ? "排序" : "Sort by"} value={order} onChange={e => setOrder(e.target.value)}>
+          <option value="id">{zh ? "编号" : "Number"}</option><option value="faces">{zh ? "面数" : "Faces"}</option><option value="name">{zh ? "名称" : "Name"}</option>
+        </select>
+      </div>}
+      {!segments.length ? <p className="region-empty">{t(isLoaded ? "segments.emptyLoaded" : "segments.empty")}</p> : (
+        <div className="region-list" ref={list} aria-label={t("segments.title")} onMouseLeave={() => useAppStore.setState({ inspectorHover: null })}>
+          {!visibleRows.length && <p role="status" className="region-empty">{zh ? "没有匹配的分区" : "No matching regions"}</p>}
+          {visibleRows.map(seg => {
+            const isHidden = hidden.has(seg.id);
+            const isPicked = pickedSet.has(seg.id) || selected === seg.id;
+            const name = displaySegmentName(seg.name, t);
+            return (
+              <div className="region-row" data-selected={isPicked} data-hidden={isHidden} data-region={seg.id} key={seg.id}
+                onMouseEnter={() => useAppStore.setState({ inspectorHover: isHidden ? null : seg.id })}>
+                {editing === seg.id ? (
+                  <input className="region-name-edit" ref={input} aria-label={copy.rename} value={draft} maxLength={64}
+                    onChange={e => setDraft(e.target.value)} onBlur={() => finishEdit(seg, true)}
+                    onKeyDown={e => {
                       e.stopPropagation();
-                    }}
-                    maxLength={64}
-                    style={styles.itemInput}
-                  />
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === "Enter" || e.key === "Escape") { e.preventDefault(); finishEdit(seg, e.key === "Enter"); }
+                    }} />
                 ) : (
-                  <span style={styles.itemName} title={displaySegmentName(seg.name, t)}>{displaySegmentName(seg.name, t)}</span>
-                )}
-                <span style={styles.itemCount}>{seg.faceCount}</span>
-                {!editing && !splitOpen && !resegOpen && (
-                  <button
-                    title={t("segments.splitHint")}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSplitFor(seg.id);
-                    }}
-                    style={styles.splitButton}
-                  >
-                    {t("segments.split")}
+                  <button className="region-pick" aria-pressed={isPicked} title={name + " · ID " + seg.id + "\n" + t("segments.renameHint")}
+                    onClick={e => pick(seg.id, e.ctrlKey || e.metaKey)} onDoubleClick={() => beginEdit(seg)}>
+                    {swatch(seg.id)}
+                    {!isDefaultSegmentName(seg.name) && <span className="region-id">#{seg.id >= MANUAL_SEGMENT_OFFSET ? seg.id - MANUAL_SEGMENT_OFFSET + 1 : seg.id + 1}</span>}
+                    <span className="region-name" title={name}>{name}</span>
+                    <small className="region-faces">{seg.faceCount.toLocaleString()} {copy.faces}</small>
                   </button>
                 )}
-                {!editing && !splitOpen && !resegOpen && (
-                  <button
-                    title={t("segments.resegmentHint")}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setResegmentFor(seg.id);
-                    }}
-                    style={styles.resegmentButton}
-                  >
-                    {t("segments.resegment")}
-                  </button>
-                )}
+                <button className="region-eye" title={t("segments.eyeHint")} aria-label={t("segments.eyeHint") + " · " + name}
+                  aria-pressed={!isHidden} onClick={e => e.altKey ? isolate(seg.id) : visibility(toggleHiddenLabels(hidden, pickedSet.has(seg.id) ? picked : [seg.id]))}>
+                  <WorkspaceIcon name={isHidden ? "eyeOff" : "eye"} />
+                </button>
               </div>
-              {splitOpen && (
-                <div style={styles.splitForm} onClick={(e) => e.stopPropagation()}>
-                  <span style={styles.splitFormLabel}>{t("segments.splitThreshold")}</span>
-                  <input
-                    type="range"
-                    min={5}
-                    max={90}
-                    value={splitThreshold}
-                    onChange={(e) => setSplitThreshold(Number(e.target.value))}
-                    style={{ width: 90 }}
-                  />
-                  <span style={styles.splitThreshVal}>{splitThreshold}°</span>
-                  <button
-                    onClick={() => void runSplit(seg.id)}
-                    disabled={splitting}
-                    style={styles.splitGo}
-                  >
-                    {t("segments.splitAlongCreases")}
-                  </button>
-                  <button onClick={() => setSplitFor(null)} style={styles.splitCancel}>
-                    ×
-                  </button>
-                </div>
-              )}
-              {resegOpen && (
-                <div style={styles.resegForm} onClick={(e) => e.stopPropagation()}>
-                  <span style={styles.splitFormLabel}>{t("segments.resegmentAlgo")}</span>
-                  <select
-                    value={resegKind}
-                    onChange={(e) => setResegKind(e.target.value as AlgorithmKind)}
-                    style={styles.resegSelect}
-                  >
-                    {ALGORITHM_KINDS.map((k) => (
-                      <option key={k} value={k}>
-                        {algoLabel(k)}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    type="range"
-                    min={1}
-                    max={48}
-                    value={resegK}
-                    onChange={(e) => setResegK(Number(e.target.value))}
-                    style={{ width: 80 }}
-                  />
-                  <span style={styles.splitThreshVal}>{resegK}</span>
-                  <button
-                    onClick={() => void runResegment(seg.id)}
-                    disabled={resegmenting}
-                    style={styles.resegGo}
-                  >
-                    {t("segments.resegmentRun")}
-                  </button>
-                  <button onClick={() => setResegmentFor(null)} style={styles.splitCancel}>
-                    ×
-                  </button>
-                </div>
-              )}
-            </Fragment>
-          );
-        })}
-      </div>
-      {target && (
-        <button
-          onClick={() => void mergePicked()}
-          disabled={merging}
-          style={styles.mergeButton}
-        >
-          {t("segments.mergeInto", picked.length, displaySegmentName(target.name, t))}
-        </button>
+            );
+          })}
+        </div>
       )}
-      {resetPhase !== "idle" && (
-        <ResetConfirmDialog
-          running={resetPhase === "running"}
-          onCancel={() => setResetPhase((p) => resetGateTransition(p, "cancel"))}
-          onConfirm={onResetSegmentation}
-        />
-      )}
-    </div>
+      {single && <section className="region-operations" aria-label={copy.selected}>
+        <h3 title={"ID " + single.id}>{swatch(single.id)}<span className="region-name" title={displaySegmentName(single.name, t)}>{displaySegmentName(single.name, t)}</span>
+          {mesh && <button className="cut-preview-link" disabled={disabled} onClick={() => openPreview({
+            selected:[single.id], angle, algorithm:recutFor === single.id ? recutParameters() : undefined,
+            apply:() => recutFor === single.id ? void recut(single.id) : void split(single.id)
+          })}>{zh ? "预览" : "Preview"}</button>}
+        </h3>
+        <label className="region-slider"><span>{t("segments.splitThreshold")}</span>
+          <input type="range" min={5} max={90} value={angle} onChange={e => setAngle(Number(e.target.value))} /><output>{angle}°</output>
+        </label>
+        <div className="region-actions">
+          <button className="region-action-edit" disabled={disabled} title={t("segments.splitHint")} onClick={() => void split(single.id)}><WorkspaceIcon name="split" size={15} />{t("segments.splitAlongCreases")}</button>
+          <button className="region-action-edit" disabled={disabled} aria-expanded={recutFor === single.id} title={t("segments.resegmentHint")}
+            onClick={() => setRecutFor(recutFor === single.id ? null : single.id)}><WorkspaceIcon name="recut" size={15} />{t("segments.resegment")}</button>
+          <button onClick={() => isolate(single.id)}><WorkspaceIcon name="isolate" size={15} />{copy.isolate}</button>
+          <button disabled={disabled} onClick={() => beginEdit(single)}><WorkspaceIcon name="rename" size={15} />{copy.rename}</button>
+        </div>
+        {recutFor === single.id && <div className="region-recut">
+          <label>{t("segments.resegmentAlgo")}
+            <select value={kind} onChange={e => setKind(e.target.value as AlgorithmKind)}>{ALGORITHM_KINDS.map(k => <option key={k} value={k}>{t("segmentPanel.algo." + k)}</option>)}</select>
+          </label>
+          <label className="region-slider"><span>{kind === "dihedral" ? copy.angle : kind === "fhGraph" ? copy.scale : copy.target}</span>
+            <input type="range" min={1} max={48} value={targetCount} onChange={e => setTargetCount(Number(e.target.value))} />
+            <output>{kind === "fhGraph" ? targetCount / 10 : targetCount}{kind === "dihedral" ? "°" : ""}</output>
+          </label>
+          <button disabled={disabled} onClick={() => void recut(single.id)}>{t("segments.resegmentRun")}</button>
+        </div>}
+      </section>}
+      {anchor && <div className="region-operations region-group">
+        {mesh && <button disabled={disabled} onClick={() => openPreview({selected:picked, angle, apply:() => void mergePicked()})}>{zh ? "预览合并" : "Preview merge"}</button>}
+        <button disabled={disabled} onClick={() => void mergePicked()}>{t("segments.mergeInto", picked.length, displaySegmentName(anchor.name, t))}</button>
+        <button onClick={() => visibility(toggleHiddenLabels(hidden, picked))}>{copy.groupVisibility}</button>
+      </div>}
+      {preview && mesh && preview.mesh === mesh && preview.version === version && !busy && <RegionPreview request={preview} mesh={mesh} close={() => setPreview(null)}/>}
+    </section>
   );
 }
-
-const styles: Record<string, React.CSSProperties> = {
-  container: {
-    padding: 10,
-    background: "var(--bg-panel, #2d2d2d)",
-    borderRadius: 8,
-  },
-  header: {
-    color: "var(--text-1, #dddddd)",
-    fontSize: 14,
-    fontWeight: 600,
-    marginBottom: 8,
-  },
-  resetBtn: {
-    padding: "3px 10px",
-    borderRadius: 6,
-    border: "1px solid var(--border, #555)",
-    background: "transparent",
-    color: "var(--text-2, #ccc)",
-    cursor: "pointer",
-    fontSize: 12,
-  },
-  empty: {
-    color: "var(--text-3, #888888)",
-    fontSize: 12,
-    fontStyle: "italic",
-  },
-  list: {
-    display: "flex",
-    flexDirection: "column",
-    gap: 2,
-    // Capped so a rich partition (100+ regions) doesn't push the brush and
-    // colour panels below the fold — those stay reachable without scrolling
-    // the whole right rail (GUI audit round 2, B16).
-    maxHeight: 180,
-    overflowY: "auto",
-  },
-  item: {
-    display: "flex",
-    alignItems: "center",
-    gap: 8,
-    padding: "4px 8px",
-    borderRadius: 4,
-    cursor: "pointer",
-    color: "var(--text-1, #cccccc)",
-    fontSize: 13,
-  },
-  itemActive: {
-    background: "var(--bg-active, #3a5a7a)",
-  },
-  // Distinct from `itemActive`: a row can be the viewport's selected segment,
-  // part of the merge selection, or both, and the two states have to stay
-  // readable when they overlap.
-  itemPicked: {
-    boxShadow: "inset 2px 0 0 var(--accent, #4a9eff)",
-  },
-  colorDot: {
-    width: 10,
-    height: 10,
-    borderRadius: "50%",
-    flexShrink: 0,
-  },
-  // Issue #24: eye toggle + hidden-row dimming + header visibility buttons.
-  eyeBtn: {
-    flexShrink: 0,
-    width: 20,
-    padding: 0,
-    border: "none",
-    background: "transparent",
-    cursor: "pointer",
-    fontSize: 12,
-    lineHeight: 1,
-  },
-  eyeHidden: {
-    opacity: 0.5,
-  },
-  itemHidden: {
-    opacity: 0.45,
-  },
-  visBtn: {
-    padding: "2px 8px",
-    borderRadius: 4,
-    border: "1px solid var(--border, #555555)",
-    background: "transparent",
-    color: "var(--text-2, #bbbbbb)",
-    fontSize: 11,
-    cursor: "pointer",
-    whiteSpace: "nowrap" as const,
-  },
-  itemName: {
-    flex: 1,
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-    whiteSpace: "nowrap",
-  },
-  itemInput: {
-    flex: 1,
-    minWidth: 0,
-    padding: "1px 4px",
-    border: "1px solid var(--accent, #4a9eff)",
-    borderRadius: 3,
-    background: "var(--bg-input, #1e1e1e)",
-    color: "var(--text-1, #dddddd)",
-    font: "inherit",
-    fontSize: 13,
-  },
-  itemCount: {
-    color: "var(--text-3, #888888)",
-    fontSize: 11,
-  },
-  mergeButton: {
-    marginTop: 8,
-    width: "100%",
-    padding: "5px 8px",
-    borderRadius: 4,
-    border: "1px solid var(--accent, #4a9eff)",
-    background: "transparent",
-    color: "var(--accent, #4a9eff)",
-    fontSize: 12,
-    cursor: "pointer",
-  },
-  // Per-row "Split" affordance. Sits to the right of the face count so the rename
-  // double-click and the merge Ctrl-click select stay on the main row body.
-  splitButton: {
-    flexShrink: 0,
-    marginLeft: 6,
-    padding: "1px 6px",
-    borderRadius: 3,
-    border: "1px solid var(--text-3, #888888)",
-    background: "transparent",
-    color: "var(--text-2, #bbbbbb)",
-    fontSize: 11,
-    cursor: "pointer",
-  },
-  // Sub-row shown under the target region while its split form is open. A separate
-  // row (not inline in the main row) keeps the name/flex layout from shifting.
-  splitForm: {
-    display: "flex",
-    alignItems: "center",
-    gap: 6,
-    padding: "4px 8px",
-    marginLeft: 18,
-    borderRadius: 4,
-    background: "var(--bg-input, #1e1e1e)",
-  },
-  splitFormLabel: {
-    color: "var(--text-3, #888888)",
-    fontSize: 11,
-  },
-  splitThreshVal: {
-    color: "var(--text-2, #bbbbbb)",
-    fontSize: 11,
-    minWidth: 28,
-    textAlign: "right",
-  },
-  splitGo: {
-    padding: "2px 8px",
-    borderRadius: 3,
-    border: "1px solid var(--accent, #4a9eff)",
-    background: "transparent",
-    color: "var(--accent, #4a9eff)",
-    fontSize: 11,
-    cursor: "pointer",
-  },
-  splitCancel: {
-    padding: "2px 7px",
-    borderRadius: 3,
-    border: "1px solid var(--text-3, #888888)",
-    background: "transparent",
-    color: "var(--text-2, #bbbbbb)",
-    fontSize: 12,
-    lineHeight: 1,
-    cursor: "pointer",
-  },
-  // "Re-cut" affordance — sits next to the per-row Split button.
-  resegmentButton: {
-    flexShrink: 0,
-    marginLeft: 4,
-    padding: "1px 6px",
-    borderRadius: 3,
-    border: "1px solid var(--accent, #4a9eff)",
-    background: "transparent",
-    color: "var(--accent, #4a9eff)",
-    fontSize: 11,
-    cursor: "pointer",
-  },
-  // Sub-row shown under the target region while its re-segment form is open.
-  resegForm: {
-    display: "flex",
-    alignItems: "center",
-    gap: 6,
-    padding: "4px 8px",
-    marginLeft: 18,
-    borderRadius: 4,
-    background: "var(--bg-input, #1e1e1e)",
-    flexWrap: "wrap",
-  },
-  resegSelect: {
-    background: "var(--bg-input, #1e1e1e)",
-    color: "var(--text-1, #dddddd)",
-    border: "1px solid var(--text-3, #888888)",
-    borderRadius: 3,
-    fontSize: 11,
-    padding: "1px 2px",
-  },
-  resegGo: {
-    padding: "2px 8px",
-    borderRadius: 3,
-    border: "1px solid var(--accent, #4a9eff)",
-    background: "transparent",
-    color: "var(--accent, #4a9eff)",
-    fontSize: 11,
-    cursor: "pointer",
-  },
-};

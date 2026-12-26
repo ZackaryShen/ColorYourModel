@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mesh::history::OpKind;
 use crate::mesh::model::{MeshModel, Segment, MANUAL_SEGMENT_OFFSET};
-use crate::segment::postprocess::split_connected_components;
+use crate::segment::postprocess::split_from_faces;
 use crate::segment::sdf::oriented_normals;
 
 /// How a region is divided.
@@ -88,7 +88,7 @@ pub fn split_segment(
     // A non-positive threshold would make every edge a crease (crease_strength_deg
     // is always >= 0, so `>= 0` is trivially true), exploding the region into one
     // face per component. Require a strictly positive angle.
-    if threshold_deg <= 0.0 {
+    if !threshold_deg.is_finite() || threshold_deg <= 0.0 {
         return Err("crease threshold must be greater than 0 degrees".to_string());
     }
 
@@ -108,8 +108,12 @@ pub fn split_segment(
     // Reuse the segmentation's own crease partitioner so split boundaries match
     // what the user already sees. It grows only within the target label and never
     // crosses a crease >= threshold, yielding one component id per sub-region.
-    let components =
-        split_connected_components(mesh, &mesh.segment_labels, Some((&normals, threshold_deg)));
+    let components = split_from_faces(
+        mesh,
+        &mesh.segment_labels,
+        Some((&normals, threshold_deg)),
+        region_faces.iter().map(|&f| f as usize),
+    );
 
     // Group region faces by component id.
     let mut comp_to_faces: HashMap<u32, Vec<u32>> = HashMap::new();

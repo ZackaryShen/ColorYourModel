@@ -1,163 +1,64 @@
-import { useId } from "react";
-import { isGradientTool } from "../../utils/gradientPaint";
-import { GradientSettings } from "./GradientSettings";
+import { useEffect, useRef, useState } from "react";
+import { useT } from "../../i18n";
 import { useAppStore } from "../../store/appStore";
 import { PaintTool } from "../../types/mesh";
-import { useT } from "../../i18n";
+import { isGradientTool } from "../../utils/gradientPaint";
+import { WorkspaceIcon } from "../WorkspaceIcon";
+import { OptionsPopover } from "../ColorPanel/OptionsPopover";
+import { GradientSettings } from "./GradientSettings";
+import { BrushRadius } from "./BrushRadius";
+import "./brushSettings.css";
 
 export function BrushSettings() {
   const t = useT();
+  const zh = useAppStore(s => s.language === "zh");
   const activeTool = useAppStore(s => s.activeTool);
-  const hasGradientTool = isGradientTool(activeTool);
-  const radiusLabel = useId();
   const texturePlate = useAppStore(s => Boolean(s.meshData?.texturePainting));
-  const gradientActive = useAppStore(s => s.gradientEnabled) && hasGradientTool && !texturePlate;
-  const missingGradientGesture = useAppStore(s => s.hasGradientPaint && !s.gradientContext);
-  const brushRadius = useAppStore((s) => s.brushRadius);
-  const brushStrength = useAppStore((s) => s.brushStrength);
-  const brushFalloff = useAppStore((s) => s.brushFalloff);
-  const setBrushRadius = useAppStore((s) => s.setBrushRadius);
-  const setBrushStrength = useAppStore((s) => s.setBrushStrength);
-  const setBrushFalloff = useAppStore((s) => s.setBrushFalloff);
-  const shadingMode = useAppStore((s) => s.shadingMode);
-  const setShadingMode = useAppStore((s) => s.setShadingMode);
+  const gradientActive = useAppStore(s => s.gradientEnabled) && isGradientTool(activeTool) && !texturePlate;
+  const missingGesture = useAppStore(s => s.hasGradientPaint && !s.gradientContext);
+  const strength = useAppStore(s => s.brushStrength);
+  const falloff = useAppStore(s => s.brushFalloff);
+  const { setBrushStrength, setBrushFalloff } = useAppStore.getState();
+  const [parametersOpen, setParametersOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const parameterName = zh ? "参数" : "Parameters";
+  const hasFalloff = activeTool === PaintTool.Brush || activeTool === PaintTool.SmartBrush;
+  const hasStrength = hasFalloff || activeTool === PaintTool.Spray;
+  const fillCoversRegions = useAppStore(s => {
+    const mesh = s.meshData;
+    return activeTool === PaintTool.Fill && !!mesh?.faceCount &&
+      mesh.segments.reduce((sum, region) => sum + region.faceCount, 0) === mesh.faceCount;
+  });
+  const hasRadius = hasStrength || activeTool === PaintTool.Eraser || (activeTool === PaintTool.Fill && !fillCoversRegions);
+  const radiusName = t(activeTool === PaintTool.Fill ? "gradient.localFillRadius" : "brush.radius");
+
+  useEffect(() => { setParametersOpen(false); }, [activeTool, gradientActive]);
 
   return (
-    <div style={styles.container}>
-      <div style={styles.header}>{t("brush.title")}</div>
-      {missingGradientGesture && <p className="gradient-settings gradient-settings__notice" role="status">{t("gradient.contextUnavailable")}</p>}
-      {hasGradientTool && <GradientSettings unavailable={texturePlate} />}
-
-      <div style={styles.row}>
-        <label htmlFor={radiusLabel} style={styles.label}>
-          {t(gradientActive && activeTool === PaintTool.Fill ? "gradient.localFillRadius" : "brush.radius")}: {brushRadius.toFixed(1)}mm
-        </label>
-        <input
-          id={radiusLabel}
-          type="range"
-          min="0.5"
-          max="200"
-          step="0.5"
-          value={brushRadius}
-          onChange={(e) => setBrushRadius(parseFloat(e.target.value))}
-          style={styles.slider}
-        />
-      </div>
-
-      {!gradientActive && (<>
-        <div style={styles.row}>
-          <label style={styles.label}>
-            {t("brush.strength")}: {(brushStrength * 100).toFixed(0)}%
+    <section className="brush-options" aria-label={zh ? "工具属性" : "Tool options"}>
+      <strong className="brush-options__name"><WorkspaceIcon name={activeTool} size={16} />{t(`toolName.${activeTool}`)}</strong>
+      {fillCoversRegions && !gradientActive && <span>{zh ? "点击模型分区上色" : "Click a region to fill it"}</span>}
+      {hasRadius && <BrushRadius label={radiusName} />}
+      {hasStrength && !gradientActive && <>
+        <button type="button" ref={trigger} aria-haspopup="dialog" aria-expanded={parametersOpen}
+          className="brush-options__button" onClick={() => setParametersOpen(!parametersOpen)}>{parameterName} <span aria-hidden="true">▾</span></button>
+        {parametersOpen && <OptionsPopover title={parameterName} trigger={trigger} onClose={() => setParametersOpen(false)}>
+          <label className="brush-options__parameter">
+            <span>{t("brush.strength")}</span>
+            <input type="range" aria-label={t("brush.strength")} min={0.1} max={1} step={0.05}
+              value={strength} onChange={e => setBrushStrength(e.target.valueAsNumber)} />
+            <span className="brush-options__value">{Math.round(strength * 100)}%</span>
           </label>
-          <input
-            type="range"
-            min="0.1"
-            max="1.0"
-            step="0.05"
-            value={brushStrength}
-            onChange={(e) => setBrushStrength(parseFloat(e.target.value))}
-            style={styles.slider}
-          />
-        </div>
-
-        <div style={styles.row}>
-          <label style={styles.label}>{t("brush.falloff")}:</label>
-          <select
-            value={brushFalloff}
-            onChange={(e) =>
-              setBrushFalloff(e.target.value as "linear" | "smooth" | "step")
-            }
-            style={styles.select}
-          >
-            <option value="smooth">{t("brush.smooth")}</option>
-            <option value="linear">{t("brush.linear")}</option>
-            <option value="step">{t("brush.step")}</option>
-          </select>
-        </div>
-      </>)}
-
-      <div style={styles.row}>
-        <label style={styles.label}>{t("shading.mode")}</label>
-        <div style={styles.toggleGroup}>
-          <button
-            className="cym-toggle"
-            style={{
-              ...styles.toggleBtn,
-              ...(shadingMode === "flat" ? styles.toggleActive : {}),
-            }}
-            onClick={() => setShadingMode("flat")}
-          >
-            {t("shading.flat")}
-          </button>
-          <button
-            className="cym-toggle"
-            style={{
-              ...styles.toggleBtn,
-              ...(shadingMode === "shaded" ? styles.toggleActive : {}),
-            }}
-            onClick={() => setShadingMode("shaded")}
-          >
-            {t("shading.shaded")}
-          </button>
-        </div>
-      </div>
-    </div>
+          {hasFalloff && <label className="brush-options__parameter">
+            <span>{t("brush.falloff")}</span>
+            <select value={falloff} onChange={e => setBrushFalloff(e.target.value as typeof falloff)}>
+              {(["smooth", "linear", "step"] as const).map(mode => <option key={mode} value={mode}>{t(`brush.${mode}`)}</option>)}
+            </select>
+          </label>}
+        </OptionsPopover>}
+      </>}
+      {isGradientTool(activeTool) && <GradientSettings unavailable={texturePlate} />}
+      {missingGesture && <small role="status" className="brush-options__notice">{t("gradient.contextUnavailable")}</small>}
+    </section>
   );
 }
-
-const styles: Record<string, React.CSSProperties> = {
-  container: {
-    padding: 10,
-    background: "var(--bg-panel, #2d2d2d)",
-    borderRadius: 8,
-  },
-  header: {
-    color: "var(--text-1, #dddddd)",
-    fontSize: 14,
-    fontWeight: 600,
-    marginBottom: 8,
-  },
-  row: {
-    marginBottom: 8,
-  },
-  label: {
-    color: "var(--text-2, #bbbbbb)",
-    fontSize: 12,
-    display: "block",
-    marginBottom: 2,
-  },
-  slider: {
-    width: "100%",
-    cursor: "pointer",
-    accentColor: "var(--accent, #4a9eff)",
-  },
-  select: {
-    width: "100%",
-    padding: "4px 6px",
-    borderRadius: 4,
-    border: "1px solid var(--border, #555555)",
-    background: "var(--bg-elevated, #3a3a3a)",
-    color: "var(--text-1, #dddddd)",
-    fontSize: 12,
-  },
-  toggleGroup: {
-    display: "flex",
-    gap: 4,
-  },
-  toggleBtn: {
-    flex: 1,
-    padding: "5px 8px",
-    borderRadius: 4,
-    border: "1px solid var(--border, #555555)",
-    background: "var(--bg-panel, #2d2d2d)",
-    color: "var(--text-2, #aaaaaa)",
-    fontSize: 11,
-    cursor: "pointer",
-    textAlign: "center" as const,
-  },
-  toggleActive: {
-    background: "var(--accent-strong, #4a6fa5)",
-    color: "var(--text-1, #ffffff)",
-    borderColor: "var(--accent-border, #6a9fd5)",
-  },
-};

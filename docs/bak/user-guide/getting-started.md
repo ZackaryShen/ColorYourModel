@@ -26,8 +26,8 @@ For a packaged release build, use `npm run tauri build` (produces the installer 
 
 1. **Import** a model via the 📂 button or drag the file onto the window. See [mesh formats](exporting.md#exchange-meshes-with-design-tools) for available formats, units and colours.
 2. **Segment** — nothing runs automatically; open the **Seed panel** and click fuse (or place seeds and grow) — see [Seed Tools](seed-tools.md). The model stays fully usable unsegmented: normal Fill clicks are radius-bounded.
-3. **Refine regions** — merge/split/rename regions in the Segments panel, or resegment a single one.
-4. **Paint** — pick a tool and go (see [Painting Tools](painting-tools.md)). Everything is undoable.
+3. **Refine regions** — merge, split or rename regions in the right panel, or resegment a single one. In View, hold `⌘` on macOS or `Ctrl` on Windows and Linux while clicking regions, then press `H` to hide or reveal them.
+4. **Paint** — choose a swatch and click a region with Fill. For a gradient, choose Brush, turn on Gradient and drag across the surface. Release to apply one stroke. See [Painting Tools](painting-tools.md#gradient-painting) for preview quality and shortcuts. Resetting all regions also clears colour and undo history.
 5. **Export** a 3MF with machine presets for Snapmaker Orca or OrcaSlicer, or [export the active mesh](exporting.md#exchange-meshes-with-design-tools) to continue in a design tool.
 
 ```mermaid
@@ -72,4 +72,4 @@ Frontend exceptions are captured by the JS bridge and viewable in the in-app **D
 |---------|---------------|
 | First run takes minutes | Normal — Rust compiles from scratch; later runs are incremental |
 | Model fails to load | Check the log; UV-sphere-style meshes with many coincident-axis vertices are supported since the kdtree fix (`69a17ea`) |
-| UI language is English by default? | No — the app starts in Chinese; switch in the UI, the choice is persisted (see [development guide, conventions](../developer/development.md#conventions)) |
+| Which language opens first? | On first use, Chinese system locales start in Chinese and other locales start in English. Switching languages saves your choice. |

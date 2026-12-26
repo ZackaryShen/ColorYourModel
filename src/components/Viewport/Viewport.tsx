@@ -1,5 +1,16 @@
+import { useLassoDraft } from "./useLassoDraft";
+import { optimizedViewport } from "../../utils/performanceMode";
+import { selectRegion } from "../../store/regionSelection";
+import { releaseBlocks } from "./renderShell";
+import { adjacentFaces, buildLassoIndex, type LassoIndex } from "./lassoIndex";
+import { useBrushShells } from "./useBrushShells";
+import { useBrushOverlay } from "./useBrushOverlay";
+import { applyRefinedBrush } from "./gradientRefinement";
+import { Welcome } from "../Welcome/Welcome";
+import { faceSeed } from "../../utils/faceSeed";
+import { commandForKey } from "../../utils/shortcuts";
 import { listenViewportKeydown } from "../../utils/viewportKeyboard";
-import { invokeTab, isCurrentTabResult, captureTabOwnership, isCurrentTabOwnership } from "../../utils/tabCommand";
+import { invokeTab, invokeViewportPaint, isCurrentTabResult, captureTabOwnership, isCurrentTabOwnership, type PackedPaint } from "../../utils/tabCommand";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { OrbitControls } from "@react-three/drei";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -12,21 +23,42 @@ import { useTauriCommand } from "../../hooks/useTauriCommand";
 import { registerHistoryScheduler, useUndoRedo, setHistoryApplier } from "../../hooks/useHistory";
 import { PaintTool, type HistoryResult, type PaintResult } from "../../types/mesh";
 import { log } from "../../utils/logger";
-import { hintKeyForTool } from "../../utils/controlsHint";
+import { PartitionEntry } from "./PartitionEntry";
+import { ViewportDisplay } from "./ViewportDisplay";
 import { useT } from "../../i18n";
-import { SeedPanel } from "../SeedPanel";
 import { resolveSegmentStage } from "../../segmentStages";
 import { MeshBVH, type SerializedBVH, computeBoundsTree, disposeBoundsTree, acceleratedRaycast } from "three-mesh-bvh";
 import { ViewGizmo } from "./ViewGizmo";
 import { isPointerInGizmo } from "./viewGizmoModel";
 import { MergeBar } from "./MergeBar";
-import { filterVisibleHits, firstVisibleHit, toggleHiddenLabels } from "../../utils/segmentVisibility";
+import { visibleRaycast } from "./visibleRaycast";
+import { subscribeColorDrag } from "../ColorPanel/colorDrag";
+import { parseColour } from "../ColorPanel/colourMath";
+import { studioGround, groundFragment, groundVertex } from "./studioGround";
+import { useSurfaceEffects } from "./useSurfaceEffects";
+import { outlineClient } from "./outlineClient";
+import type { Query } from "./outlineQueries";
+import { projectedSize, studioZoom } from "./studioFraming";
+import { toggleHiddenLabels } from "../../utils/segmentVisibility";
 import { nearestSeedPx, pointerToCanvasPx, seedEraseRadiusPx, type SeedLike } from "../../utils/seedErase";
-import { createSerialPaintQueue, type PaintJob } from "./paintQueue";
+import { pointerBarrier, registerEditDrain } from "../../utils/pendingEdits";
+import { uploadAll, uploadFaces } from "./brushBuffers";
+import { createSerialPaintQueue, type PaintJob, type SerialPaintQueue } from "./paintQueue";
+import { formatBrushRadius } from "../../utils/brushRadius";
 import { isGradientTool } from "../../utils/gradientPaint";
 import { GradientGuide } from "./GradientGuide";
-import { bindGradientPointer, gradientHit, startGradientGesture, type GradientGesture, type GradientPaintJob } from "./gradientGesture";
+import { bindGradientPointer, gradientHit, startGradientGesture, type GradientGesture, type GradientHit, type GradientPaintJob } from "./gradientGesture";
 
+
+function showPaintResult() {
+  const state = useAppStore.getState();
+  if (!state.segmentView) return;
+  state.setSegmentView(false);
+  state.setToast(state.language === "zh" ? "已切换到表面色，可在画布右上角查看分区色。" : "Showing surface colours. Switch back to regions at the top right.");
+}
+
+type SegmentStroke = { label?: number; painted: Set<number> };
+type ViewportJob = GradientPaintJob | (() => Promise<void>) | { hit: GradientHit; apply: () => Promise<void> };
 
 // Accelerated raycasting via a bounding-volume hierarchy (three-mesh-bvh).
 // Patched ONCE at module load. `acceleratedRaycast` falls back to the native
@@ -40,30 +72,18 @@ THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
 THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
 THREE.Mesh.prototype.raycast = acceleratedRaycast;
 
-// ─── Theme-aware 3D overlay colours (iteration 21) ────────────────
-// Until iteration 20 the 3D canvas was locked to #2a2a2a in both themes, so
-// every overlay could hard-code a neon colour tuned for a dark background.
-// Iteration 21 lets `--bg-canvas` follow the theme (#eef1f5 in light), which
-// drops those neons to 1.1–1.3:1 — effectively invisible. Each entry below is
-// the WCAG-checked light-mode counterpart (contrast measured against #eef1f5):
-//   highlight  #b45309  4.43:1   (was #ffee00 / #ffff00 → 1.09:1)
-//   cursor     #0088aa  3.63:1   (was #00ffff          → 1.25:1)
-//   lassoStart #0b8043  4.43:1   (was #00ff88          → 1.18:1, REFUTE M2)
-// `accent` (#4a9eff) is intentionally left alone: it is the same token the CSS
-// chrome uses in both themes, and REFUTE did not flag it.
-// Also deliberately unchanged: the grid (#555555/#333333 already score
-// 6.6:1/11.2:1 on the light canvas — REFUTE M1) and the 0.05-opacity wireframe.
+// Theme-aware 3D overlay colours. Paint previews use the swatch directly.
 const OVERLAY_COLORS = {
   dark: {
     highlight: 0xffee00,
-    outline: 0xffff00,
-    cursor: 0x00ffff,
+    outline: 0x76bcff,
+    cursor: 0x4bdccd,
     lassoStart: 0x00ff88,
   },
   light: {
     highlight: 0xb45309,
-    outline: 0xb45309,
-    cursor: 0x0088aa,
+    outline: 0x2868ba,
+    cursor: 0x007b83,
     lassoStart: 0x0b8043,
   },
 } as const;
@@ -110,10 +130,6 @@ const overModelRef = { current: false };
 // three's onMouseDown falls through to STATE.NONE for any value that is not
 // MOUSE.ROTATE/PAN/DOLLY (verified against three-stdlib OrbitControls).
 const MOUSE_NONE = -1 as unknown as THREE.MOUSE;
-
-// Shared up-axis for brush-ring orientation (module-level, reused every frame —
-// avoids per-frame Vector3 allocation in BrushCursorImperative, iteration 16).
-const UP_Z = new THREE.Vector3(0, 0, 1);
 
 // The segment brush picks the face under the center, so its marker stays
 // the same size on screen instead of showing a model-space brush radius.
@@ -181,7 +197,7 @@ function useFacePicker(
         -((clientY - rect.top) / rect.height) * 2 + 1
       );
       raycaster.setFromCamera(mouse, camera);
-      const hits = filterVisibleHitsNow(raycaster.intersectObject(mesh, false));
+      const hits = visibleRaycast(raycaster, mesh);
       if (hits.length === 0 || hits[0].faceIndex == null) return;
       onFacePicked(hits[0].faceIndex);
     },
@@ -193,98 +209,59 @@ function useFacePicker(
 
 // ─── Camera Auto-Fit ──────────────────────────────────────────────
 function CameraFit() {
-  const { camera, size } = useThree();
-  const meshData = useAppStore((s) => s.meshData);
-  // View menu "Reset view" (B18): bumping the tick re-runs the fit below,
-  // restoring the load framing without a remount.
-  const viewResetTick = useAppStore((s) => s.viewResetTick);
+  const { camera, size, invalidate } = useThree();
+  const bbox = useAppStore(s => s.meshData?.bbox);
+  const viewResetTick = useAppStore(s => s.viewResetTick);
+  const framing = useRef<{
+    center: THREE.Vector3;
+    rotation: THREE.Quaternion;
+    projection: ReturnType<typeof projectedSize>;
+    zoom: number;
+  } | null>(null);
 
-  useEffect(() => {
-    if (!meshData?.bbox) return;
-    const { min, max } = meshData.bbox;
-    // STL bbox is Z-up. After group rotation -PI/2 around X:
-    // Three.js Y = STL Z, Three.js Z = -STL Y
-    const cx = (min[0] + max[0]) / 2;
-    const cy = (min[2] + max[2]) / 2;
-    const cz = -(min[1] + max[1]) / 2;
-    const dimX = max[0] - min[0];
-    const dimY = max[2] - min[2];
-    const dimZ = max[1] - min[1];
-    const maxDim = Math.max(dimX, dimY, dimZ);
-    if (maxDim < 0.001) return;
-
-    // Orthographic projection: a pan is a pure parallel slide with ZERO parallax,
-    // so the view plane stays fixed during panning (explicit user requirement).
-    // Under ortho the camera-to-model distance only affects near/far clipping,
-    // never apparent size — so we place it at a safe distance for the frustum.
+  // Changing the pose is reserved for new geometry and an explicit reset.
+  // Paint, region edits and window resizing must preserve the orbit target.
+  useLayoutEffect(() => {
+    const vertices = useAppStore.getState().meshData?.vertices;
+    framing.current = null;
+    if (!bbox || !vertices?.length) return;
+    const { min, max } = bbox;
+    const center = new THREE.Vector3((min[0] + max[0]) / 2, (min[2] + max[2]) / 2, -(min[1] + max[1]) / 2);
+    const span = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]);
+    if (span < .001) return;
     const cam = camera as THREE.OrthographicCamera;
-    // Slight iso tilt aids depth readability. Under ortho this introduces NO
-    // parallax, so panning remains a perfectly flat screen translation.
-    const dir = new THREE.Vector3(0.4, 0.4, 1).normalize();
-    const viewDist = maxDim * 10;
-    cam.position.set(cx + dir.x * viewDist, cy + dir.y * viewDist, cz + dir.z * viewDist);
-    cam.lookAt(cx, cy, cz);
-
-    // Fit into the viewport. The effective dimension must cover BOTH the model
-    // geometry AND the AdaptiveGrid helper (which spans ~2.5× the model's XZ
-    // footprint). Without this, the grid overflows the frustum and its bottom/
-    // edges get clipped on initial load (iteration 21, issue: "起始的网格缺失").
-    // Using 1.3× the XZ span keeps most grid visible while not wasting space.
-    const spanXZ = Math.max(dimX, dimZ);
-    const effectiveDim = Math.max(maxDim, spanXZ * 1.3);
-      const fit = Math.min(size.width, size.height) / effectiveDim;
-      cam.zoom = Math.min(fit * 0.88, 500); // 0.88 fills ~88% of viewport; clamped to maxZoom (iteration 22)
-      // Under ortho, near/far ONLY clip — they never distort size or parallax.
-      // The ±2·maxDim bracket used to swallow the floor grid's near edge at
-      // low/below-horizon camera angles (jagged line cuts at the grid's
-      // front, healing on rotate — the gizmo's free orbit + bottom-view snap
-      // make those poses routine now), so bracket generously instead: the
-      // grid spans ~1.25·spanXZ around the model and every camera op here
-      // (orbit, gizmo drag, snap) preserves the target distance, so a wide
-      // static bracket stays valid.
-      cam.near = Math.max(0.1, viewDist - maxDim * 6);
-      cam.far = viewDist + maxDim * 6;
-      cam.updateProjectionMatrix();
-
-    // CRITICAL: OrbitControls orbits and pans around its `target`. If we only
-    // move the camera but leave target at the default (0,0,0), the pivot is
-    // offset from the model center. Point the pivot at the model center so
-    // orbit/pan feel natural.
+    cam.position.set(.4, .4, 1).setLength(span * 10).add(center);
+    cam.lookAt(center);
+    cam.near = span * 4;
+    cam.far = span * 16;
+    const rotation = cam.quaternion.clone();
+    framing.current = { center, rotation, projection: projectedSize(vertices, center, rotation), zoom: cam.zoom };
     const syncTarget = () => {
-      if (_orbitControls) {
-        _orbitControls.target.set(cx, cy, cz);
-        _orbitControls.update();
-      }
+      _orbitControls?.target.copy(center);
+      _orbitControls?.update();
+      invalidate();
     };
-    if (_orbitControls) {
-      syncTarget();
-    } else {
-      // ControlsBridge may mount its effect after this one, leaving
-      // _orbitControls null on first run. Retry on the next frame so the pivot
-      // is still synced on initial model load.
-      requestAnimationFrame(syncTarget);
+    if (_orbitControls) syncTarget();
+    else {
+      const frame = requestAnimationFrame(syncTarget);
+      return () => cancelAnimationFrame(frame);
     }
+  }, [camera, bbox, viewResetTick, invalidate]);
 
-    log.info("CameraFit", "Camera positioned (ortho)", {
-      center: [cx, cy, cz],
-      maxDim,
-      effectiveDim: +effectiveDim.toFixed(1),
-      zoom: +cam.zoom.toFixed(3),
-      viewDist: +viewDist.toFixed(1),
-    });
-    // Depend on the BBOX, not the whole `meshData` object. Every partition /
-    // undo / redo operation replaces `meshData` with a shallow copy (same bbox
-    // reference), which re-ran this effect and snapped the camera back to its
-    // initial framing — "Undo/Redo 会刷新视图" and "分区画笔点一下就回初始视图"
-    // (iteration 18, Issues 4 & 5). The bbox only changes on a real mesh load,
-    // which is exactly when an auto-fit IS wanted.
-    //
-    // `size` is deliberately NOT a dependency: ANY viewport-size change
-    // (wrapping status-bar text, scrollbar appearing, window resize) re-ran
-    // the fit and reset a user-rotated view — "点工具栏/推荐分区会重置视角"
-    // (2026-10-02). Resizes must only re-derive the ortho frustum, which R3F
-    // does automatically; the framing itself stays put.
-  }, [meshData?.bbox, camera, viewResetTick]);
+  useLayoutEffect(() => {
+    const vertices = useAppStore.getState().meshData?.vertices;
+    const fit = framing.current;
+    const cam = camera as THREE.OrthographicCamera;
+    // A different zoom means the user has taken over. Keep it until reset.
+    if (!fit || !vertices || cam.zoom !== fit.zoom || !size.width || !size.height) return;
+    if (fit.rotation.angleTo(cam.quaternion) > .0001) {
+      fit.rotation.copy(cam.quaternion);
+      fit.projection = projectedSize(vertices, fit.center, fit.rotation);
+    }
+    cam.zoom = fit.zoom = studioZoom(fit.projection, size.width, size.height);
+    cam.updateProjectionMatrix();
+    invalidate();
+  }, [camera, bbox, viewResetTick, size.width, size.height, invalidate]);
 
   return null;
 }
@@ -374,25 +351,25 @@ function ControlsBridge() {
 
 // ─── Adaptive Grid ────────────────────────────────────────────────
 function AdaptiveGrid() {
-  const meshData = useAppStore((s) => s.meshData);
-
-  if (!meshData?.bbox) {
-    return <gridHelper args={[200, 20, 0x555555, 0x333333]} />;
-  }
-
-  const { min, max } = meshData.bbox;
-  // STL X → Three.js X (index 0), STL Y → Three.js -Z (index 1)
-  const spanX = max[0] - min[0];
-  const spanZ = max[1] - min[1]; // STL Y = ground depth
-  const gridSize = Math.ceil(Math.max(spanX, spanZ) * 2.5 / 10) * 10; // round up to 10
-  const centerX = (min[0] + max[0]) / 2;
-  const centerZ = -(min[1] + max[1]) / 2; // STL Y → -Three.js Z
-  const divisions = Math.max(10, Math.min(40, Math.ceil(gridSize / 10)));
-
+  const light = useAppStore(s => s.theme === "light");
+  const bbox = useAppStore(s => s.meshData?.bbox);
+  const vertices = useAppStore(s => s.meshData?.vertices);
+  const showGround = useAppStore(s => !s.studioMinimal && s.shadingMode !== "flat");
+  const shadow = useAppStore(s => s.hiddenSegments.size === 0);
+  const ground = useMemo(() => bbox && vertices && studioGround(bbox, vertices), [bbox, vertices]);
+  const uniforms = useMemo(() => ground && ({
+    size: { value: ground.size }, contact: { value: ground.contact },
+    radius: { value: ground.radius }, footprint: { value: ground.footprint },
+    shade: { value: shadow ? (light ? 1 : 1.85) : 0 },
+    ink: { value: new THREE.Color(light ? 0x3e526b : 0xc2ced9) },
+  }), [ground, shadow, light]);
+  if (!showGround || !ground || !uniforms) return null;
   return (
-    <group position={[centerX, 0, centerZ]}>
-      <gridHelper args={[gridSize, divisions, 0x555555, 0x333333]} />
-    </group>
+    <mesh rotation={[-Math.PI / 2, 0, 0]} position={ground.center} renderOrder={-1}>
+      <planeGeometry args={[ground.size, ground.size]} />
+      <shaderMaterial transparent depthWrite={false} uniforms={uniforms}
+        vertexShader={groundVertex} fragmentShader={groundFragment} />
+    </mesh>
   );
 }
 
@@ -402,223 +379,45 @@ interface HoverInfo {
   normal: THREE.Vector3;
 }
 
-/// Imperative brush cursor driven by useFrame + ref — reads hoverInfoRef each
-/// frame at GPU rate. Eliminates 60–120Hz React reconciliation that the old
-/// props-based BrushCursor caused on every pointermove (the #2 perf hotspot
-/// after dual raycast). The ref is stable; only its .current content mutates.
-function BrushCursorImperative({ hoverInfoRef, brushRadius, color }: {
-  hoverInfoRef: React.MutableRefObject<HoverInfo | null>;
-  brushRadius: number;
-  color: [number, number, number, number];
-}) {
-  const meshRef = useRef<THREE.Mesh>(null);
-
-  useFrame(() => {
-    const info = hoverInfoRef.current;
-    const m = meshRef.current;
-    if (!info || !m) {
-      if (m) m.visible = false;
-      return;
-    }
-    m.visible = true;
-    m.position.copy(info.position);
-    // Orient ring to face the hit normal. setFromUnitVectors writes directly into
-    // m.quaternion — no per-frame temp allocation (iteration 16, REFUTE minor-5).
-    m.quaternion.setFromUnitVectors(UP_Z, info.normal);
-  });
-
-  const ringColor = new THREE.Color(color[0] / 255, color[1] / 255, color[2] / 255);
-
-  return (
-    <mesh ref={meshRef} visible={false}>
-      <ringGeometry args={[brushRadius * 0.9, brushRadius, 32]} />
-      <meshBasicMaterial
-        color={ringColor}
-        transparent
-        opacity={0.5}
-        side={THREE.DoubleSide}
-        depthTest={false}
-      />
-    </mesh>
-  );
-}
-
-// ─── Adjacency helpers (perf: precompute once per meshData) ─────
-interface MeshDataLike {
-  vertices: ArrayLike<number>;
-  faces: ArrayLike<number>;
-  segmentLabels: ArrayLike<number>;
-}
-
-/// Build an edge→faces map with a NUMERIC key `a*vmax + b` (a<b). Numeric keys
-/// avoid the per-edge string allocation of the old `"a_b"` Map (the previous
-/// source of selection lag on large meshes) while still keeping ALL co-faces in
-/// the list — so non-manifold edges (3+ shared faces) are detected correctly.
-function buildEdgeMap(meshData: MeshDataLike): { map: Map<number, number[]>; vmax: number } {
-  const faces = meshData.faces;
-  const vmax = meshData.vertices.length / 3 + 1; // > any vertex index
-  const map = new Map<number, number[]>();
-  const faceCount = faces.length / 3;
-  for (let f = 0; f < faceCount; f++) {
-    const v0 = faces[f * 3], v1 = faces[f * 3 + 1], v2 = faces[f * 3 + 2];
-    const edges = [
-      [Math.min(v0, v1), Math.max(v0, v1)],
-      [Math.min(v1, v2), Math.max(v1, v2)],
-      [Math.min(v2, v0), Math.max(v2, v0)],
-    ];
-    for (const [a, b] of edges) {
-      const key = a * vmax + b;
-      const list = map.get(key);
-      if (list) list.push(f);
-      else map.set(key, [f]);
-    }
-  }
-  return { map, vmax };
-}
-
-/// Group face indices by their segment label (one pass over all faces).
-function buildFacesBySegment(meshData: MeshDataLike): Map<number, number[]> {
-  const faces = meshData.faces;
-  const labels = meshData.segmentLabels;
-    const map = new Map<number, number[]>();
-  const faceCount = faces.length / 3;
-  for (let f = 0; f < faceCount; f++) {
-    const label = labels[f];
-    const list = map.get(label);
-    if (list) list.push(f);
-    else map.set(label, [f]);
-  }
-  return map;
-}
-
-/// Vertex→incident-faces map + averaged per-vertex normals (one pass over
-/// all faces). Powers the same-side lasso snap preview (frontend mirror of the
-/// backend `snap_point_to_vertex_on_face` same-side test). Extracted from the
-/// old inline `useMemo` so it can be computed in a deferred effect.
-function buildVertexData(meshData: MeshDataLike): {
-  vertexFaces: Map<number, number[]>;
-  vertexNormals: Float32Array;
-} {
-  const faces = meshData.faces;
-  const verts = meshData.vertices;
-  const vmax = verts.length / 3;
-  const vf = new Map<number, number[]>();
-  const faceCount = faces.length / 3;
-  for (let f = 0; f < faceCount; f++) {
-    const a = faces[f * 3], b = faces[f * 3 + 1], c = faces[f * 3 + 2];
-    for (const v of [a, b, c]) {
-      const list = vf.get(v);
-      if (list) list.push(f);
-      else vf.set(v, [f]);
-    }
-  }
-  const vn = new Float32Array(verts.length);
-  const faceNormal = (f: number): [number, number, number] => {
-    const a = faces[f * 3], b = faces[f * 3 + 1], c = faces[f * 3 + 2];
-    const ax = verts[a * 3], ay = verts[a * 3 + 1], az = verts[a * 3 + 2];
-    const bx = verts[b * 3], by = verts[b * 3 + 1], bz = verts[b * 3 + 2];
-    const cx = verts[c * 3], cy = verts[c * 3 + 1], cz = verts[c * 3 + 2];
-    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
-    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
-    return [e1y * e2z - e1z * e2y, e1z * e2x - e1x * e2z, e1x * e2y - e1y * e2x];
-  };
-  for (let f = 0; f < faceCount; f++) {
-    const n = faceNormal(f);
-    const len = Math.hypot(n[0], n[1], n[2]) || 1;
-    const nx = n[0] / len, ny = n[1] / len, nz = n[2] / len;
-    for (const v of [faces[f * 3], faces[f * 3 + 1], faces[f * 3 + 2]]) {
-      vn[v * 3] += nx; vn[v * 3 + 1] += ny; vn[v * 3 + 2] += nz;
-    }
-  }
-  for (let i = 0; i < vmax; i++) {
-    const x = vn[i * 3], y = vn[i * 3 + 1], z = vn[i * 3 + 2];
-    const l = Math.hypot(x, y, z) || 1;
-    vn[i * 3] = x / l; vn[i * 3 + 1] = y / l; vn[i * 3 + 2] = z / l;
-  }
-  return { vertexFaces: vf, vertexNormals: vn };
-}
-
 // ─── Segment Outline (boundary edges for selected segment) ────────
 // `labels` is ordered: `labels[0]` is the anchor and keeps the established
 // outline colour; any further labels (the rest of the merge multi-select,
 // issue #16) share a secondary colour so anchor vs sources read at a glance.
 // Single-label callers (selection highlight, hover) pass a one-element array.
-function SegmentOutline({ meshData, labels, edgeMap, facesBySeg }: {
-  meshData: MeshDataLike;
-  labels: number[];
-  edgeMap: { map: Map<number, number[]>; vmax: number };
-  facesBySeg: Map<number, number[]>;
-}) {
-  const overlay = useOverlayColors();
-  const labelKey = labels.join(",");
-  const geometries = useMemo(() => {
-    const faces = meshData.faces;
-    const faceLabels = meshData.segmentLabels;
-    const verts = meshData.vertices;
-    const { map: edgeToFaces, vmax } = edgeMap;
+type Outlines = ReturnType<typeof outlineClient>;
 
-    // Only iterate the faces belonging to the listed segments (cheap even when
-    // switching selection on a huge mesh). Boundary = an edge whose co-face has
-    // a different label, or an edge belonging to a single face (mesh border).
-    // Two vertex runs instead of N geometries: anchor vs secondary is purely a
-    // material colour split.
-    let anchorVerts: number[] | null = null;
-    let secondaryVerts: number[] | null = null;
-    for (let i = 0; i < labels.length; i++) {
-      const selectedFaces = facesBySeg.get(labels[i]);
-      if (!selectedFaces || selectedFaces.length === 0) continue;
-
-      const boundaryVerts: number[] = [];
-      for (const f of selectedFaces) {
-        const v0 = faces[f * 3], v1 = faces[f * 3 + 1], v2 = faces[f * 3 + 2];
-        const edges = [
-          [Math.min(v0, v1), Math.max(v0, v1)],
-          [Math.min(v1, v2), Math.max(v1, v2)],
-          [Math.min(v2, v0), Math.max(v2, v0)],
-        ];
-        for (const [a, b] of edges) {
-          const cofaces = edgeToFaces.get(a * vmax + b);
-          if (!cofaces) continue;
-          const onBoundary =
-            cofaces.some((f2) => faceLabels[f2] !== labels[i]) || cofaces.length === 1;
-          if (onBoundary) {
-            boundaryVerts.push(
-              verts[a * 3], verts[a * 3 + 1], verts[a * 3 + 2],
-              verts[b * 3], verts[b * 3 + 1], verts[b * 3 + 2]
-            );
-          }
-        }
-      }
-      if (boundaryVerts.length === 0) continue;
-      if (i === 0) anchorVerts = boundaryVerts;
-      else if (secondaryVerts) {
-        for (const coordinate of boundaryVerts) secondaryVerts.push(coordinate);
-      } else secondaryVerts = boundaryVerts;
-    }
-
-    const toGeometry = (v: number[] | null) => {
-      if (!v) return null;
+function useOutlines(client: Outlines, query: Query) {
+  const [result, setResult] = useState<{ client: Outlines; query: Query; lines: Float32Array[] }>();
+  useEffect(() => client.request(query, lines => setResult({ client, query, lines })), [client, query]);
+  return useMemo(() => {
+    if (result?.client !== client || result.query !== query) return [];
+    return result.lines.map(vertices => {
+      if (!vertices.length) return null;
       const geo = new THREE.BufferGeometry();
-      geo.setAttribute("position", new THREE.Float32BufferAttribute(v, 3));
+      geo.setAttribute("position", new THREE.BufferAttribute(vertices, 3));
       return geo;
-    };
-    return { anchor: toGeometry(anchorVerts), secondary: toGeometry(secondaryVerts) };
-  // labelKey retains the order used to assign the primary outline.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [meshData.faces, meshData.segmentLabels, meshData.vertices, labelKey, edgeMap, facesBySeg]);
+    });
+  }, [client, query, result]);
+}
 
-  if (!geometries.anchor && !geometries.secondary) return null;
+function SegmentOutline({ labels, edgeMap }: { labels: number[]; edgeMap: Outlines }) {
+  const overlay = useOverlayColors();
+  const hidden = useAppStore(s => s.hiddenSegments);
+  const labelKey = labels.join(",");
+  const query = useMemo(() => ({ labels, hidden: [...hidden] }), [labelKey, hidden]);
+  const [anchor, secondary] = useOutlines(edgeMap, query);
+  if (!anchor && !secondary) return null;
 
   return (
     <>
-      {geometries.anchor && (
-        <lineSegments geometry={geometries.anchor}>
-          <lineBasicMaterial color={overlay.outline} linewidth={2} depthTest={false} />
+      {anchor && (
+        <lineSegments geometry={anchor}>
+          <lineBasicMaterial color={overlay.outline} transparent opacity={.9} depthWrite={false} />
         </lineSegments>
       )}
-      {geometries.secondary && (
-        <lineSegments geometry={geometries.secondary}>
-          <lineBasicMaterial color={overlay.cursor} linewidth={2} depthTest={false} />
+      {secondary && (
+        <lineSegments geometry={secondary}>
+          <lineBasicMaterial color={overlay.cursor} transparent opacity={.9} depthWrite={false} />
         </lineSegments>
       )}
     </>
@@ -632,51 +431,16 @@ function SegmentOutline({ meshData, labels, edgeMap, facesBySeg }: {
 /// boundary walk (an edge is on the boundary when any adjacent face is
 /// outside the set, or the edge borders nothing), keyed by set membership
 /// instead of a label.
-function FaceSetOutline({ meshData, faces, edgeMap }: {
-  meshData: Pick<MeshDataLike, "faces" | "vertices">;
-  faces: number[];
-  edgeMap: { map: Map<number, number[]>; vmax: number };
-}) {
+function FaceSetOutline({ faces, edgeMap }: { faces: number[]; edgeMap: Outlines }) {
   const overlay = useOverlayColors();
-  const geometry = useMemo(() => {
-    const faceSet = new Set(faces);
-    if (faceSet.size === 0) return null;
-    const fArr = meshData.faces;
-    const verts = meshData.vertices;
-    const { map: edgeToFaces, vmax } = edgeMap;
-
-    const boundaryVerts: number[] = [];
-    for (const f of faceSet) {
-      const v0 = fArr[f * 3], v1 = fArr[f * 3 + 1], v2 = fArr[f * 3 + 2];
-      const edges = [
-        [Math.min(v0, v1), Math.max(v0, v1)],
-        [Math.min(v1, v2), Math.max(v1, v2)],
-        [Math.min(v2, v0), Math.max(v2, v0)],
-      ];
-      for (const [a, b] of edges) {
-        const cofaces = edgeToFaces.get(a * vmax + b);
-        if (!cofaces) continue;
-        const onBoundary =
-          cofaces.some((f2) => !faceSet.has(f2)) || cofaces.length === 1;
-        if (onBoundary) {
-          boundaryVerts.push(
-            verts[a * 3], verts[a * 3 + 1], verts[a * 3 + 2],
-            verts[b * 3], verts[b * 3 + 1], verts[b * 3 + 2]
-          );
-        }
-      }
-    }
-    if (boundaryVerts.length === 0) return null;
-
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.Float32BufferAttribute(boundaryVerts, 3));
-    return geo;
-  }, [meshData.faces, meshData.vertices, faces, edgeMap]);
+  const hidden = useAppStore(s => s.hiddenSegments);
+  const query = useMemo(() => ({ selected: new Uint32Array(faces), hidden: [...hidden] }), [faces, hidden]);
+  const [geometry] = useOutlines(edgeMap, query);
 
   if (!geometry) return null;
   return (
     <lineSegments geometry={geometry}>
-      <lineBasicMaterial color={overlay.outline} linewidth={2} depthTest={false} />
+      <lineBasicMaterial color={overlay.outline} transparent opacity={.9} depthWrite={false} />
     </lineSegments>
   );
 }
@@ -718,10 +482,10 @@ function nearestVertexLocalOnFace(
   p: THREE.Vector3,
   faceIndex: number,
   faceNormal: THREE.Vector3,
-  vertexFaces: Map<number, number[]>,
-  vertexNormals: Float32Array
+  index: LassoIndex,
 ): { point: THREE.Vector3; vertexIndex: number } | null {
-  if (faceIndex < 0 || !vertexFaces || vertexNormals.length === 0) {
+  const vertexNormals = index.normals;
+  if (faceIndex < 0 || vertexNormals.length === 0) {
     const g = nearestVertexLocal(vertices, p);
     return g ? { point: g, vertexIndex: -1 } : null;
   }
@@ -738,8 +502,7 @@ function nearestVertexLocalOnFace(
   const faceOnly = [hv0, hv1, hv2];
   const oneRing = new Set<number>(faceOnly);
   for (const v of faceOnly) {
-    const inc = vertexFaces.get(v);
-    if (inc) for (const f of inc) {
+    for (const f of adjacentFaces(index, v)) {
       oneRing.add(faces[f * 3]);
       oneRing.add(faces[f * 3 + 1]);
       oneRing.add(faces[f * 3 + 2]);
@@ -871,7 +634,6 @@ function MeshDisplay() {
   const meshData = useAppStore((s) => s.meshData);
   const segmentView = useAppStore((s) => s.segmentView);
   const selectedSegment = useAppStore((s) => s.selectedSegment);
-  const setSelectedSegment = useAppStore((s) => s.setSelectedSegment);
   // Issue #23: which colour's faces to outline (hovered used-colour swatch),
   // computed straight from the flat RGBA buffer — O(F) per hover change,
   // memoised so a 148k-face model costs a few ms.
@@ -894,16 +656,21 @@ function MeshDisplay() {
   // Merge multi-select (issue #16): read for outline rendering, toggle handler
   // for the Ctrl+click pick branch.
   const mergePicked = useAppStore((s) => s.mergePicked);
-  const toggleMergePicked = useAppStore((s) => s.toggleMergePicked);
   const activeTool = useAppStore((s) => s.activeTool);
   const brushRadius = useAppStore((s) => s.brushRadius);
   const gradientActive = useAppStore(s =>
     s.gradientEnabled && isGradientTool(s.activeTool) && !s.meshData?.texturePainting);
   const gradientStartColor = useAppStore(s => s.gradientStops[0]);
   const savedGradientGuide = useAppStore(s => s.showSavedGradientGuide ? s.gradientContext : null);
+  const pendingPreview = useRef(new Map<GradientHit[], Extract<GradientPaintJob, { tool: PaintTool.Brush }>>());
   const gradientPreview = useRef<GradientGesture | null>(null);
   const shadingMode = useAppStore((s) => s.shadingMode);
   const currentColor = useAppStore((s) => s.currentColor);
+  const [dragPreview, setDragPreview] = useState<{ label: number; color: string } | null>(null);
+  const overlayColors = useOverlayColors();
+  const inspectorHover = useAppStore(s => s.inspectorHover);
+  const isFillPreview = activeTool === PaintTool.Fill && !gradientActive && inspectorHover === null && hoveredSegment !== null;
+  const renderedHighlightLabelRef = useRef<number | null>(null);
   const setStatusMessage = useAppStore((s) => s.setStatusMessage);
   const setLastPaintDebug = useAppStore((s) => s.setLastPaintDebug);
   const setHoverProbe = useAppStore((s) => s.setHoverProbe);
@@ -941,19 +708,10 @@ const crossSectionRegions = useAppStore((s) => s.crossSectionRegions);
 const crossSectionRegionsVisible = useAppStore((s) => s.crossSectionRegionsVisible);
 const eyeRegions = useAppStore((s) => s.eyeRegions);
 const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
-  const { buildGeometry, publishGeometry, updateFaceColors } = useMesh();
-  // Paint results produced OUTSIDE the R3F tree (colour find-&-replace) are
-  // parked in the store; this effect applies them to the GPU geometry — the
-  // same incremental path the in-canvas paint uses — and bumps the history
-  // funnels so the used-colours list and any history surface stay fresh.
-  const pendingPaintResult = useAppStore((s) => s.pendingPaintResult);
-  const setPendingPaintResult = useAppStore((s) => s.setPendingPaintResult);
-  useEffect(() => {
-    if (!pendingPaintResult) return;
-    updateFaceColors(pendingPaintResult.faces, pendingPaintResult.colors);
-    useAppStore.getState().markHistoryDirty();
-    setPendingPaintResult(null);
-  }, [pendingPaintResult, updateFaceColors, setPendingPaintResult]);
+  const invalidate = useThree(s => s.invalidate);
+  const { buildGeometry, publishGeometry, applyPackedColors, updateFaceColors } = useMesh(invalidate);
+  // Imperative material, geometry and cursor edits need a frame on demand.
+  useLayoutEffect(() => { invalidate(); });
 
   const { paintFace } = usePaintTool();
   const { paintSegmentFace, finalizeSegment, manualRegionAddPoint, finalizeManualRegion, undo, redo, historyState, syncHiddenLabels } = useTauriCommand();
@@ -969,68 +727,52 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
   // GPU). O(F) per toggle ≈ a few ms at 1.5M faces; imperceptible for a
   // click. meshRef.current.geometry is rebuilt by useMesh on import/view
   // change, and this re-fires with it (meshData dep).
-  // A (re)loaded model renumbers regions — a stale pick could point at a
-  // label that now means something else, so the selection resets with the
-  // model. Keyed on the VERTICES reference, NOT segmentLabels: merges
-  // rebuild meshData with a fresh labels array (spread keeps the vertices
-  // array), and resetting there would wipe the picked set right after every
-  // merge — including the panel's deliberate survivor retention. Labels
-  // that genuinely vanish are pruned live by the panel's filter instead.
   const viewSelectedRegions = useAppStore((s) => s.viewSelectedRegions);
   const hiddenSegments = useAppStore((s) => s.hiddenSegments);
-  const tabId = useAppStore(s => s.activeTabId);
-  const modelVertices = useAppStore((s) => s.meshData?.vertices);
-  useEffect(() => {
-    useAppStore.getState().setViewSelectedRegions([]);
-  }, [modelVertices]);
   const modelFaceLabels = useAppStore((s) => s.meshData?.segmentLabels);
-  // Hidden view state must reach the BACKEND: the implicit spatial tools
-  // (brush/spray/eraser/radius fills/radial gradients) cull hidden faces
-  // before committing there, so a dab can no longer paint through a hidden
-  // region (#24 gap the owner hit on #29 — fill was safe, brush was not).
-  // Model load resets hiddenSegments to empty, which also clears the backend.
-  useEffect(() => {
-    void syncHiddenLabels(Array.from(hiddenSegments));
-  // The command is bound to the tab rendered at this point.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hiddenSegments, tabId]);
   useEffect(() => {
     const geo = meshRef.current?.geometry;
     if (!geo || !modelFaceLabels) return;
     const faceCount = modelFaceLabels.length;
     let attr = geo.getAttribute("aHidden") as THREE.BufferAttribute | undefined;
-    if (!attr || attr.count !== faceCount * 3) {
-      attr = new THREE.Float32BufferAttribute(new Float32Array(faceCount * 3), 1);
+    const last = geo.userData.visibility;
+    if (last?.labels === modelFaceLabels && last.hiddenSegments === hiddenSegments &&
+        last.selected === viewSelectedRegions && last.merge === mergePicked) return;
+    geo.userData.visibility = { labels: modelFaceLabels, hiddenSegments, selected: viewSelectedRegions, merge: mergePicked };
+    if (!attr || attr.count < faceCount * 3) {
+      attr = new THREE.BufferAttribute(new Int8Array(faceCount * 3), 1);
       geo.setAttribute("aHidden", attr);
     }
-    const arr = attr.array as Float32Array;
-    if (hiddenSegments.size === 0) {
+    const arr = attr.array;
+    const selected = new Set([...viewSelectedRegions, ...mergePicked]);
+    if (hiddenSegments.size === 0 && selected.size === 0) {
       arr.fill(0);
     } else {
       for (let f = 0; f < faceCount; f++) {
-        const v = hiddenSegments.has(modelFaceLabels[f]) ? 1 : 0;
+        // Reuse the visibility channel for closed selected shells with no
+        // open boundary. Hidden takes precedence over the selection rim.
+        const label = modelFaceLabels[f];
+        const v = hiddenSegments.has(label) ? 1 : selected.has(label) ? -1 : 0;
         arr[f * 3] = v;
         arr[f * 3 + 1] = v;
         arr[f * 3 + 2] = v;
       }
     }
-    attr.needsUpdate = true;
-  }, [hiddenSegments, modelFaceLabels, meshRef]);
+    uploadAll(attr);
+    invalidate();
+  }, [invalidate, hiddenSegments, modelFaceLabels, meshRef, viewSelectedRegions, mergePicked]);
 
   const isPainting = useRef(false);
   // Segment paint state: track current label + painted faces for dedup
-  const currentSegLabelRef = useRef<number | null>(null);
-  const segPaintedFacesRef = useRef<Set<number>>(new Set());
-  const { gl, camera, invalidate } = useThree();
+  const segmentStroke = useRef<SegmentStroke | null>(null);
+  const paintPointer = useRef<number | null>(null);
+  const { gl, camera } = useThree();
   const raycaster = useMemo(() => {
     const r = new THREE.Raycaster();
     // BVH: return only the nearest hit (we only ever read hits[0]).
     r.firstHitOnly = true;
     return r;
   }, []);
-  // Imperative ref for brush cursor position — avoids 60–120Hz React
-  // re-renders when the mouse moves over the mesh. useFrame in BrushCursor
-  // reads this ref each frame at GPU rate, zero GC pressure from state cycles.
   const hoverInfoRef = useRef<HoverInfo | null>(null);
 
   // Tools that show brush cursor
@@ -1043,6 +785,11 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
   // (whole partition or connected region); its visual feedback is the shader
   // whole-segment highlight (option B), not a radius ring (iteration 21).
   const isRadiusTool = isBrushTool;
+  const refreshOverlay = useBrushOverlay({
+    mesh: meshRef, cursor: hoverInfoRef, preview: gradientPreview, pending: pendingPreview,
+    enabled: isRadiusTool,
+    gradient: gradientActive, radius: brushRadius, color: gradientActive ? gradientStartColor : currentColor,
+  });
 
   // Lasso (manual region) state
   const isLassoTool = activeTool === "lasso";
@@ -1067,15 +814,6 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
   const isHighlightTool =
     activeTool === "fill" || activeTool === "picker" || activeTool === "segment" ||
     activeTool === "seed";
-  const [lassoPoints, setLassoPoints] = useState<THREE.Vector3[]>([]);
-  const [lassoPreview, setLassoPreview] = useState<THREE.Vector3 | null>(null);
-  const [lassoClosing, setLassoClosing] = useState(false);
-  const [lassoSnap, setLassoSnap] = useState<THREE.Vector3 | null>(null);
-  const lassoSnapRef = useRef<THREE.Vector3 | null>(null);
-  const lassoPointsRef = useRef<THREE.Vector3[]>([]);
-  const lassoFaceIndicesRef = useRef<number[]>([]);
-  const lassoStartPointRef = useRef<THREE.Vector3 | null>(null);
-
   const closeThreshold = useMemo(() => {
     const b = meshData?.bbox;
     if (!b) return 1.0;
@@ -1087,7 +825,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
     // the "ready to close" line lit up and the click was swallowed as a close
     // instead of adding the 3rd point. 0.4% of the diagonal is small enough
     // that only a genuine return to the start triggers it; the vertex-identity
-    // check in handleLassoClick is the second, stronger guard.
+    // check is unnecessary when closing from the same snapped points.
     return Math.max(0.01, Math.sqrt(dx * dx + dy * dy + dz * dz) * 0.004);
   }, [meshData?.bbox]);
   const dotSize = useMemo(() => {
@@ -1176,13 +914,6 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
     [seedPoints, removeSeedPoint, setStatusMessage, t, seedMarkerSize, gl, camera, meshRef]
   );
 
-  // The faint wireframe overlay is built from a WireframeGeometry that, for large
-  // meshes, synchronously allocates a ~360k-element array with millions of string
-  // concatenations (three's edge de-dup) — the REAL cause of the multi-second
-  // "import lag before I can pick" (iteration 16, REFUTE blocker-2). It is nearly
-  // invisible at opacity 0.05, so we simply skip it above 50k faces — a zero-risk,
-  // highest-ROI fix that removes the import freeze.
-  const showWireframe = !!meshData && meshData.faceCount <= 50000;
 
   // Seed-shaped cursor for the plain sowing state (see the cursor effect
   // below). SVG data URI: amber seed body with a green sprout, hotspot (10,17)
@@ -1215,7 +946,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
       // click never places a seed, so advertising one with the cursor was a
       // lie (user feedback: the cursor must follow the sub-mode or vanish).
       canvas.style.cursor = SEED_CURSOR;
-    } else if (isBrushTool && !segmentView) {
+    } else if (isBrushTool) {
       canvas.style.cursor = "crosshair";
     } else if (isSegmentTool) {
       canvas.style.cursor = SEGMENT_BRUSH_CURSOR;
@@ -1242,6 +973,9 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
     return geo;
   }, [buildGeometry]);
 
+  const surfacePreview = useAppStore(s => s.renderQuality !== "economy");
+  useBrushShells(geometry, optimizedViewport && gradientActive && isRadiusTool && surfacePreview, refreshOverlay);
+
   // P1-8: publish the geometry ref AFTER commit. `buildGeometry` runs inside
   // the memo above, so publishing from within it would be a render-phase side
   // effect that StrictMode double-invokes and a discarded concurrent render
@@ -1250,52 +984,23 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
     publishGeometry(geometry);
   }, [geometry, publishGeometry]);
 
-  // Apply a HistoryResult from the backend. The frontend owns no timeline — it
-  // only renders the patch the backend computed:
-  //   - full === false → incremental colour patch via useMesh.updateFaceColors
-  //     (writes the store buffer in place + uploads the touched GPU range).
-  //   - full === true  → replace the whole mesh-data object so the memoised
-  //     colour buffers + geometry rebuild and repaint (labels may have moved,
-  //     which the segment view memoises on object identity).
-  // Registered on a bridge so the Toolbar (which can't see this mesh instance)
-  // can drive undo/redo through the one real `updateFaceColors`.
-  const applyHistory = useCallback(
-    (result: HistoryResult | null) => {
-      if (!result || !isCurrentTabResult(result)) return;
-      const st = useAppStore.getState();
-      st.setHistoryFlags(result.canUndo, result.canRedo);
-      if (!result.applied) return;
-      st.syncProjectionOwnership(result.hasProjectionPaint);
-      st.restoreHistoryGradient(result.gradientContext, result.hasGradientPaint);
-      if (result.full) {
-        if (result.segmentLabels && result.segments && result.faceColors) {
-          st.updateSegmentLabels(result.segmentLabels, result.segments, result.faceColors);
-        }
-      } else {
-        const colors: number[][] = [];
-        for (let i = 0; i < result.faces.length; i++) {
-          const o = i * 4;
-          colors.push([result.colors[o], result.colors[o + 1], result.colors[o + 2], result.colors[o + 3]]);
-        }
-        updateFaceColors(result.faces, colors);
-      }
-    },
-    [updateFaceColors]
-  );
-
-  useEffect(() => {
-    setHistoryApplier(applyHistory);
-    return () => setHistoryApplier(null);
-  }, [applyHistory]);
 
   useEffect(() => {
     if (!geometry || !meshData || meshData.faceCount === 0) return;
+    geometry.userData.pickSnapshot = true;
+    const indexed = new THREE.BufferGeometry();
+    indexed.setAttribute("position", new THREE.BufferAttribute(
+      meshData.vertices instanceof Float32Array ? meshData.vertices : new Float32Array(meshData.vertices), 3));
+    indexed.setIndex(new THREE.BufferAttribute(
+      meshData.faces instanceof Uint32Array ? meshData.faces : new Uint32Array(meshData.faces), 1));
     let worker: Worker | undefined;
     let fallback: ReturnType<typeof setTimeout> | undefined;
     const buildLocally = () => {
       fallback = setTimeout(() => {
         try {
-          geometry.computeBoundsTree({ indirect: true } as never);
+          geometry.boundsTree = new MeshBVH(indexed, { indirect: true } as never);
+          releaseBlocks(geometry);
+          refreshOverlay();
         } catch (error) {
           log.warn("MeshDisplay", "computeBoundsTree failed", { error: String(error) });
         }
@@ -1312,12 +1017,9 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
           buildLocally();
           return;
         }
-        const indexed = new THREE.BufferGeometry();
-        indexed.setAttribute("position", new THREE.BufferAttribute(
-          meshData.vertices instanceof Float32Array ? meshData.vertices : new Float32Array(meshData.vertices), 3));
-        indexed.setIndex(new THREE.BufferAttribute(
-          meshData.faces instanceof Uint32Array ? meshData.faces : new Uint32Array(meshData.faces), 1));
         geometry.boundsTree = MeshBVH.deserialize(event.data.bounds, indexed, { setIndex: false });
+        releaseBlocks(geometry);
+        refreshOverlay();
         log.info("MeshDisplay", "BVH ready", { faces: meshData.faceCount });
       };
       worker.onerror = () => { worker?.terminate(); buildLocally(); };
@@ -1335,24 +1037,40 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [geometry]);
 
-  const [cachedEdgeMap, setEdgeMap] = useState<{ map: Map<number, number[]>; vmax: number } | null>(null);
-  const [cachedVertexData, setVertexData] = useState<{
-    vertexFaces: Map<number, number[]>;
-    vertexNormals: Float32Array;
-  } | null>(null);
-
-  const edgeGeometry = useRef<MeshDataLike["faces"] | null>(null);
-  const vertexGeometry = useRef<MeshDataLike["faces"] | null>(null);
-  const edgeMap = edgeGeometry.current === meshData?.faces ? cachedEdgeMap : null;
-  const vertexData = vertexGeometry.current === meshData?.faces ? cachedVertexData : null;
+  const edgeMap = useMemo(() => meshData ? outlineClient(meshData) : null,
+    [meshData?.faces, meshData?.vertices, meshData?.segmentLabels, meshData?.segments]);
+  useEffect(() => () => edgeMap?.dispose(), [edgeMap]);
+  const [snapCache, setSnapCache] = useState<{ faces: ArrayLike<number>; index: LassoIndex } | null>(null);
+  const vertexData = snapCache?.faces === meshData?.faces ? snapCache?.index : null;
   useEffect(() => {
-    if (!meshData || !isLassoTool || vertexGeometry.current === meshData.faces) return;
-    const id = setTimeout(() => {
-      setVertexData(buildVertexData(meshData));
-      vertexGeometry.current = meshData.faces;
-    }, 0);
-    return () => clearTimeout(id);
-  }, [meshData, isLassoTool]);
+    if (!meshData || !isLassoTool) {
+      setSnapCache(null);
+      return;
+    }
+    const { faces, vertices } = meshData;
+    let active = true;
+    let worker: Worker | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const fallback = () => {
+      worker?.terminate();
+      if (active) timer = setTimeout(() => setSnapCache({ faces, index: buildLassoIndex(vertices, faces) }), 0);
+    };
+    try {
+      worker = new Worker(new URL("./lassoIndex.worker.ts", import.meta.url), { type: "module" });
+      worker.onmessage = (event: MessageEvent<LassoIndex>) => {
+        worker?.terminate();
+        if (active) setSnapCache({ faces, index: event.data });
+      };
+      worker.onerror = fallback;
+      const v = new Float32Array(vertices), f = new Uint32Array(faces);
+      worker.postMessage({ vertices: v, faces: f }, [v.buffer, f.buffer]);
+    } catch { fallback(); }
+    return () => {
+      active = false;
+      worker?.terminate();
+      clearTimeout(timer);
+    };
+  }, [meshData?.faces, meshData?.vertices, isLassoTool]);
 
   // Set of valid segment ids (membership test). Used to decide whether the face
   // under the cursor / clicked for Fill belongs to a real partition. CRITICAL:
@@ -1392,6 +1110,9 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
 
 
   const renderedHighlightLabel = useMemo<number | null>(() => {
+    if (dragPreview) return dragPreview.label;
+    if (isFillPreview) return hoveredSegment;
+    if (inspectorHover !== null && segmentIds.has(inspectorHover) && !hiddenSegments.has(inspectorHover)) return inspectorHover;
     // Issue #24 (feedback): realtime hover preview in the View/nav tool —
     // same contract as fill ("what a click would commit glows"): here a
     // click = Ctrl+click select.
@@ -1406,26 +1127,13 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
     if (!isHighlightTool) return null;
     if (hoveredSegment === null) return null;
     return hoveredSegment;
-  }, [isViewTool, segmentView, selectedSegment, hoveredSegment, isHighlightTool]);
+  }, [dragPreview, isFillPreview, inspectorHover, segmentIds, hiddenSegments, isViewTool, segmentView, selectedSegment, hoveredSegment, isHighlightTool]);
 
   // Published after commit, never during render (P1-8). `enqueuePaint` reads it
   // synchronously from a pointer handler, so a layout effect is early enough.
-  const needsOutline = renderedHighlightLabel !== null || mergePicked.length > 0 ||
-    viewSelectedRegions.length > 0 || (segmentView && hoveredSegment !== null) ||
-    Boolean(usedColourFaces?.length || paintSourceHoverFaces?.length);
-  useEffect(() => {
-    if (!meshData || !needsOutline || edgeGeometry.current === meshData.faces) return;
-    const id = setTimeout(() => {
-      setEdgeMap(buildEdgeMap(meshData));
-      edgeGeometry.current = meshData.faces;
-    }, 0);
-    return () => clearTimeout(id);
-  }, [meshData, needsOutline]);
-
-  const facesBySeg = useMemo(() => meshData && edgeMap ? buildFacesBySegment(meshData) : null,
-    [edgeMap, meshData?.faces, meshData?.segmentLabels]);
-
-  const renderedHighlightLabelRef = useRef<number | null>(null);
+  // Fill and drag previews are shader-only. A passing cursor should never
+  // trigger a whole-model adjacency build or redraw a triangulated region.
+  const previewingColor = isFillPreview || !!dragPreview;
   useLayoutEffect(() => {
     renderedHighlightLabelRef.current = renderedHighlightLabel;
   }, [renderedHighlightLabel]);
@@ -1450,60 +1158,60 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
     }
   }, [segmentIds, isHighlightTool, hoveredSegment, setHoveredSegment]);
 
-  // ── Option B: GPU segment highlight via a shared material uniform ──────
-  // The rendered geometry carries a per-vertex `aSegLabel` attribute (set in
-  // useMesh.buildGeometry). We inject a tiny shader patch into BOTH the flat
-  // (basic) and shaded (lambert) materials: the fragment stage mixes the base
-  // colour toward `uHighlightColor` when `vSegLabel === uHighlightLabel`. The
-  // only per-frame cost is writing one float, so even a 1.5M-face partition
-  // highlights instantly — this is what retired the `giantSegmentIds` guard.
-  const highlightLabel = useRef({ value: -1 });
-  const highlightColor = useRef(new THREE.Color(0x00ffff));
-  const overlayColors = useOverlayColors();
+  const { assignHighlightMaterial, confirm } = useSurfaceEffects({
+    label: renderedHighlightLabel, segmentView, selectedSegment,
+    color: dragPreview?.color ?? (isFillPreview ? currentColor : overlayColors.cursor),
+    opacity: dragPreview || isFillPreview ? .68 : .22,
+  });
+  const previousHidden = useRef(hiddenSegments);
+  useEffect(() => {
+    const previous = previousHidden.current;
+    previousHidden.current = hiddenSegments;
+    // Picking reflects visibility immediately. A brief tint identifies a
+    // restored region without leaving a fading, unpickable shell behind.
+    if (previous.size === hiddenSegments.size + 1) {
+      const restored = [...previous].find(label => !hiddenSegments.has(label));
+      if (restored != null) confirm(restored);
+    }
+  }, [hiddenSegments, confirm]);
 
-  // Type the callback to match three's expected `onBeforeCompile` signature so
-  // the assignment to `material.onBeforeCompile` type-checks.
-  const patchHighlightShader = useCallback<
-    NonNullable<THREE.Material["onBeforeCompile"]>
-  >((shader) => {
-    shader.uniforms.uHighlightLabel = highlightLabel.current;
-    shader.uniforms.uHighlightColor = { value: highlightColor.current };
-    shader.vertexShader = shader.vertexShader
-      .replace(
-        "#include <common>",
-        "#include <common>\nattribute float aSegLabel;\nattribute float aHidden;\nflat varying float vSegLabel;\nvarying float vHidden;"
-      )
-      .replace("#include <begin_vertex>", "#include <begin_vertex>\nvSegLabel = aSegLabel;\nvHidden = aHidden;");
-    shader.fragmentShader = shader.fragmentShader
-      .replace(
-        "#include <common>",
-        "#include <common>\nuniform float uHighlightLabel;\nuniform vec3 uHighlightColor;\nflat varying float vSegLabel;\nvarying float vHidden;"
-      )
-      .replace(
-        "#include <color_fragment>",
-        "#include <color_fragment>\nif (uHighlightLabel >= 0.0 && abs(vSegLabel - uHighlightLabel) < 0.5) { diffuseColor.rgb = mix(diffuseColor.rgb, uHighlightColor, 0.45); }\nif (vHidden > 0.5) {\n    discard;\n  }"
-      );
-  }, []);
-
-  const assignHighlightMaterial = useCallback(
-    (m: THREE.Material | null) => {
-      if (!m) return;
-      m.onBeforeCompile = patchHighlightShader;
-      m.needsUpdate = true;
+  // Apply a HistoryResult from the backend. The frontend owns no timeline — it
+  // only renders the patch the backend computed:
+  //   - full === false → incremental colour patch via useMesh.updateFaceColors
+  //     (writes the store buffer in place + uploads the touched GPU range).
+  //   - full === true  → replace the whole mesh-data object so the memoised
+  //     colour buffers + geometry rebuild and repaint (labels may have moved,
+  //     which the segment view memoises on object identity).
+  // Registered on a bridge so the Toolbar (which can't see this mesh instance)
+  // can drive undo/redo through the one real `updateFaceColors`.
+  const applyHistory = useCallback(
+    (result: HistoryResult | null) => {
+      if (!result || !isCurrentTabResult(result)) return;
+      const st = useAppStore.getState();
+      st.setHistoryFlags(result.canUndo, result.canRedo);
+      if (!result.applied) return;
+      st.setHoveredSegment(null);
+      confirm(null);
+      st.syncProjectionOwnership(result.hasProjectionPaint);
+      st.restoreHistoryGradient(result.gradientContext, result.hasGradientPaint);
+      if (result.full) {
+        if (result.segmentLabels && result.segments && result.faceColors) {
+          st.updateSegmentLabels(result.segmentLabels, result.segments, result.faceColors);
+        }
+      } else {
+        applyPackedColors(result.faces, result.colors);
+        const label = st.meshData?.segmentLabels[result.faces[0]];
+        if (label != null && result.faces.length === segmentFaceCount.get(label) &&
+            result.faces.every(f => st.meshData?.segmentLabels[f] === label)) confirm(label);
+      }
     },
-    [patchHighlightShader]
+    [applyPackedColors, confirm, segmentFaceCount]
   );
 
   useEffect(() => {
-    highlightColor.current.set(overlayColors.cursor);
-  }, [overlayColors.cursor]);
-
-  // Push the current highlight target into the shader every frame. `-1` means
-  // "no highlight"; the `uHighlightLabel >= 0.0` guard in the shader makes the
-  // sentinel a no-op even where aSegLabel is the -2 "no segment" value.
-  useFrame(() => {
-    highlightLabel.current.value = renderedHighlightLabelRef.current ?? -1;
-  });
+    setHistoryApplier(applyHistory);
+    return () => setHistoryApplier(null);
+  }, [applyHistory]);
 
   // Raycast to surface, convert world hit → model-local coords.
   // Group is rotated -PI/2 about X, so worldToLocal yields local = (x, -z, y).
@@ -1516,7 +1224,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
         -((clientY - rect.top) / rect.height) * 2 + 1
       );
       raycaster.setFromCamera(mouse, camera);
-      const hits = filterVisibleHitsNow(raycaster.intersectObject(meshRef.current, false));
+      const hits = visibleRaycast(raycaster, meshRef.current);
       if (hits.length === 0) return null;
       const h = hits[0];
       // Triangle normal (model-local), used for same-side snapping so lasso
@@ -1548,102 +1256,37 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
     [gl, camera, raycaster, meshRef, geometry]
   );
 
-  // Close the active lasso loop and finalize the manual region. Shared by the
-  // distance-based click closure, the Enter key, and any future UI button, so
-  // the "clear selection state" logic lives in exactly one place.
-  const finalizeLasso = useCallback(async () => {
-    const pts = lassoPointsRef.current.map(
-      (p) => [p.x, p.y, p.z] as [number, number, number]
-    );
-    if (pts.length < 3) {
-      setStatusMessage(t("lasso.need3"));
-      return;
-    }
-    const faceIdx = lassoFaceIndicesRef.current.slice();
-    lassoPointsRef.current = [];
-    lassoFaceIndicesRef.current = [];
-    setLassoPoints([]);
-    lassoStartPointRef.current = null;
-    setLassoPreview(null);
-    setLassoClosing(false);
-    setLassoSnap(null);
-    lassoSnapRef.current = null;
-    await finalizeManualRegion(pts, faceIdx);
-  }, [finalizeManualRegion, setStatusMessage]);
-
-  // Handle a lasso click: snap to vertex, append, or close the loop.
-  const handleLassoClick = useCallback(
-    async (hit: LocalHit) => {
-      const local = hit.point;
-      // Pass the hit face so the backend snaps to the SAME-SIDE vertex (front
-      // shell), fixing "can't select / curve not preserved" on thin meshes.
-      const res = await manualRegionAddPoint([local.x, local.y, local.z], hit.faceIndex);
-      if (!res) return;
-      const snapped = new THREE.Vector3(res.snapped[0], res.snapped[1], res.snapped[2]);
-      const prev = lassoPointsRef.current;
-      const startPoint = lassoStartPointRef.current;
-      // Append the clicked point FIRST (including the closing one) so
-      // `finalizeLasso` always receives a complete point list — a triangle
-      // (3 clicks) otherwise arrives as 2 points and is rejected by the
-      // `pts.length < 3` guard before the backend ever sees it. The backend
-      // `region_from_loop` closes the loop itself via (i+1)%n and skips
-      // self-edges (a==b), so an appended closing point that snaps back to the
-      // start vertex is harmless, and one that lands on a neighbour correctly
-      // becomes the final edge back to the start.
-      if (prev.length === 0) {
-        lassoStartPointRef.current = snapped.clone();
-      }
-      lassoFaceIndicesRef.current.push(hit.faceIndex);
-      const next = [...prev, snapped];
-      lassoPointsRef.current = next;
-      setLassoPoints(next);
-      // Robust closure: at least 3 points placed (start + >=2 more) and the new
-      // point within closeThreshold of the START point — spatial distance only.
-      //
-      // The topological 1-ring guard from iteration 43 was RETIRED (iteration
-      // 44): it could not distinguish a thin-cable midpoint from a genuine
-      // return-to-start — both are topologically far from the start vertex yet
-      // spatially close — so it silently blocked every real closure. The tight
-      // closeThreshold (0.004 × bbox diagonal, 3× tighter than the old 0.012)
-      // is what actually keeps thin-feature midpoints from false-closing;
-      // "能自由选择" in the field was itself evidence the 0.004 gate already
-      // keeps midpoints out.
-      if (
-        prev.length >= 2 &&
-        startPoint &&
-        snapped.distanceTo(startPoint) < closeThreshold
-      ) {
-        await finalizeLasso();
-        return;
-      }
-      setStatusMessage(
-        t("lasso.selected", next.length) +
-          (next.length >= 2 ? t("lasso.closeOrEnter") : "")
-      );
-    },
-    [manualRegionAddPoint, finalizeLasso, setStatusMessage, closeThreshold, meshData, vertexData]
-  );
+  const {
+    draft: lassoDraft, lassoPoints, lassoPreview, lassoClosing, lassoSnap, lassoSnapRef,
+    setLassoPreview, setLassoClosing, setLassoSnap, hasLassoDraft,
+    popLassoPoint, clearLasso, prepareLassoClose, prepareLassoClick,
+  } = useLassoDraft(isLassoTool, closeThreshold, { manualRegionAddPoint, finalizeManualRegion });
 
   const handleFacePicked = useCallback(
     async (
       faceId: number,
-      opts?: { wholeRegion?: boolean; hoveredSegment?: number | null; renderedHover?: number | null; strokeId?: number | null }
+      opts?: Partial<PaintJob> & { origin?: THREE.Vector3; stroke?: SegmentStroke | null }
     ) => {
       if (isSegmentTool) {
-        // Segment paint brush: skip already-painted faces in this drag
-        if (segPaintedFacesRef.current.has(faceId)) return;
-        segPaintedFacesRef.current.add(faceId);
-
-        const result = await paintSegmentFace(
-          faceId,
-          currentSegLabelRef.current ?? undefined,
-          opts?.strokeId ?? undefined
-        );
+        const stroke = opts?.stroke;
+        if (!stroke || stroke.painted.has(faceId)) return;
+        const result = await paintSegmentFace(faceId, stroke.label, opts?.strokeId ?? undefined);
         if (result && isCurrentTabResult(result)) {
-          // Track label for subsequent faces in this drag
-          currentSegLabelRef.current = result.segmentLabel;
-          // Incremental color update on GPU
-          updateFaceColors([result.faceId], [result.color as unknown as [number, number, number, number]]);
+          stroke.label = result.segmentLabel;
+          stroke.painted.add(faceId);
+          const labels = useAppStore.getState().meshData?.segmentLabels;
+          if (labels) labels[faceId] = result.segmentLabel;
+          const attr = meshRef.current?.geometry.getAttribute("aSegLabel") as THREE.BufferAttribute | undefined;
+          if (attr) {
+            attr.array.fill(result.segmentLabel, faceId * 3, faceId * 3 + 3);
+            uploadFaces(attr, [faceId], 3);
+          }
+          const visibility = meshRef.current?.geometry.getAttribute("aHidden") as THREE.BufferAttribute | undefined;
+          if (visibility && visibility.getX(faceId * 3) !== 0) {
+            visibility.array.fill(0, faceId * 3, faceId * 3 + 3);
+            uploadFaces(visibility, [faceId], 3);
+          }
+          updateFaceColors([faceId], [result.color]);
           setLastPaintDebug(
             t("segBrush.commit", faceId, result.segmentLabel)
           );
@@ -1655,6 +1298,9 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
         setHoverProbe(`[FILL-RX] opts.hover=${opts?.hoveredSegment ?? "null"} → passed to paintFace`);
         if (result && isCurrentTabResult(result)) {
           const gpu = updateFaceColors(result.updatedFaces, result.updatedColors);
+          if (result.fillRouting === "segment" && result.updatedFaces.length) {
+            confirm(result.fillTarget, opts?.origin, meshRef.current?.geometry.boundingSphere?.radius);
+          }
           useAppStore.getState().syncProjectionOwnership(result.hasProjectionPaint);
           const first5 = result.updatedFaces.slice(0, 5).join(",");
           const state = useAppStore.getState();
@@ -1678,17 +1324,17 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
           // re-deriving it would reintroduce exactly the divergence this fixes.
           const renderedLbl = opts?.renderedHover === undefined ? null : opts.renderedHover;
           const highlightFaces =
-            renderedLbl !== null && facesBySeg ? (facesBySeg.get(renderedLbl) ?? []).length : 0;
+            renderedLbl !== null ? segmentFaceCount.get(renderedLbl) ?? 0 : 0;
           const match =
             result.fillRouting !== "segment"
               ? `(route=${result.fillRouting}, equality not expected)`
               : highlightFaces === result.updatedFaces.length
                 ? "✓"
-                : "⚠️ MISMATCH";
-          const src = (hoverLbl != null && hoverLbl !== clickedLbl) ? "🎯hover" : "click";
+                : "MISMATCH";
+          const src = (hoverLbl != null && hoverLbl !== clickedLbl) ? "hover" : "click";
           const hoverDisplay = hoverLbl === undefined ? "UNDEF" : String(hoverLbl);
           setLastPaintDebug(
-            `🖌 ${activeTool} face=${faceId} hover=${hoverDisplay}(${src}) click=${clickedLbl ?? "?"} ` +
+            `${activeTool} face=${faceId} hover=${hoverDisplay}(${src}) click=${clickedLbl ?? "?"} ` +
             `rendered=${renderedLbl ?? "none"} fillTarget=${result.fillTarget ?? "?"} route=${result.fillRouting} ` +
             `color=${JSON.stringify(state.currentColor)} shade=${state.shadingMode} gpu=${gpu} ` +
             `→ ${result.updatedFaces.length} filled / ${highlightFaces} highlighted ${match} ` +
@@ -1698,7 +1344,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
         }
       }
     },
-    [paintFace, paintSegmentFace, updateFaceColors, isSegmentTool, activeTool, setLastPaintDebug, facesBySeg]
+    [paintFace, paintSegmentFace, updateFaceColors, isSegmentTool, activeTool, setLastPaintDebug, segmentFaceCount, confirm]
   );
 
   const pick = useFacePicker(meshRef, handleFacePicked);
@@ -1714,28 +1360,48 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
   useLayoutEffect(() => {
     applyGradientResult.current = updateFaceColors;
   }, [updateFaceColors]);
+  const applyColourPatch = useCallback((result: PaintResult | PackedPaint) => {
+    if ("rgba" in result) applyPackedColors(result.updatedFaces, result.rgba);
+    else applyGradientResult.current(result.updatedFaces, result.updatedColors);
+  }, [applyPackedColors]);
 
   const tabEpoch = useAppStore(state => state.tabEpoch);
   const paintQueue = useMemo(
     () => {
       const owner = captureTabOwnership();
-      return createSerialPaintQueue<(() => Promise<void>) | GradientPaintJob>(async (job) => {
+      const queue: SerialPaintQueue<ViewportJob> = createSerialPaintQueue<ViewportJob>(async (job) => {
         if (!isCurrentTabOwnership(owner)) return;
         if (typeof job === "function") {
           await job();
           return;
         }
+        if ("hit" in job) {
+          await job.apply();
+          return;
+        }
         const { tool, ...args } = job;
+        const appliedMessage = (count: number) => tool === PaintTool.Brush
+          ? t("gradient.brushApplied", Number(job.radius.toFixed(2)), count.toLocaleString())
+          : t("gradient.applied", count);
         try {
-          setStatusMessage("gradient.applying");
-          const result = await invokeTab<PaintResult>(
+          setStatusMessage(t("gradient.applying"));
+          const result = await invokeViewportPaint(
             tool === PaintTool.Brush ? "gradient_brush_paint" : "gradient_fill_paint",
             args,
             owner.tabId,
           );
           if (!isCurrentTabOwnership(owner)) return;
+          if (result instanceof ArrayBuffer) {
+            const pending: (GradientPaintJob | GradientHit)[] = [];
+            for (const edit of queue.queuedJobs()) {
+              if (typeof edit !== "function") pending.push("hit" in edit ? edit.hit : edit);
+            }
+            const count = applyRefinedBrush(result, pending, gradientPreview.current, lassoDraft.current);
+            setStatusMessage(appliedMessage(count));
+            return;
+          }
           if (result.updatedFaces.length > 0) {
-            applyGradientResult.current(result.updatedFaces, result.updatedColors);
+            applyColourPatch(result);
             const state = useAppStore.getState();
             state.syncProjectionOwnership(result.hasProjectionPaint);
             state.rememberGradientContext({
@@ -1746,85 +1412,131 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
             state.markHistoryDirty();
           }
           setStatusMessage(result.updatedFaces.length
-            ? t("gradient.applied", result.updatedFaces.length)
+            ? appliedMessage(result.updatedFaces.length)
             : t("gradient.noChange"));
         } catch (error) {
           if (isCurrentTabOwnership(owner)) setStatusMessage(t("paint.error", String(error)));
+        } finally {
+          if (job.tool === PaintTool.Brush && pendingPreview.current.delete(job.points)) {
+            refreshOverlay();
+            invalidate();
+          }
         }
       });
+      return queue;
     },
-    [meshData?.tabId, tabEpoch]
+    [meshData?.tabId, tabEpoch, refreshOverlay, invalidate, applyColourPatch]
   );
+  // GPU visibility changes immediately. The backend must finish already
+  // released strokes with the visibility that was in effect at release.
   useLayoutEffect(() => {
-    const unregister = registerHistoryScheduler(action => paintQueue.enqueueAction(action));
+    paintQueue.enqueue(() => syncHiddenLabels(Array.from(hiddenSegments)), "gesture");
+    // The queue and sync command belong to the same plate epoch.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hiddenSegments, paintQueue]);
+  const barrier = useMemo(() => pointerBarrier(paintQueue.whenIdle), [paintQueue]);
+  const actionBlocksStroke = useCallback(() => {
+    if (!paintQueue.hasPendingAction()) return false;
+    const state = useAppStore.getState();
+    state.setToast(state.language === "zh" ? "正在更新模型，请稍后落笔" : "Model update in progress. Try again in a moment.");
+    return true;
+  }, [paintQueue]);
+  // A queued undo or re-cut can change the active tool or its target.
+  // Reserve input from enqueue to completion, without blocking consecutive strokes.
+  useLayoutEffect(() => {
+    const canvas = gl.domElement;
+    function guard(event: PointerEvent) {
+      if (event.button !== 0 || _altHeld || event.altKey || useAppStore.getState().activeTool === "view") return;
+      if (!actionBlocksStroke()) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+    }
+    canvas.addEventListener("pointerdown", guard, true);
+    return () => canvas.removeEventListener("pointerdown", guard, true);
+  }, [gl, actionBlocksStroke]);
+  useLayoutEffect(() => {
+    const unregisterEdits = registerEditDrain(barrier.drain);
+    const unregister = registerHistoryScheduler(action => {
+      if (barrier.active()) {
+        const state = useAppStore.getState();
+        state.setToast(state.language === "zh" ? "请先松开画笔" : "Finish the current stroke first");
+        return Promise.resolve();
+      }
+      return paintQueue.enqueueAction(async () => {
+        await action();
+        // Flush external colour replacements before the next queued undo or stroke.
+        const state = useAppStore.getState();
+        const result = state.pendingPaintResult;
+        if (!result) return;
+        state.setPendingPaintResult(null);
+        showPaintResult();
+        applyGradientResult.current(result.faces, result.colors);
+        state.markHistoryDirty();
+      });
+    });
     return () => {
       unregister();
+      unregisterEdits();
+      barrier.end();
+      segmentStroke.current = null;
+      paintPointer.current = null;
+      isPainting.current = false;
       paintQueue.cancel();
+      pendingPreview.current.clear();
     };
-  }, [paintQueue]);
+  }, [barrier, paintQueue]);
   // Backend coalesces consecutive paint calls that share a `stroke_id` into ONE
   // undo entry. We mint a fresh id per drag (pointerdown) and reuse it for the
   // whole drag, so a single brush stroke = one undo step. The id alone delimits
   // the stroke, so a lost pointerup can never merge two drags.
   const { activeStrokeIdRef, beginStroke } = usePaintStroke();
-  // iter30-era stale-hover cache retired (2026-08-27): Fill routing now reads
-  // `segmentLabels[clickedFace]` directly (see usePaintTool), so a cached
-  // "last valid hover" no longer has any legitimate consumer. Keeping it around
-  // invited exactly the wrong-target fills it was once built to serve.
-  const enqueuePaint = useCallback((faceId: number, wholeRegion = false, beginsStroke = false) => {
-    // Snapshot hoveredSegment AT ENQUEUE TIME (click/pointerdown), not at async
-    // execution time. onPointerUp fires synchronously and clears it before the
-    // async IIFE runs — causing a race condition where handleFacePicked always
-    // reads null (iter29 v1-v3 all failed due to this race). The snapshot is a
-    // HUD diagnostic only now; it never steers the fill target.
-    const snap = useAppStore.getState().hoveredSegment;
-    const job: PaintJob = {
-      faceId,
+  const enqueuePaint = useCallback((hit: GradientHit, wholeRegion = false, beginsStroke = false) => {
+    const state = useAppStore.getState();
+    const job = {
+      origin: state.activeTool === PaintTool.Fill ? new THREE.Vector3(...hit.point) : undefined,
+      radius: state.brushRadius,
       wholeRegion,
-      hoveredSegment: snap ?? null,
-      // Gate 0a: what the screen was ACTUALLY highlighting when the click
-      // landed. Kept separate from `hoveredSegment` on purpose — the gap
-      // between the two is the defect under investigation, so collapsing them
-      // into one field would hide the very signal the HUD exists to expose.
+      hoveredSegment: state.hoveredSegment,
       renderedHover: renderedHighlightLabelRef.current,
-      // The stroke id minted at pointerdown; groups this whole drag into one
-      // backend undo entry. Forwarding this field
-      // is load-bearing: dropping it was issue #20.
       strokeId: activeStrokeIdRef.current,
+      stroke: segmentStroke.current,
     };
-    // iter30 PROBE: at click time, capture exactly what we snapshot.
-    // snap = store hoveredSegment (diagnostic only; the fill target itself is
-    // now derived from segmentLabels[faceId] inside paintFace).
-    setHoverProbe(
-      `[CLICK] face=${faceId} snap(store)=${snap ?? "null"} ` +
-      `→ final=${job.hoveredSegment ?? "null"}`
-    );
     const apply = handleFacePickedRef.current;
-    paintQueue.enqueue(() => apply(faceId, job), beginsStroke ? "gesture" : "sample");
-  }, [paintQueue]);
+    paintQueue.enqueue({ hit, apply: () => apply(hit.faceId, job) },
+      beginsStroke || job.stroke ? "gesture" : "sample");
+  }, [paintQueue, activeStrokeIdRef]);
+
+  const finishStroke = useCallback(() => {
+    if (!isPainting.current) return;
+    isPainting.current = false;
+    paintPointer.current = null;
+    const stroke = segmentStroke.current;
+    segmentStroke.current = null;
+    // The first label can arrive after release. Close this stroke in order.
+    if (stroke) paintQueue.enqueue(async () => {
+      if (stroke.label != null) await finalizeSegment(stroke.label);
+    }, "gesture");
+    barrier.end();
+  }, [barrier, paintQueue, finalizeSegment]);
+
+  useLayoutEffect(() => { finishStroke(); }, [activeTool, gradientActive]);
 
   // Alt key → temporary camera rotate even while a paint/segment/lasso tool is
   // active. While held, onPointerDown early-returns (see MeshDisplay) so the
   // LEFT=ROTATE mapping takes over. Release or window-blur resets _altHeld to
   // avoid a stuck "always rotate" state. Ignored when typing in a field.
   useEffect(() => {
-    const isEditable = (el: EventTarget | null) =>
-      el instanceof HTMLElement &&
-      (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.altKey && !e.repeat && !isEditable(e.target)) {
-        _altHeld = true;
-      }
-    };
+    const stopKeyDown = listenViewportKeydown(e => {
+      if (e.key === "Alt") _altHeld = true;
+    });
     const onKeyUp = (e: KeyboardEvent) => {
       if (!e.altKey) _altHeld = false;
     };
     const onBlur = () => { _altHeld = false; };
-    window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("blur", onBlur);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
+      stopKeyDown();
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
@@ -1846,15 +1558,13 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "h" && e.key !== "H") return;
       if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
-      const el = e.target as HTMLElement | null;
-      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return;
-      const { selectedSegment, hiddenSegments, setHiddenSegments, viewSelectedRegions } = useAppStore.getState();
+      const { selectedSegment, hiddenSegments, setHiddenSegments, viewSelectedRegions, mergePicked } = useAppStore.getState();
       // Priority: the View-tool multi-selection; fall back to a single
       // panel-selected region. The picked group is retained either way so
       // the same keypress flips visibility back.
       const group = viewSelectedRegions.length > 0
         ? viewSelectedRegions
-        : selectedSegment !== null
+        : mergePicked.length > 0 ? mergePicked : selectedSegment !== null
           ? [selectedSegment]
           : [];
       if (group.length === 0) return;
@@ -1870,24 +1580,6 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
     return listenViewportKeydown(onKey);
   }, [setStatusMessage, t]);
 
-  // Issue #16/#24: Esc clears transient selections (merge multi-select and
-  // the View-tool multi-select). Skipped while a lasso loop is open — Esc
-  // already means "remove lasso point" there.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (lassoPointsRef.current.length > 0) return;
-      const st = useAppStore.getState();
-      if (st.mergePicked.length > 0 || st.viewSelectedRegions.length > 0) {
-        st.setMergePicked([]);
-        st.setViewSelectedRegions([]);
-        setStatusMessage(t("segments.selectionCleared"));
-      }
-    };
-    return listenViewportKeydown(onKey);
-  }, [setStatusMessage, t]);
-
-
   // Pointer events for painting + hover
   const raycastFace = useCallback((clientX: number, clientY: number): THREE.Intersection | null => {
     const mesh = meshRef.current;
@@ -1898,18 +1590,74 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
       -((clientY - rect.top) / rect.height) * 2 + 1
     );
     raycaster.setFromCamera(mouse, camera);
-    return firstVisibleHitNow(raycaster.intersectObject(mesh, false));
+    return visibleRaycast(raycaster, mesh)[0] ?? null;
   }, [gl.domElement, camera, raycaster]);
 
+  // Re-pick at release. Never reuse the previous hover target after moving
+  // over the gizmo, another panel, a hidden partition or another plate.
+  const dragOwner = useRef<ReturnType<typeof captureTabOwnership> | null>(null);
+  useEffect(() => subscribeColorDrag(({ phase, clientX, clientY, color }) => {
+    if (phase === "start") dragOwner.current = captureTabOwnership();
+    const owner = dragOwner.current;
+    if (phase === "drop" || phase === "cancel") dragOwner.current = null;
+    const canvas = gl.domElement;
+    const state = useAppStore.getState();
+    if (!owner || !isCurrentTabOwnership(owner) || phase === "cancel" ||
+        state.isLoading || state.importBusy || state.saveBusy || state.pendingImportPath ||
+        state.pendingCloseTabId != null || !meshData || meshData.texturePainting ||
+        document.elementFromPoint(clientX, clientY) !== canvas || isPointerInGizmo(clientX, clientY, canvas)) {
+      setDragPreview(null);
+      return;
+    }
+    const hit = getLocalHit(clientX, clientY);
+    const label = hit && meshData.segmentLabels[hit.faceIndex];
+    if (!hit || label == null || !segmentIds.has(label) || state.hiddenSegments.has(label)) {
+      setDragPreview(null);
+      if (phase === "drop" && hit) setStatusMessage(state.language === "zh"
+        ? "请先生成分区，再拖动颜色到目标区域。" : "Create regions before dropping a colour onto the model.");
+      return;
+    }
+    if (phase !== "drop") {
+      setDragPreview(prev => prev?.label === label && prev.color === color ? prev : { label, color });
+      return;
+    }
+    setDragPreview(null);
+    if (actionBlocksStroke()) return;
+    const target: GradientHit = { faceId: hit.faceIndex, point: hit.point.toArray() };
+    showPaintResult();
+    paintQueue.enqueue({ hit: target, apply: async () => {
+      const live = useAppStore.getState();
+      if (live.meshData?.segmentLabels[target.faceId] !== label || live.hiddenSegments.has(label) || live.isLoading) return;
+      try {
+        const rgba: [number, number, number, number] = [...parseColour(color), 255];
+        const result = await invokeViewportPaint("fill_segment_paint", { segmentId: label, color: rgba }, owner.tabId);
+        if (result instanceof ArrayBuffer) throw new Error("Invalid region fill response");
+        if (!isCurrentTabOwnership(owner)) return;
+        if (result.updatedFaces.length) {
+          applyColourPatch(result);
+          live.syncProjectionOwnership(result.hasProjectionPaint);
+          live.markHistoryDirty();
+          confirm(label, hit.point, meshRef.current?.geometry.boundingSphere?.radius);
+        }
+        selectRegion(label, "replace");
+        live.setCurrentColor(rgba);
+        setStatusMessage(t("fill.done", label, result.updatedFaces.length, color));
+      } catch (error) {
+        if (isCurrentTabOwnership(owner)) setStatusMessage(t("fill.failed", String(error)));
+      }
+    } }, "gesture");
+  }), [gl, meshData, getLocalHit, segmentIds, paintQueue, confirm, setStatusMessage, t, applyColourPatch, actionBlocksStroke]);
+
   const updateBrushCursor = useCallback((hit: THREE.Intersection | null) => {
-    if (!isRadiusTool || segmentView || !meshRef.current || !hit || hit.faceIndex == null) {
+    if (hoverInfoRef.current || (hit && isRadiusTool)) refreshOverlay();
+    if (!isRadiusTool || !meshRef.current || !hit || hit.faceIndex == null) {
       hoverInfoRef.current = null;
       return;
     }
     const position = meshRef.current.worldToLocal(hit.point.clone());
     const normal = hit.face ? hit.face.normal.clone() : new THREE.Vector3(0, 0, 1);
     hoverInfoRef.current = { position, normal };
-  }, [isRadiusTool, segmentView]);
+  }, [isRadiusTool, refreshOverlay]);
 
   // The gradient listeners stay attached through unrelated renders, including
   // Fill hover/debug updates and incrementally applied paint results.
@@ -1955,75 +1703,54 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
         });
       },
       sample,
-      preview: gesture => {
+      preview: (gesture, reason) => {
         if (!gesture && gradientPreview.current?.tool === PaintTool.Fill && isCurrentTabOwnership(owner)) {
           setHoveredSegment(null);
         }
+        if (gesture) barrier.begin();
+        else barrier.end();
         gradientPreview.current = gesture;
-        invalidate();
+        if (activeTool === PaintTool.Brush) refreshOverlay(gesture ? "stroke" : reason);
+        else invalidate();
       },
-      commit: job => paintQueue.enqueue(job, "gesture"),
+      commit: job => {
+        showPaintResult();
+        if (job.tool === PaintTool.Brush) pendingPreview.current.set(job.points, job);
+        paintQueue.enqueue(job, "gesture");
+      },
       invalidFill: () => setStatusMessage("gradient.fillNeedsDrag"),
     });
-  }, [activeTool, gl.domElement, gradientActive, invalidate, modelVertices, paintQueue,
+  }, [activeTool, gl.domElement, gradientActive, invalidate, refreshOverlay, paintQueue, barrier,
     raycastFace, setHoveredSegment, setStatusMessage, updateBrushCursor]);
 
   useEffect(() => {
     const canvas = gl.domElement;
 
     const onPointerDown = (e: PointerEvent) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || isPainting.current) return;
+      const current = useAppStore.getState();
+      if (current.saveBusy || current.importBusy || current.isLoading || current.pendingImportPath || current.pendingCloseTabId != null) return;
       // View-gizmo corner owns its pointers — never paint/lasso/seed from
       // there (ViewGizmo also disables OrbitControls inside the rect).
       if (isPointerInGizmo(e.clientX, e.clientY, canvas)) return;
       // Alt → temporary camera rotate always wins, even over merge picking.
       if (_altHeld) return;
-      // Issue #24 (experience, owner request): in the View tool, Ctrl+click
-      // toggles a region in the MULTI-selection — the H shortcut then flips
-      // visibility for the whole set. Highlight = boundary outlines. Plain
-      // click still orbits. Ctrl+click on empty space clears the selection.
-      if (isViewTool && (e.ctrlKey || e.metaKey)) {
-        const hitV = raycastFace(e.clientX, e.clientY);
-        if (!hitV || hitV.faceIndex == null || !meshData?.segmentLabels) {
-          useAppStore.getState().setViewSelectedRegions([]);
+      // Modifier picks and inspector rows edit the same ordered region set.
+      if (e.ctrlKey || e.metaKey) {
+        const hit = raycastFace(e.clientX, e.clientY);
+        if (!hit || hit.faceIndex == null || !meshData?.segmentLabels) {
+          if (isViewTool) selectRegion(null, "replace");
           return;
         }
-        const label = meshData.segmentLabels[hitV.faceIndex];
-        if (label === undefined || !segmentIds.has(label)) return;
-        const pickedNow = useAppStore.getState().viewSelectedRegions;
-        const next = pickedNow.includes(label)
-          ? pickedNow.filter((x) => x !== label)
-          : [...pickedNow, label];
-        useAppStore.getState().setViewSelectedRegions(next);
-        setStatusMessage(t("segments.viewSelected", next.length));
-        return;
-      }
-      // Issue #16: Ctrl/Cmd+click toggles the clicked face's region in/out of
-      // the merge multi-select. Sits BEFORE the view-tool return and every
-      // tool branch: View is the DEFAULT tool, so a first-run user ctrl+clicks
-      // without ever switching tools — a pick living below that return would
-      // be dead on arrival. Off-model / unsegmented clicks fall through
-      // untouched so Ctrl+drag keeps orbiting; Ctrl has no other pointerdown
-      // role (brush resize is Ctrl+wheel).
-      if (e.ctrlKey || e.metaKey) {
-        if (!meshData?.segmentLabels) return;
-        const hit = getLocalHit(e.clientX, e.clientY);
-        if (!hit || hit.faceIndex < 0) return;
-        const lbl = meshData.segmentLabels[hit.faceIndex];
-        // Live-partition membership only: a stale or unsegmented label must
-        // never enter the merge set — hint toward segmenting instead.
-        if (lbl === undefined || !segmentIds.has(lbl)) {
+        const id = meshData.segmentLabels[hit.faceIndex];
+        if (id === undefined || !segmentIds.has(id)) {
           setStatusMessage(t("merge.hint"));
           return;
         }
-        toggleMergePicked(lbl);
-        setStatusMessage(t("merge.hint"));
+        const next = selectRegion(id, "additive");
+        setStatusMessage(next.length ? t("segments.viewSelected", next.length) : t("segments.selectionCleared"));
         return;
       }
-      // View mode → let OrbitControls handle it (rotate); never paint.
-      if (isViewTool) return;
-      // Alt → temporary camera rotate always wins, even over merge picking.
-      // View mode → let OrbitControls handle it (rotate); never paint.
       if (isViewTool) return;
       // Pick-for-eye sub-mode intercepts the click BEFORE the seed branch so a
       // pick can neither place nor erase a seed. Auto-exits on the first
@@ -2035,7 +1762,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
           // Off-model or unsegmented hit → clear the (stale) selection and
           // stay in pick mode for another try. Setting null here matches the
           // existing convention used by Fill in the same condition.
-          setSelectedSegment(null);
+          selectRegion(null, "replace");
           setStatusMessage(t("seed.pickMiss"));
           return;
         }
@@ -2044,7 +1771,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
           setStatusMessage(t("seed.pickMiss"));
           return;
         }
-        setSelectedSegment(lbl);
+        selectRegion(lbl, "replace");
         setSeedPickMode(false); // one-shot — see comment above
         log.info("Viewport", "seed pick-mode: selected partition", { lbl });
         setStatusMessage(t("seed.picked", lbl));
@@ -2056,7 +1783,8 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
         // Off-model click: let OrbitControls rotate (iteration 22 fix:
         // lasso previously blocked all LEFT=ROTATE even over empty space).
         if (!local) return;
-        handleLassoClick(local);
+        const hit: GradientHit = { faceId: local.faceIndex, point: local.point.toArray() };
+        paintQueue.enqueue({ hit, apply: prepareLassoClick(hit) }, "gesture");
         return;
       }
       if (isSeedTool) {
@@ -2124,47 +1852,12 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
             tol: tol.toFixed(4),
           });
         }
-        (async () => {
-          try {
-            const res = await manualRegionAddPoint(
-              [local.point.x, local.point.y, local.point.z],
-              local.faceIndex
-            );
-            if (res) {
-              // Acceptance round 5 #3: land the marker on the clicked face's
-              // CENTROID, not the snapped vertex — a seed sitting on a face
-              // corner read as "off target". The backend call still runs (it
-              // maintains the manual-partition state); only the display/
-              // storage position changes.
-              // (Same flat-array math as the eye-region seeds above: faces[]
-              // holds VERTEX INDICES, vertices[] holds xyz triples.)
-              if (!meshData) return;
-              {
-              const fi = local.faceIndex * 3;
-              const v0 = meshData.faces[fi];
-              const v1 = meshData.faces[fi + 1];
-              const v2 = meshData.faces[fi + 2];
-              const j0 = v0 * 3;
-              const j1 = v1 * 3;
-              const j2 = v2 * 3;
-              const vs = meshData.vertices;
-                addSeedPoint({
-                  x: (vs[j0] + vs[j1] + vs[j2]) / 3,
-                  y: (vs[j0 + 1] + vs[j1 + 1] + vs[j2 + 1]) / 3,
-                  z: (vs[j0 + 2] + vs[j1 + 2] + vs[j2 + 2]) / 3,
-                  faceIndex: local.faceIndex,
-                });
-              }
-              log.info("Viewport", "manual seed added at face centroid", {
-                snapped: { x: res.snapped[0].toFixed(3), y: res.snapped[1].toFixed(3), z: res.snapped[2].toFixed(3) },
-                newCount: seedPoints.length + 1,
-              });
-              setStatusMessage(t("seed.count", seedPoints.length + 1));
-            }
-          } catch (err) {
-            log.error("Viewport", "seed add failed", { error: String(err) });
-          }
-        })();
+        // Seed placement is a local draft. Grow snaps the final seeds in
+        // Rust; a pending brush remaps these anchors with the other hits.
+        const seed = faceSeed(meshData, local.faceIndex);
+        if (!seed) return;
+        addSeedPoint(seed);
+        setStatusMessage(t("seed.count", useAppStore.getState().seedPoints.length));
         return;
       }
       // Paint-like tools (brush/segment/fill/picker): LEFT only paints when the
@@ -2176,16 +1869,13 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
       const paintState = useAppStore.getState();
       const gradientSelected = isGradientTool(paintState.activeTool)
         && paintState.gradientEnabled && !paintState.meshData?.texturePainting;
-      const hit = raycastFace(e.clientX, e.clientY);
-      if (gradientSelected || !hit || hit.faceIndex == null) {
-        // Empty space: do NOT paint, do NOT capture. OrbitControls rotates.
-        // With gradients active only the captured gesture can commit paint.
-        return;
-      }
-      // Mint a fresh stroke id so every drag maps to ONE backend undo entry
-      // (backend coalesces consecutive calls sharing the id; see mesh/history.rs).
-      // Pointerup is irrelevant — the id alone delimits the stroke, so a lost
-      // pointerup can't merge two drags into one undo unit.
+      if (gradientSelected) return;
+      const hit = gradientHit(meshRef.current, raycastFace(e.clientX, e.clientY));
+      if (!hit) return;
+      if (!isSegmentTool && activeTool !== PaintTool.Eyedropper) showPaintResult();
+      segmentStroke.current = isSegmentTool ? { painted: new Set() } : null;
+      barrier.begin();
+      paintPointer.current = e.pointerId;
       beginStroke();
       isPainting.current = true;
       // Capture the pointer so pointerup fires on the canvas even when the
@@ -2193,7 +1883,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
       try { canvas.setPointerCapture(e.pointerId); } catch { /* not critical */ }
       // Shift + fill click → explicit whole-connected-region flood (the escape
       // hatch that keeps the pre-iteration-18 behaviour reachable, M3).
-      enqueuePaint(hit.faceIndex, activeTool === "fill" && e.shiftKey, true);
+      enqueuePaint(hit, activeTool === "fill" && e.shiftKey, true);
     };
 
     const onPointerMove = (e: PointerEvent) => {
@@ -2208,16 +1898,22 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
       }
       if (isPainting.current) {
         // Fill and eyedropper tools only act on the initial click, not drag.
-        if (activeTool === "fill" || activeTool === "picker") return;
+        if (paintPointer.current !== e.pointerId || activeTool === "fill" || activeTool === "picker") return;
         // One raycast serves BOTH painting and the brush-cursor ring (no second
         // O(F) pass). Paints are serialized via enqueuePaint so overlapping brush
         // strokes apply in cursor order — fixes "color not following the cursor"
         // from out-of-order async Tauri writes (iteration 15, req #2).
         const hit = raycastFace(e.clientX, e.clientY);
         updateBrushCursor(hit && hit.faceIndex != null ? hit : null);
-        if (hit && hit.faceIndex != null) {
-          enqueuePaint(hit.faceIndex);
-        }
+        const local = gradientHit(meshRef.current, hit);
+        if (local) enqueuePaint(local);
+        return;
+      }
+
+      // View navigation never picks on hover. Modifier-click selection
+      // still raycasts at pointer-down. Skip hover during camera gestures.
+      if (isViewTool || (e.buttons & 6) || _altHeld) {
+        updateBrushCursor(null);
         return;
       }
 
@@ -2292,8 +1988,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
             hit.point,
             hit.faceIndex,
             hit.normal,
-            vertexData.vertexFaces,
-            vertexData.vertexNormals
+            vertexData
           );
           const snapPoint = snap?.point ?? null;
           if (snapPoint && (!lassoSnapRef.current || snapPoint.distanceTo(lassoSnapRef.current) > 1e-6)) {
@@ -2302,8 +1997,8 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
           }
         }
 
-        const start = lassoPointsRef.current[0];
-        if (start && lassoPointsRef.current.length >= 2) {
+        const start = lassoDraft.current.points[0];
+        if (start && lassoDraft.current.points.length >= 2) {
           // Mirror the click closure EXACTLY: use the same-side snapped vertex
           // the click will commit (frontend `nearestVertexLocalOnFace` is a
           // line-for-line mirror of the backend snap, so snap.point == the
@@ -2332,7 +2027,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
           -((e.clientY - rect.top) / rect.height) * 2 + 1
         );
         raycaster.setFromCamera(mouse, camera);
-        const hits = filterVisibleHitsNow(raycaster.intersectObject(meshRef.current, false));
+        const hits = visibleRaycast(raycaster, meshRef.current);
 
         // (0) Track whether the cursor is over the model. Drives the
         // context-sensitive LEFT mapping (paint on model vs rotate on empty,
@@ -2382,7 +2077,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
             // one, always wins, so moving onto another partition re-highlights it
             // instead of freezing on the manual one.
             const isCrumb = lbl < MANUAL_SEGMENT_OFFSET && (segmentFaceCount.get(lbl) ?? 0) < crumbFaceMax;
-            nextHover = prevIsManual && isCrumb ? prevHover : lbl;
+            nextHover = activeTool !== "fill" && prevIsManual && isCrumb ? prevHover : lbl;
           }
         }
         if (useAppStore.getState().hoveredSegment !== nextHover) {
@@ -2401,7 +2096,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
           const rayFace = hits.length > 0 ? hits[0].faceIndex : -1;
           const segUnder = rayFace != null && rayFace >= 0 && meshData ? (meshData.segmentLabels?.[rayFace] ?? undefined) : undefined;
           const blocked = prevIsManual && segUnder !== undefined && segUnder < MANUAL_SEGMENT_OFFSET && (segmentFaceCount.get(segUnder) ?? 0) < crumbFaceMax;
-          setHoverProbe(
+          if (useAppStore.getState().showViewportDiagnostics) setHoverProbe(
             `[HOVER] store=${prevHover ?? "null"} ray=${rayFace} seg=${segUnder ?? "?"} ` +
             `inSeg=${segUnder !== undefined && segmentIds.has(segUnder)} ` +
             `next=${nextHover ?? "null"} ${blocked ? "BLOCKED(auto→manual)" : ""}`
@@ -2418,49 +2113,27 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
       }
 
       // Merged raycast path above handles all hover/brush-cursor cases.
-      // (The hover-cursor lives in hoverInfoRef, read by BrushCursorImperative
-      // via useFrame — no React state to clear here.)
     };
 
     const onPointerUp = (e: PointerEvent) => {
       eraseDragRef.current = false;
-      try { canvas.releasePointerCapture(e.pointerId); } catch { /* not critical */ }
-      if (isPainting.current) {
-        isPainting.current = false;
-        // Finalize segment after drag ends
-        if (activeTool === "segment" && currentSegLabelRef.current !== null) {
-          finalizeSegment(currentSegLabelRef.current);
-          currentSegLabelRef.current = null;
-          segPaintedFacesRef.current.clear();
-        }
-      }
+      if (paintPointer.current === e.pointerId) finishStroke();
+      if (canvas.hasPointerCapture?.(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
     };
 
-    const onPointerLeave = () => {
-      if (isPainting.current) {
-        isPainting.current = false;
-        // Finalize segment on pointer leave too
-        if (activeTool === "segment" && currentSegLabelRef.current !== null) {
-          finalizeSegment(currentSegLabelRef.current);
-          currentSegLabelRef.current = null;
-          segPaintedFacesRef.current.clear();
-        }
-      }
+    const onPointerLeave = (e: PointerEvent) => {
+      if (paintPointer.current === e.pointerId && !canvas.hasPointerCapture?.(e.pointerId)) finishStroke();
       if (isLassoTool) {
         setLassoPreview(null);
         setLassoClosing(false);
         setLassoSnap(null);
         lassoSnapRef.current = null;
       }
+      if (hoverInfoRef.current) refreshOverlay();
       hoverInfoRef.current = null;
       setHoveredSegment(null);
       overModelRef.current = false; // iteration 22: reset so OrbitControls can rotate
       applyCameraButtons();
-    };
-
-    const onPointerCancel = (e: PointerEvent) => {
-      try { canvas.releasePointerCapture(e.pointerId); } catch { /* not critical */ }
-      isPainting.current = false;
     };
 
     // Ctrl+Wheel over the model resizes the brush (iteration 15, req #3). Intercept
@@ -2479,7 +2152,7 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
         const cur = useAppStore.getState().brushRadius;
         const next = Math.min(200, Math.max(0.5, cur - e.deltaY * 0.02));
         useAppStore.getState().setBrushRadius(next);
-        setStatusMessage(t("brush.sizeStatus", next.toFixed(1)));
+        setStatusMessage(t("brush.sizeStatus", formatBrushRadius(next)));
       }
     };
     const wheelTarget = canvas.parentElement ?? canvas;
@@ -2489,7 +2162,9 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
     canvas.addEventListener("pointermove", onPointerMove);
     canvas.addEventListener("pointerup", onPointerUp);
     canvas.addEventListener("pointerleave", onPointerLeave);
-    canvas.addEventListener("pointercancel", onPointerCancel);
+    canvas.addEventListener("pointercancel", onPointerUp);
+    canvas.addEventListener("lostpointercapture", onPointerUp);
+    window.addEventListener("blur", finishStroke);
 
     return () => {
       wheelTarget.removeEventListener("wheel", onWheel, { capture: true });
@@ -2497,9 +2172,11 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerup", onPointerUp);
       canvas.removeEventListener("pointerleave", onPointerLeave);
-      canvas.removeEventListener("pointercancel", onPointerCancel);
+      canvas.removeEventListener("pointercancel", onPointerUp);
+      canvas.removeEventListener("lostpointercapture", onPointerUp);
+      window.removeEventListener("blur", finishStroke);
     };
-  }, [gl.domElement, pick, handleFacePicked, enqueuePaint, activeTool, gradientActive, raycastFace, updateBrushCursor, isBrushTool, isRadiusTool, isSegmentTool, isLassoTool, isSeedTool, isHighlightTool, segmentView, geometry, raycaster, camera, getLocalHit, handleLassoClick, closeThreshold, dotSize, meshData, vertexData, segmentIds, setHoveredSegment, setSelectedSegment, toggleMergePicked, manualRegionAddPoint, addSeedPoint, seedPoints, clearSeedPoints, seedEraseMode, removeSeedPoint, setSeedEraseMode, seedPickMode, setSeedPickMode, suggestedSeeds, acceptSuggestedSeed, eraseNearPointer]);
+  }, [refreshOverlay, isViewTool, gl.domElement, pick, handleFacePicked, enqueuePaint, paintQueue, lassoDraft, barrier, finishStroke, activeTool, gradientActive, raycastFace, updateBrushCursor, isBrushTool, isRadiusTool, isSegmentTool, isLassoTool, isSeedTool, isHighlightTool, segmentView, geometry, raycaster, camera, getLocalHit, prepareLassoClick, closeThreshold, dotSize, meshData, vertexData, segmentIds, setHoveredSegment, addSeedPoint, seedPoints, clearSeedPoints, seedEraseMode, removeSeedPoint, setSeedEraseMode, seedPickMode, setSeedPickMode, suggestedSeeds, acceptSuggestedSeed, eraseNearPointer]);
 
   // Show lasso usage hint when the tool is selected.
   useEffect(() => {
@@ -2508,15 +2185,20 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
 
   // Show seed usage hint when the seed tool is selected.
   useEffect(() => {
-    if (isSeedTool) setStatusMessage(t("seed.hint"));
-  }, [isSeedTool, setStatusMessage, t]);
+    if (!isSeedTool) return;
+    const hint = t(segmentMode === "auto" ? "seed.modeAutoHint" : "seed.hint");
+    setStatusMessage(hint);
+    return () => {
+      if (useAppStore.getState().statusMessage === hint) setStatusMessage("status.ready");
+    };
+  }, [isSeedTool, segmentMode, setStatusMessage, t]);
 
-  // Seed keyboard: Esc / Backspace clears all placed seeds (and exits eraser
-  // mode so the user isn't left stuck in a delete-only state).
+  // Escape closes the seed editor without losing placed points.
   useEffect(() => {
     if (!isSeedTool) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" || e.key === "Backspace") {
+      if (e.key === "Backspace") {
+        e.preventDefault();
         clearSeedPoints();
         setSeedEraseMode(false);
         setStatusMessage(t("seed.clear"));
@@ -2533,53 +2215,29 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
   useEffect(() => {
     if (!isLassoTool) return;
     const onKey = (e: KeyboardEvent) => {
-      const hasLoop = lassoPointsRef.current.length > 0;
-      const clearAll = () => {
-        lassoPointsRef.current = [];
-        lassoFaceIndicesRef.current = [];
-        setLassoPoints([]);
-        setLassoPreview(null);
-        setLassoClosing(false);
-        setLassoSnap(null);
-        lassoSnapRef.current = null;
-      };
-      const popPoint = () => {
-        if (!hasLoop) return;
-        const next = lassoPointsRef.current.slice(0, -1);
-        lassoPointsRef.current = next;
-        lassoFaceIndicesRef.current = lassoFaceIndicesRef.current.slice(0, -1);
-        setLassoPoints(next);
-        setLassoClosing(false);
-        setStatusMessage(
-          t("lasso.undoPoint") + (next.length > 0 ? t("lasso.pointsLeft", next.length) : "")
-        );
-      };
       if (e.key === "Escape") {
-        if (hasLoop) {
-          clearAll();
+        if (hasLassoDraft) {
+          e.preventDefault();
+          clearLasso();
           setStatusMessage(t("lasso.cancelled"));
         }
         return;
       }
       if (e.key === "Backspace") {
         e.preventDefault();
-        popPoint();
+        popLassoPoint();
         return;
       }
       if (e.key === "Enter") {
         e.preventDefault();
-        if (lassoPointsRef.current.length >= 3) {
-          finalizeLasso();
-        } else {
-          setStatusMessage(t("lasso.need3"));
-        }
+        paintQueue.enqueue(prepareLassoClose(), "gesture");
         return;
       }
       // Ctrl/Cmd+Z / Ctrl/Cmd+Y / Ctrl/Cmd+Shift+Z are handled by the global
       // undo/redo effect below so paint-stroke undo/redo works outside lasso.
     };
     return listenViewportKeydown(onKey);
-  }, [isLassoTool, setStatusMessage, t, finalizeLasso]);
+  }, [isLassoTool, hasLassoDraft, popLassoPoint, setStatusMessage, t, prepareLassoClose, clearLasso, paintQueue]);
 
   // Global undo/redo — covers paint strokes AND lasso regions, and works in any
   // tool (undo of a paint stroke while View tool is active, etc.):
@@ -2589,93 +2247,34 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
   //   Ctrl/Cmd+Shift+Z → redo paint stroke
   // Ignored while typing in a text field so normal editing is unaffected.
   useEffect(() => {
-    const isEditable = (el: EventTarget | null) =>
-      el instanceof HTMLElement &&
-      (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable);
     const onKey = (e: KeyboardEvent) => {
-      if (isEditable(e.target)) return;
-      const mod = e.ctrlKey || e.metaKey;
-      if (!mod) return;
-      const isRedo =
-        e.key === "y" || e.key === "Y" ||
-        ((e.key === "z" || e.key === "Z") && e.shiftKey);
-      const isUndo = (e.key === "z" || e.key === "Z") && !e.shiftKey;
-      if (!isUndo && !isRedo) return;
+      const command = commandForKey(e);
+      if (command !== "undo" && command !== "redo") return;
       e.preventDefault();
-
-      const tool = useAppStore.getState().activeTool;
-      const lassoActive = tool === "lasso";
-      const hasLoop = lassoPointsRef.current.length > 0;
-
-      if (isRedo) {
-        if (lassoActive && hasLoop) return; // no per-point redo in lasso
-        historyRedo();
-        return;
-      }
-
-      // Undo
-      if (lassoActive) {
-        if (hasLoop) {
-          const next = lassoPointsRef.current.slice(0, -1);
-          lassoPointsRef.current = next;
-          lassoFaceIndicesRef.current = lassoFaceIndicesRef.current.slice(0, -1);
-          setLassoPoints(next);
-          setLassoClosing(false);
-          setStatusMessage(
-            t("lasso.undoPoint") + (next.length > 0 ? t("lasso.pointsLeft", next.length) : "")
-          );
-        } else {
-          // No lasso region open → backend undo (also reverts the last lasso
-          // region, since manual regions live on the same unified timeline).
-          historyUndo();
-        }
-      } else {
-        historyUndo();
-      }
+      if (e.repeat) return;
+      if (command === "redo") void historyRedo();
+      else void historyUndo();
     };
     return listenViewportKeydown(onKey);
   }, [historyUndo, historyRedo, setStatusMessage, t]);
-
-  // Issue #16: Esc clears the merge multi-select (same exit as the merge bar's
-  // × button). Reads the store via getState so no deps churn; no-op while the
-  // selection is empty, so the seed/lasso Esc handlers keep their semantics.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      const { mergePicked: picked, clearMergePicked } = useAppStore.getState();
-      if (picked.length === 0) return;
-      clearMergePicked();
-    };
-    return listenViewportKeydown(onKey);
-  }, []);
 
   if (!geometry) return null;
 
   return (
     <group rotation={[-Math.PI / 2, 0, 0]}>
-      <mesh ref={meshRef} geometry={geometry} castShadow receiveShadow>
-        {/* Shading mode toggle (iteration 19). "flat" = meshBasicMaterial:
-            exact per-face color, no lighting — ideal for final colour
-            verification but unshaded geometry looks like a silhouette when
-            unpainted. "shaded" = meshLambertMaterial: Lambert diffuse gives
-            enough 3D shape readability without PBR specular complexity;
-            slight angle-dependent brightness remains. */}
+      <mesh ref={meshRef} geometry={geometry}>
+        {/* Small depth bias keeps visible boundary strokes clear without exposing back edges. */}
         {shadingMode === "flat" ? (
-          <meshBasicMaterial vertexColors side={THREE.DoubleSide} ref={assignHighlightMaterial} />
+          <meshBasicMaterial vertexColors side={THREE.DoubleSide} ref={assignHighlightMaterial}
+            toneMapped={false} polygonOffset polygonOffsetFactor={1} polygonOffsetUnits={1} />
         ) : (
-          <meshLambertMaterial vertexColors side={THREE.DoubleSide} ref={assignHighlightMaterial} />
+          <meshPhongMaterial vertexColors side={THREE.DoubleSide} ref={assignHighlightMaterial}
+            toneMapped={false} polygonOffset polygonOffsetFactor={1} polygonOffsetUnits={1}
+            specular="#292d34" shininess={15} />
         )}
       </mesh>
-      {showWireframe && (
-        <lineSegments>
-          <wireframeGeometry args={[geometry]} />
-          <lineBasicMaterial color={0x333333} opacity={0.05} transparent />
-        </lineSegments>
-      )}
-      {gradientActive && <GradientGuide preview={gradientPreview} saved={savedGradientGuide} />}
-      {/* Brush radius preview cursor — imperative, useFrame-driven */}
-      {isRadiusTool && !segmentView && (
-        <BrushCursorImperative hoverInfoRef={hoverInfoRef} brushRadius={brushRadius} color={gradientActive ? gradientStartColor : currentColor} />
+      {gradientActive && (activeTool === PaintTool.Fill || savedGradientGuide) && (
+        <GradientGuide preview={gradientPreview} saved={savedGradientGuide} />
       )}
       {/* Paint view: highlight ONLY the segment under the cursor (near
           highlight). The just-created partition does NOT stay highlighted here —
@@ -2683,23 +2282,23 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
           The highlight is now drawn by the shader (option B) on the main mesh, so
           even a whole-model partition highlights instantly. SegmentOutline still
           draws the crisp boundary. */}
-      {!segmentView && renderedHighlightLabel !== null && meshData && edgeMap && facesBySeg && (
+      {!segmentView && !previewingColor && renderedHighlightLabel !== null && !mergePicked.includes(renderedHighlightLabel) && meshData && edgeMap && (
         <>
-          <SegmentOutline meshData={meshData} labels={[renderedHighlightLabel]} edgeMap={edgeMap} facesBySeg={facesBySeg} />
+          <SegmentOutline labels={[renderedHighlightLabel]} edgeMap={edgeMap} />
         </>
       )}
       {/* Segment view: always highlight the selected segment (fill + outline);
           when the cursor nears a DIFFERENT partition, show that partition's
           outline so the user can see what they are about to operate on. */}
-      {segmentView && meshData && edgeMap && facesBySeg && (
+      {segmentView && !previewingColor && meshData && edgeMap && (
         <>
-          {renderedHighlightLabel !== null && (
+          {renderedHighlightLabel !== null && !mergePicked.includes(renderedHighlightLabel) && (
             <>
-              <SegmentOutline meshData={meshData} labels={[renderedHighlightLabel]} edgeMap={edgeMap} facesBySeg={facesBySeg} />
+              <SegmentOutline labels={[renderedHighlightLabel]} edgeMap={edgeMap} />
             </>
           )}
-          {hoveredSegment !== null && hoveredSegment !== selectedSegment && (
-            <SegmentOutline meshData={meshData} labels={[hoveredSegment]} edgeMap={edgeMap} facesBySeg={facesBySeg} />
+          {hoveredSegment !== null && hoveredSegment !== renderedHighlightLabel && hoveredSegment !== selectedSegment && !mergePicked.includes(hoveredSegment) && (
+            <SegmentOutline labels={[hoveredSegment]} edgeMap={edgeMap} />
           )}
         </>
       )}
@@ -2707,25 +2306,25 @@ const eyeRegionsVisible = useAppStore((s) => s.eyeRegionsVisible);
           anchor colour, the rest get the secondary colour. Gated only by the
           selection itself so it stays visible in BOTH paint and segment view,
           regardless of the active tool. */}
-      {mergePicked.length > 0 && meshData && edgeMap && facesBySeg && (
-        <SegmentOutline meshData={meshData} labels={mergePicked} edgeMap={edgeMap} facesBySeg={facesBySeg} />
+      {mergePicked.length > 0 && meshData && edgeMap && (
+        <SegmentOutline labels={mergePicked} edgeMap={edgeMap} />
       )}
       {/* Issue #23: outline of every face carrying the hovered used colour —
           visible in both views, independent of the per-label outlines. */}
       {usedColourFaces && usedColourFaces.length > 0 && meshData && edgeMap && (
-        <FaceSetOutline meshData={meshData} faces={usedColourFaces} edgeMap={edgeMap} />
+        <FaceSetOutline faces={usedColourFaces} edgeMap={edgeMap} />
       )}
       {/* Issue #24: outline of the View-tool Ctrl-multi-selection (anchor
           colour first, the rest secondary) — without this the selection had
           NO viewport feedback and read as "cannot select" (acceptance round
           7 feedback #2). */}
-      {viewSelectedRegions.length > 0 && meshData && edgeMap && facesBySeg && (
-        <SegmentOutline meshData={meshData} labels={viewSelectedRegions} edgeMap={edgeMap} facesBySeg={facesBySeg} />
+      {viewSelectedRegions.length > 0 && meshData && edgeMap && (
+        <SegmentOutline labels={viewSelectedRegions} edgeMap={edgeMap} />
       )}
       {/* Issue #29 governance (acceptance round 4): outline the whole hovered
           paint stroke — every face the brush pass touched, variants included. */}
       {paintSourceHoverFaces && paintSourceHoverFaces.length > 0 && meshData && edgeMap && (
-        <FaceSetOutline meshData={meshData} faces={paintSourceHoverFaces} edgeMap={edgeMap} />
+        <FaceSetOutline faces={paintSourceHoverFaces} edgeMap={edgeMap} />
       )}
       {/* Lasso overlay (manual region selection) */}
       {(lassoPoints.length > 0 || lassoPreview || lassoSnap) && (
@@ -2957,9 +2556,10 @@ function BoundaryLines({
 function SceneSetup() {
   return (
     <>
-      <ambientLight intensity={0.4} />
-      <directionalLight position={[10, 10, 5]} intensity={0.8} castShadow />
-      <directionalLight position={[-5, -5, -5]} intensity={0.3} />
+      <hemisphereLight args={["#f4f8ff", "#cdd4e5", 1.55]} />
+      <directionalLight position={[-4, 8, 6]} color="#fff8ef" intensity={2.35} />
+      <directionalLight position={[7, 2, 3]} color="#edf4ff" intensity={.87} />
+      <directionalLight position={[1, 5, -7]} color="#e0edff" intensity={1.52} />
     </>
   );
 }
@@ -2973,21 +2573,6 @@ function SceneSetup() {
 // plan so the user sees the algorithm's logical phases ("Measure angles",
 // "Group regions", …) rather than the raw stage string the backend ships.
 //
-// The spinner is always-on while `isLoading` is true, so even stages that
-// emit no sub-fraction progress (k-means loop, merge loop) clearly show
-// activity. Stages flagged `indeterminate` in the plan swap the determinate
-// bar for an animated stripe so the percentage does not freeze.
-const spinnerKeyframes = `
-@keyframes cym-spin {
-  to { transform: rotate(360deg); }
-}
-@keyframes cym-indeterminate {
-  0% { left: -40%; width: 40%; }
-  50% { left: 30%; width: 40%; }
-  100% { left: 100%; width: 40%; }
-}
-`;
-
 function ProgressBar() {
   const t = useT();
   const isLoading = useAppStore((s) => s.isLoading);
@@ -3011,7 +2596,10 @@ function ProgressBar() {
 
   let stageLine: string;
   let indeterminate = false;
-  if (isSegment) {
+  if (isSegment && segmentStage === "recut") {
+    stageLine = t("cmd.resegment.working");
+    indeterminate = true;
+  } else if (isSegment) {
     const st = resolveSegmentStage(segmentKind, segmentStage);
     if (st.done) {
       stageLine = t("segStage.done");
@@ -3024,16 +2612,16 @@ function ProgressBar() {
   }
 
   return (
-    <div style={progressStyles.overlay}>
-      <style>{spinnerKeyframes}</style>
+    <div className="workspace-progress" style={progressStyles.overlay}>
       <div style={progressStyles.card}>
         <div style={progressStyles.spinner} aria-hidden>
-          <div style={progressStyles.spinnerRing} />
+          <div className={indeterminate ? undefined : "workspace-progress__spinner"} style={progressStyles.spinnerRing} />
         </div>
         <div style={progressStyles.stageText}>{stageLine}</div>
-        <div style={progressStyles.barOuter}>
+        <div style={progressStyles.barOuter} role="progressbar" aria-label={stageLine}
+          aria-valuemin={0} aria-valuemax={100} aria-valuenow={indeterminate ? undefined : pct}>
           {indeterminate ? (
-            <div style={progressStyles.barIndeterminate} />
+            <div className="workspace-progress__indeterminate" style={progressStyles.barIndeterminate} />
           ) : (
             <div
               style={{
@@ -3075,16 +2663,13 @@ const progressStyles: Record<string, React.CSSProperties> = {
     height: 40,
     margin: "0 auto 14px",
   },
-  // The actual spinning element. CSS `border-top-color` painted with the
-  // accent token gives the spinner its visible "comet" arc; the four border
-  // widths are what the keyframe `cym-spin` rotates.
+  // The accent arc stays visible when motion is disabled.
   spinnerRing: {
     width: 40,
     height: 40,
     borderRadius: "50%",
     border: "4px solid var(--border-strong, #333333)",
     borderTopColor: "var(--accent, #4a9eff)",
-    animation: "cym-spin 0.9s linear infinite",
     boxSizing: "border-box",
   },
   stageText: {
@@ -3107,18 +2692,16 @@ const progressStyles: Record<string, React.CSSProperties> = {
     borderRadius: 4,
     transition: "width 0.3s ease",
   },
-  // Indeterminate bar: a 40%-wide stripe that slides across the track,
-  // driven by the `cym-indeterminate` keyframe. Used for stages where the
-  // algorithm emits no sub-fraction progress (e.g. k-means loop) so the
-  // percentage doesn't freeze.
+  // An incomplete stage without a measurable fraction uses a fixed-width stripe.
   barIndeterminate: {
     position: "absolute",
+    left: "30%",
+    width: "40%",
     top: 0,
     bottom: 0,
     height: "100%",
     background: "var(--gradient, linear-gradient(90deg, #4a9eff, #00d4ff))",
     borderRadius: 4,
-    animation: "cym-indeterminate 1.2s ease-in-out infinite",
   },
   pctText: {
     color: "var(--accent-text, #4a9eff)",
@@ -3228,84 +2811,6 @@ const debugStyles: Record<string, React.CSSProperties> = {
   },
 };
 
-// ─── Controls Help Bar ────────────────────────────────────────────
-function ControlsHelp() {
-  const t = useT();
-  const activeTool = useAppStore((s) => s.activeTool);
-  const gradientEnabled = useAppStore(s => s.gradientEnabled && !s.meshData?.texturePainting);
-  // Context-sensitive mapping (iteration 15, req #1/#3): over the model LEFT
-  // paints, over empty space LEFT rotates, RIGHT always pans, Ctrl+Wheel
-  // resizes the brush (brush tools only). Key selection lives in
-  // utils/controlsHint.ts — StatusBar reads the SAME keys, so the two hint
-  // surfaces can never contradict each other (GUI audit 2026-10-02, B4).
-  const key = hintKeyForTool(activeTool, gradientEnabled);
-  const hint = t(key);
-  // The view/edit hints already end with their own wheel-zoom wording; the
-  // standalone "🔍 Scroll: Zoom" chip used to repeat it (GUI audit B11).
-  // Brush tools are the one group whose hint omits plain wheel zoom, so the
-  // chip survives there.
-  const needsZoomChip = key === "controls.brushHint" || key === "controls.gradientBrushHint";
-  return (
-    <div style={helpStyles.bar}>
-      <span style={helpStyles.item}>{hint}</span>
-      {needsZoomChip && (
-        <>
-          <span style={helpStyles.sep}>|</span>
-          <span style={helpStyles.item}>{t("controls.scrollZoom")}</span>
-        </>
-      )}
-    </div>
-  );
-}
-
-const helpStyles: Record<string, React.CSSProperties> = {
-  bar: {
-    position: "absolute",
-    bottom: 0,
-    left: 0,
-    right: 0,
-    background: "var(--help-bg, rgba(0,0,0,0.5))",
-    color: "var(--text-2, #aaaaaa)",
-    fontSize: 12,
-    padding: "6px 12px",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 4,
-    zIndex: 5,
-    pointerEvents: "none",
-  },
-  item: { whiteSpace: "nowrap" },
-  sep: { color: "var(--border, #555555)", margin: "0 4px" },
-};
-
-// ─── Segment View Toggle ──────────────────────────────────────────
-function SegmentToggle() {
-  const t = useT();
-  const isLoaded = useAppStore((s) => s.isLoaded);
-  const segmentView = useAppStore((s) => s.segmentView);
-  const setSegmentView = useAppStore((s) => s.setSegmentView);
-  const segments = useAppStore((s) => s.segments);
-
-  if (!isLoaded || segments.length === 0) return null;
-
-  return (
-    <div style={segToggleStyles.container}>
-      <button
-        onClick={() => setSegmentView(!segmentView)}
-        className="cym-btn"
-        style={{
-          ...segToggleStyles.button,
-          ...(segmentView ? segToggleStyles.buttonActive : {}),
-        }}
-        title={segmentView ? t("view.switchToPaint") : t("view.showSegments")}
-      >
-        {segmentView ? t("view.paintView") : t("view.segmentView")}
-      </button>
-    </div>
-  );
-}
-
 // ─── Segment View Hint ─────────────────────────────────────────────
 /// One-shot info card (top-centre, non-blocking): raised by the auto-fuse
 /// when a partition lands while the user is in paint view. Two explicit
@@ -3346,7 +2851,9 @@ function SegmentViewHint() {
 const segHintStyles: Record<string, React.CSSProperties> = {
   wrap: {
     position: "absolute",
-    top: 12,
+    bottom: 16,
+    width: "max-content",
+    maxWidth: "calc(100% - 32px)",
     left: "50%",
     transform: "translateX(-50%)",
     zIndex: 20,
@@ -3370,7 +2877,7 @@ const segHintStyles: Record<string, React.CSSProperties> = {
     padding: "4px 10px",
     border: "1px solid var(--accent-border, #2b6cb0)",
     background: "var(--accent, #3a5a7a)",
-    color: "#fff",
+    color: "var(--on-accent, #fff)",
     borderRadius: 6,
     cursor: "pointer",
     fontSize: 12,
@@ -3386,29 +2893,6 @@ const segHintStyles: Record<string, React.CSSProperties> = {
     cursor: "pointer",
     fontSize: 12,
     whiteSpace: "nowrap",
-  },
-};
-
-const segToggleStyles: Record<string, React.CSSProperties> = {
-  container: {
-    position: "absolute",
-    top: 12,
-    right: 12,
-    zIndex: 5,
-  },
-  button: {
-    padding: "6px 12px",
-    border: "1px solid var(--border, #555555)",
-    borderRadius: 6,
-    background: "var(--bg-panel, #2d2d2d)",
-    color: "var(--text-1, #cccccc)",
-    cursor: "pointer",
-    fontSize: 13,
-  },
-  buttonActive: {
-    borderColor: "var(--accent, #4a9eff)",
-    background: "var(--bg-active, #3a5a7a)",
-    color: "var(--accent-text, #4a9eff)",
   },
 };
 
@@ -3454,90 +2938,23 @@ const toastStyles: Record<string, React.CSSProperties> = {
   text: { fontWeight: 600 },
 };
 
-// ─── Idle Frameloop (perf: stop rendering when the scene is static) ──
-// By default R3F renders at full framerate ("always"), so even a 1.5M-face
-// model is redrawn ~60×/s while the user is merely looking at it. That idle
-// redraw — not the highlight shader — is the dominant GPU/CPU cost. We keep
-// "always" during any interaction and flip to "demand" after 1.5s of silence,
-// so a static scene costs ~0 (iteration 23, REFUTE review).
-//
-// Why NOT a hard global frameloop="demand"? The scene mutates the SAME
-// BufferGeometry instance in place (color / aSegLabel writes in useMesh); R3F's
-// prop-identity diff cannot see those mutations, so a global demand mode
-// silently freezes paint/partition updates unless every mutation site also
-// calls invalidate() (REFUTE: 9 such sites, one miss = permanent freeze). The
-// conditional approach degrades any missed invalidate to "refreshes on next
-// pointer move" instead of "never", which is safe.
-function IdleFrameloop() {
-  const setFrameloop = useThree((s) => s.setFrameloop);
-  const invalidate = useThree((s) => s.invalidate);
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const goDemand = () => {
-      invalidate(); // draw one last frame, then idle
-      setFrameloop("demand");
-    };
-    const wake = () => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = undefined;
-      }
-      setFrameloop("always");
-    };
-    const scheduleDemand = () => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(goDemand, 1500);
-    };
-    const onActivity = () => {
-      wake();
-      scheduleDemand();
-    };
-    const events: (keyof WindowEventMap)[] = [
-      "pointerdown",
-      "pointermove",
-      "pointerup",
-      "wheel",
-      "keydown",
-      "resize",
-    ];
-    events.forEach((e) => window.addEventListener(e, onActivity, { passive: true }));
-    scheduleDemand(); // begin idle countdown immediately on mount
-    return () => {
-      if (timer) clearTimeout(timer);
-      events.forEach((e) => window.removeEventListener(e, onActivity));
-      setFrameloop("always");
-    };
-  }, [setFrameloop, invalidate]);
-  return null;
-}
-
 // ─── Viewport Root ────────────────────────────────────────────────
-/** Issue #24: hidden regions must not answer raycasts — clicks reach
- * THROUGH them to the geometry behind. Applied at every raycast entry point
- * so picking, painting, hovering, filling and the lasso all skip hidden
- * labels uniformly. */
-function filterVisibleHitsNow(hits: THREE.Intersection[]): THREE.Intersection[] {
-  const st = useAppStore.getState();
-  return filterVisibleHits(hits, st.hiddenSegments, st.meshData?.segmentLabels);
-}
-
-function firstVisibleHitNow(hits: THREE.Intersection[]): THREE.Intersection | null {
-  return filterVisibleHitsNow(hits)[0] ?? null;
-}
-
-
-export function Viewport() {
-  const t = useT();
+export function Viewport({ onImport, onExample }: { onImport?: () => void; onExample?: () => void } = {}) {
+  const tabEpoch = useAppStore(s => s.tabEpoch);
+  const busy = useAppStore(s => s.importBusy || s.isLoading || s.saveBusy);
+  const showDiagnostics = useAppStore(s => s.showViewportDiagnostics);
+  const quality = useAppStore(s => s.renderQuality);
   const isLoaded = useAppStore((s) => s.isLoaded);
-  const activeTool = useAppStore((s) => s.activeTool);
 
   return (
     <div style={{ width: "100%", height: "100%", position: "relative" }}>
-      <Canvas
+      {isLoaded && <Canvas
+        frameloop="demand"
+        dpr={quality === "economy" ? 1 : quality === "high" ? 2 : [1.25, 1.5]}
         orthographic
         camera={{ position: [50, 50, 50], zoom: 1 }}
         gl={{ antialias: true }}
-        style={{ background: "var(--bg-canvas, #2a2a2a)" }}
+        className="model-canvas"
         onCreated={({ gl }) => {
           log.info("Viewport", "Canvas ready", {
             pixelRatio: gl.getPixelRatio(),
@@ -3546,40 +2963,21 @@ export function Viewport() {
         }}
       >
         <SceneSetup />
-        <IdleFrameloop />
+
         <CameraFit />
         <ControlsBridge />
-        {isLoaded && <MeshDisplay key={useAppStore.getState().activeTabId ?? "none"} />}
+        {isLoaded && <MeshDisplay key={tabEpoch} />}
         <AdaptiveGrid />
-        <ViewGizmo />
-      </Canvas>
-      {isLoaded && activeTool === "seed" && <SeedPanel key={useAppStore.getState().activeTabId ?? "none"} />}
+        {isLoaded && <ViewGizmo />}
+      </Canvas>}
       <ProgressBar />
-      <SegmentToggle />
+      {isLoaded && <ViewportDisplay key={tabEpoch} />}
+      <PartitionEntry />
       <SegmentViewHint />
       <MergeBar />
-      <ControlsHelp />
-      <DebugHud />
+      {showDiagnostics && <DebugHud />}
       <Toast />
-      {!isLoaded && (
-        <div
-          style={{
-            position: "absolute",
-            // Above-centre: dead-centre put the text on top of the floor-grid
-            // diamond, where the grid lines read as a strikethrough (GUI audit
-            // 2026-10-02, B10).
-            top: "38%",
-            left: "50%",
-            transform: "translate(-50%, -50%)",
-            color: "var(--text-3, #888888)",
-            fontSize: "18px",
-            textAlign: "center",
-            pointerEvents: "none",
-          }}
-        >
-          {t("view.emptyState")}
-        </div>
-      )}
+      {!isLoaded && !busy && <Welcome onImport={onImport} onExample={onExample} />}
     </div>
   );
 }

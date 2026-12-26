@@ -1,4 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { pendingEdits } from "../utils/pendingEdits";
+import { useEffect, useId, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { ShortcutReference } from "./ShortcutReference";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -7,6 +10,13 @@ import { useUpdateStore } from "../store/updateStore";
 import { useProjectSave } from "../hooks/useProjectSave";
 import { useT } from "../i18n";
 import { log } from "../utils/logger";
+import { useTauriCommand } from "../hooks/useTauriCommand";
+import { useUndoRedo } from "../hooks/useHistory";
+import { commandForKey, shortcutLabel, type CommandShortcut } from "../utils/shortcuts";
+import { listenViewportKeydown } from "../utils/viewportKeyboard";
+import { WorkspaceIcon } from "./WorkspaceIcon";
+import { navigationLabel } from "./Toolbar/navigationLabels";
+import "./Toolbar/toolbar.css";
 import { ExportDialog } from "./ExportDialog/ExportDialog";
 
 /** GitHub Pages site (docs/ tree, deployed by deploy-docs.yml). The site root
@@ -41,7 +51,8 @@ function feedbackFormUrl(language: "zh" | "en", theme: "light" | "dark") {
   return url.href;
 }
 
-type MenuId = "file" | "view" | "help";
+const menuOrder = ["file", "view", "help"] as const;
+type MenuId = typeof menuOrder[number];
 
 /**
  * Classic top menu bar (File / View / Help) — the conventional entry points
@@ -53,17 +64,26 @@ type MenuId = "file" | "view" | "help";
 export function MenuBar({
   onOpenPreferences,
   onImport,
+  documents,
 }: {
+  documents?: React.ReactNode;
   onOpenPreferences?: () => void;
   onImport: () => Promise<void>;
 }) {
   const t = useT();
   const [openMenu, setOpenMenu] = useState<MenuId | null>(null);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const menuPrefix = useId();
+  const shortcutOrigin = useRef<HTMLElement | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
   const { saveProject, saveProjectAs } = useProjectSave();
 
   const language = useAppStore((s) => s.language);
+  const tips = useAppStore(s => s.tooltipsEnabled);
+  const notice = useUpdateStore(s => s.phase === "notice" ? s.info?.latest : null);
+  const cancelling = useUpdateStore(s => s.phase === "cancelling");
+  const updateLabel = notice ? t("update.availableTitle", "v" + notice) : undefined;
   const setLanguage = useAppStore((s) => s.setLanguage);
   const theme = useAppStore((s) => s.theme);
   const setTheme = useAppStore((s) => s.setTheme);
@@ -71,55 +91,101 @@ export function MenuBar({
   const historyPanelOpen = useAppStore((s) => s.historyPanelOpen);
   const setHistoryPanelOpen = useAppStore((s) => s.setHistoryPanelOpen);
   const setDebugLogOpen = useAppStore((s) => s.setDebugLogOpen);
-  // Mirrors the Toolbar export button's disabled={!isLoaded} guard: without a
-  // mesh there are no presets/palette to pick in the ExportDialog.
-  const hasMesh = useAppStore((s) => s.meshData !== null);
+  const hasMesh = useAppStore(s => s.meshData !== null);
+  const busy = useAppStore(s => s.isLoading || s.importBusy || s.saveBusy || !!s.pendingImportPath || s.pendingCloseTabId != null);
+  const openExport = async () => {
+    const pending = pendingEdits();
+    if (pending) await pending;
+    const state = useAppStore.getState();
+    if (state.meshData && !state.isLoading && !state.importBusy && !state.saveBusy &&
+        !state.pendingImportPath && state.pendingCloseTabId == null) setExportDialogOpen(true);
+  };
+  const busyReason = busy ? t("toolbar.operationInProgress") : undefined;
+  const modelReason = busyReason ?? (!hasMesh ? t("toolbar.modelRequired") : undefined);
+  const { undo, redo, canUndo, canRedo, hasLassoDraft } = useUndoRedo(useTauriCommand());
 
-  const barRef = useRef<HTMLDivElement>(null);
+  const barRef = useRef<HTMLElement>(null);
   const feedbackOpening = useRef(false);
 
-  // Close on outside-click and Esc — the standard dismiss affordances for a
-  // menu bar (inside clicks are stopPropagation'd by the dropdowns).
+  const trigger = (id: MenuId) => barRef.current?.querySelector<HTMLButtonElement>(`[data-menu-trigger="${id}"]`);
+  function showShortcuts() {
+    shortcutOrigin.current = openMenu ? trigger(openMenu) ?? null : document.activeElement as HTMLElement | null;
+    setShortcutsOpen(true);
+  }
+
+  function onMenuKey(e: React.KeyboardEvent, id: MenuId) {
+    if (e.nativeEvent.isComposing || e.altKey || e.metaKey || e.ctrlKey) return;
+    const items = () => Array.from(barRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]') ?? []);
+    const openAt = (next: MenuId, last = false) => {
+      flushSync(() => setOpenMenu(next));
+      const list = items();
+      list[last ? list.length - 1 : 0]?.focus();
+    };
+    switch (e.key) {
+      case "ArrowLeft": case "ArrowRight": {
+        const next = menuOrder[(menuOrder.indexOf(id) + (e.key === "ArrowRight" ? 1 : 2)) % menuOrder.length];
+        if (openMenu) openAt(next);
+        else trigger(next)?.focus();
+        break;
+      }
+      case "ArrowUp": case "ArrowDown": {
+        const list = items();
+        const index = list.indexOf(document.activeElement as HTMLButtonElement);
+        if (index < 0) openAt(id, e.key === "ArrowUp");
+        else list[(index + (e.key === "ArrowDown" ? 1 : list.length - 1)) % list.length].focus();
+        break;
+      }
+      case "Home": case "End":
+        if (!openMenu) return;
+        openAt(id, e.key === "End"); break;
+      case "Enter": case " ":
+        if (e.target !== trigger(id)) return;
+        openAt(id); break;
+      case "Escape":
+        if (!openMenu) return;
+        setOpenMenu(null); trigger(id)?.focus(); break;
+      case "Tab":
+        if (openMenu) { trigger(id)?.focus(); setOpenMenu(null); }
+        return;
+      default: return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
   useEffect(() => {
     if (!openMenu) return;
-    const onDown = (e: MouseEvent) => {
-      if (barRef.current && !barRef.current.contains(e.target as Node)) {
-        setOpenMenu(null);
-      }
+    const closeOutside = (e: Event) => {
+      if (e.target instanceof Element && !e.target.closest("[data-workspace-menu]")) setOpenMenu(null);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpenMenu(null);
-    };
-    document.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
+    document.addEventListener("pointerdown", closeOutside);
+    document.addEventListener("focusin", closeOutside);
     return () => {
-      document.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      document.removeEventListener("pointerdown", closeOutside);
+      document.removeEventListener("focusin", closeOutside);
     };
   }, [openMenu]);
 
-  // Cmd/Ctrl+S writes the current 3MF back to the file it was opened from
-  // (Shift = Save As). Refs keep the once-registered listener current without
-  // resubscribing on every render; text fields keep their own save behaviour.
-  const saveRef = useRef({ saveProject, saveProjectAs });
-  saveRef.current = { saveProject, saveProjectAs };
+  useEffect(() => listenViewportKeydown(event => {
+    if (event.key !== "?" || event.altKey || event.metaKey || event.ctrlKey) return;
+    event.preventDefault();
+    shortcutOrigin.current = document.activeElement as HTMLElement | null;
+    setShortcutsOpen(true);
+  }), []);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.key.toLowerCase() !== "s") return;
-      const el = e.target as HTMLElement | null;
-      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) {
-        return;
-      }
-      e.preventDefault();
-      if (e.shiftKey) void saveRef.current.saveProjectAs();
-      else void saveRef.current.saveProject();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  useEffect(() => listenViewportKeydown(event => {
+    const command = commandForKey(event);
+    if (!command || command === "undo" || command === "redo" || command === "debugLog") return;
+    event.preventDefault();
+    if (command === "import") { void onImport(); return; }
+    if (modelReason) return;
+    if (command === "save") void saveProject();
+    if (command === "saveAs") void saveProjectAs();
+    if (command === "export") void openExport();
+  }), [onImport, modelReason, saveProject, saveProjectAs]);
 
   const act = (fn: () => void) => () => {
+    if (openMenu) trigger(openMenu)?.focus();
     setOpenMenu(null);
     fn();
   };
@@ -151,7 +217,7 @@ export function MenuBar({
     id: MenuId;
     label: string;
     items: (
-      | { kind: "item"; label: string; disabled?: boolean; hint?: string; danger?: boolean; onClick: () => void }
+      | { kind: "item"; label: string; shortcut?: CommandShortcut | "?"; disabled?: boolean; hint?: string; danger?: boolean; onClick: () => void }
       | { kind: "sep" }
     )[];
   }[] = [
@@ -159,28 +225,28 @@ export function MenuBar({
       id: "file",
       label: t("menu.file"),
       items: [
-        { kind: "item", label: t("menu.import"), onClick: () => onImport() },
+        { kind: "item", label: t("menu.import"), shortcut: "import", disabled: busy, hint: busyReason ?? t("toolbar.importTip"), onClick: () => onImport() },
         {
           kind: "item",
-          label: t("menu.save"),
-          disabled: !hasMesh,
-          hint: hasMesh ? undefined : t("export.needModel"),
+          label: t("menu.save"), shortcut: "save",
+          disabled: !!modelReason,
+          hint: modelReason ?? t("toolbar.saveProjectTip"),
           onClick: () => void saveProject(),
         },
         {
           kind: "item",
-          label: t("menu.saveAs"),
-          disabled: !hasMesh,
-          hint: hasMesh ? undefined : t("export.needModel"),
+          label: t("menu.saveAs"), shortcut: "saveAs",
+          disabled: !!modelReason,
+          hint: modelReason,
           onClick: () => void saveProjectAs(),
         },
         { kind: "sep" },
         {
           kind: "item",
-          label: t("menu.export"),
-          disabled: !hasMesh,
-          hint: hasMesh ? undefined : t("export.needModel"),
-          onClick: () => setExportDialogOpen(true),
+          label: t("menu.export"), shortcut: "export",
+          disabled: !!modelReason,
+          hint: modelReason,
+          onClick: () => void openExport(),
         },
         { kind: "sep" },
         // close() re-enters the onCloseRequested handler, so unexported work
@@ -209,19 +275,20 @@ export function MenuBar({
       items: [
         // GUI audit round 3 (B18): the View menu previously held no camera
         // command at all — every 3D app puts a view reset here.
-        { kind: "item", label: t("menu.resetView"), onClick: act(() => useAppStore.getState().bumpViewReset()) },
+        { kind: "item", label: t("menu.resetView"), onClick: () => useAppStore.getState().bumpViewReset() },
         { kind: "sep" },
         { kind: "item", label: t("menu.language"), onClick: () => setLanguage(language === "zh" ? "en" : "zh") },
         { kind: "item", label: theme === "dark" ? t("menu.themeToLight") : t("menu.themeToDark"), onClick: () => setTheme(theme === "dark" ? "light" : "dark") },
         { kind: "sep" },
         { kind: "item", label: t("menu.historyPanel"), onClick: () => setHistoryPanelOpen(!historyPanelOpen) },
-        { kind: "item", label: t("menu.debugLog"), onClick: () => setDebugLogOpen(!debugLogOpen) },
+        { kind: "item", label: t("menu.debugLog"), shortcut: "debugLog", onClick: () => setDebugLogOpen(!debugLogOpen) },
       ],
     },
     {
       id: "help",
       label: t("menu.help"),
       items: [
+        { kind: "item", label: language === "zh" ? "键盘快捷键" : "Keyboard shortcuts", shortcut: "?", onClick: showShortcuts },
         // Developer-mode entry: per-feature experimental switches live in the
         // Preferences dialog (also reachable via the StatusBar ⚙ button).
         ...(onOpenPreferences
@@ -239,7 +306,8 @@ export function MenuBar({
         // Manual update check — always available, ignores the auto-check
         // preference and version skips (asking is consent to see the answer).
         // The updater's own busy-mutex ignores clicks while a download runs.
-        { kind: "item", label: t("menu.checkUpdates"), onClick: () => useUpdateStore.getState().startManualCheck() },
+        { kind: "item", label: cancelling ? t("update.cancelling") : (updateLabel ?? t("menu.checkUpdates")),
+          disabled: cancelling, onClick: () => useUpdateStore.getState().startManualCheck() },
         { kind: "sep" },
         {
           kind: "item",
@@ -254,24 +322,33 @@ export function MenuBar({
   ];
 
   return (
-    <div ref={barRef} style={styles.bar}>
-      <span style={styles.brand}>ColorYourModel</span>
+    <header ref={barRef} className="workspace-header">
+      <span className="workspace-brand" aria-label="ColorYourModel" title="ColorYourModel"><WorkspaceIcon name="display" size={23} /></span>
       {menus.map((m) => (
-        <div key={m.id} style={styles.menuWrap}>
+        <div key={m.id} style={styles.menuWrap} data-workspace-menu onKeyDown={e => onMenuKey(e, m.id)}>
           <button
             className="cym-btn"
             style={{
               ...styles.top,
               ...(openMenu === m.id ? styles.topActive : {}),
             }}
-            onClick={() => setOpenMenu(openMenu === m.id ? null : m.id)}
+            onClick={event => {
+              event.currentTarget.focus({ preventScroll: true });
+              setOpenMenu(openMenu === m.id ? null : m.id);
+            }}
+            data-menu-trigger={m.id}
+            aria-description={m.id === "help" ? updateLabel : undefined}
+            title={m.id === "help" && tips ? updateLabel : undefined}
+            id={menuPrefix + "-trigger-" + m.id}
+            aria-controls={openMenu === m.id ? menuPrefix + "-" + m.id : undefined}
             aria-haspopup="menu"
             aria-expanded={openMenu === m.id}
           >
             {m.label}
+            {m.id === "help" && notice && <span aria-hidden="true" className="workspace-update-dot" />}
           </button>
           {openMenu === m.id && (
-            <div style={styles.dropdown} role="menu">
+            <div style={styles.dropdown} role="menu" id={menuPrefix + "-" + m.id} aria-labelledby={menuPrefix + "-trigger-" + m.id}>
               {m.items.map((item, i) =>
                 item.kind === "sep" ? (
                   <div key={i} style={styles.sep} />
@@ -284,12 +361,16 @@ export function MenuBar({
                       ...(item.danger ? styles.itemDanger : {}),
                       ...(item.disabled ? styles.itemDisabled : {}),
                     }}
+                    tabIndex={-1}
                     role="menuitem"
-                    disabled={item.disabled}
+                    aria-disabled={item.disabled || undefined}
+                    aria-description={item.hint}
                     title={item.hint}
-                    onClick={act(item.onClick)}
+                    onClick={item.disabled ? undefined : act(item.onClick)}
                   >
                     {item.label}
+                    {item.shortcut && <kbd aria-hidden="true">{item.shortcut === "?" ? "?" : shortcutLabel(item.shortcut)}</kbd>}
+                    {item.disabled && <span aria-hidden="true" className="workspace-menu-reason">{item.hint}</span>}
                   </button>
                 )
               )}
@@ -297,21 +378,56 @@ export function MenuBar({
           )}
         </div>
       ))}
+      <div className="workspace-documents">{documents}</div>
+      <div className="workspace-history-actions">
+        <HeaderCommand name="undo" label={navigationLabel("undo", language)}
+          hint={hasLassoDraft ? navigationLabel("undoLasso", language) + " · " + shortcutLabel("undo") : t("toolbar.undo")}
+          unavailable={busyReason ?? (!canUndo ? navigationLabel("noUndo", language) : undefined)}
+          onClick={act(undo)} />
+        <HeaderCommand name="redo" label={navigationLabel("redo", language)} hint={t("toolbar.redo")}
+          unavailable={busyReason ?? (!canRedo ? navigationLabel(hasLassoDraft ? "redoLasso" : "noRedo", language) : undefined)}
+          onClick={act(redo)} />
+      </div>
       <button
         type="button"
-        className="cym-btn"
-        style={styles.feedback}
+        className="workspace-feedback"
         onClick={act(openFeedback)}
+        aria-label={t(feedbackUrl ? "menu.feedbackButton" : "menu.feedbackGitHubButton")}
         title={t(feedbackUrl ? "menu.feedbackWindow" : "menu.feedbackGitHub")}
       >
-        <span aria-hidden="true">💬</span>
-        {t(feedbackUrl ? "menu.feedbackButton" : "menu.feedbackGitHubButton")}
+        <WorkspaceIcon name="feedback" size={14} />
       </button>
 
+      <HeaderCommand name="export" label={navigationLabel("export", language)} hint={t("menu.export") + " · " + shortcutLabel("export")}
+        unavailable={modelReason} onClick={act(() => void openExport())} />
+
+      {shortcutsOpen && <ShortcutReference onClose={() => {
+        flushSync(() => setShortcutsOpen(false));
+        shortcutOrigin.current?.focus();
+      }} />}
       {exportDialogOpen && <ExportDialog onClose={() => setExportDialogOpen(false)} />}
       {aboutOpen && <AboutDialog onClose={() => setAboutOpen(false)} />}
-    </div>
+    </header>
   );
+}
+
+function HeaderCommand({ name, label, hint, unavailable, onClick }: {
+  name: "undo" | "redo" | "export";
+  label: string;
+  hint: string;
+  unavailable?: string;
+  onClick: () => void;
+}) {
+  const id = useId();
+  return <span className="workspace-command" tabIndex={unavailable ? 0 : undefined}
+    role={unavailable ? "group" : undefined} aria-label={unavailable ? label : undefined}
+    aria-describedby={unavailable ? id : undefined}>
+    <button type="button" disabled={!!unavailable} aria-label={label} aria-describedby={id} onClick={onClick}
+      className={name === "export" ? "workspace-export" : undefined}>
+      <WorkspaceIcon name={name} size={16} /><span className={name === "export" ? undefined : "visually-hidden"}>{label}</span>
+    </button>
+    <span id={id} role="tooltip" className="workspace-command-hint">{unavailable ?? hint}</span>
+  </span>;
 }
 
 /// Conventional About box: name/version/stack/licence/repo, same overlay
@@ -342,9 +458,7 @@ function AboutDialog({ onClose }: { onClose: () => void }) {
     <div style={styles.overlay} onClick={onClose}>
       <div style={styles.dialog} onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
         <div style={styles.aboutTitleRow}>
-          <span style={{ fontSize: 22 }} aria-hidden>
-            🎨
-          </span>
+          <WorkspaceIcon name="display" size={22} />
           <span style={styles.aboutTitle}>ColorYourModel</span>
         </div>
         <div style={styles.aboutDesc}>{t("about.desc")}</div>
@@ -373,24 +487,6 @@ function AboutDialog({ onClose }: { onClose: () => void }) {
 }
 
 const styles: Record<string, React.CSSProperties> = {
-  bar: {
-    display: "flex",
-    alignItems: "center",
-    gap: 2,
-    padding: "2px 8px",
-    background: "var(--bg-elevated, #252525)",
-    borderBottom: "1px solid var(--border-strong, #333333)",
-    color: "var(--text-2, #aaaaaa)",
-    fontSize: 12,
-    userSelect: "none",
-    zIndex: 100,
-  },
-  brand: {
-    fontWeight: 700,
-    color: "var(--text-1, #eeeeee)",
-    marginRight: 10,
-    fontSize: 12,
-  },
   menuWrap: {
     position: "relative",
   },
@@ -406,20 +502,6 @@ const styles: Record<string, React.CSSProperties> = {
   topActive: {
     background: "var(--bg-active, #3a5a7a)",
     color: "var(--text-1, #eeeeee)",
-  },
-  feedback: {
-    marginInlineStart: "auto",
-    display: "inline-flex",
-    alignItems: "center",
-    gap: 5,
-    padding: "3px 8px",
-    border: "1px solid var(--border, #555)",
-    borderRadius: 4,
-    background: "var(--bg-panel, #2d2d2d)",
-    color: "var(--text-1, #eee)",
-    fontSize: 12,
-    whiteSpace: "nowrap",
-    cursor: "pointer",
   },
   dropdown: {
     position: "absolute",
@@ -437,12 +519,13 @@ const styles: Record<string, React.CSSProperties> = {
     zIndex: 1000,
   },
   item: {
-    display: "block",
+    display: "flex",
+    alignItems: "center",
+    gap: 12,
     width: "100%",
     textAlign: "left",
     padding: "6px 10px",
     border: "none",
-    background: "transparent",
     color: "var(--text-1, #eeeeee)",
     borderRadius: 4,
     cursor: "pointer",
@@ -531,7 +614,7 @@ const styles: Record<string, React.CSSProperties> = {
     padding: "6px 14px",
     border: "1px solid var(--accent-border, #2b6cb0)",
     background: "var(--accent, #3a5a7a)",
-    color: "#fff",
+    color: "var(--on-accent)",
     borderRadius: 6,
     cursor: "pointer",
     fontSize: 13,

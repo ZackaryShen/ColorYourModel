@@ -1,0 +1,41 @@
+.shortcut-reference {
+  box-sizing: border-box;
+  inline-size: min(620px, calc(100vw - 32px));
+  max-block-size: calc(100dvh - 40px);
+  padding: 0;
+  background: var(--bg-panel);
+  color: var(--text-1);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: 0 14px 52px var(--shadow);
+  font: inherit;
+}
+.shortcut-reference::backdrop { background: rgb(12 14 17 / 45%); }
+.shortcut-reference__header {
+  display: flex; align-items: center; gap: 10px; padding: 15px 18px;
+  border-bottom: 1px solid var(--border);
+}
+.shortcut-reference__header h2 { margin: 0; font-size: 16px; font-weight: 650; }
+.shortcut-reference__header > span { font-size: 12px; color: var(--text-2); }
+.shortcut-reference__header button {
+  display: grid; place-items: center; margin-inline-start: auto; width: 28px; height: 28px;
+  border: 0; border-radius: 6px; background: transparent; color: var(--text-2); cursor: pointer;
+}
+.shortcut-reference__header button:hover { background: var(--bg-hover); }
+.shortcut-reference__body {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 21px 30px;
+  padding: 18px 20px 23px;
+}
+.shortcut-reference h3 { color: var(--text-2); font-size: 12px; font-weight: 650; margin: 0 0 6px; }
+.shortcut-reference dl, .shortcut-reference dd { margin: 0; }
+.shortcut-reference dl > div {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  padding-block: 4px; border-bottom: 1px solid var(--border); font-size: 13px;
+}
+.shortcut-reference dl > div:last-child { border-bottom: none; }
+.shortcut-reference kbd {
+  white-space: nowrap; font: 500 11.5px/1.4 ui-monospace, monospace; color: var(--text-2);
+}
+@media (max-width: 560px) {
+  .shortcut-reference__body { grid-template-columns: 1fr; }
+}

@@ -1,3 +1,4 @@
+import { shortcutLabel } from "./utils/shortcuts";
 /**
  * Translation dictionary + pure translate() helpers.
  *
@@ -22,8 +23,8 @@ const dict: Record<string, Record<Lang, string>> = {
   },
   "toolbar.saveProject": { zh: "保存工程", en: "Save project" },
   "toolbar.saveProjectTip": {
-    zh: "将当前工程和涂色保存为 3MF（⌘S / Ctrl+S）。",
-    en: "Save the current project and its paint as a 3MF file (⌘S / Ctrl+S).",
+    zh: `将当前工程和涂色保存为 3MF（${shortcutLabel("save")}）。`,
+    en: `Save the current project and its paint as a 3MF file (${shortcutLabel("save")}).`,
   },
   "toolbar.modelRequired": { zh: "请先导入模型。", en: "Import a model first." },
   "toolbar.operationInProgress": { zh: "请等待当前操作完成。", en: "Wait for the current operation to finish." },
@@ -31,9 +32,9 @@ const dict: Record<string, Record<Lang, string>> = {
   "toolbar.reSegment": { zh: "重新自动分区（阈值: 30°）", en: "Re-run auto segmentation (threshold: 30°)" },
   "toolbar.smartSegment": { zh: "智能分区（SDF 形态直径）", en: "Smart segment (SDF shape diameter)" },
   "toolbar.historyPanel": { zh: "历史记录面板", en: "History panel" },
-  "toolbar.undo": { zh: "撤销（Ctrl+Z）", en: "Undo (Ctrl+Z)" },
-  "toolbar.redo": { zh: "重做（Ctrl+Y）", en: "Redo (Ctrl+Y)" },
-  "lasso.hint": { zh: "套索：点击顶点选点，回到起点闭合（青色=吸附落点）。Backspace 删点，Ctrl+Z 撤销，Esc 取消", en: "Lasso: click vertices; click start to close (cyan = snap target). Backspace removes a point, Ctrl+Z undoes, Esc cancels" },
+  "toolbar.undo": { zh: `撤销（${shortcutLabel("undo")}）`, en: `Undo (${shortcutLabel("undo")})` },
+  "toolbar.redo": { zh: `重做（${shortcutLabel("redo")}）`, en: `Redo (${shortcutLabel("redo")})` },
+  "lasso.hint": { zh: `套索：点击顶点选点，回到起点闭合（青色=吸附落点）。Backspace 删点，${shortcutLabel("undo")} 撤销，Esc 取消`, en: `Lasso: click vertices; click start to close (cyan = snap target). Backspace removes a point, ${shortcutLabel("undo")} undoes, Esc cancels` },
   "lasso.need3": { zh: "至少需要 3 个点才能闭合区域", en: "Need at least 3 points to close a region" },
   "lasso.cancelled": { zh: "已取消当前套索", en: "Lasso cancelled" },
   "lasso.undoPoint": { zh: "已撤销一个选点", en: "Removed last point" },
@@ -57,19 +58,16 @@ const dict: Record<string, Record<Lang, string>> = {
   "drop.replaceCancel": { zh: "取消", en: "Cancel" },
 
   // Toolbar — tool tooltips (differentiated descriptions)
-  "tool.view": { zh: "🖐️ 查看/导航 — 左键旋转、右键平移、中键缩放；选工具后按住 Alt 也可旋转", en: "🖐️ View / Navigate — left rotate, right pan, middle zoom; hold Alt to rotate while a tool is active" },
-  "tool.fill": { zh: "🪣 填充 — 点击任意面，一键填满整个分区", en: "🪣 Fill — click any face to fill entire connected region" },
-  "tool.brush": { zh: "🖌️ 画笔 — 平滑连续涂色，边缘渐变过渡", en: "🖌️ Brush — smooth continuous paint with edge falloff" },
-  "tool.spray": { zh: "💨 喷罐 — 随机散点喷涂，模拟真实喷漆颗粒感", en: "💨 Spray — random scatter dots, simulates real spray-can texture" },
-  "tool.smart": { zh: "🎯 智能笔 — 自动识别分区边界，不会涂出区域", en: "🎯 Smart — segment-aware, stays within region boundary" },
-  "tool.eyedropper": { zh: "💧 吸管 — 从模型表面拾取颜色", en: "💧 Eyedropper — pick color from model surface" },
-  "tool.eraser": { zh: "🧹 橡皮 — 擦除颜色，恢复为默认底色", en: "🧹 Eraser — restore the default base color" },
-  "tool.segment": { zh: "✂️ 分区画笔 — 拖拽涂选面，松开鼠标创建分区", en: "✂️ Segment Brush — drag to paint faces, release to create region" },
-  "tool.lasso": { zh: "📍 选点套索 — 依次点选顶点围合区域，点击起点闭合", en: "📍 Lasso — click vertices to outline a region; click the start point to close" },
-  "tool.seed": { zh: "🌱 种子分区 — 在模型上点选若干种子，算法按几何智能长成区域", en: "🌱 Seed — drop seed points; the algorithm grows each into a region by geometry" },
-  // Short tool names for the status bar (the tool.* keys above are long
-  // tooltips with emoji — wrong register for `工具: <name>`). Keys follow the
-  // PaintTool enum values verbatim, including `picker` for the Eyedropper.
+  "tool.view": { zh: "拖动旋转模型，右键拖动平移，滚轮缩放。", en: "Drag to orbit, right-drag to pan, and scroll to zoom." },
+  "tool.fill": { zh: "先选颜色，再点模型上的分区。整个分区会一起换色。", en: "Choose a colour, then click a region on the model to fill it." },
+  "tool.brush": { zh: "按住并拖动，在模型表面连续上色。", en: "Drag across the model to paint a continuous stroke." },
+  "tool.spray": { zh: "在表面拖动喷出散点；重复经过同一处会让颜色更密。", en: "Drag to spray dots across the surface. Pass over an area again for denser coverage." },
+  "tool.smart": { zh: "在已分区的模型上起笔，沿边缘拖动时笔迹会留在起笔的分区内。", en: "Start a stroke inside a region. The brush stays inside its boundary as you drag." },
+  "tool.eyedropper": { zh: "点模型表面取色，取到的颜色会出现在下方色栏。", en: "Click a painted face to make its colour the current swatch." },
+  "tool.eraser": { zh: "拖过要擦除的位置，将它恢复为模型底色。", en: "Drag over painted faces to restore their base colour." },
+  "tool.segment": { zh: "在模型上拖出一片选面，松开后创建新分区。", en: "Drag over faces and release to create a new region." },
+  "tool.lasso": { zh: "沿边界依次点选顶点，再点起点闭合套索。", en: "Click vertices along the boundary, then click the first point to close the lasso." },
+  "tool.seed": { zh: "在希望分开的位置放置种子点，再从种子面板生成分区。", en: "Place seeds where you want separate regions, then grow them from the seed panel." },
   "toolName.view": { zh: "视图", en: "View" },
   "toolName.fill": { zh: "填充", en: "Fill" },
   "toolName.brush": { zh: "画笔", en: "Brush" },
@@ -80,13 +78,13 @@ const dict: Record<string, Record<Lang, string>> = {
   "toolName.segment": { zh: "分区画笔", en: "Segment Brush" },
   "toolName.lasso": { zh: "套索", en: "Lasso" },
   "toolName.seed": { zh: "种子", en: "Seed" },
-  "seed.hint": { zh: "种子分区：光标已变为种子图案，在模型上点击播种（每点一个区域），调节屏障角度后点「生长」。未点的区域由最近种子兜底。Backspace/Esc 清空。", en: "Seed: the cursor becomes a seed icon — click on the model to sow (one region per click), tune the barrier angle, then Grow. Un-seeded patches fall back to the nearest seed. Backspace/Esc clears." },
+  "seed.hint": { zh: "点击模型放置种子，再点「生长」。Backspace 清空种子，Esc 保留并退出。", en: "Click the model to place seeds, then choose Grow. Backspace clears seeds. Esc exits and keeps them." },
   "seed.barrier": { zh: "屏障角度 (°)", en: "Barrier angle (°)" },
   "seed.barrierHint": { zh: "大于此二面角的棱成为硬边界，区域不会越过折缝", en: "Edges above this dihedral angle are hard boundaries the regions won't cross" },
   "seed.optimizer": { zh: "智能优化（合并微小区域）", en: "Optimize (merge tiny regions)" },
-  "seed.grow": { zh: "🌱 生长", en: "🌱 Grow" },
-  "seed.modeAuto": { zh: "自动（融合）", en: "Auto (fuse)" },
-  "seed.modeManual": { zh: "手动（生长）", en: "Manual (grow)" },
+  "seed.grow": { zh: "生长", en: "Grow" },
+  "seed.modeAuto": { zh: "自动（融合）", en: "Automatic" },
+  "seed.modeManual": { zh: "手动（生长）", en: "Manual" },
   "seed.modeAutoTitle": { zh: "自动生成：全局边级投票，一键分区，无需放置种子", en: "Auto: global edge-vote, one-click partition, no seeds needed" },
   "seed.autoNoSowing": {
     zh: "自动（融合）模式下点击不播种 — 切到「手动（生长）」来放种子，或直接点「融合生成」。",
@@ -101,17 +99,14 @@ const dict: Record<string, Record<Lang, string>> = {
     en: "Auto (fuse): one-click partition by edge vote. Seeds you placed do not participate in the fuse.",
   },
   "seed.modeManualTitle": { zh: "手动生长：从你放置/推荐/检测出的种子做测地生长", en: "Manual: geodesic grow from your placed / suggested / detected seeds" },
-  "seed.modeAutoHint": { zh: "当前：自动融合——点击「🧩 融合生成」按折角+平面+多视角全局投票切出分区，眼睛区域会被自动保护。", en: "Now: auto-fuse — click 🧩 Fuse & generate to cut the partition by dihedral+planar+MultiView global vote; eye regions are auto-protected." },
-  "seed.modeManualHint": { zh: "当前：手动生长——先放置/推荐/检测种子，再点「🌱 生长」做测地分水岭；平面/多视角/截面的建议种子也会并入。", en: "Now: manual grow — place / suggest / detect seeds, then click 🌱 Grow for geodesic watershed from the nearest seed; planar/MultiView/cross-section suggestions also feed in." },
+  "seed.modeAutoHint": { zh: "调节折角阈值后点「融合生成」。阈值越小，分区越细。", en: "Adjust the crease angle and run fusion. Smaller angles produce finer regions." },
+  "seed.modeManualHint": { zh: "当前：手动生长——先放置/推荐/检测种子，再点「生长」做测地分水岭；平面/多视角/截面的建议种子也会并入。", en: "Now: manual grow — place / suggest / detect seeds, then click Grow for geodesic watershed from the nearest seed; planar/MultiView/cross-section suggestions also feed in." },
   "seed.clear": { zh: "清空种子", en: "Clear seeds" },
-  "seed.count": { zh: "已放置 {0} 个种子", en: "{0} seeds placed" },
+  "seed.count": { zh: "已放置 {0} 个种子", en: "Seeds placed: {0}" },
   "seed.needOne": { zh: "请至少放置一个种子", en: "Place at least one seed first" },
   "seed.done": { zh: "种子分区完成：{0} 个区域 — 右上角「分区视图」可查看结果", en: "Seed partition done: {0} regions — use 分区视图 (top right) to inspect" },
   "seed.eraseMode": { zh: "启用种子擦除", en: "Enable seed eraser" },
-  "seed.closeTitle": {
-    zh: "关闭 Seed 面板（Esc / 切回 View 工具；已放置的种子会被保留）",
-    en: "Close Seed panel (Esc / switch back to View tool; placed seeds are kept)",
-  },
+  "seed.closeTitle": { zh: "关闭种子面板，保留已放置的种子（Esc）", en: "Close seed panel and keep placed seeds (Esc)" },
   "seed.eraseHint": { zh: "擦除模式：点击模型上任一红色种子即可删除它（只删那一个，不清空全部）。再点「擦除模式」退出。", en: "Eraser: click any red seed on the model to delete just that one (not all). Click Eraser again to exit." },
   "seed.erased": { zh: "已擦除 1 个种子（剩余 {0} 个）", en: "Erased 1 seed ({0} left)" },
   "seed.eraseMiss": { zh: "附近没有种子可擦除（请点在种子圆点上）", en: "No seed nearby to erase (click on a seed dot)" },
@@ -120,13 +115,13 @@ const dict: Record<string, Record<Lang, string>> = {
   "seed.weightCurvHint": { zh: "权重越高，推荐点越偏向锐利折缝（硬边界）附近的内部", en: "Higher weight pushes suggestions toward interiors near sharp creases" },
   "seed.weightConc": { zh: "显著性·凹度", en: "Significance · concavity" },
   "seed.weightConcHint": { zh: "权重越高，推荐点越偏向凹谷（真实零件分界）附近的内部", en: "Higher weight pushes suggestions toward interiors near concave valleys" },
-  "seed.suggest": { zh: "💡 推荐种子", en: "💡 Suggest seeds" },
-  "seed.clearSuggest": { zh: "清空推荐 ({0})", en: "Clear suggestions ({0})" },
-  "seed.planar": { zh: "🟦 平面种子", en: "🟦 Planar seeds" },
+  "seed.suggest": { zh: "推荐种子", en: "Suggest seeds" },
+  "seed.clearSuggest": { zh: "清空推荐 ({0})", en: "Dismiss ({0})" },
+  "seed.planar": { zh: "平面种子", en: "Planar seeds" },
   "seed.clearPlanar": { zh: "清空平面 ({0})", en: "Clear planes ({0})" },
-  "seed.multiview": { zh: "👁 多视角", en: "👁 MultiView" },
+  "seed.multiview": { zh: "多视角", en: "MultiView" },
   "seed.clearMultiview": { zh: "清空多视角 ({0})", en: "Clear MultiView ({0})" },
-  "seed.crossSection": { zh: "✂️ 截面", en: "✂️ Cross-section" },
+  "seed.crossSection": { zh: "截面", en: "Cross-section" },
   "seed.clearCrossSection": { zh: "清空截面 ({0})", en: "Clear cross-sections ({0})" },
   "seed.clearPlanarTitle": { zh: "清空 Layer 1 平面数据", en: "Clear Layer 1 planar data" },
   "seed.clearMultiviewTitle": { zh: "清空 Layer 3 多视角数据", en: "Clear Layer 3 MultiView data" },
@@ -137,11 +132,11 @@ const dict: Record<string, Record<Lang, string>> = {
   "seed.soloPlanar": { zh: "只显 Layer 1 平面", en: "Solo: Layer 1 planar only" },
   "seed.soloMultiview": { zh: "只显 Layer 3 多视角", en: "Solo: Layer 3 MultiView only" },
   "seed.soloCrossSection": { zh: "只显 Layer 2 截面", en: "Solo: Layer 2 cross-section only" },
-  "seed.fuse": { zh: "🧩 融合生成", en: "🧩 Fuse & generate" },
+  "seed.fuse": { zh: "融合生成", en: "Fuse & generate" },
   "seed.fuseTitle": { zh: "把 Layer 0 折角 + Layer 1 平面 + Layer 3 多视角的区域成员关系按边级多数投票融合成最终分区并落盘（不再依赖种子点）", en: "Fuse Layer 0 dihedral + Layer 1 planar + Layer 3 MultiView region membership by edge-level majority vote into the final partition (no seed points needed)" },
   "seed.fuseDihedral": { zh: "折角阈值", en: "Dihedral °" },
   "seed.fuseDihedralHint": { zh: "融合的几何主干：按二面角在折痕处切割。光滑/单色模型上平面与多视角都没信号，靠它才能切出部件。雕刻类手办（哥斯拉/宠物等）折角被摊平，建议 2-3° 才能分出头/四肢/尾巴；硬表面模型 5-15° 即可。越低切得越细，越高越粗", en: "Geometry backbone for the fuse: cut at dihedral creases. On smooth/single-colour meshes planar + MultiView have no signal, so this is what splits the model. Sculpted figures (godzilla/creatures) spread their folds below 5° — use 2-3° to separate head/limbs/tail; hard-surface models are fine at 5-15°. Lower = finer, higher = coarser" },
-  "seed.clearAll": { zh: "🗑 清空分区", en: "🗑 Reset partition" },
+  "seed.clearAll": { zh: "清空分区", en: "Reset partition" },
   "seed.clearAllTitle": { zh: "清空分区与上色（回到刚导入的干净状态，不可撤销）", en: "Clear partition + paint (back to the freshly-loaded clean state; cannot be undone)" },
   "seed.fuseHint": {
     zh: "「融合生成」把 Layer 1 平面 + Layer 3 多视角的区域成员关系按边级多数投票融合成最终分区并直接落盘（可撤销）。每条边由两算法投票「该不该切开」，切票多于留票才切开，平票合并——抑制过切、让分区更成块。无需手动种种子。",
@@ -165,8 +160,8 @@ const dict: Record<string, Record<Lang, string>> = {
   },
   "seed.accepted": { zh: "已接受推荐种子（共 {0} 个）", en: "Accepted suggestion ({0} seeds total)" },
   "seed.acceptDup": { zh: "该推荐点附近已有种子，已忽略", en: "A seed already exists near this suggestion; ignored" },
-  "seed.eye": { zh: "👁 眼睛识别", en: "👁 Eye detect" },
-  "seed.eyeAuto": { zh: "👁 自动识别眼睛", en: "👁 Auto eye detect" },
+  "seed.eye": { zh: "眼睛识别", en: "Eye detect" },
+  "seed.eyeAuto": { zh: "自动识别眼睛", en: "Auto eye detect" },
   "seed.eyeAutoTitle": { zh: "Stage 1: 全网格扫描对称的眼睛凸起并自动分区", en: "Stage 1: scan the whole mesh for symmetric eye bumps" },
   "seed.clearEye": { zh: "清空眼睛 ({0})", en: "Clear eye ({0})" },
   "seed.eyeTitle": { zh: "清空 Layer 5 眼睛语义区域", en: "Clear Layer 5 eye regions" },
@@ -177,17 +172,17 @@ const dict: Record<string, Record<Lang, string>> = {
   "seed.eyeNeedSegment": { zh: "请先在分区面板选中一个包围眼睛的分区", en: "Select a partition that bounds an eye first" },
   "seed.eyeNeedFaces": { zh: "该分区面数过少，无法识别眼睛", en: "This partition has too few faces to detect an eye" },
   "seed.eyeNeedSegmentShort": { zh: "请先选中一个包围眼睛的分区（先 Fuse 一次再点其中一块高亮）", en: "Select an eye-adjacent partition first (Fuse then click one region to highlight it)" },
-  "seed.eyeNeedSegmentHint": { zh: "👁 眼睛识别需要先有一个「选中分区」：先点「🧩 融合生成」得到几个区域，再用鼠标点其中接近眼睛的那一块让它高亮，最后回来点「眼睛识别」就能跑。", en: "👁 Eye detect needs a selected partition: click \"Fuse & generate\" first, then click any one region in the viewport to highlight it as selected, then click \"Eye detect\" here." },
-  "seed.eyeNeedBodySeeds": { zh: "👁 眼睛区域只能作为「保护区」参与生长。请先放置几个身体种子，或使用「融合生成」。", en: "👁 Eye regions can only act as a reservation. Place a few body seeds first, or use Fuse & generate." },
-  "seed.eyePickHint": { zh: "👁 想识别眼睛？点 [🖱 点选分区] 进入点选模式，鼠标在模型上点击任一区域即可把它设为选中分区（一次命中即自动退出）；空处点击取消选中。", en: "👁 For eye detect: click [🖱 Pick a partition] to enter pick mode, then click any region on the model to set it as the selected partition (auto-exits on first hit); click empty space to clear." },
-  "seed.pickMode": { zh: "🖱 点选分区", en: "🖱 Pick a partition" },
-  "seed.pickModeActive": { zh: "🖱 点选模式（点选下一面）", en: "🖱 Pick mode (click next face)" },
+  "seed.eyeNeedSegmentHint": { zh: "眼睛识别需要先有一个「选中分区」：先点「融合生成」得到几个区域，再用鼠标点其中接近眼睛的那一块让它高亮，最后回来点「眼睛识别」就能跑。", en: "Eye detect needs a selected partition: click \"Fuse & generate\" first, then click any one region in the viewport to highlight it as selected, then click \"Eye detect\" here." },
+  "seed.eyeNeedBodySeeds": { zh: "眼睛区域只能作为「保护区」参与生长。请先放置几个身体种子，或使用「融合生成」。", en: "Eye regions can only act as a reservation. Place a few body seeds first, or use Fuse & generate." },
+  "seed.eyePickHint": { zh: "想识别眼睛？点 [点选分区] 进入点选模式，鼠标在模型上点击任一区域即可把它设为选中分区（一次命中即自动退出）；空处点击取消选中。", en: "For eye detect: click [Pick a partition] to enter pick mode, then click any region on the model to set it as the selected partition (auto-exits on first hit); click empty space to clear." },
+  "seed.pickMode": { zh: "点选分区", en: "Pick a partition" },
+  "seed.pickModeActive": { zh: "点选模式（点选下一面）", en: "Pick mode (click next face)" },
   "seed.picked": { zh: "已选中分区 #{0} — 现在可点「眼睛识别」", en: "Selected partition #{0} — you can now click \"Eye detect\"" },
   "seed.pickMiss": { zh: "该位置没有分区——需要先 Fuse（或加载分区视图）", en: "No partition under the cursor — run Fuse or switch to segment view first" },
   "seed.pickCleared": { zh: "已清空选中分区", en: "Selection cleared" },
-  "seed.pickPanelTitle": { zh: "标题栏拖动 / 双击重置位置", en: "Drag title bar to move / double-click to reset position" },
-  "seed.panelResetTitle": { zh: "把面板复位到屏幕中下方", en: "Reset panel to bottom-center" },
-  "seed.panelReset": { zh: "📍 复位", en: "📍 Reset" },
+  "seed.pickPanelTitle": { zh: "拖动标题栏可移至画布，双击可停靠回右侧", en: "Drag onto the canvas. Double-click to dock on the right." },
+  "seed.panelResetTitle": { zh: "停靠到右侧面板", en: "Dock in the inspector" },
+  "seed.panelReset": { zh: "停靠", en: "Dock" },
   "seed.soloEye": { zh: "只显 Layer 5 眼睛", en: "Solo: Layer 5 eye only" },
 
   // BrushSettings
@@ -214,11 +209,12 @@ const dict: Record<string, Record<Lang, string>> = {
   "gradient.localFillRadius": { zh: "局部填充半径", en: "Local fill radius" },
   "gradient.applying": { zh: "正在应用渐变…", en: "Applying gradient…" },
   "gradient.applied": { zh: "已为 {0} 个面应用渐变。", en: "Applied gradient to {0} faces." },
+  "gradient.brushApplied": { zh: "渐变笔迹 · 半径 {0} mm · 已着色 {1} 个面", en: "Gradient stroke · {0} mm radius · {1} faces painted" },
   "gradient.noChange": { zh: "没有面发生颜色变化。", en: "No face colours changed." },
   "gradient.contextUnavailable": { zh: "已恢复渐变涂色，原始手势不可用。", en: "Gradient colours restored. The original gesture is unavailable." },
   "gradient.savedPath": { zh: "显示已保存的笔迹", en: "Show saved stroke" },
   "gradient.savedDirection": { zh: "显示已保存的方向", en: "Show saved direction" },
-  "controls.gradientBrushHint": { zh: "左键沿模型表面绘制渐变 · 右键平移 · Ctrl+滚轮调笔刷", en: "Left drag: gradient stroke · Right Pan · Ctrl+Wheel brush size" },
+  "controls.gradientBrushHint": { zh: `左键沿模型表面绘制渐变 · 右键平移 · ${shortcutLabel("brushResize")}+滚轮调笔刷`, en: `Left drag: gradient stroke · Right Pan · ${shortcutLabel("brushResize")}+Wheel brush size` },
   "controls.gradientFillHint": { zh: "从目标区域左键拖动指定方向 · Shift：整个连通区域 · 右键平移", en: "Left drag from target region to set direction · Shift: connected region · Right Pan" },
 
   // ColorPanel
@@ -230,6 +226,8 @@ const dict: Record<string, Record<Lang, string>> = {
   "color.amsPalette": { zh: "AMS 调色板", en: "AMS Palette" },
 
   // SegmentsPanel
+  "workspace.regionCount": { zh: "{0} 个分区", en: "Regions · {0}" },
+  "workspace.inspector": { zh: "检查器", en: "Inspector" },
   "segments.title": { zh: "分区", en: "Regions" },
   // Region visibility (issue #24)
   "segments.eyeHint": { zh: "显隐该分区 · Alt+点击=只显示此分区", en: "Toggle visibility · Alt+click = isolate" },
@@ -237,7 +235,7 @@ const dict: Record<string, Record<Lang, string>> = {
   "segments.hideAll": { zh: "全部隐藏", en: "Hide all" },
   "segments.toggleAll": { zh: "一键显示/隐藏全部分区", en: "Show or hide every region" },
   "segments.hiddenCount": { zh: "已隐藏 {0} 个", en: "{0} hidden" },
-  "segments.viewSelected": { zh: "已选 {0} 个分区 — H 显隐 · Ctrl+点击增减 · Esc 取消", en: "{0} region(s) picked — H hide/show · Ctrl+click to add/remove · Esc to clear" },
+  "segments.viewSelected": { zh: `已选 {0} 个分区 — H 显隐 · ${shortcutLabel("multiSelect")}+点击增减 · Esc 取消`, en: `{0} region(s) picked — H hide/show · ${shortcutLabel("multiSelect")}+click to add/remove · Esc to clear` },
   "segments.hidGroup": { zh: "已隐藏 {0} 个分区（H 恢复）", en: "{0} region(s) hidden (H to restore)" },
   "segments.showGroup": { zh: "已显示 {0} 个分区", en: "{0} region(s) shown" },
   "segments.selectionCleared": { zh: "已取消选择", en: "Selection cleared" },
@@ -247,14 +245,14 @@ const dict: Record<string, Record<Lang, string>> = {
   "segments.resetConfirm": { zh: "确定重置分区并清除所有上色吗？此操作不可撤销。", en: "Reset all regions and clear all paint? This cannot be undone." },
   "segments.emptyLoaded": { zh: "暂无分区，可使用分区工具创建", en: "No regions yet. Use a segmentation tool to create them." },
   "segments.empty": { zh: "暂无分区，请先导入模型", en: "No segments yet. Import a model first." },
-  "segments.renameHint": { zh: "双击重命名，Ctrl+点击多选", en: "Double-click to rename, Ctrl-click to multi-select" },
+  "segments.renameHint": { zh: `双击重命名，${shortcutLabel("multiSelect")}+点击多选`, en: `Double-click to rename, ${shortcutLabel("multiSelect")}+click to multi-select` },
   "segments.defaultName": { zh: "分区 {0}", en: "Region {0}" },
   "segments.mergeInto": { zh: "合并 {0} 个分区到「{1}」", en: "Merge {0} regions into \"{1}\"" },
   "segments.merged": { zh: "已合并 {0} 个分区（{1} 个面）", en: "Merged {0} regions ({1} faces)" },
   // Issue #16 on-mesh merge picking. One string doubles as the first-pick
   // feedback and the "no live partition here" nudge, so the user is guided
   // toward segmenting instead of toggling a meaningless label.
-  "merge.hint": { zh: "Ctrl+点击已分区模型可多选区域，再次点击取消，Esc 清空", en: "Ctrl+click the partitioned model to multi-select regions; click again to deselect, Esc to clear" },
+  "merge.hint": { zh: `${shortcutLabel("multiSelect")}+点击已分区模型可多选区域，再次点击取消，Esc 清空`, en: `${shortcutLabel("multiSelect")}+click the partitioned model to multi-select regions; click again to deselect, Esc to clear` },
   "merge.clearTitle": { zh: "清空多选", en: "Clear selection" },
   "segments.split": { zh: "拆分", en: "Split" },
   "segments.splitHint": { zh: "沿内部棱角把一个分区拆成多个", en: "Split a region into pieces along its internal creases" },
@@ -272,8 +270,8 @@ const dict: Record<string, Record<Lang, string>> = {
   "controls.rightRotate": { zh: "🔄 右键+拖: 平移", en: "🔄 Right+Drag: Pan" },
   "controls.middlePan": { zh: "✋ 中键+拖: 缩放", en: "✋ Middle+Drag: Zoom" },
   "controls.scrollZoom": { zh: "🔍 滚轮: 缩放", en: "🔍 Scroll: Zoom" },
-  "controls.viewHint": { zh: "左键 旋转 · 右键 平移 · Ctrl+点击 选分区 · H 显隐", en: "Left Rotate · Right Pan · Ctrl+click: pick region · H: hide/show" },
-  "controls.brushHint": { zh: "模型上 左键绘制 · 空白处左键旋转 · 右键 平移 · Ctrl+滚轮 调笔刷", en: "On model: Left paints · On empty: Left rotates · Right Pan · Ctrl+Wheel brush size" },
+  "controls.viewHint": { zh: `左键 旋转 · 右键 平移 · ${shortcutLabel("multiSelect")}+点击 选分区 · H 显隐`, en: `Left Rotate · Right Pan · ${shortcutLabel("multiSelect")}+click: pick region · H: hide/show` },
+  "controls.brushHint": { zh: `模型上 左键绘制 · 空白处左键旋转 · 右键 平移 · ${shortcutLabel("brushResize")}+滚轮 调笔刷`, en: `On model: Left paints · On empty: Left rotates · Right Pan · ${shortcutLabel("brushResize")}+Wheel brush size` },
   "controls.editHint": { zh: "左键 绘制/选取 · 右键 平移 · 中键 缩放 · 滚轮 缩放", en: "Left Paint/Select · Right Pan · Middle Zoom · Scroll Zoom" },
 
   // Viewport — SegmentToggle
@@ -283,11 +281,11 @@ const dict: Record<string, Record<Lang, string>> = {
   "view.showSegments": { zh: "显示分区着色", en: "Show segment regions" },
   // Post-fuse segment-view suggestion card (Viewport top-centre)
   "view.segmentHint": {
-    zh: "分区完成：切换到分区视图查看效果更直观",
-    en: "Partition ready — the segment view shows it best",
+    zh: "分区完成，查看边界？",
+    en: "Inspect region boundaries?",
   },
-  "view.segmentHintSwitch": { zh: "切换到分区视图", en: "Switch to segment view" },
-  "view.segmentHintStay": { zh: "留在当前视图", en: "Stay here" },
+  "view.segmentHintSwitch": { zh: "查看分区色", en: "Show regions" },
+  "view.segmentHintStay": { zh: "保留表面色", en: "Keep surface" },
 
   // Viewport — misc
   "view.loading": { zh: "加载中…", en: "Loading…" },
@@ -298,7 +296,7 @@ const dict: Record<string, Record<Lang, string>> = {
   "lasso.closeOrEnter": { zh: "（点击起点附近闭合，或按 Enter）", en: " (click near the start point to close, or press Enter)" },
   "lasso.pointsLeft": { zh: "（剩 {0} 个点）", en: " ({0} points left)" },
   "segBrush.commit": { zh: "✏️ 分区笔 face={0} → label={1}", en: "✏️ Segment brush face={0} → label={1}" },
-  "brush.sizeStatus": { zh: "笔刷半径 {0}mm（Ctrl+滚轮）", en: "Brush radius {0}mm (Ctrl+Wheel)" },
+  "brush.sizeStatus": { zh: `笔刷半径 {0}mm（${shortcutLabel("brushResize")}+滚轮）`, en: `Brush radius {0}mm (${shortcutLabel("brushResize")}+Wheel)` },
 
   // StatusBar
   "status.tool": { zh: "工具", en: "Tool" },
@@ -327,7 +325,7 @@ const dict: Record<string, Record<Lang, string>> = {
   "debugLog.title": { zh: "🐞 调试日志（{0} 条）", en: "🐞 Debug log ({0} entries)" },
   "debugLog.clear": { zh: "清空", en: "Clear" },
   "debugLog.empty": { zh: "暂无日志", en: "No logs yet" },
-  "debugLog.openTitle": { zh: "调试日志 (Ctrl+Shift+L)", en: "Debug log (Ctrl+Shift+L)" },
+  "debugLog.openTitle": { zh: `调试日志 (${shortcutLabel("debugLog")})`, en: `Debug log (${shortcutLabel("debugLog")})` },
 
   // Debug HUD (bottom-left paint-diagnostics overlay)
   "debugHud.collapse": { zh: "收起诊断信息", en: "Collapse diagnostics" },
@@ -339,6 +337,19 @@ const dict: Record<string, Record<Lang, string>> = {
   // Theme (iteration 20)
   "theme.toggle": { zh: "切换深浅色", en: "Toggle theme" },
   // Preferences dialog (developer mode / experimental features)
+  "prefs.motion": { zh: "界面动效", en: "Interface motion" },
+  "prefs.motion.full": { zh: "完整", en: "Full" },
+  "prefs.motion.reduced": { zh: "轻柔", en: "Reduced" },
+  "prefs.motion.off": { zh: "关闭", en: "Off" },
+  "prefs.motionHelp.full": { zh: "工具和面板随操作舒展、回落。开启系统“减少动态效果”后自动切换为轻柔。", en: "Tools and panels settle into place. Uses reduced motion when your system requests it." },
+  "prefs.motionHelp.reduced": { zh: "保留短暂淡入，省去位移与回弹。", en: "Use brief fades, with no movement or bounce." },
+  "prefs.motionHelp.off": { zh: "工具、面板与视角切换直接到位，进度仍以文字或数值显示。", en: "Tools, panels and preset views change instantly. Progress remains visible." },
+  "prefs.guidance": { zh: "使用引导", en: "Guidance" },
+  "prefs.workflows": { zh: "操作提示", en: "Workflow tips" },
+  "prefs.workflowsHint": { zh: "初次使用时介绍上色流程，随后按当前操作给出提示。", en: "Show a first-use walkthrough and occasional tips as you work." },
+  "prefs.toolTips": { zh: "工具栏说明", en: "Tool descriptions" },
+  "prefs.toolTipsHint": { zh: "悬停或用键盘聚焦工具时，显示用法和快捷键。", en: "Show instructions and shortcuts when you hover or focus a tool." },
+  "prefs.replay": { zh: "重看上色引导", en: "Replay walkthrough" },
   "prefs.title": { zh: "偏好设置", en: "Preferences" },
   "prefs.close": { zh: "关闭偏好设置", en: "Close preferences" },
   "prefs.done": { zh: "完成", en: "Done" },
@@ -481,7 +492,7 @@ const dict: Record<string, Record<Lang, string>> = {
   "replace.guardSame": { zh: "来源与目标颜色相同", en: "Source and target colours are identical" },
   "replace.guardDefault": { zh: "不能以未上色的默认灰作为来源（会重刷所有未涂装的面）", en: "The unpainted default grey cannot be a source (it would repaint every untouched face)" },
   "replace.apply": { zh: "应用", en: "Apply" },
-  "replace.done": { zh: "已替换 {0} 面 · {1} 个区域：{2} → {3}（Ctrl+Z 可一步撤销）", en: "Replaced {0} faces · {1} region(s): {2} → {3} (one Ctrl+Z undoes it)" },
+  "replace.done": { zh: `已替换 {0} 面 · {1} 个区域：{2} → {3}（${shortcutLabel("undo")} 可一步撤销）`, en: `Replaced {0} faces · {1} region(s): {2} → {3} (one ${shortcutLabel("undo")} undoes it)` },
   "replace.failed": { zh: "替换失败：{0}", en: "Replace failed: {0}" },
 
   // Exit confirmation (issue #7)
@@ -519,7 +530,7 @@ const dict: Record<string, Record<Lang, string>> = {
   "menu.view": { zh: "视图", en: "View" },
   "menu.help": { zh: "帮助", en: "Help" },
   "menu.import": { zh: "导入模型…", en: "Import Model…" },
-  "menu.save": { zh: "保存 (⌘S)", en: "Save (⌘S)" },
+  "menu.save": { zh: "保存", en: "Save" },
   "menu.saveAs": { zh: "另存为 3MF…", en: "Save As 3MF…" },
   "status.multiPlateSaveBlocked": { zh: "当前只载入第一盘，无法覆盖多盘工程；请另存当前盘到新文件", en: "Only the first plate is loaded; use Save As to save this plate to a new file without overwriting the multi-plate project" },
   "tabs.plates": { zh: "打印盘", en: "Print plates" },
@@ -542,7 +553,7 @@ const dict: Record<string, Record<Lang, string>> = {
   "menu.themeToLight": { zh: "切换到浅色主题", en: "Switch to light theme" },
   "menu.themeToDark": { zh: "切换到深色主题", en: "Switch to dark theme" },
   "menu.historyPanel": { zh: "历史记录", en: "History panel" },
-  "menu.debugLog": { zh: "调试日志 (Ctrl+Shift+L)", en: "Debug log (Ctrl+Shift+L)" },
+  "menu.debugLog": { zh: "调试日志", en: "Debug log" },
   // History panel (issue #22)
   "history.title": { zh: "历史记录", en: "History" },
   "history.header": { zh: "第 {0} / {1} 步 · {2}", en: "Step {0} / {1} · {2}" },
@@ -560,6 +571,8 @@ const dict: Record<string, Record<Lang, string>> = {
   "history.faces": { zh: "{0} 面", en: "{0} faces" },
   "history.empty": { zh: "暂无操作", en: "No operations yet" },
   "history.jumped": { zh: "跳转到第 {0} 步", en: "Jumped to step {0}" },
+  "history.undone": { zh: "已撤销上一步", en: "Undid last action" },
+  "history.redone": { zh: "已重做上一步", en: "Redid last action" },
   "history.jumpFailed": { zh: "跳转失败", en: "Jump failed" },
   "history.undoHint": { zh: "点击跳回此状态", en: "Click to jump back to this state" },
   "history.redoHint": { zh: "点击重做到此状态", en: "Click to jump forward to this state" },
@@ -610,12 +623,19 @@ const dict: Record<string, Record<Lang, string>> = {
   "update.progressMb": { zh: "已下载 {0} / {1} MB", en: "{0} of {1} MB downloaded" },
   "update.progressBare": { zh: "已下载 {0} MB", en: "{0} MB downloaded" },
   "update.cancel": { zh: "取消", en: "Cancel" },
+  "update.cancelling": { zh: "正在取消更新…", en: "Cancelling update…" },
   "update.downloadComplete": { zh: "下载完成", en: "Download complete" },
   "update.readyBody": {
     zh: "{0} 的安装包已就绪，点击下方按钮将退出应用并自动安装。",
     en: "The installer for {0} is ready — installing exits the app and runs automatically.",
   },
   "update.installNow": { zh: "立即安装并重启", en: "Install and restart" },
+  "update.returnToSave": { zh: "返回保存", en: "Return to save" },
+  "update.returnHint": {
+    zh: "有模型尚未保存。返回工作区会取消本次安装并删除下载的安装包。",
+    en: "Some changes are unsaved. Returning to the workspace cancels installation and removes the downloaded installer.",
+  },
+  "update.discardAndInstall": { zh: "放弃未保存的更改并安装", en: "Discard changes and install" },
   "update.installingTitle": { zh: "正在安装", en: "Installing" },
   "update.installing": {
     zh: "正在退出并安装，完成后应用将自动重启…",
@@ -674,10 +694,10 @@ const dict: Record<string, Record<Lang, string>> = {
   "cmd.fuse.failed": { zh: "融合分区失败：{0}", en: "Fuse failed: {0}" },
 
   // SeedPanel status details (fuse summary / grow prep)
-  "seed.fuseDetail": { zh: "🧩 融合完成：{0} 区（通道 平面{1}/多视角{2}/折痕{3}/眼{4}, 边 {5}/{6} 切, 区大小 min={7} med={8} max={9}）", en: "🧩 Fuse done: {0} regions (channels planar {1}/multiview {2}/dihedral {3}/eye {4}, edges {5}/{6} cut, size min={7} med={8} max={9})" },
-  "seed.resetAllDone": { zh: "✅ 已清空分区（恢复导入时的干净状态）", en: "✅ Regions cleared (back to the freshly-imported clean state)" },
-  "seed.growPrep": { zh: "🌱 准备生长（{0} 个种子（手 {1} + 推 {2} + 眼 {3}），barrier={4}°，optimizer={5}）…", en: "🌱 Growing ({0} seeds (manual {1} + suggested {2} + eye {3}), barrier={4}°, optimizer={5})…" },
-  "seed.growFailedPanel": { zh: "🌱 种子分区失败：{0}", en: "🌱 Seed partition failed: {0}" },
+  "seed.fuseDetail": { zh: "融合完成：{0} 区（通道 平面{1}/多视角{2}/折痕{3}/眼{4}, 边 {5}/{6} 切, 区大小 min={7} med={8} max={9}）", en: "Fuse done: {0} regions (channels planar {1}/multiview {2}/dihedral {3}/eye {4}, edges {5}/{6} cut, size min={7} med={8} max={9})" },
+  "seed.resetAllDone": { zh: "已清空分区（恢复导入时的干净状态）", en: "Regions cleared (back to the freshly-imported clean state)" },
+  "seed.growPrep": { zh: "准备生长（{0} 个种子（手 {1} + 推 {2} + 眼 {3}），barrier={4}°，optimizer={5}）…", en: "Growing ({0} seeds (manual {1} + suggested {2} + eye {3}), barrier={4}°, optimizer={5})…" },
+  "seed.growFailedPanel": { zh: "种子分区失败：{0}", en: "Seed partition failed: {0}" },
 
   // Backend error messages (fuse.rs / seeded.rs / resegment.rs emit stable
   // English error strings; these keys localise them for the status bar).

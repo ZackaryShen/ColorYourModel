@@ -21,9 +21,6 @@ type HistoryScheduler = (action: HistoryAction) => Promise<void>;
 
 let applier: Applier | null = null;
 let scheduler: HistoryScheduler | null = null;
-// Guards the IPC round-trip so a held Ctrl key (auto-repeat keydown) or a
-// double-click can't stack undo/redo commands against the backend.
-let draining = false;
 
 export function setHistoryApplier(fn: Applier | null) {
   applier = fn;
@@ -61,23 +58,21 @@ export interface UndoRedoCommands {
 export function useUndoRedo(cmds: UndoRedoCommands) {
   const canUndo = useAppStore((s) => s.canUndo);
   const canRedo = useAppStore((s) => s.canRedo);
+  const lassoUndo = useAppStore(s => s.activeTool === "lasso" ? s.undoLassoPoint : null);
 
   const run = useCallback(
-    async (fn: () => Promise<HistoryResult | null>) => {
-      if (draining) return;
-      draining = true;
+    async (fn: () => Promise<HistoryResult | null>, status: "history.undone" | "history.redone") => {
       try {
         await queueHistoryAction(async () => {
           const res = await fn();
           applyHistoryResult(res);
+          if (res?.applied && isCurrentTabResult(res)) useAppStore.getState().setStatusMessage(status);
         });
       } catch (e) {
         log.error("useUndoRedo", "history operation failed", { error: String(e) });
-      } finally {
-        draining = false;
       }
     },
-    [cmds.undo, cmds.redo]
+    []
   );
 
   const refresh = useCallback(async () => {
@@ -86,10 +81,11 @@ export function useUndoRedo(cmds: UndoRedoCommands) {
   }, [cmds.historyState]);
 
   return {
-    canUndo,
-    canRedo,
-    undo: () => run(cmds.undo),
-    redo: () => run(cmds.redo),
+    hasLassoDraft: !!lassoUndo,
+    canUndo: !!lassoUndo || canUndo,
+    canRedo: !lassoUndo && canRedo,
+    undo: async () => { if (lassoUndo) lassoUndo(); else await run(cmds.undo, "history.undone"); },
+    redo: async () => { if (!lassoUndo) await run(cmds.redo, "history.redone"); },
     refresh,
   };
 }

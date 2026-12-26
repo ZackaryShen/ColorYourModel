@@ -1,3 +1,5 @@
+import { pendingEdits } from "./utils/pendingEdits";
+import "./workspace.css";
 import { TabBar } from "./components/TabBar";
 import { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -7,8 +9,11 @@ import { projectionViewAxes, Viewport } from "./components/Viewport/Viewport";
 import { Toolbar } from "./components/Toolbar/Toolbar";
 import { ColorPanel } from "./components/ColorPanel/ColorPanel";
 import { SegmentsPanel } from "./components/SegmentsPanel/SegmentsPanel";
+import { SeedPanel } from "./components/SeedPanel";
 import { BrushSettings } from "./components/BrushSettings/BrushSettings";
 import { StatusBar } from "./components/StatusBar/StatusBar";
+import { WorkspaceGuide } from "./components/WorkspaceGuide/WorkspaceGuide";
+import { useWorkspaceMotion } from "./hooks/useWorkspaceMotion";
 import { MenuBar } from "./components/MenuBar";
 import { DebugLogViewer } from "./components/DebugLogViewer";
 import { ExitConfirmDialog } from "./components/ExitConfirmDialog";
@@ -21,13 +26,19 @@ import { UpdateDialog } from "./components/UpdateDialog/UpdateDialog";
 import { useAutoUpdateCheck } from "./hooks/useAutoUpdateCheck";
 import { useDropImport } from "./hooks/useDropImport";
 import { useImportStl } from "./hooks/useImportStl";
+import { RecentFiles } from "./components/Welcome/Welcome";
 import { useTextureImport } from "./hooks/useTextureImport";
 import { TexturePreviewDialog } from "./components/TexturePreview/TexturePreviewDialog";
 import { useAppStore } from "./store/appStore";
 import { useT } from "./i18n";
 
 function App() {
+  useWorkspaceMotion();
+  const [guideReplay, setGuideReplay] = useState(0);
+  const [projectionRequest, setProjectionRequest] = useState(0);
   const activeTabId = useAppStore(s => s.activeTabId);
+  const seedSession = useAppStore(s => s.isLoaded && s.activeTool === "seed" ? s.tabEpoch : null);
+  const viewport = useRef<HTMLDivElement>(null);
   const theme = useAppStore((s) => s.theme);
   const language = useAppStore((s) => s.language);
   // GUI audit 2026-10-02 (B14): the brush controls do nothing without a mesh;
@@ -38,7 +49,7 @@ function App() {
   // The drop shares the 📂 pipeline (importFromPath); a drop that would
   // replace a loaded model first asks, like the exit confirm does.
   const textureImport = useTextureImport();
-  const { importStl, importFromPath, importGeometry, pendingReplacePath, confirmReplace, cancelReplace } =
+  const { importStl, importFromPath, importGeometry, importSample, pendingReplacePath, confirmReplace, cancelReplace } =
     useImportStl(textureImport.open);
   const { dragOver } = useDropImport(importFromPath);
   const [confirmExit, setConfirmExit] = useState(false);
@@ -49,7 +60,9 @@ function App() {
   } | null>(null);
   const projectionOpen = useRef(false);
   const projectionApplying = useRef(false);
-  const openProjection = () => {
+  const openProjection = async () => {
+    const pending = pendingEdits();
+    if (pending) await pending;
     const state = useAppStore.getState();
     if (!state.activeTabId || !state.meshData || state.isLoading || state.importBusy ||
         state.saveBusy || state.pendingImportPath || state.pendingCloseTabId != null) return;
@@ -72,7 +85,8 @@ function App() {
   // theme.css resolve. No FOUC: theme.css is imported in main.tsx at load.
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-  }, [theme]);
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+  }, [theme, language]);
 
   // Issue #7: with a close-requested listener attached, Tauri never
   // auto-closes the window - we must destroy() it ourselves. Re-subscribed on
@@ -82,12 +96,25 @@ function App() {
     let unlisten: (() => void) | null = null;
     getCurrentWindow()
       .onCloseRequested(async (event) => {
-        if (projectionApplying.current || textureImport.isApplying()) {
+        const state = useAppStore.getState();
+        if (state.saveBusy || (state.importBusy && !projectionOpen.current && !textureImport.isOpen()) ||
+            projectionApplying.current || textureImport.isApplying()) {
           event.preventDefault();
           return;
         }
         if (projectionOpen.current) closeProjection();
         if (textureImport.isOpen()) textureImport.cancel();
+        const pending = pendingEdits();
+        if (pending) {
+          event.preventDefault();
+          await pending;
+          if (disposed) return;
+          const latest = useAppStore.getState();
+          if (latest.importBusy || latest.saveBusy) return;
+          if (latest.paintDirty || latest.tabs.some(tab => tab.dirty)) setConfirmExit(true);
+          else await getCurrentWindow().close();
+          return;
+        }
         const { meshData, paintDirty, tabs } = useAppStore.getState();
         // Nothing at stake -> fall through to the default close path.
         if (!meshData || !(paintDirty || tabs.some(tab => tab.dirty))) return;
@@ -107,38 +134,53 @@ function App() {
   }, [language]);
 
   return (
-    <div style={styles.root}>
-      {/* Top menu bar (File / View / Help) — conventional desktop entry
-          points alongside the left tool Toolbar. */}
-      <MenuBar onOpenPreferences={() => setPrefsOpen(true)} onImport={importStl} />
-
-      <TabBar />
-
-      {/* Main layout */}
-      <div style={styles.main}>
-        {/* Left toolbar */}
-        <div style={styles.leftPanel}>
-          <Toolbar onImport={importStl} onProjection={openProjection} />
+    <div className="workspace">
+      <MenuBar onOpenPreferences={() => setPrefsOpen(true)} onImport={importStl} documents={<TabBar />} />
+      <main className="workspace-main">
+        <div className="workspace-rail">
+          <Toolbar onProjection={openProjection} projectionRequest={projectionRequest} />
         </div>
-
-        {/* Center viewport */}
-        <div style={styles.viewport}>
-          <Viewport />
-        </div>
-
-        {/* Issue #22: Photoshop-style history panel, docked as an extra
-            column; toggled from 视图 → 历史记录. */}
-        {historyPanelOpen && <HistoryPanel />}
-
-        {/* Right panel */}
-        <div style={styles.rightPanel}>
-          <SegmentsPanel key={`segments-${activeTabId ?? "none"}`} />
+        <div className="workspace-studio">
           {hasMesh && <BrushSettings />}
-          <ColorPanel key={`colors-${activeTabId ?? "none"}`} />
+          <div className="workspace-viewport" ref={viewport}>
+            <Viewport onImport={importStl} onExample={importSample} />
+          </div>
+          <ColorPanel key={activeTabId ?? "empty"} />
         </div>
-      </div>
-
-      {/* Bottom status bar */}
+        <aside className="workspace-inspector">
+          <div className="inspector-tabs" role="tablist" aria-label={t("workspace.inspector")}>
+            {(["regions", "history"] as const).map((tab, index) => {
+              const active = historyPanelOpen === (tab === "history");
+              return (
+                <button key={tab} id={`tab-${tab}`} role="tab"
+                  aria-controls={`panel-${tab}`} aria-selected={active} tabIndex={active ? 0 : -1}
+                  onClick={() => useAppStore.getState().setHistoryPanelOpen(tab === "history")}
+                  onKeyDown={event => {
+                    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                    event.preventDefault();
+                    const next = event.key === "Home" ? 0 : event.key === "End" ? 1 : 1 - index;
+                    useAppStore.getState().setHistoryPanelOpen(next === 1);
+                    document.getElementById(next === 1 ? "tab-history" : "tab-regions")?.focus();
+                  }}>
+                  {t(tab === "regions" ? "segments.title" : "history.title")}
+                </button>
+              );
+            })}
+          </div>
+          <div className="inspector-body" id="panel-regions" role="tabpanel"
+            aria-labelledby="tab-regions" hidden={historyPanelOpen}>
+            <SegmentsPanel key={activeTabId ?? "empty"} />
+            {!hasMesh && <RecentFiles open={importFromPath} />}
+          </div>
+          <div className="inspector-body" id="panel-history" role="tabpanel"
+            aria-labelledby="tab-history" hidden={!historyPanelOpen}>
+            {historyPanelOpen && <HistoryPanel />}
+          </div>
+          {seedSession !== null && <SeedPanel key={`seed-${seedSession}`} viewport={viewport} />}
+          <WorkspaceGuide replayKey={guideReplay} onLocateProjection={() => setProjectionRequest(request => request + 1)}
+            blocked={prefsOpen || confirmExit || dragOver || !!pendingReplacePath || !!projection || !!textureImport.session} />
+        </aside>
+      </main>
       <StatusBar onOpenPreferences={() => setPrefsOpen(true)} />
 
       {/* In-app debug log viewer (iteration 59): release builds can't open
@@ -151,7 +193,10 @@ function App() {
 
       {/* Developer mode: experimental-feature toggles (per-feature checkboxes,
           persisted via cym-prefs). */}
-      {prefsOpen && <PreferencesDialog onClose={() => setPrefsOpen(false)} />}
+      {prefsOpen && <PreferencesDialog onClose={() => setPrefsOpen(false)} onReplayGuide={() => {
+        setPrefsOpen(false);
+        setGuideReplay(n => n + 1);
+      }} />}
 
       {/* P0 2026-10-12: import failures (broken or unsupported STL / 3MF)
           surface as a modal instead of only a status-bar line. */}
@@ -185,43 +230,5 @@ function App() {
     </div>
   );
 }
-
-const styles: Record<string, React.CSSProperties> = {
-  root: {
-    display: "flex",
-    flexDirection: "column",
-    height: "100vh",
-    width: "100vw",
-    overflow: "hidden",
-    background: "var(--bg-root, #1e1e1e)",
-    color: "var(--text-1, #eeeeee)",
-    fontFamily:
-      '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-  },
-  main: {
-    display: "flex",
-    flex: 1,
-    overflow: "hidden",
-  },
-  leftPanel: {
-    display: "flex",
-    padding: 8,
-    overflowY: "auto",
-  },
-  viewport: {
-    flex: 1,
-    position: "relative",
-    overflow: "hidden",
-  },
-  rightPanel: {
-    width: 300,
-    flexShrink: 0,
-    padding: 8,
-    display: "flex",
-    flexDirection: "column",
-    gap: 8,
-    overflowY: "auto",
-  },
-};
 
 export default App;

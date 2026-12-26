@@ -1,0 +1,32 @@
+.options-popover {
+  position: absolute;
+  z-index: 55;
+  inset: calc(100% + 4px) 8px auto auto;
+  box-sizing: border-box;
+  width: min(340px, calc(100% - 16px));
+  max-height: min(calc(100vh - 190px), 500px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--text-1);
+  box-shadow: 0 6px 24px var(--shadow);
+  font-size: 12px;
+  text-align: start;
+  white-space: normal;
+}
+.options-popover.opens-above { inset: auto 8px calc(100% + 4px) auto; }
+.options-popover > header {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  position: sticky; top: -12px; z-index: 2; margin: -12px -12px 0; padding: 12px 12px 8px;
+  background: var(--bg-panel);
+}
+.options-popover { scroll-padding-block-start: 44px; scrollbar-width: thin; }
+.options-popover > header > button {
+  display: grid; place-items: center; width: 25px; height: 25px; padding: 0;
+  font-family: inherit; font-size: 17px; line-height: 1; border: 1px solid var(--border); border-radius: 4px;
+  color: var(--text-2); background: var(--bg-elevated); cursor: pointer;
+}
+.options-popover :focus-visible { outline: 2px solid var(--accent-text); outline-offset: 1px; }

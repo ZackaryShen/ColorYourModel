@@ -1,23 +1,8 @@
 use super::visibility::intersects_rectangle;
-use super::{check_cancelled, corners, Face, Frame, Point, ProjectionInput, Sampler, Visibility};
+use super::{check_cancelled, corners, Frame, Point, ProjectionInput, Sampler, Visibility};
+use crate::mesh::subdivision::{edges, Edge, Refined};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-
-pub(super) struct Refined {
-    pub vertices: Vec<[f32; 3]>,
-    pub faces: Vec<Face>,
-    pub parents: Vec<u32>,
-    pub previous_face_count: Option<usize>,
-    pub warning: Option<String>,
-}
-type Edge = (u32, u32);
-fn edges([a, b, c]: Face) -> [Edge; 3] {
-    [
-        (a.min(b), a.max(b)),
-        (b.min(c), b.max(c)),
-        (c.min(a), c.max(a)),
-    ]
-}
 
 fn needs_split(
     tri: [Point; 3],
@@ -151,13 +136,7 @@ pub(super) fn refine(
     budget: usize,
     cancelled: &AtomicBool,
 ) -> Result<Refined, String> {
-    let mut mesh = Refined {
-        vertices: input.vertices.to_vec(),
-        faces: input.faces.to_vec(),
-        parents: (0..input.faces.len() as u32).collect(),
-        previous_face_count: None,
-        warning: None,
-    };
+    let mut mesh = Refined::new(input.vertices, input.faces);
     loop {
         let mut midpoints: HashMap<Edge, Option<u32>> = HashMap::new();
         let mut whole_candidates = Vec::new();
@@ -189,17 +168,7 @@ pub(super) fn refine(
             break;
         }
         // Count red splits and all neighbour transitions before writing geometry.
-        let mut next_count = mesh.faces.len()
-            + mesh
-                .faces
-                .iter()
-                .map(|&face| {
-                    edges(face)
-                        .iter()
-                        .filter(|e| midpoints.contains_key(e))
-                        .count()
-                })
-                .sum::<usize>();
+        let mut next_count = mesh.next_count(&midpoints);
         let at_budget = next_count > budget;
         if at_budget {
             if visibility.is_none() {
@@ -218,75 +187,13 @@ pub(super) fn refine(
                 break;
             }
         }
-        let mut next_faces = Vec::with_capacity(next_count);
-        let mut next_parents = Vec::with_capacity(next_count);
-        let old_vertex_count = mesh.vertices.len();
-        for (&face, &parent) in mesh.faces.iter().zip(&mesh.parents) {
-            check_cancelled(cancelled)?;
-            let mids = edges(face).map(|edge| {
-                midpoints.get_mut(&edge).map(|id| {
-                    *id.get_or_insert_with(|| {
-                        let a = mesh.vertices[edge.0 as usize];
-                        let b = mesh.vertices[edge.1 as usize];
-                        let midpoint = std::array::from_fn(|axis| {
-                            ((f64::from(a[axis]) + f64::from(b[axis])) * 0.5) as f32
-                        });
-                        let id = mesh.vertices.len() as u32;
-                        mesh.vertices.push(midpoint);
-                        id
-                    })
-                })
-            });
-            let first_child = next_faces.len();
-            split(face, mids, &mut next_faces);
-            let children = &next_faces[first_child..];
-            if children.len() > 1 {
-                let normal = |f: Face| {
-                    let [a, b, c] = corners(&mesh.vertices, f);
-                    (b - a).cross(&(c - a))
-                };
-                let original = normal(face);
-                if children.iter().any(|&f| normal(f).dot(&original) <= 0.) {
-                    mesh.vertices.truncate(old_vertex_count);
-                    mesh.warning = Some("Stopped subdivision at model coordinate precision".into());
-                    return Ok(mesh);
-                }
-            }
-            next_parents.resize(next_faces.len(), parent);
+        if !mesh.subdivide(midpoints, next_count, cancelled)? {
+            mesh.warning = Some("Stopped subdivision at model coordinate precision".into());
+            break;
         }
-        mesh.previous_face_count = Some(mesh.faces.len());
-        mesh.faces = next_faces;
-        mesh.parents = next_parents;
         if at_budget {
             break;
         }
     }
     Ok(mesh)
-}
-
-fn split(face: Face, mids: [Option<u32>; 3], out: &mut Vec<Face>) {
-    let [a, b, c] = face;
-    match mids {
-        [None, None, None] => out.push(face),
-        [Some(ab), Some(bc), Some(ca)] => {
-            out.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]])
-        }
-        // Rotate cyclically to cover all one- and two-edge transition patterns
-        // with the same winding as the parent.
-        _ => {
-            for i in 0..3 {
-                let j = (i + 1) % 3;
-                let k = (i + 2) % 3;
-                let (Some(ab), None) = (mids[i], mids[k]) else {
-                    continue;
-                };
-                let (a, b, c) = (face[i], face[j], face[k]);
-                match mids[j] {
-                    None => out.extend([[a, ab, c], [ab, b, c]]),
-                    Some(bc) => out.extend([[ab, b, bc], [a, ab, bc], [a, bc, c]]),
-                }
-                break;
-            }
-        }
-    }
 }

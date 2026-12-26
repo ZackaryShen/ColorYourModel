@@ -84,6 +84,7 @@ describe("gradient pointer capture", () => {
   function fixture() {
     const canvas = document.createElement("canvas");
     const committed: unknown[] = [];
+    const endings: string[] = [];
     const previewRadii: (number | undefined)[] = [];
     let radius = options.radius;
     let current = true;
@@ -97,7 +98,10 @@ describe("gradient pointer capture", () => {
       brushRadius: () => radius,
       start: () => startGradientGesture(PaintTool.Brush, start, { ...options, radius }),
       sample: () => end,
-      preview: gesture => { previewRadii.push(gesture?.radius); },
+      preview: (gesture, reason) => {
+        previewRadii.push(gesture?.radius);
+        if (!gesture) endings.push(reason ?? "commit");
+      },
       commit: job => { committed.push(job); },
       invalidFill: () => {},
     });
@@ -113,8 +117,22 @@ describe("gradient pointer capture", () => {
       radius = value;
       notifyChange?.();
     };
-    return { committed, pointer, dispose, setCurrent, previewRadii, setRadius };
+    return { committed, pointer, dispose, setCurrent, previewRadii, setRadius, endings };
   }
+
+  it("distinguishes discarded previews from a stroke handed to the paint queue", () => {
+    const { committed, pointer, dispose, endings } = fixture();
+    pointer("pointerdown");
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    pointer("pointerdown");
+    pointer("pointercancel");
+    pointer("pointerdown");
+    pointer("pointerup");
+    pointer("lostpointercapture");
+    expect(endings).toEqual(["cancel", "cancel", "commit"]);
+    expect(committed).toHaveLength(1);
+    dispose();
+  });
 
   it("commits on release only, using the initiating pointer", () => {
     const { committed, pointer, dispose } = fixture();

@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
+mod refine;
+
 use nalgebra::Vector3;
 use parry3d::{
     math::{Pose, Vector},
@@ -28,6 +30,20 @@ pub struct GradientHit {
 
 type Point = Vector3<f64>;
 
+use crate::mesh::index_mask::IndexMask;
+use petgraph::visit::EdgeRef;
+
+fn neighbours<'a>(
+    mesh: &'a MeshModel,
+    face: u32,
+    excluded: Option<&'a IndexMask>,
+) -> impl Iterator<Item = u32> + 'a {
+    mesh.face_adjacency
+        .edges(NodeIndex::new(face as usize))
+        .filter(move |edge| !excluded.is_some_and(|mask| mask.contains(edge.id().index() as u32)))
+        .map(|edge| edge.target().index() as u32)
+}
+
 pub fn validate(mesh: &MeshModel, stops: &[[u8; 4]], radius: f32) -> Result<(), String> {
     if mesh.texture_painting {
         return Err("Gradient paint is unavailable on texture projects".into());
@@ -39,6 +55,21 @@ pub fn validate(mesh: &MeshModel, stops: &[[u8; 4]], radius: f32) -> Result<(), 
         return Err("Invalid gradient paint radius".into());
     }
     Ok(())
+}
+
+pub(crate) fn changes(
+    mesh: &MeshModel,
+    face: u32,
+    sample: GradientSample,
+    stops: &[[u8; 4]],
+) -> bool {
+    mesh.gradient_faces.get(&face).is_none_or(|previous| {
+        let candidate = GradientSample {
+            ramp_id: previous.ramp_id,
+            ..sample
+        };
+        candidate != *previous || mesh.gradient_ramp(previous.ramp_id) != Some(stops)
+    })
 }
 
 fn point(coordinates: [f32; 3]) -> Point {
@@ -161,6 +192,7 @@ fn parry_vector(p: Point) -> Vector {
 /// Follow only triangles the centreline actually crosses on the hit surface.
 fn follow_centerline(
     mesh: &MeshModel,
+    excluded: Option<&IndexMask>,
     anchors: [u32; 2],
     span: &BrushSpan,
     radius: f64,
@@ -176,11 +208,7 @@ fn follow_centerline(
         .collect();
     let mut index = 0;
     while let Some(&current) = reached.get(index) {
-        for node in mesh
-            .face_adjacency
-            .neighbors(NodeIndex::new(current as usize))
-        {
-            let face = node.index() as u32;
+        for face in neighbours(mesh, current, excluded) {
             if !visited.insert(face) || !visible(mesh, face) {
                 continue;
             }
@@ -213,15 +241,90 @@ fn follow_centerline(
     Ok(())
 }
 
+pub(crate) struct BrushPatch {
+    pub vertices: Vec<[f32; 3]>,
+    pub replaced: Vec<(u32, [u32; 3])>,
+    pub faces: Vec<[u32; 3]>,
+    pub parents: Vec<u32>,
+}
+
+pub(crate) fn refined_surface(
+    mesh: &MeshModel,
+    hits: &[GradientHit],
+    radius: f32,
+) -> Result<Option<BrushPatch>, String> {
+    let Some((surface, originals)) = refine::refine(mesh, hits, radius)? else {
+        return Ok(None);
+    };
+    let patch = surface.faces;
+    let ids = surface.parents;
+    let global = |face: [u32; 3]| {
+        face.map(|v| {
+            originals
+                .get(v as usize)
+                .copied()
+                .unwrap_or_else(|| (mesh.vertices.len() + v as usize - originals.len()) as u32)
+        })
+    };
+    let mut result = BrushPatch {
+        vertices: Vec::new(),
+        replaced: Vec::new(),
+        faces: Vec::new(),
+        parents: Vec::new(),
+    };
+    let mut start = 0;
+    while start < ids.len() {
+        let parent = ids[start];
+        let mut end = start + 1;
+        while end < ids.len() && ids[end] == parent {
+            end += 1;
+        }
+        if end > start + 1 {
+            let center = point(mesh.face_center(parent));
+            let mut keep = start;
+            let mut best = f64::INFINITY;
+            for i in start..end {
+                let [a, b, c] = patch[i].map(|v| point(surface.vertices[v as usize]));
+                let distance = ((a + b + c) / 3. - center).norm_squared();
+                if distance < best {
+                    keep = i;
+                    best = distance;
+                }
+            }
+            result.replaced.push((parent, global(patch[keep])));
+            for i in start..end {
+                if i != keep {
+                    result.faces.push(global(patch[i]));
+                    result.parents.push(parent);
+                }
+            }
+        }
+        start = end;
+    }
+    result.vertices = surface.vertices[originals.len()..].to_vec();
+    Ok(Some(result))
+}
+
 pub fn brush_samples(
     mesh: &MeshModel,
     hits: &[GradientHit],
     stops: &[[u8; 4]],
     radius: f32,
 ) -> Result<Vec<(u32, GradientSample)>, String> {
+    sample_staged_brush(mesh, hits, stops, radius, None)
+}
+
+pub(crate) fn sample_staged_brush(
+    mesh: &MeshModel,
+    hits: &[GradientHit],
+    stops: &[[u8; 4]],
+    radius: f32,
+    excluded: Option<&IndexMask>,
+) -> Result<Vec<(u32, GradientSample)>, String> {
     if hits.is_empty() || hits.len() > MAX_POINTS {
         return Err("Invalid number of gradient brush points".into());
     }
+    let mut stroke = refine::Stroke::new(mesh, hits, radius.into())?;
     let hits: Vec<_> = hits
         .iter()
         .map(|&hit| hit_point(mesh, hit).map(|point| (hit.face_id, point)))
@@ -246,33 +349,16 @@ pub fn brush_samples(
             path_distance,
         };
         if segment_length > 0.0 || query_count == 0 {
-            // Query an enclosing sphere for each short capsule, then check
-            // the exact point-to-segment distance for a gap-free stroke.
             let subdivisions = (segment_length / (2.0 * radius)).ceil().max(1.0) as usize;
             if subdivisions > MAX_QUERY_COUNT - query_count {
                 return Err("Gradient brush stroke is too long for this radius".into());
             }
             query_count += subdivisions;
-            let query_radius = (radius + segment_length / (2.0 * subdivisions as f64)) as f32;
-            for division in 0..subdivisions {
-                check_budget(&mut candidate_checks, mesh.face_radius_scan_cost())?;
-                let center = start + direction * ((division as f64 + 0.5) / subdivisions as f64);
-                let faces = mesh.faces_within_radius(
-                    &[center.x as f32, center.y as f32, center.z as f32],
-                    query_radius,
-                );
-                check_budget(&mut candidate_checks, faces.len())?;
-                for face in faces {
-                    let hit = span.project(point(mesh.face_center(face)));
-                    if hit.distance_squared < radius * radius {
-                        add_candidate(&mut candidates, face, hit);
-                    }
-                }
-            }
         }
         if start_face != face && segment_length > 0.0 {
             follow_centerline(
                 mesh,
+                excluded,
                 [start_face, face],
                 &span,
                 radius,
@@ -291,29 +377,27 @@ pub fn brush_samples(
 
     // Only keep patches connected to a known ray hit by edges within the
     // stroke. A nearby wall or separate mesh shell can share the radius.
+    // Visit a connected centroid once, even if a dense sequence of brush
+    // samples overlaps it. The span BVH gives the exact closest path point.
     let mut reached = Vec::new();
-    let mut take_candidate = |face| {
-        if !visible(mesh, face) {
-            return None;
+    let mut visited = IndexMask::new(mesh.faces.len());
+    let mut pending: Vec<_> = hits.iter().map(|&(id, _)| id).collect();
+    while let Some(face) = pending.pop() {
+        if !visited.insert(face) || !visible(mesh, face) {
+            continue;
         }
-        candidates.remove(&face).map(|hit| {
+        let hit = stroke
+            .closest(point(mesh.face_center(face)))?
+            .or_else(|| candidates.remove(&face));
+        if let Some(hit) = hit {
             let progress = if path_distance > 0.0 {
                 hit.path_distance / path_distance
             } else {
                 0.0
             };
-            (face, sample(stops, progress))
-        })
-    };
-    reached.extend(hits.iter().filter_map(|&(face, _)| take_candidate(face)));
-    let mut index = 0;
-    while let Some(&(face, _)) = reached.get(index) {
-        reached.extend(
-            mesh.face_adjacency
-                .neighbors(NodeIndex::new(face as usize))
-                .filter_map(|node| take_candidate(node.index() as u32)),
-        );
-        index += 1;
+            reached.push((face, sample(stops, progress)));
+            pending.extend(neighbours(mesh, face, excluded));
+        }
     }
     Ok(reached)
 }

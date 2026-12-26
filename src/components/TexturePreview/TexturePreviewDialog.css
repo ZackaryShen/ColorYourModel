@@ -206,12 +206,9 @@
   font-weight: 600;
 }
 .texture-preview-dialog .texture-preview-primary {
-  color: #fff;
-  background: var(--accent-border, #4a6fa5);
+  color: var(--on-accent);
+  background: var(--accent);
   border-color: var(--accent-border, #4a6fa5);
-}
-:root[data-theme="dark"] .texture-preview-dialog .texture-preview-primary {
-  background: var(--accent-strong, #4a6fa5);
 }
 
 @media (max-width: 730px) {

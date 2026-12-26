@@ -421,6 +421,31 @@ impl History {
         self.redo.len()
     }
 
+    /// Apply the stored swaps in traversal order to a bounded colour buffer.
+    /// No mesh, labels, gradient ownership or history entries are duplicated.
+    pub(crate) fn preview_colors(&self, target: usize, live: &[[u8; 4]]) -> Option<Vec<[u8; 4]>> {
+        let current = self.undo_depth();
+        // A hover may copy at most 512 KiB of RGBA and read 1M colour records.
+        if target > current + self.redo_depth() || live.len() > 131_072 {
+            return None;
+        }
+        let mut colors = live.to_vec();
+        let mut remaining = 1_000_000usize;
+        let steps = self
+            .undo
+            .iter()
+            .rev()
+            .take(current.saturating_sub(target))
+            .chain(self.redo.iter().rev().take(target.saturating_sub(current)));
+        for entry in steps {
+            remaining = remaining.checked_sub(entry.colors.len())?;
+            for &(face, rgba) in &entry.colors {
+                *colors.get_mut(face as usize)? = rgba;
+            }
+        }
+        Some(colors)
+    }
+
     /// Panel listing (issue #22): applied entries followed by the redo branch.
     /// `undo_depth()` is the current state's jump index.
     pub fn entries(&self) -> Vec<HistoryEntryInfo> {
@@ -781,14 +806,6 @@ impl History {
             return;
         }
 
-        // Any new operation invalidates the redo branch. Doing it here, in the
-        // one function every mutation funnels through, is the only way to be
-        // sure no future command forgets: a stale redo entry would swap colours
-        // recorded against a timeline that no longer exists, and after a manual
-        // region is undone the next one reuses the same label number, so a stale
-        // `prev_label` would not even be detectably wrong.
-        self.drop_redo();
-
         // Two conditions that should always agree, checked separately on
         // purpose. `open_stroke` is the explicit "a stroke is still accepting
         // appends" flag, which undo/redo clear; the entry's own `stroke_id`
@@ -799,9 +816,8 @@ impl History {
             && stroke_id == self.open_stroke
             && self.undo.back().map(|e| (e.kind, e.stroke_id)) == Some((kind, stroke_id));
 
+        self.begin_edit(stroke_id, coalesce);
         if !coalesce {
-            self.open_stroke = stroke_id;
-            self.open_faces.clear();
             self.push_entry(HistoryEntry {
                 kind,
                 stroke_id,
@@ -957,6 +973,38 @@ impl History {
         }
     }
 
+    /// A complete gradient gesture is already sorted and unique. Transfer the
+    /// two undo vectors directly without a stroke set or a second sample map.
+    pub(super) fn record_gradient(
+        &mut self,
+        colors: Vec<(u32, [u8; 4])>,
+        gradients: Vec<(u32, GradientSample)>,
+        context: GradientContext,
+    ) {
+        debug_assert!(!colors.is_empty() && colors.windows(2).all(|w| w[0].0 < w[1].0));
+        self.begin_edit(None, false);
+        self.push_entry(HistoryEntry {
+            kind: context.kind(),
+            stroke_id: None,
+            colors,
+            labels: Vec::new(),
+            gradients,
+            projection_toggles: Vec::new(),
+            underpaint: None,
+            gradient_context: Some(Box::new(context)),
+        });
+        self.evict();
+    }
+
+    // Only a non-empty edit clears redo. A new stroke also resets deduplication.
+    fn begin_edit(&mut self, stroke: Option<u64>, coalesce: bool) {
+        self.drop_redo();
+        if !coalesce {
+            self.open_stroke = stroke;
+            self.open_faces.clear();
+        }
+    }
+
     fn push_entry(&mut self, entry: HistoryEntry) {
         self.bytes += entry.bytes();
         self.undo.push_back(entry);
@@ -1001,6 +1049,24 @@ mod tests {
 
     fn buffers(n: usize) -> (Vec<[u8; 4]>, Vec<u32>) {
         (vec![[0, 0, 0, 255]; n], vec![0u32; n])
+    }
+
+    #[test]
+    fn history_preview_reads_both_branches_without_moving() {
+        let (mut colors, mut labels) = buffers(2);
+        let mut h = History::new();
+        for i in 1..=4 {
+            h.record(OpKind::Paint, None, &[(0, colors[0])], &[]);
+            colors[0] = [i, 2, 3, 255];
+        }
+        h.jump_to(2, &mut colors, &mut labels).unwrap();
+        assert_eq!(h.preview_colors(0, &colors).unwrap()[0], [0, 0, 0, 255]);
+        assert_eq!(h.preview_colors(4, &colors).unwrap()[0], [4, 2, 3, 255]);
+        assert!(h.preview_colors(5, &colors).is_none());
+        assert_eq!((h.undo_depth(), h.redo_depth()), (2, 2));
+        assert_eq!(colors[0], [2, 2, 3, 255]);
+        h.redo(&mut colors, &mut labels).unwrap();
+        assert_eq!(colors[0], [3, 2, 3, 255]);
     }
 
     /// Paint one face, undo, redo. The entry is used in both directions.

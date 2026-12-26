@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { PreferencesDialog } from "./PreferencesDialog";
 import { useAppStore } from "../../store/appStore";
@@ -16,7 +16,10 @@ describe("PreferencesDialog — experimental-feature toggles", () => {
     } as Partial<ReturnType<typeof useAppStore.getState>>);
   });
 
-  const checkboxes = () => screen.queryAllByRole("checkbox");
+  const checkboxes = () => {
+    fireEvent.click(screen.getByText("实验性功能"));
+    return screen.getAllByRole("checkbox");
+  };
 
   it("renders one unchecked checkbox per registry entry (default all hidden)", () => {
     render(<PreferencesDialog onClose={() => {}} />);
@@ -67,10 +70,22 @@ describe("PreferencesDialog — experimental-feature toggles", () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
     const { container } = render(<PreferencesDialog onClose={onClose} />);
-    // Backdrop = the overlay div itself (first child of the container).
-    await user.click(container.firstChild as Element);
+    fireEvent.click(container.firstChild as Element, { clientX: -1, clientY: -1 });
     expect(onClose).toHaveBeenCalledTimes(1);
     await user.click(screen.getByRole("button", { name: "关闭偏好设置" }));
     expect(onClose).toHaveBeenCalledTimes(2);
   });
+});
+
+it("changes motion and help independently, and replays on demand", async () => {
+  const user = userEvent.setup();
+  const replay = vi.fn();
+  useAppStore.setState({ language: "en", motionLevel: "full", guideEnabled: true, tooltipsEnabled: true });
+  render(<PreferencesDialog onClose={() => {}} onReplayGuide={replay} />);
+  await user.click(screen.getByRole("radio", { name: "Off" }));
+  await user.click(screen.getByRole("switch", { name: /Workflow tips/ }));
+  expect(useAppStore.getState()).toMatchObject({ motionLevel: "off", guideEnabled: false, tooltipsEnabled: true });
+  await user.click(screen.getByRole("button", { name: "Replay walkthrough" }));
+  expect(replay).toHaveBeenCalledOnce();
+  expect(useAppStore.getState().guideEnabled).toBe(false);
 });

@@ -48,11 +48,17 @@ const SDF_MERGE_CREASE_DEG: f32 = 20.0;
 /// when multiple algorithms were chained). Returns the oriented copy; callers
 /// that need it must hold it locally.
 pub(crate) fn oriented_normals(mesh: &MeshModel) -> Vec<[f32; 3]> {
+    orient_faces_while(mesh, mesh.normals.clone(), || false).expect("uninterrupted orientation")
+}
+
+// Poll by visited count, independent of the winding and connectivity of the plate.
+pub(crate) fn orient_faces_while(
+    mesh: &MeshModel,
+    mut oriented: Vec<[f32; 3]>,
+    cancelled: impl Fn() -> bool,
+) -> Option<Vec<[f32; 3]>> {
     let n = mesh.faces.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let mut oriented = mesh.normals.clone();
+    let mut processed = 0;
     let mut visited = vec![false; n];
 
     // Process every connected component (handles disconnected meshes)
@@ -63,6 +69,10 @@ pub(crate) fn oriented_normals(mesh: &MeshModel) -> Vec<[f32; 3]> {
         visited[start] = true;
         let mut stack = vec![start as u32];
         while let Some(cur) = stack.pop() {
+            if processed & 1023 == 0 && cancelled() {
+                return None;
+            }
+            processed += 1;
             let node = petgraph::graph::NodeIndex::new(cur as usize);
             for edge in mesh.face_adjacency.edges(node) {
                 let nb = if edge.source() == node {
@@ -88,7 +98,7 @@ pub(crate) fn oriented_normals(mesh: &MeshModel) -> Vec<[f32; 3]> {
             }
         }
     }
-    oriented
+    Some(oriented)
 }
 
 /// Moller–Trumbore ray/triangle intersection. Returns t>0 if hit.

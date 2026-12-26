@@ -1,3 +1,4 @@
+import { queueHistoryAction } from "../../hooks/useHistory";
 import { isCurrentTabResult } from "../../utils/tabCommand";
 import { useEffect, useState } from "react";
 import { invokeTab as invoke } from "../../utils/tabCommand";
@@ -64,27 +65,29 @@ export function ReplaceColourSection({ used }: { used: UsedColorEntry[] }) {
     const hexFrom = toHex(from).toUpperCase();
     const hexTo = toHex(to).toUpperCase();
     try {
-      const result = await invoke<{
-        updatedFaces: number[];
-        updatedColors: number[][];
-        faces: number;
-        regions: number;
-      }>("replace_face_color", { from, to });
-      if (!isCurrentTabResult(result)) return;
-      // The backend mirrored the guards (defence in depth): a 0-face result
-      // means mirror drift or a no-op — nothing to hand to the GPU bridge,
-      // and no fake "已替换 0 面" success.
-      if (result.faces === 0) {
-        setStatusMessage(t("replace.none", hexFrom));
-        return;
-      }
-      // GPU + faceColors mirror + historyVersion bump all ride the pending
-      // bridge — the used-colours histogram refreshes itself from that.
-      setPendingPaintResult({ faces: result.updatedFaces, colors: result.updatedColors });
-      setStatusMessage(t("replace.done", result.faces, result.regions, hexFrom, hexTo));
-      setFrom(null);
-      setTo(null);
-      setPicking(null);
+      await queueHistoryAction(async () => {
+        const result = await invoke<{
+          updatedFaces: number[];
+          updatedColors: number[][];
+          faces: number;
+          regions: number;
+        }>("replace_face_color", { from, to });
+        if (!isCurrentTabResult(result)) return;
+        // The backend mirrored the guards (defence in depth): a 0-face result
+        // means mirror drift or a no-op — nothing to hand to the GPU bridge,
+        // and no fake "已替换 0 面" success.
+        if (result.faces === 0) {
+          setStatusMessage(t("replace.none", hexFrom));
+          return;
+        }
+        // GPU + faceColors mirror + historyVersion bump all ride the pending
+        // bridge — the used-colours histogram refreshes itself from that.
+        setPendingPaintResult({ faces: result.updatedFaces, colors: result.updatedColors });
+        setStatusMessage(t("replace.done", result.faces, result.regions, hexFrom, hexTo));
+        setFrom(null);
+        setTo(null);
+        setPicking(null);
+      });
     } catch (e) {
       setStatusMessage(t("replace.failed", String(e)));
     } finally {
@@ -286,7 +289,7 @@ const styles: Record<string, React.CSSProperties> = {
     cursor: "pointer",
     border: "1px solid var(--accent-border, #2f6fdb)",
     background: "var(--accent, #3b82f6)",
-    color: "#fff",
+    color: "var(--on-accent)",
     borderRadius: 6,
   },
 };

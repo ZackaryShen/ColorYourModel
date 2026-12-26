@@ -19,7 +19,6 @@ export function DropReplaceDialog({
   return (
     <DialogShell
       onCancel={onCancel}
-      icon="⚠️"
       title={t("drop.replaceTitle")}
       body={t("drop.replaceBody")}
     >
@@ -38,7 +37,7 @@ const styles: Record<string, React.CSSProperties> = {
     padding: "6px 14px",
     border: "1px solid var(--accent-border, #2f6fdb)",
     background: "var(--accent, #3b82f6)",
-    color: "#fff",
+    color: "var(--on-accent)",
     borderRadius: 6,
     cursor: "pointer",
     fontSize: 13,

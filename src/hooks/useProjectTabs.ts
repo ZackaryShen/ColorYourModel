@@ -1,3 +1,4 @@
+import { pendingEdits } from "../utils/pendingEdits";
 import { decodeMeshResponse } from "../utils/meshResponse";
 import { importStatusMessage } from "./useImportStl";
 import { translate } from "../i18nDict";
@@ -28,6 +29,8 @@ export function workspaceDirty() {
 
 export function useProjectTabs() {
   const run = async (command: string, tabId: number) => {
+    const pending = pendingEdits();
+    if (pending) await pending;
     const state = useAppStore.getState();
     if (state.isLoading || state.importBusy || state.saveBusy || state.pendingImportPath || state.pendingCloseTabId != null) return;
     useAppStore.setState({ importBusy: true, loadingKind: "import", importProgress: 0, importStage: translate("tabs.loading", state.language) });
@@ -40,6 +43,8 @@ export function useProjectTabs() {
     switchTab: (tabId: number) => run('switch_tab', tabId),
     closeTab: (tabId: number) => run('close_tab', tabId),
     renameTab: async (tabId: number, name: string) => {
+      const pending = pendingEdits();
+      if (pending) await pending;
       const state = useAppStore.getState();
       if (state.importBusy || state.saveBusy || state.isLoading || state.pendingImportPath || state.pendingCloseTabId != null) return;
       useAppStore.setState({ importBusy: true });

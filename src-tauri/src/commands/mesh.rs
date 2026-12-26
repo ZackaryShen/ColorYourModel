@@ -6,6 +6,68 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{ipc::Response, Emitter, State};
 
+#[derive(serde::Deserialize)]
+pub struct StudioSample {
+    vertices: Vec<[f32; 3]>,
+    faces: Vec<[u32; 3]>,
+    labels: Vec<u32>,
+    colors: Vec<[u8; 4]>,
+}
+
+impl StudioSample {
+    fn into_model(self) -> Result<crate::mesh::model::MeshModel, String> {
+        exchange::validate_geometry(&self.vertices, &self.faces)?;
+        if self.faces.len() > 65_000 || self.vertices.len() > 65_000
+            || self.labels.len() != self.faces.len() || self.colors.len() > 64
+            || self.labels.iter().any(|&id| id as usize >= self.colors.len())
+        {
+            return Err("Invalid studio sample regions".into());
+        }
+        let mut mesh = crate::mesh::model::MeshModel::new();
+        mesh.vertices = self.vertices;
+        mesh.faces = self.faces;
+        mesh.segment_labels = self.labels;
+        mesh.face_colors = mesh.segment_labels.iter().map(|&id| self.colors[id as usize]).collect();
+        mesh.compute_normals();
+        mesh.compute_bbox();
+        mesh.rebuild_segments();
+        crate::mesh::loader::build_mesh_indices(&mut mesh, &|_, _| {});
+        Ok(mesh)
+    }
+}
+
+#[tauri::command]
+pub async fn load_studio_sample(
+    sample: StudioSample,
+    state: State<'_, AppState>,
+    jobs: State<'_, TextureImportJobs>,
+) -> Result<Response, String> {
+    let workspace = Arc::clone(&state.workspace);
+    let jobs = Arc::clone(jobs.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mesh = sample.into_model()?;
+        let mut ws = workspace.lock().map_err(|e| e.to_string())?;
+        let mut jobs = jobs.lock().map_err(|e| e.to_string())?;
+        ws.append(mesh, "Nautilus".into())?;
+        jobs.invalidate();
+        mesh_response(ws.dto()?)
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[test]
+fn studio_sample_rejects_invalid_labels_and_restores_face_colors() {
+    let sample = |label| StudioSample {
+        vertices: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+        faces: vec![[0, 1, 2]],
+        labels: vec![label],
+        colors: vec![[21, 90, 92, 255]],
+    };
+    assert!(sample(1).into_model().is_err());
+    let mesh = sample(0).into_model().unwrap();
+    assert_eq!(mesh.segments[&0].face_count, 1);
+    assert_eq!(mesh.face_colors[0], [21, 90, 92, 255]);
+}
+
 pub struct AppState {
     pub workspace: Arc<Mutex<Workspace>>,
 }

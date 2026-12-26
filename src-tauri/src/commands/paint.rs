@@ -22,6 +22,19 @@ pub struct PaintResult {
     pub has_projection_paint: bool,
 }
 
+// Colour-only IPC. u32::MAX cannot be a valid pre-split face count,
+// so the frontend can distinguish this from a refinement response.
+fn paint_response(result: PaintResult) -> tauri::ipc::Response {
+    let mut bytes = Vec::with_capacity(8 + result.updated_faces.len() * 8);
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    bytes.extend_from_slice(&u32::from(result.has_projection_paint).to_le_bytes());
+    for (face, color) in result.updated_faces.into_iter().zip(result.updated_colors) {
+        bytes.extend_from_slice(&face.to_le_bytes());
+        bytes.extend_from_slice(&color);
+    }
+    tauri::ipc::Response::new(bytes)
+}
+
 /// Turn a list of `(face, colour)` updates into the wire format, after
 /// committing them through the history-recording write path.
 ///
@@ -78,7 +91,7 @@ fn commit_dabs(
     result
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn brush_paint(
     center_face: u32,
     radius: f32,
@@ -88,7 +101,7 @@ pub fn brush_paint(
     stroke_id: Option<u64>,
     tab_id: u64,
     state: State<AppState>,
-) -> Result<PaintResult, String> {
+) -> Result<tauri::ipc::Response, String> {
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
 
@@ -133,17 +146,17 @@ pub fn brush_paint(
 
     let result = commit_dabs(mesh, stroke_id, dabs, color);
     mesh_guard.commit_if(!result.updated_faces.is_empty());
-    Ok(result)
+    Ok(paint_response(result))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn fill_paint(
     face_id: u32,
     color: [u8; 4],
     radius: f32,
     tab_id: u64,
     state: State<AppState>,
-) -> Result<PaintResult, String> {
+) -> Result<tauri::ipc::Response, String> {
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
 
@@ -157,7 +170,7 @@ pub fn fill_paint(
     let hidden = hidden_snapshot(mesh);
     let result = apply_fill(mesh, face_id, color, radius, &hidden);
     mesh_guard.commit_if(!result.updated_faces.is_empty());
-    Ok(result)
+    Ok(paint_response(result))
 }
 
 /// Core of [`fill_paint`] without the Tauri wrapper.
@@ -200,13 +213,7 @@ fn commit_gradient(
     mut updates: Vec<(u32, GradientSample)>,
     context: GradientContext,
 ) -> PaintResult {
-    updates.retain(|(face, sample)| {
-        mesh.gradient_faces.get(face).is_none_or(|previous| {
-            let candidate = GradientSample { ramp_id: previous.ramp_id, ..*sample };
-            candidate != *previous
-                || mesh.gradient_ramp(previous.ramp_id) != Some(context.stops.as_ref())
-        })
-    });
+    updates.retain(|&(face, sample)| gradient::changes(mesh, face, sample, &context.stops));
     updates.sort_unstable_by_key(|&(face, _)| face);
     mesh.apply_gradient(&updates, context);
     let (updated_faces, updated_colors) = updates
@@ -220,6 +227,71 @@ fn commit_gradient(
     }
 }
 
+fn paint_surface_brush(
+    mesh: &mut MeshModel,
+    points: &[GradientHit],
+    stops: &[[u8; 4]],
+    radius: f32,
+) -> Result<(PaintResult, Vec<u32>), String> {
+    let incremental = std::env::var_os("CYM_GRADIENT_REFERENCE").is_none();
+    paint_surface_brush_mode(mesh, points, stops, radius, incremental)
+}
+
+fn paint_surface_brush_mode(
+    mesh: &mut MeshModel,
+    points: &[GradientHit],
+    stops: &[[u8; 4]],
+    radius: f32,
+    incremental: bool,
+) -> Result<(PaintResult, Vec<u32>), String> {
+    gradient::validate(mesh, stops, radius)?;
+    let mut hits = points.to_vec();
+    if let Some(patch) = gradient::refined_surface(mesh, &hits, radius)? {
+        if incremental {
+            let (updates, parents) = mesh.sample_brush_patch(patch, &mut hits, stops, radius)?;
+            return Ok((
+                commit_gradient(
+                    mesh,
+                    updates,
+                    GradientContext {
+                        tool: GradientTool::Brush,
+                        stops: stops.into(),
+                        points: hits.into(),
+                        radius,
+                        whole_region: false,
+                    },
+                ),
+                parents,
+            ));
+        }
+        // Reference mode for differential tests and troubleshooting.
+        let mut surface = crate::mesh::subdivision::Refined::new(&mesh.vertices, &mesh.faces);
+        for (parent, face) in patch.replaced {
+            surface.faces[parent as usize] = face;
+        }
+        surface.vertices.extend(patch.vertices);
+        surface.faces.extend(patch.faces);
+        let parents = patch.parents;
+        surface.parents.extend_from_slice(&parents);
+        let mut candidate = mesh.for_brush(&surface, &mut hits)?;
+        candidate.inherit_brush_indices(mesh, &parents);
+        let result = apply_gradient_brush(&mut candidate, &hits, stops, radius);
+        match result {
+            Ok(result) if !result.updated_faces.is_empty() => {
+                *mesh = candidate;
+                return Ok((result, parents));
+            }
+            other => {
+                // The original data remains intact if the gesture is rejected.
+                mesh.restore_brush_indices();
+                return other.map(|result| (result, Vec::new()));
+            }
+        }
+    }
+    apply_gradient_brush(mesh, points, stops, radius).map(|result| (result, Vec::new()))
+}
+
+// Sample on a fixed topology. Face IDs in the saved gesture refer to this mesh.
 fn apply_gradient_brush(
     mesh: &mut MeshModel,
     points: &[GradientHit],
@@ -241,19 +313,90 @@ fn apply_gradient_brush(
     ))
 }
 
+// Wire layout (little endian) shared with gradientRefinement.ts. The
+// old child keeps its face ID, so unchanged vertices and faces stay in JS.
+fn brush_patch(
+    mesh: &MeshModel,
+    old_vertices: usize,
+    parents: &[u32],
+    result: &PaintResult,
+) -> Result<Vec<u8>, String> {
+    let old_faces = mesh.faces.len() - parents.len();
+    let mut bytes = Vec::with_capacity(
+        20 + 12 * (mesh.vertices.len() - old_vertices)
+            + 28 * parents.len()
+            + 8 * result.updated_faces.len(),
+    );
+    for n in [
+        old_faces,
+        old_vertices,
+        mesh.vertices.len() - old_vertices,
+        parents.len(),
+        result.updated_faces.len(),
+    ] {
+        bytes.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+    for value in mesh.vertices[old_vertices..].iter().flatten() {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    for (i, &parent) in parents.iter().enumerate() {
+        bytes.extend_from_slice(&parent.to_le_bytes());
+        for v in mesh.faces[parent as usize]
+            .into_iter()
+            .chain(mesh.faces[old_faces + i])
+        {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    for (&id, rgba) in result.updated_faces.iter().zip(&result.updated_colors) {
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(rgba);
+    }
+    serde_json::to_writer(
+        &mut bytes,
+        &(
+            mesh.history.gradient_context(),
+            !mesh.projection_faces.is_empty(),
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
 #[tauri::command]
-pub fn gradient_brush_paint(
+pub async fn gradient_brush_paint(
     points: Vec<GradientHit>,
     stops: Vec<[u8; 4]>,
     radius: f32,
     tab_id: u64,
-    state: State<AppState>,
-) -> Result<PaintResult, String> {
-    let mut mesh_guard = state.lock_mesh(tab_id)?;
-    let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
-    let result = apply_gradient_brush(mesh, &points, &stops, radius)?;
-    mesh_guard.commit_if(!result.updated_faces.is_empty());
-    Ok(result)
+    state: State<'_, AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    let workspace = state.workspace.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = AppState { workspace };
+        let mut guard = state.lock_mesh(tab_id)?;
+        let mesh = guard.as_mut().ok_or("No mesh loaded")?;
+        let old_vertices = mesh.vertices.len();
+        let started = std::time::Instant::now();
+        let (result, parents) = paint_surface_brush(mesh, &points, &stops, radius)?;
+        let painted = started.elapsed();
+        let changed = !result.updated_faces.is_empty();
+        let response = if !parents.is_empty() {
+            brush_patch(mesh, old_vertices, &parents, &result).map(tauri::ipc::Response::new)
+        } else {
+            Ok(paint_response(result))
+        };
+        guard.commit_if(changed);
+        log::debug!(
+            "gradient brush points={} added={} paint={painted:?} total={:?}",
+            points.len(),
+            parents.len(),
+            started.elapsed()
+        );
+        response
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn apply_gradient_fill(
@@ -293,7 +436,7 @@ fn apply_gradient_fill(
     ))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn gradient_fill_paint(
     start: GradientHit,
     end: GradientHit,
@@ -302,27 +445,27 @@ pub fn gradient_fill_paint(
     whole_region: bool,
     tab_id: u64,
     state: State<AppState>,
-) -> Result<PaintResult, String> {
+) -> Result<tauri::ipc::Response, String> {
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
     let result = apply_gradient_fill(mesh, start, end, &stops, radius, whole_region)?;
     mesh_guard.commit_if(!result.updated_faces.is_empty());
-    Ok(result)
+    Ok(paint_response(result))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn fill_segment_paint(
     segment_id: u32,
     color: [u8; 4],
     tab_id: u64,
     state: State<AppState>,
-) -> Result<PaintResult, String> {
+) -> Result<tauri::ipc::Response, String> {
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
 
     let result = apply_fill_segment(mesh, segment_id, color);
     mesh_guard.commit_if(!result.updated_faces.is_empty());
-    Ok(result)
+    Ok(paint_response(result))
 }
 
 /// Core of [`fill_segment_paint`] without the Tauri wrapper.
@@ -341,7 +484,7 @@ pub fn apply_fill_segment(
     commit(mesh, None, updates, None)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn spray_paint(
     center_face: u32,
     radius: f32,
@@ -351,7 +494,7 @@ pub fn spray_paint(
     stroke_id: Option<u64>,
     tab_id: u64,
     state: State<AppState>,
-) -> Result<PaintResult, String> {
+) -> Result<tauri::ipc::Response, String> {
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
 
@@ -363,10 +506,10 @@ pub fn spray_paint(
     );
     let result = commit_dabs(mesh, stroke_id, dabs, color);
     mesh_guard.commit_if(!result.updated_faces.is_empty());
-    Ok(result)
+    Ok(paint_response(result))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn smart_brush_paint(
     center_face: u32,
     radius: f32,
@@ -376,24 +519,24 @@ pub fn smart_brush_paint(
     stroke_id: Option<u64>,
     tab_id: u64,
     state: State<AppState>,
-) -> Result<PaintResult, String> {
+) -> Result<tauri::ipc::Response, String> {
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
 
     let dabs = smart_brush_hit(mesh, center_face, radius, strength, &falloff_mode);
     let result = commit_dabs(mesh, stroke_id, dabs, color);
     mesh_guard.commit_if(!result.updated_faces.is_empty());
-    Ok(result)
+    Ok(paint_response(result))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn erase_paint(
     center_face: u32,
     radius: f32,
     stroke_id: Option<u64>,
     tab_id: u64,
     state: State<AppState>,
-) -> Result<PaintResult, String> {
+) -> Result<tauri::ipc::Response, String> {
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
 
@@ -401,7 +544,7 @@ pub fn erase_paint(
     let hits = cull_hidden(mesh, brush_hit(mesh, center_face, radius), &hidden);
     let result = apply_eraser(mesh, stroke_id, hits);
     mesh_guard.commit_if(!result.updated_faces.is_empty());
-    Ok(result)
+    Ok(paint_response(result))
 }
 
 fn apply_eraser(mesh: &mut MeshModel, stroke_id: Option<u64>, hits: Vec<u32>) -> PaintResult {
@@ -549,9 +692,14 @@ pub async fn paint_source_groups(
             .paint_source_groups()
             .into_iter()
             .map(|(source, faces)| PaintSourceGroup::Solid { source, faces })
-            .chain(mesh.gradient_paint_groups().into_iter().map(|(stops, faces)| {
-                PaintSourceGroup::Gradient { stops, faces: faces.len() }
-            }))
+            .chain(
+                mesh.gradient_paint_groups()
+                    .into_iter()
+                    .map(|(stops, faces)| PaintSourceGroup::Gradient {
+                        stops,
+                        faces: faces.len(),
+                    }),
+            )
             .collect())
     })
     .await
@@ -683,7 +831,10 @@ pub fn paint_source_faces(
     let mesh = mesh_guard.as_ref().ok_or("No mesh loaded")?;
     match (source, stops) {
         (Some(source), None) => Ok(mesh.paint_source_faces(source)),
-        (None, Some(stops)) => Ok(mesh.gradient_paint_groups().remove(&stops).unwrap_or_default()),
+        (None, Some(stops)) => Ok(mesh
+            .gradient_paint_groups()
+            .remove(&stops)
+            .unwrap_or_default()),
         _ => Err("Choose one paint source or gradient ramp".into()),
     }
 }
@@ -1511,6 +1662,381 @@ mod gradient_tests {
     }
 
     #[test]
+    #[ignore = "requires CYM_SANJI_3MF (Sanji Diorama Detailed, 1879325 faces)"]
+    fn gradient_sanji_wide_strokes() {
+        let path = std::env::var("CYM_SANJI_3MF").unwrap();
+        let mut mesh = crate::threemf::load_plate(std::path::Path::new(&path), 0, &|_, _| {})
+            .unwrap()
+            .mesh;
+        assert_eq!(mesh.faces.len(), 1_879_325);
+        let stops = [RED, [255, 128, 0, 255], [255, 255, 0, 255]];
+        // Replay local pick IDs on four separate sections of the original mesh.
+        let paths: &[&[u32]] = &[
+            &[
+                744880, 744880, 744871, 744790, 744785, 745491, 744642, 679382, 679355, 679189,
+                679230, 679223, 679801, 678627, 577362, 577025, 583157, 584461, 584468, 584468,
+                584471, 584473, 584474, 584474, 584474, 550604, 550596,
+            ],
+            &[
+                756310, 756097, 756125, 755972, 755965, 711021, 711020, 711020, 711020, 711006,
+                711001, 710994, 711102, 742390, 742393, 742398, 742442, 742453, 742453, 742450,
+                712641, 712633, 712629, 712600, 744618, 712874, 744221, 744235, 744240, 736065,
+                735875, 735863,
+            ],
+            &[
+                200082, 173334, 203628, 316448, 351728, 342224, 342302, 342395, 392479, 418951,
+                442201, 397001, 397204, 464519, 464433, 223763, 481955, 279871, 295108, 234068,
+                311299, 344204, 344193, 362995, 363041, 363041, 363041, 363040, 363040, 336053,
+                317200,
+            ],
+            &[
+                587682, 587681, 558877, 684700, 654121, 623141, 483733, 488052, 471370, 434429,
+                392960, 392644, 392726, 388203,
+            ],
+        ];
+        let expected = [(51249, 242), (32767, 402), (78130, 292), (37890, 498)];
+        for (index, path) in paths.iter().enumerate() {
+            let points: Vec<_> = path.iter().map(|&id| hit(&mesh, id)).collect();
+            let old_vertices = mesh.vertices.len();
+            let start = std::time::Instant::now();
+            let (result, parents) = paint_surface_brush(&mut mesh, &points, &stops, 9.5).unwrap();
+            let bytes = brush_patch(&mesh, old_vertices, &parents, &result)
+                .unwrap()
+                .len();
+            let elapsed = start.elapsed();
+            assert!(bytes < 1_000_000);
+            eprintln!(
+                "stroke={index} paint={elapsed:?} painted={} added={} payload={bytes}",
+                result.updated_faces.len(),
+                parents.len()
+            );
+            assert!(!result.updated_faces.is_empty());
+            assert_eq!((result.updated_faces.len(), parents.len()), expected[index]);
+        }
+    }
+
+    #[test]
+    fn incremental_brush_matches_snapshot_including_undo_and_provenance() {
+        let mut reference = strip();
+        let mut local = strip();
+        for mesh in [&mut reference, &mut local] {
+            mesh.source_material_slots = vec![1; mesh.faces.len()];
+            mesh.projection_faces.insert(1);
+            mesh.hidden_labels.insert(2);
+            mesh.apply_paint(None, &[(0, BLUE), (1, BLUE), (3, RED)]);
+            mesh.apply_segment_paint(Some(8), 2, 100001, RED);
+            mesh.rebuild_segments();
+        }
+        for (face, radius) in [(0, 0.23), (1, 0.12), (0, 0.07), (2, 0.19)] {
+            let points = [hit(&local, face)];
+            let (_, a) =
+                paint_surface_brush_mode(&mut reference, &points, &STOPS, radius, false).unwrap();
+            let (_, b) =
+                paint_surface_brush_mode(&mut local, &points, &STOPS, radius, true).unwrap();
+            assert_eq!(a, b);
+            assert_eq!(local.vertices, reference.vertices);
+            assert_eq!(local.faces, reference.faces);
+            assert_eq!(local.history.to_raw(), reference.history.to_raw());
+            assert_eq!(local.gradient_faces, reference.gradient_faces);
+            assert_eq!(local.face_colors, reference.face_colors);
+            assert_eq!(local.source_material_slots, reference.source_material_slots);
+            assert_eq!(local.projection_faces, reference.projection_faces);
+            assert_eq!(
+                local.face_adjacency.edge_count(),
+                reference.face_adjacency.edge_count()
+            );
+        }
+        let n = local.history.undo_depth();
+        for depth in (0..n).rev().chain(1..=n) {
+            local.seek_edit(depth).unwrap();
+            reference.seek_edit(depth).unwrap();
+            assert_eq!(local.face_colors, reference.face_colors);
+            assert_eq!(local.segment_labels, reference.segment_labels);
+            assert_eq!(local.gradient_faces, reference.gradient_faces);
+            assert_eq!(local.projection_faces, reference.projection_faces);
+        }
+    }
+
+    #[test]
+    fn rejected_incremental_split_keeps_mesh_and_redo_unchanged() {
+        let mut mesh = strip();
+        mesh.history = crate::mesh::history::History::with_limits(8, 512);
+        mesh.apply_paint(None, &[(0, RED)]);
+        mesh.apply_paint(None, &[(1, BLUE)]);
+        mesh.seek_edit(1).unwrap();
+        let before = mesh.projection_snapshot();
+        let history = mesh.history.to_raw();
+        let p = hit(&mesh, 0);
+        assert!(paint_surface_brush_mode(&mut mesh, &[p], &STOPS, 0.1, true).is_err());
+        assert_eq!(mesh.faces, before.faces);
+        assert_eq!(mesh.vertices, before.vertices);
+        assert_eq!(mesh.face_colors, before.face_colors);
+        assert_eq!(mesh.segment_labels, before.segment_labels);
+        assert_eq!(mesh.history.to_raw(), history);
+        assert_eq!(mesh.face_adjacency.node_count(), mesh.faces.len());
+        mesh.seek_edit(2).unwrap();
+        assert_eq!(mesh.face_colors[1], BLUE);
+    }
+
+    #[test]
+    fn sorted_gradient_keeps_previous_ramps_and_discards_redo() {
+        let mut mesh = strip();
+        let context = GradientContext {
+            tool: GradientTool::Brush,
+            stops: STOPS.into(),
+            points: [hit(&mesh, 0)].into(),
+            radius: 0.33,
+            whole_region: false,
+        };
+        let sample = crate::mesh::model::GradientSample {
+            from: RED,
+            to: BLUE,
+            mix: 123,
+            ramp_id: 0,
+        };
+        let other = crate::mesh::model::GradientSample {
+            mix: 40000,
+            ..sample
+        };
+        mesh.apply_gradient(&[(0, sample), (1, sample)], context.clone());
+        let colors = mesh.face_colors.clone();
+        let ramps = mesh.gradient_faces.clone();
+        mesh.apply_gradient(&[(0, other), (2, other)], context.clone());
+        let after = mesh.gradient_faces.clone();
+        mesh.seek_edit(1).unwrap();
+        assert_eq!(mesh.gradient_faces, ramps);
+        assert_eq!(mesh.face_colors, colors);
+        mesh.seek_edit(2).unwrap();
+        assert_eq!(mesh.gradient_faces, after);
+        mesh.seek_edit(1).unwrap();
+        mesh.apply_gradient(&[(3, other)], context);
+        assert_eq!(mesh.history.redo_depth(), 0);
+        assert_eq!(mesh.history.undo_depth(), 2);
+        mesh.seek_edit(0).unwrap();
+        assert!(mesh.gradient_faces.is_empty());
+    }
+
+    #[test]
+    fn smaller_same_colour_dab_preserves_acceleration_indices() {
+        let mut mesh = strip();
+        mesh.compute_normals();
+        let point = hit(&mesh, 0);
+        let (first, _) = paint_surface_brush_mode(&mut mesh, &[point], &STOPS, 1., true).unwrap();
+        assert!(!first.updated_faces.is_empty());
+        let hits = mesh.history.gradient_context().unwrap().points.clone();
+        assert!(gradient::refined_surface(&mesh, &hits, 0.08)
+            .unwrap()
+            .is_some());
+        let before = mesh.history.to_raw();
+        let incidence = mesh.faces_at_vertex(0).to_vec();
+        // Even neighbour order matters on a cycle when orienting normals.
+        let graph = |m: &MeshModel| {
+            let graph = &m.face_adjacency;
+            graph.node_indices().map(|i| graph.neighbors(i).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let edges = graph(&mesh);
+        mesh.normals.reserve_exact(1024);
+        let capacity = mesh.normals.capacity();
+        let count = mesh.faces.len();
+        let (r, parents) = paint_surface_brush_mode(&mut mesh, &hits, &STOPS, 0.08, true).unwrap();
+        assert!(r.updated_faces.is_empty() && parents.is_empty());
+        assert_eq!(mesh.faces.len(), count);
+        assert_eq!(mesh.history.to_raw(), before);
+        assert_eq!(graph(&mesh), edges);
+        assert_eq!(mesh.faces_at_vertex(0), incidence);
+        assert_eq!(
+            mesh.normals.capacity(),
+            capacity,
+            "no-op rebuilt the entire normal buffer"
+        );
+        let (changed, _) =
+            paint_surface_brush_mode(&mut mesh, &hits, &[BLUE, RED], 0.08, true).unwrap();
+        assert!(!changed.updated_faces.is_empty());
+    }
+
+    #[test]
+    fn gradient_brush_respects_half_mm_radius_on_eight_face_model() {
+        let mut mesh = MeshModel::new();
+        mesh.vertices = vec![
+            [30., 0., 30.],
+            [0., 30., 30.],
+            [-30., 0., 30.],
+            [0., -30., 30.],
+            [0., 0., 60.],
+            [0., 0., 0.],
+        ];
+        for i in 0..4 {
+            mesh.faces
+                .extend([[i, (i + 1) % 4, 4], [(i + 1) % 4, i, 5]]);
+        }
+        mesh.segment_labels = vec![21; 8];
+        mesh.rebuild_segments();
+        mesh.init_default_colors();
+        mesh.compute_bbox();
+        mesh.build_kdtree();
+        mesh.build_adjacency();
+        let base = [41, 90, 30, 255];
+        commit(&mut mesh, None, vec![(0, base)], Some(base));
+        let points = [
+            GradientHit {
+                face_id: 0,
+                point: [5., 10., 45.],
+            },
+            GradientHit {
+                face_id: 0,
+                point: [15., 10., 35.],
+            },
+        ];
+        let stops = [
+            RED,
+            [255, 128, 0, 255],
+            [255, 255, 0, 255],
+            [0, 255, 0, 255],
+            [0, 255, 255, 255],
+            BLUE,
+        ];
+        let (result, parents) = paint_surface_brush(&mut mesh, &points, &stops, 0.5).unwrap();
+        assert_eq!(mesh.faces.len(), 8 + parents.len());
+        let start = nalgebra::Vector3::from(points[0].point);
+        let delta = nalgebra::Vector3::from(points[1].point) - start;
+        let mut area = 0.;
+        for &id in &result.updated_faces {
+            let tri =
+                mesh.faces[id as usize].map(|i| nalgebra::Vector3::from(mesh.vertices[i as usize]));
+            for v in tri {
+                let p = v - start;
+                let t = (p.dot(&delta) / delta.norm_squared()).clamp(0., 1.);
+                assert!((p - t * delta).norm() <= 0.56, "paint leaked to {v:?}");
+            }
+            area += (tri[1] - tri[0]).cross(&(tri[2] - tri[0])).norm() * 0.5;
+        }
+        let expected = delta.norm() + std::f32::consts::PI * 0.25;
+        assert!(
+            (area / expected - 1.).abs() < 0.05,
+            "area {area}, expected {expected}"
+        );
+        assert!(stops
+            .windows(2)
+            .all(|pair| mesh.gradient_faces.values().any(|s| [s.from, s.to] == pair)));
+        assert!(mesh.segment_labels.iter().all(|&label| label == 21));
+        assert_eq!(mesh.history.undo_depth(), 2);
+        assert!(mesh.face_adjacency.node_indices().all(|i| mesh
+            .face_adjacency
+            .neighbors(i)
+            .count()
+            == 3));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stroke.3mf");
+        crate::export::threemf::export_3mf(&mesh, &path, None, &|_, _| {}).unwrap();
+        let mut saved = crate::threemf::load_plate(&path, 0, &|_, _| {})
+            .unwrap()
+            .mesh;
+        assert_eq!(saved.face_colors, mesh.face_colors);
+        assert_eq!(saved.gradient_faces, mesh.gradient_faces);
+        saved
+            .history
+            .undo_with_gradients(
+                &mut saved.face_colors,
+                &mut saved.segment_labels,
+                &mut saved.gradient_faces,
+            )
+            .unwrap();
+        assert!(saved.gradient_faces.is_empty());
+        assert!(result
+            .updated_faces
+            .iter()
+            .all(|&id| saved.face_colors[id as usize] == base));
+        saved
+            .history
+            .redo_with_gradients(
+                &mut saved.face_colors,
+                &mut saved.segment_labels,
+                &mut saved.gradient_faces,
+            )
+            .unwrap();
+        assert_eq!(saved.face_colors, mesh.face_colors);
+    }
+
+    #[test]
+    fn gradient_single_dab_does_not_fill_the_picked_triangle() {
+        let mut mesh = strip();
+        let center = hit(&mesh, 0);
+        let (result, _) = paint_surface_brush(&mut mesh, &[center], &STOPS, 0.1).unwrap();
+        assert!(result.updated_faces.len() > 1);
+        for f in result.updated_faces {
+            let distance = distance(&mesh.face_center(f), &center.point);
+            assert!(distance < 0.1);
+        }
+    }
+
+    #[test]
+    fn gradient_incremental_indices_match_rebuild_after_consecutive_splits() {
+        let mut mesh = strip();
+        mesh.compute_normals();
+        mesh.build_vertex_kdtree();
+        let points = [hit(&mesh, 0), hit(&mesh, 7)];
+        paint_surface_brush(&mut mesh, &points, &STOPS, 0.35).unwrap();
+        let next = mesh.history.gradient_context().unwrap().clone();
+        paint_surface_brush(&mut mesh, &next.points, &STOPS, 0.17).unwrap();
+        let mut reference = mesh.projection_snapshot();
+        reference.restore_brush_indices();
+        let neighbours = |m: &MeshModel, id: usize| {
+            let mut row: Vec<_> = m
+                .face_adjacency
+                .neighbors(petgraph::graph::NodeIndex::new(id))
+                .collect();
+            row.sort_unstable();
+            row
+        };
+        assert_eq!(mesh.face_kdtree.size() as usize, mesh.faces.len());
+        assert_eq!(mesh.vertex_kdtree.size() as usize, mesh.vertices.len());
+        for id in 0..mesh.faces.len() {
+            assert_eq!(neighbours(&mesh, id), neighbours(&reference, id));
+            let p = mesh.face_center(id as u32);
+            assert!(mesh.faces_within_radius(&p, 0.001).contains(&(id as u32)));
+        }
+        for p in &mesh.vertices {
+            assert_eq!(mesh.nearest_vertex(p).unwrap().1, 0.);
+        }
+    }
+
+    #[test]
+    fn gradient_brush_crosses_edges_respects_hidden_faces_and_reuses_detail() {
+        let mut mesh = strip();
+        mesh.hidden_labels.insert(2);
+        let points = [
+            GradientHit {
+                face_id: 0,
+                point: [0.3, 0.5, 0.],
+            },
+            GradientHit {
+                face_id: 3,
+                point: [1.95, 0.5, 0.],
+            },
+        ];
+        let (first, _) = paint_surface_brush(&mut mesh, &points, &STOPS, 0.2).unwrap();
+        assert!(first.updated_faces.len() > 4);
+        assert!(first.updated_faces.iter().all(|&f| {
+            let [_, y, z] = mesh.face_center(f);
+            mesh.segment_labels[f as usize] == 1 && z == 0. && (y - 0.5).abs() <= 0.2
+        }));
+        assert_eq!(mesh.face_colors[8], DEFAULT_FACE_COLOR);
+        let context = mesh.history.gradient_context().unwrap().clone();
+        let old_count = mesh.faces.len();
+        let (_, parents) =
+            paint_surface_brush(&mut mesh, &context.points, &[BLUE, RED], 0.2).unwrap();
+        assert!(parents.is_empty());
+        assert_eq!(mesh.faces.len(), old_count);
+        let (narrow, _) = paint_surface_brush(&mut mesh, &context.points, &STOPS, 0.1).unwrap();
+        assert!(narrow
+            .updated_faces
+            .iter()
+            .all(|&f| (mesh.face_center(f)[1] - 0.5).abs() <= 0.1));
+        assert_eq!(mesh.history.undo_depth(), 3);
+        assert!(mesh.hidden_labels.contains(&2));
+    }
+
+    #[test]
     fn gradient_brush_fills_a_sparse_drag_without_painting_another_surface() {
         let mut mesh = strip();
         let points = [hit(&mesh, 0), hit(&mesh, 7)];
@@ -1593,7 +2119,7 @@ mod gradient_tests {
         let start = hit(&mesh, 0);
         let mut off_mesh = hit(&mesh, 2);
         off_mesh.point[2] = 3.0;
-        assert!(apply_gradient_brush(&mut mesh, &[start, off_mesh], &STOPS, 0.6).is_err());
+        assert!(paint_surface_brush(&mut mesh, &[start, off_mesh], &STOPS, 0.6).is_err());
         assert!(apply_gradient_fill(&mut mesh, start, start, &STOPS, 0.6, false).is_err());
         assert_eq!(mesh.history.undo_depth(), 0);
         assert!(mesh.gradient_faces.is_empty());
@@ -1659,7 +2185,10 @@ mod gradient_tests {
             )
             .unwrap();
         assert_eq!(loaded.gradient_faces, gradient);
-        assert_eq!(loaded.gradient_paint_groups()[STOPS.as_slice()].len(), gradient.len());
+        assert_eq!(
+            loaded.gradient_paint_groups()[STOPS.as_slice()].len(),
+            gradient.len()
+        );
         loaded
             .history
             .jump_to_with_gradients(
@@ -1735,7 +2264,10 @@ mod gradient_tests {
 
         let groups = loaded.gradient_paint_groups();
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[&[RED, GREEN, BLUE][..]].len(), loaded.gradient_faces.len());
+        assert_eq!(
+            groups[&[RED, GREEN, BLUE][..]].len(),
+            loaded.gradient_faces.len()
+        );
         let brush = serde_json::to_value(loaded.to_dto()).unwrap();
         assert_eq!(
             brush["gradientContext"],
@@ -1768,8 +2300,10 @@ mod gradient_tests {
             .unwrap();
         let all_groups = loaded.gradient_paint_groups();
         assert_eq!(all_groups[STOPS.as_slice()].len(), fill.updated_faces.len());
-        assert_eq!(all_groups[&[RED, GREEN, BLUE][..]].len(),
-            loaded.gradient_faces.len() - fill.updated_faces.len());
+        assert_eq!(
+            all_groups[&[RED, GREEN, BLUE][..]].len(),
+            loaded.gradient_faces.len() - fill.updated_faces.len()
+        );
         let fill = serde_json::to_value(loaded.to_dto()).unwrap();
         assert_eq!(
             fill["gradientContext"],
@@ -1845,7 +2379,9 @@ mod gradient_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("evicted-gradient.cym.3mf");
         crate::export::threemf::export_3mf(&mesh, &path, None, &|_, _| {}).unwrap();
-        let loaded = crate::threemf::load_plate(&path, 0, &|_, _| {}).unwrap().mesh;
+        let loaded = crate::threemf::load_plate(&path, 0, &|_, _| {})
+            .unwrap()
+            .mesh;
         assert_eq!(loaded.gradient_faces, mesh.gradient_faces);
         assert_eq!(loaded.gradient_paint_groups()[stops.as_slice()].len(), 8);
     }

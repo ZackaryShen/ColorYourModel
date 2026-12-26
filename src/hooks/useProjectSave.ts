@@ -1,3 +1,4 @@
+import { pendingEdits } from "../utils/pendingEdits";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useT } from "../i18n";
 import { useAppStore } from "../store/appStore";
@@ -16,6 +17,8 @@ export function useProjectSave() {
   const setProjectPath = useAppStore((s) => s.setProjectPath);
 
   const write = async (saveAs: boolean) => {
+    const pending = pendingEdits();
+    if (pending) await pending;
     const state = useAppStore.getState();
     if (!state.meshData || state.isLoading || state.importBusy ||
         state.pendingImportPath || state.pendingCloseTabId != null || state.saveBusy || savingProject) return;
@@ -40,6 +43,7 @@ export function useProjectSave() {
       const result = await export3mf(path, undefined, true);
       const actualPath = result.startsWith("Exported to ") ? result.slice(12) : path;
       setProjectPath(actualPath);
+      useAppStore.getState().rememberFile(actualPath);
       setStatusMessage(`${t("status.projectSaved")}: ${actualPath}`);
     } catch (e) {
       log.error("projectSave", "save failed", { path, error: String(e) });

@@ -1,3 +1,4 @@
+import { queueHistoryAction } from "./useHistory";
 import { captureTabOwnership, isCurrentTabOwnership } from "../utils/tabCommand";
 import { useState } from "react";
 import { useAppStore } from "../store/appStore";
@@ -37,12 +38,19 @@ export function useSegmentMerge(): {
     if (anchor === undefined || picked.length < 2 || merging) return;
     const owner = captureTabOwnership();
     setMerging(true);
-    const moved = await mergeSegments(anchor, picked.slice(1));
-    setMerging(false);
-    if (moved === null || !isCurrentTabOwnership(owner)) return;
-    setStatusMessage(t("segments.merged", picked.length, moved));
-    setMergePicked([anchor]);
-    setSelectedSegment(anchor);
+    try {
+      await queueHistoryAction(async () => {
+        const live = useAppStore.getState();
+        if (!isCurrentTabOwnership(owner) || live.isLoading || live.importBusy || live.saveBusy) return;
+        const moved = await mergeSegments(anchor, picked.slice(1));
+        if (moved === null || !isCurrentTabOwnership(owner)) return;
+        setStatusMessage(t("segments.merged", picked.length, moved));
+        setMergePicked([anchor]);
+        setSelectedSegment(anchor);
+      });
+    } finally {
+      setMerging(false);
+    }
   };
 
   const clear = (): void => {

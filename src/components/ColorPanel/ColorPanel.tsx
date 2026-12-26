@@ -1,509 +1,394 @@
-import { listenViewportKeydown } from "../../utils/viewportKeyboard";
-import { isCurrentTabResult } from "../../utils/tabCommand";
-import { useEffect, useRef, useState } from "react";
-import { useAppStore } from "../../store/appStore";
-import { AMS_PALETTE, PaintTool, type UsedColorEntry } from "../../types/mesh";
+import { queueHistoryAction } from "../../hooks/useHistory";
+import { memo, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from "react";
+import { createPortal } from "react-dom";
 import { useT } from "../../i18n";
+import { useAppStore } from "../../store/appStore";
 import { useTauriCommand, type PaintSourceGroup } from "../../hooks/useTauriCommand";
-import { AMS_PALETTE as AMS } from "../../types/mesh";
-import { ReplaceColourSection } from "./ReplaceColourSection";
-import { toHex } from "../../utils/colorFormat";
+import { AMS_PALETTE, PaintTool, type UsedColorEntry } from "../../types/mesh";
+import { captureTabOwnership, isCurrentTabOwnership, isCurrentTabResult } from "../../utils/tabCommand";
+import { gradientRamp, toHex } from "../../utils/colorFormat";
 import { condenseUsedColours } from "../../utils/usedColours";
+import { appendCurrentStop, GradientEditor } from "../BrushSettings/GradientSettings";
+import { isGradientTool, MAX_GRADIENT_STOPS } from "../../utils/gradientPaint";
+import { WorkspaceIcon } from "../WorkspaceIcon";
+import { OptionsPopover } from "./OptionsPopover";
+import { ReplaceColourSection } from "./ReplaceColourSection";
+import { useColorDrag } from "./colorDrag";
+import { ColourPicker } from "./ColourPicker";
+import { parseColour } from "./colourMath";
+import "./colorPanel.css";
+
+type RGBA = UsedColorEntry["color"];
+type Panel = "used" | "manage" | "picker" | "ramp";
+const zhNames: Record<string, string> = {
+  White: "白色", Black: "黑色", Red: "红色", Orange: "橙色", Yellow: "黄色", Green: "绿色",
+  Cyan: "青色", Blue: "蓝色", Purple: "紫色", Pink: "粉色", Brown: "棕色", Gray: "灰色",
+  Silver: "银色", Gold: "金色", "Desert Tan": "沙褐色",
+};
+
+function checkColour(rgb: number[]) {
+  const [red, green, blue] = rgb.map(value => {
+    const channel = value / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  const luminance = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+  return (luminance + 0.05) / 0.05 > 1.05 / (luminance + 0.05) ? "#000" : "#fff";
+}
+
+const AmsSwatches = memo(function AmsSwatches({ selected, onSelect, drag }: {
+  selected: RGBA | null;
+  onSelect: (colour: RGBA) => void;
+  drag?: ReturnType<typeof useColorDrag>["bindings"];
+}) {
+  const t = useT();
+  const zh = useAppStore(s => s.language === "zh");
+  const [focused, setFocused] = useState<number | null>(null);
+  const [hover, setHover] = useState<number | null>(null);
+  const tooltips = useAppStore(s => s.tooltipsEnabled);
+  const filaments = useAppStore(s => s.lastExportSelection?.filamentNames);
+  const canFill = useAppStore(s => !!s.meshData?.segments.length && !s.meshData.texturePainting);
+  const tipId = useId();
+  const pointed = drag ? hover : null;
+  const materials = [...new Set(filaments?.filter(Boolean))].join(zh ? "、" : ", ");
+  const selectedIndex = selected ? AMS_PALETTE.findIndex(entry => toHex(entry.color) === toHex(selected)) : -1;
+  const tabStop = focused ?? Math.max(0, selectedIndex);
+  return <div className="colour-dock__swatches" role="group" aria-label={t("color.amsPalette")}
+    onMouseLeave={() => setHover(null)}
+    onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) { setFocused(null); setHover(null); } }}>
+    {drag && selectedIndex >= 0 && <i aria-hidden="true" className="colour-dock__ring"
+      data-distance={pointed === null ? null : selectedIndex - pointed}
+      style={{ "--selected": selectedIndex } as CSSProperties} />}
+    {AMS_PALETTE.map(({ name, color }, index) => {
+      const hex = toHex(color);
+      const active = index === selectedIndex;
+      const label = zh ? zhNames[name] ?? name : name;
+      const showTip = tooltips && pointed === index;
+      const distance = pointed === null ? null : index - pointed;
+      return <button type="button" key={name} aria-label={label} aria-pressed={active}
+        title={drag ? undefined : `${label} · ${hex.toUpperCase()}`} aria-describedby={showTip ? tipId : undefined}
+        {...drag?.(hex.toUpperCase(), index)}
+        className="colour-dock__swatch" data-distance={distance}
+        style={{ "--pigment": hex, color: active ? checkColour(color) : undefined } as CSSProperties}
+        tabIndex={index === tabStop ? 0 : -1} onFocus={e => {
+          setFocused(index);
+          if (e.currentTarget.matches(":focus-visible")) setHover(index);
+        }}
+        onMouseEnter={e => { if (!e.buttons) setHover(index); }}
+        onMouseDown={() => setHover(null)}
+        onKeyDown={event => {
+          if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+          if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+          event.preventDefault();
+          const direction = event.key === "ArrowRight" ? 1 : -1;
+          const next = (index + direction + AMS_PALETTE.length) % AMS_PALETTE.length;
+          const buttons = event.currentTarget.parentElement?.querySelectorAll("button");
+          buttons?.[next].focus();
+        }}
+        onClick={() => onSelect([...color, 255])}>
+        <i className="colour-dock__pigment" aria-hidden="true">
+          {active && <span><WorkspaceIcon name="check" size={13} /></span>}
+        </i>
+        {showTip && <span id={tipId} role="tooltip" className="colour-dock__tip">
+          <strong>{label} <code>{hex.toUpperCase()}</code></strong>
+          {materials && <span>{zh ? "上次导出耗材" : "Last export"} · {materials}</span>}
+          {canFill && <span>{zh ? "拖到模型分区即可填色" : "Drag to fill a region"}</span>}
+        </span>}
+      </button>;
+    })}
+  </div>;
+});
+
+function CompactColour({ id, zh }: { id: string; zh: boolean }) {
+  const current = useAppStore(s => s.currentColor);
+  const gradient = useAppStore(s => s.gradientEnabled && isGradientTool(s.activeTool) && !s.meshData?.texturePainting);
+  const stops = useAppStore(s => s.gradientStops);
+  const hex = toHex(current).toUpperCase();
+  const count = zh ? `渐变 · ${stops.length} 色` : `Gradient · ${stops.length} stops`;
+  return <>
+    <i className="colour-dock__chip" data-gradient={gradient} aria-hidden="true"
+      style={{ background: gradient ? gradientRamp(stops) : hex }} />
+    <span id={id} className={gradient ? "colour-dock__gradient-name" : "colour-dock__hex"}>
+      <span className="visually-hidden">{zh ? "当前色" : "Current colour"} </span>
+      {gradient ? count : hex}
+    </span>
+  </>;
+}
 
 export function ColorPanel() {
   const t = useT();
-  const currentColor = useAppStore((s) => s.currentColor);
-  const setCurrentColor = useAppStore((s) => s.setCurrentColor);
-  const setUsedColourHover = useAppStore((s) => s.setUsedColourHover);
-  const { usedColors } = useTauriCommand();
-
-  // Issue #23: the colours actually on the model, most faces first. The
-  // refresh rides the same two signals the history panel uses —
-  // meshData (import / labels rewrite) and historyVersion (every recorded
-  // op, undo/redo, jump) — debounced 250 ms because a brush drag bumps the
-  // version per pointermove and the backend pass is O(F).
-  const modelFaceColors = useAppStore((s) => s.meshData?.faceColors);
-  const historyVersion = useAppStore((s) => s.historyVersion);
-  const [used, setUsed] = useState<UsedColorEntry[]>([]);
-  // Issue #29 governance acceptance: paint provenance — the BRUSH colour a
-  // stroke was painted with (not the blended per-face result). Selecting a
-  // group offers a one-click "repaint the whole stroke" replacement.
-  const { paintSourceGroups, replacePaintSource, paintSourceFaces } = useTauriCommand();
-  const setPaintSourceHoverFaces = useAppStore((s) => s.setPaintSourceHoverFaces);
-  const [paintGroups, setPaintGroups] = useState<PaintSourceGroup[]>([]);
-  const hoverRequest = useRef(0);
-  const [selectedSource, setSelectedSource] = useState<[number, number, number, number] | null>(null);
-  const [repaintTo, setRepaintTo] = useState<[number, number, number, number] | null>(null);
-  const [repainting, setRepainting] = useState(false);
-  const setCurrentColorLocal = useAppStore((s) => s.setCurrentColor);
-
+  const zh = useAppStore(s => s.language === "zh");
+  const collapsed = useAppStore(s => s.paletteCollapsed);
+  const setCollapsed = useAppStore(s => s.setPaletteCollapsed);
+  const currentHex = useAppStore(s => toHex(s.currentColor));
+  const [recent, setRecent] = useState<string[]>([]);
+  const lastHex = useRef(currentHex);
   useEffect(() => {
-    let cancelled = false;
-    ++hoverRequest.current;
-    setPaintSourceHoverFaces(null);
-    if (!modelFaceColors) {
-      setPaintGroups([]);
-      setSelectedSource(null);
-      return;
-    }
-    const timer = setTimeout(() => {
-      void paintSourceGroups().then((res) => {
-        if (!cancelled) setPaintGroups(res ?? []);
-      });
-    }, 250);
-    return () => {
-      cancelled = true;
-      ++hoverRequest.current;
-      clearTimeout(timer);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modelFaceColors, historyVersion, setPaintSourceHoverFaces]);
+    const previous = lastHex.current;
+    if (previous === currentHex) return;
+    lastHex.current = currentHex;
+    setRecent(list => [previous, ...list.filter(value => value !== previous && value !== currentHex)].slice(0, 8));
+  }, [currentHex]);
+  const surface = useRef<HTMLSpanElement>(null);
+  const previousSurface = useRef<DOMRect | null>(null);
+  // The viewport gets its final size at once. Only the plate behind the controls morphs.
+  useLayoutEffect(() => {
+    const before = previousSurface.current;
+    previousSurface.current = null;
+    const plate = surface.current;
+    if (!before || !plate || document.documentElement.dataset.motion !== "full") return;
+    const after = plate.getBoundingClientRect();
+    if (!after.width || !after.height) return;
+    plate.style.setProperty("--dock-sx", String(before.width / after.width));
+    plate.style.setProperty("--dock-sy", String(before.height / after.height));
+    plate.style.setProperty("--dock-y", (before.y + before.height / 2 - after.y - after.height / 2) + "px");
+    plate.dataset.morph = "true";
+    const finish = () => { delete plate.dataset.morph; };
+    plate.addEventListener("animationcancel", finish, { once: true });
+    return () => plate.removeEventListener("animationcancel", finish);
+  }, [collapsed]);
 
-  // Esc deselects the paint-source group (before the replace-collapse listener
-  // gets a chance — this one is registered later, so it wins on the same key).
-  useEffect(() => {
-    if (selectedSource === null) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      setSelectedSource(null);
-      setRepaintTo(null);
-      e.stopImmediatePropagation();
-    };
-    return listenViewportKeydown(onKey);
-  }, [selectedSource]);
+  function togglePalette() {
+    if (document.documentElement.dataset.motion === "full") previousSurface.current = surface.current?.getBoundingClientRect() ?? null;
+    setCollapsed(!collapsed);
+  }
 
-  const applyRepaint = async () => {
-    if (!selectedSource || !repaintTo) return;
-    setRepainting(true);
-    const result = await replacePaintSource(selectedSource, repaintTo);
-      if (!isCurrentTabResult(result)) return;
-    setRepainting(false);
-    setPaintSourceHoverFaces(null);
-    if (!result || result.updatedFaces.length === 0) {
-      // The stroke retired (undone / repainted elsewhere) between selection
-      // and apply — say so instead of failing silently (acceptance round 4 #2).
-      useAppStore.getState().setStatusMessage(t("color.repaintNone"));
-      setSelectedSource(null);
-      setRepaintTo(null);
-      return;
-    }
-    // GPU + faceColors mirror + historyVersion bump ride the pending bridge —
-    // without this the backend flips colour while the canvas never does
-    // (acceptance round 4 feedback #2).
-    useAppStore.getState().setPendingPaintResult({
-      faces: result.updatedFaces,
-      colors: result.updatedColors,
-    });
-    useAppStore.getState().setStatusMessage(
-      t("color.replacedSource", result.updatedFaces.length)
-    );
-    setSelectedSource(null);
-    setRepaintTo(null);
-  };
-
-  // Hover highlight for a paint group: fetch the LIVE face set once per
-  // hover (one small IPC) and hand it to the viewport outline.
-  const hoverPaintGroup = async (group: PaintSourceGroup | null) => {
-    const request = ++hoverRequest.current;
-    setPaintSourceHoverFaces(null);
-    if (!group) return;
-    const faces = await paintSourceFaces(group);
-    if (faces === null || request !== hoverRequest.current || !isCurrentTabResult(faces)) return;
-    setPaintSourceHoverFaces(faces);
-  };
-  // Issue #29 acceptance #6: the replace section starts collapsed and Esc
-  // collapses it (dropping its internal picks with the unmount).
-  const [replaceOpen, setReplaceOpen] = useState(false);
-  useEffect(() => {
-    if (!replaceOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      const el = e.target as HTMLElement | null;
-      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) return;
-      setReplaceOpen(false);
-    };
-    return listenViewportKeydown(onKey);
-  }, [replaceOpen]);
-
-  useEffect(() => {
-    // Guards the async round-trip: a slow earlier fetch must never overwrite
-    // the result of a newer one.
-    let cancelled = false;
-    if (!modelFaceColors) {
-      setUsed([]);
-      return;
-    }
-    const timer = setTimeout(() => {
-      void usedColors().then((res) => {
-        if (res && !cancelled) setUsed(condenseUsedColours(res));
-      });
-    }, 250);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-    // usedColors changes identity every render by design; the deps below are
-    // the real triggers.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modelFaceColors, historyVersion]);
-
-  // The section is about colours the USER put on the model — a model with
-  // only the never-painted default grey has nothing to show yet.
-  const showUsed = used.length > 0 && !(used.length === 1 && used[0].isDefault);
-
-  const handleColorChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const hex = e.target.value;
-    const r = parseInt(hex.slice(1, 3), 16);
-    const g = parseInt(hex.slice(3, 5), 16);
-    const b = parseInt(hex.slice(5, 7), 16);
-    setCurrentColor([r, g, b, 255]);
-  };
-
-  const hexColor = toHex(currentColor);
-
-  // Compute perceived brightness for UI contrast (ITU-R BT.709 luma)
-  const luma = (0.2126 * currentColor[0] + 0.7152 * currentColor[1] + 0.0722 * currentColor[2]) / 255;
-  const isDark = luma < 0.25;
+  const contentId = useId();
+  const colourId = useId();
+  const expandLabel = zh ? "展开色板" : "Expand palette";
+  const collapseLabel = zh ? "收起色板" : "Collapse palette";
+  const label = collapsed ? expandLabel : collapseLabel;
 
   return (
-    <div style={styles.container}>
-      <div style={styles.header}>{t("color.title")}</div>
-      <div style={styles.currentRow}>
-        <div
-          style={{
-            ...styles.preview,
-            backgroundColor: hexColor,
-            borderColor: isDark ? "var(--accent, #4a9eff)" : "var(--border, #555555)",
-            borderWidth: isDark ? 2 : 1,
-            boxShadow: isDark ? "0 0 0 1px var(--bg-panel, #2d2d2d) inset" : "none",
-          }}
-          title={`RGB(${currentColor[0]}, ${currentColor[1]}, ${currentColor[2]})`}
-        />
-        <span style={{
-          fontSize: 11,
-          fontFamily: "monospace",
-          color: "var(--text-2, #aaaaaa)",
-          minWidth: 62,
-        }}>
-          {hexColor.toUpperCase()}
-        </span>
-        <input
-          type="color"
-          value={hexColor}
-          onChange={handleColorChange}
-          style={styles.colorInput}
-        />
+    <section className="colour-dock" data-collapsed={collapsed} aria-label={t("color.title")}>
+      <span aria-hidden="true" key={String(collapsed)} className="colour-dock__surface" ref={surface}
+        onAnimationEnd={event => { delete event.currentTarget.dataset.morph; }} />
+      <button type="button" className="colour-dock__disclosure"
+        aria-label={label} title={label} aria-expanded={!collapsed} aria-controls={contentId}
+        aria-describedby={collapsed ? colourId : undefined} onClick={togglePalette}>
+        {collapsed && <>
+          <CompactColour id={colourId} zh={zh} />
+          <span className="colour-dock__expand-label">{expandLabel}</span>
+        </>}
+        <WorkspaceIcon name="chevron" size={14} className="colour-dock__chevron" />
+      </button>
+      <div id={contentId} className="colour-dock__contents" hidden={collapsed}>
+        {!collapsed && <ExpandedPalette recent={recent} />}
       </div>
-
-      <div style={styles.subheader}>{t("color.amsPalette")}</div>
-      <div style={styles.palette}>
-        {AMS_PALETTE.map((entry) => {
-          const hex = `#${entry.color[0].toString(16).padStart(2, "0")}${entry.color[1].toString(16).padStart(2, "0")}${entry.color[2].toString(16).padStart(2, "0")}`;
-          const isActive =
-            currentColor[0] === entry.color[0] &&
-            currentColor[1] === entry.color[1] &&
-            currentColor[2] === entry.color[2];
-          return (
-            <button
-              key={entry.name}
-              title={entry.name}
-              onClick={() =>
-                setCurrentColor([entry.color[0], entry.color[1], entry.color[2], 255])
-              }
-              className="cym-btn"
-              style={{
-                ...styles.swatch,
-                backgroundColor: hex,
-                border: isActive ? "2px solid var(--accent, #4a9eff)" : "1px solid var(--border, #555555)",
-              }}
-            />
-          );
-        })}
-      </div>
-
-      {/* Issue #29 governance: paint provenance — each swatch is the BRUSH
-          colour a stroke was painted with (icon-marked); selecting one offers
-          a one-click repaint of the whole stroke (acceptance round 3, #3). */}
-      {paintGroups.length > 0 && (
-        <>
-          <div style={styles.subheader}>{t("color.paintColours")}</div>
-          <div style={styles.palette}>
-            {paintGroups.map((g) => {
-              if ("stops" in g) {
-                const label = t("color.gradientPaintTooltip",
-                  g.stops.map(stop => toHex(stop).toUpperCase()).join(" → "),
-                  g.faces.toLocaleString());
-                return (
-                  <button
-                    key={`gradient:${g.stops.join(";")}`}
-                    title={label}
-                    aria-label={label}
-                    onMouseEnter={() => void hoverPaintGroup(g)}
-                    onMouseLeave={() => void hoverPaintGroup(null)}
-                    onClick={() => {
-                      const state = useAppStore.getState();
-                      if (state.activeTool !== PaintTool.Fill) state.setActiveTool(PaintTool.Brush);
-                      state.setGradientStops(g.stops);
-                      state.setGradientEnabled(true);
-                      setSelectedSource(null);
-                      setRepaintTo(null);
-                    }}
-                    className="cym-btn"
-                    style={{
-                      ...styles.swatch,
-                      background: `linear-gradient(90deg, ${g.stops.map(toHex).join(", ")})`,
-                    }}
-                  >
-                    🖌
-                  </button>
-                );
-              }
-              const hex = toHex(g.source);
-              const key = `${g.source[0]},${g.source[1]},${g.source[2]},${g.source[3]}`;
-              const isSelected =
-                selectedSource !== null &&
-                selectedSource[0] === g.source[0] &&
-                selectedSource[1] === g.source[1] &&
-                selectedSource[2] === g.source[2] &&
-                selectedSource[3] === g.source[3];
-              return (
-                <button
-                  key={key}
-                  title={t("color.paintTooltip", hex.toUpperCase(), g.faces.toLocaleString())}
-                  onMouseEnter={() => void hoverPaintGroup(g)}
-                  onMouseLeave={() => void hoverPaintGroup(null)}
-                  onClick={() => {
-                    setSelectedSource(isSelected ? null : g.source);
-                    setRepaintTo(null);
-                  }}
-                  className="cym-btn"
-                  style={{
-                    ...styles.swatch,
-                    position: "relative",
-                    backgroundColor: hex,
-                    border: isSelected
-                      ? "2px solid var(--accent, #4a9eff)"
-                      : "1px solid var(--border, #555555)",
-                  }}
-                >
-                  <span
-                    style={{
-                      position: "absolute",
-                      top: -4,
-                      right: -3,
-                      fontSize: 9,
-                      pointerEvents: "none",
-                    }}
-                  >
-                    🖌
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-          {selectedSource && (
-            <div style={styles.replaceBox}>
-              <div style={styles.replaceHint}>{t("color.repaintHint")}</div>
-              <div style={styles.palette}>
-                {AMS.map((entry) => {
-                  const hex = toHex(entry.color);
-                  const isTo =
-                    repaintTo !== null &&
-                    repaintTo[0] === entry.color[0] &&
-                    repaintTo[1] === entry.color[1] &&
-                    repaintTo[2] === entry.color[2];
-                  return (
-                    <button
-                      key={entry.name}
-                      title={entry.name}
-                      onClick={() =>
-                        setRepaintTo([entry.color[0], entry.color[1], entry.color[2], 255])
-                      }
-                      className="cym-btn"
-                      style={{
-                        ...styles.swatch,
-                        backgroundColor: hex,
-                        border: isTo
-                          ? "2px solid var(--accent, #4a9eff)"
-                          : "1px solid var(--border, #555555)",
-                      }}
-                    />
-                  );
-                })}
-              </div>
-              <button
-                className="cym-btn"
-                style={styles.replaceApply}
-                disabled={!repaintTo || repainting}
-                onClick={() => void applyRepaint()}
-              >
-                {repainting ? "…" : t("color.repaintApply")}
-              </button>
-              <div style={styles.replaceNote}>{t("color.repaintNote")}</div>
-            </div>
-          )}
-        </>
-      )}
-
-      {/* Issue #23: the colours actually on the model, click = pick up. */}
-      {showUsed && (
-        <>
-          <div style={styles.subheader}>{t("color.usedColors")}</div>
-          <div style={styles.palette}>
-            {used.map((u) => {
-              const hex = toHex(u.color);
-              const isActive =
-                currentColor[0] === u.color[0] &&
-                currentColor[1] === u.color[1] &&
-                currentColor[2] === u.color[2];
-              const tooltip = u.isDefault
-                ? t("color.usedDefaultTooltip", hex.toUpperCase(), u.faces.toLocaleString(), u.regions)
-                : t("color.usedTooltip", hex.toUpperCase(), u.faces.toLocaleString(), u.regions);
-              return (
-                <button
-                  key={hex}
-                  title={tooltip}
-                  onMouseEnter={() => setUsedColourHover([u.color[0], u.color[1], u.color[2]])}
-                  onMouseLeave={() => setUsedColourHover(null)}
-                  onClick={() => setCurrentColor([u.color[0], u.color[1], u.color[2], 255])}
-                  className="cym-btn"
-                  style={{
-                    ...styles.swatch,
-                    backgroundColor: hex,
-                    border: isActive
-                      ? "2px solid var(--accent, #4a9eff)"
-                      : u.isDefault
-                        ? "1px dashed var(--text-2, #aaaaaa)"
-                        : "1px solid var(--border, #555555)",
-                  }}
-                />
-              );
-            })}
-          </div>
-        </>
-      )}
-
-      {/* Issue #29: colour find & replace — only meaningful once a model is
-          loaded (the used list is empty before that, but replace does not
-          require any USED colour: the model may still be all-default).
-          Acceptance round 2 feedback #6: the section is COLLAPSIBLE and
-          starts collapsed — a picker the user is not using must not be a
-          permanent fixture. Esc or the × collapses it (state inside is
-          dropped, so picks never outlive the collapse). */}
-      {modelFaceColors && (
-        <div>
-          <button
-            className="cym-btn"
-            style={styles.replaceToggle}
-            onClick={() => setReplaceOpen((v) => !v)}
-            title={t("color.replaceToggle")}
-          >
-            {replaceOpen ? "▾" : "▸"} {t("replace.title")}
-            {replaceOpen && (
-              <span
-                role="button"
-                aria-label={t("color.replaceClose")}
-                title={t("color.replaceClose")}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setReplaceOpen(false);
-                }}
-                style={{ marginLeft: 6, opacity: 0.7 }}
-              >
-                ✕
-              </span>
-            )}
-          </button>
-          {replaceOpen && modelFaceColors && (
-            <ReplaceColourSection used={used} />
-          )}
-        </div>
-      )}
-    </div>
+    </section>
   );
 }
 
-const styles: Record<string, React.CSSProperties> = {
-  container: {
-    padding: 10,
-    background: "var(--bg-panel, #2d2d2d)",
-    borderRadius: 8,
-  },
-  header: {
-    color: "var(--text-1, #dddddd)",
-    fontSize: 14,
-    fontWeight: 600,
-    marginBottom: 8,
-  },
-  subheader: {
-    color: "var(--text-2, #aaaaaa)",
-    fontSize: 12,
-    marginTop: 8,
-    marginBottom: 4,
-  },
-  currentRow: {
-    display: "flex",
-    alignItems: "center",
-    gap: 8,
-  },
-  preview: {
-    width: 32,
-    height: 32,
-    borderRadius: 6,
-    border: "1px solid var(--border, #555555)",
-  },
-  colorInput: {
-    width: 40,
-    height: 32,
-    border: "none",
-    padding: 0,
-    cursor: "pointer",
-    background: "transparent",
-  },
-  replaceBox: {
-    marginTop: 6,
-    padding: 6,
-    border: "1px solid var(--border, #555555)",
-    borderRadius: 6,
-  },
-  replaceHint: {
-    fontSize: 11,
-    color: "var(--text-2, #aaaaaa)",
-    marginBottom: 4,
-    lineHeight: 1.5,
-  },
-  replaceApply: {
-    width: "100%",
-    marginTop: 6,
-    padding: "5px 0",
-  },
-  replaceNote: {
-    fontSize: 10,
-    color: "var(--text-3, #777777)",
-    marginTop: 4,
-    lineHeight: 1.5,
-  },
-  replaceToggle: {
-    width: "100%",
-    textAlign: "left",
-    padding: "4px 6px",
-    marginBottom: 4,
-    background: "transparent",
-    color: "var(--text-2, #aaaaaa)",
-    fontSize: 12,
-    border: "1px solid var(--border, #555555)",
-    borderRadius: 6,
-    cursor: "pointer",
-  },
-  palette: {
-    display: "grid",
-    gridTemplateColumns: "repeat(5, 1fr)",
-    gap: 4,
-  },
-  swatch: {
-    width: 28,
-    height: 28,
-    borderRadius: 4,
-    cursor: "pointer",
-  },
-};
+function ExpandedPalette({ recent }: { recent: string[] }) {
+  const t = useT();
+  const zh = useAppStore(s => s.language === "zh");
+  const current = useAppStore(s => s.currentColor);
+  const setCurrent = useAppStore(s => s.setCurrentColor);
+  const setUsedHover = useAppStore(s => s.setUsedColourHover);
+  const setSourceHover = useAppStore(s => s.setPaintSourceHoverFaces);
+  const faceColors = useAppStore(s => s.meshData?.faceColors);
+  const texturePlate = useAppStore(s => Boolean(s.meshData?.texturePainting));
+  const historyVersion = useAppStore(s => s.historyVersion);
+  const { usedColors, paintSourceGroups, replacePaintSource, paintSourceFaces } = useTauriCommand();
+  const [used, setUsed] = useState<UsedColorEntry[]>([]);
+  const [groups, setGroups] = useState<PaintSourceGroup[]>([]);
+  const [panel, setPanel] = useState<Panel | null>(null);
+  const [selected, setSelected] = useState<RGBA | null>(null);
+  const [repaintTo, setRepaintTo] = useState<RGBA | null>(null);
+  const [repainting, setRepainting] = useState(false);
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const hoverRequest = useRef(0);
+  const usedButton = useRef<HTMLButtonElement>(null);
+  const manageButton = useRef<HTMLButtonElement>(null);
+  const pickerButton = useRef<HTMLInputElement>(null);
+  const rampButton = useRef<HTMLButtonElement>(null);
+  const gradient = useAppStore(s => s.gradientEnabled && isGradientTool(s.activeTool) && !s.meshData?.texturePainting);
+  const stops = useAppStore(s => s.gradientStops);
+  const editLabel = zh ? "编辑渐变" : "Edit gradient";
+  const appendLabel = zh ? "在渐变末尾添加当前色" : "Append current colour to gradient";
+  useEffect(() => { if (!gradient && panel === "ramp") setPanel(null); }, [gradient, panel]);
+  const { ghost, bindings } = useColorDrag();
+  const hex = toHex(current);
+  const usedTitle = t("color.usedColors");
+  const manageTitle = zh ? "颜色管理" : "Manage colours";
+  const customLabel = zh ? "自选颜色" : "Custom colour";
+
+  // Keep whole-model colour queries off the painting path.
+  useEffect(() => {
+    if (!faceColors || (panel !== "used" && panel !== "manage")) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      if (panel === "used" || replaceOpen) void usedColors().then(result => {
+        if (active && result && isCurrentTabResult(result)) setUsed(condenseUsedColours(result));
+      });
+      if (panel === "manage") void paintSourceGroups().then(result => {
+        if (active && isCurrentTabResult(result)) setGroups(result);
+      });
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      ++hoverRequest.current;
+      setSourceHover(null);
+      setUsedHover(null);
+    };
+    // The command hooks capture current tab state on invocation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [faceColors, historyVersion, panel, replaceOpen, setSourceHover, setUsedHover]);
+
+  useEffect(() => {
+    setSelected(null);
+    setRepaintTo(null);
+    setReplaceOpen(false);
+    setGroups([]);
+    setUsed([]);
+    if (!faceColors) setPanel(null);
+  }, [faceColors]);
+
+  function openPanel(next: Panel | null) {
+    ++hoverRequest.current;
+    setSourceHover(null);
+    setUsedHover(null);
+    setSelected(null);
+    setRepaintTo(null);
+    setReplaceOpen(false);
+    setPanel(next);
+  }
+
+  async function highlight(group: PaintSourceGroup | null) {
+    const request = ++hoverRequest.current;
+    setSourceHover(null);
+    if (!group) return;
+    const faces = await paintSourceFaces(group);
+    if (faces && request === hoverRequest.current && isCurrentTabResult(faces)) setSourceHover(faces);
+  }
+
+  async function repaint() {
+    if (!selected || !repaintTo || repainting) return;
+    const owner = captureTabOwnership();
+    setRepainting(true);
+    try {
+      await queueHistoryAction(async () => {
+        const result = await replacePaintSource(selected, repaintTo);
+        if (!isCurrentTabOwnership(owner) || !result || !isCurrentTabResult(result)) return;
+        const store = useAppStore.getState();
+        if (result.updatedFaces.length > 0) {
+          store.setPendingPaintResult({ faces: result.updatedFaces, colors: result.updatedColors });
+          store.setStatusMessage(t("color.replacedSource", result.updatedFaces.length));
+        } else {
+          store.setStatusMessage(t("color.repaintNone"));
+        }
+        ++hoverRequest.current;
+        setSourceHover(null);
+        setSelected(null);
+        setRepaintTo(null);
+      });
+    } finally {
+      setRepainting(false);
+    }
+  }
+
+  const showUsed = used.length > 0 && !(used.length === 1 && used[0].isDefault);
+  return (
+    <>
+      {createPortal(<span hidden aria-hidden="true" className="colour-dock__ghost" ref={ghost} />, document.body)}
+      {gradient && <>
+        <button ref={rampButton} type="button" className="colour-dock__ramp"
+          aria-haspopup="dialog" aria-label={editLabel} aria-expanded={panel === "ramp"}
+          title={editLabel} onClick={() => openPanel(panel === "ramp" ? null : "ramp")}>
+          <i style={{background:gradientRamp(stops)}}/>
+          <span>{zh ? "渐变 · " + stops.length + " 色" : stops.length + " stops"}</span>
+        </button>
+        {panel === "ramp" && <OptionsPopover above title={t("gradient.stops")} trigger={rampButton} onClose={() => openPanel(null)}>
+          <GradientEditor/>
+        </OptionsPopover>}
+      </>}
+      <label className="colour-dock__current" title={customLabel}>
+        <input type="color" value={hex} aria-label={customLabel} ref={pickerButton}
+          {...bindings(hex.toUpperCase(), -1)} aria-expanded={panel === "picker"} aria-haspopup="dialog"
+          onClick={e => { e.preventDefault(); openPanel(panel === "picker" ? null : "picker"); }}
+          onChange={e => setCurrent([...parseColour(e.target.value), 255])} />
+        <span className="colour-dock__value"><small>{gradient ? zh ? "单色" : "Solid" : zh ? "当前色" : "Current colour"}</small><b>{hex.toUpperCase()}</b></span>
+        <WorkspaceIcon name="picker" size={13} />
+      </label>
+      {gradient && <button type="button" className="colour-dock__append" disabled={stops.length >= MAX_GRADIENT_STOPS}
+        title={stops.length >= MAX_GRADIENT_STOPS ? (zh ? "已达到节点上限" : "Maximum stops reached") : appendLabel}
+        aria-label={appendLabel} onClick={appendCurrentStop}><WorkspaceIcon name="plus" size={16}/></button>}
+      {panel === "picker" && <OptionsPopover above title={customLabel} trigger={pickerButton} onClose={() => openPanel(null)}>
+        <ColourPicker initial={hex} recent={recent} zh={zh} onApply={rgb => {
+          setCurrent([...rgb, 255]);
+          openPanel(null);
+          pickerButton.current?.focus({ preventScroll: true });
+        }} />
+      </OptionsPopover>}
+      <div className="colour-dock__strip">
+        <span title={t("color.amsPalette")}>AMS</span>
+        <AmsSwatches selected={current} onSelect={setCurrent} drag={bindings} />
+      </div>
+      <div className="colour-dock__actions">
+        <button ref={usedButton} title={usedTitle} aria-label={usedTitle} type="button" disabled={!faceColors} aria-haspopup="dialog" aria-expanded={panel === "used"}
+          onClick={() => openPanel(panel === "used" ? null : "used")}><WorkspaceIcon name="swatches" /><span className="colour-dock__manage-label">{usedTitle}</span></button>
+        <button ref={manageButton} title={manageTitle} aria-label={manageTitle} type="button" disabled={!faceColors} aria-haspopup="dialog" aria-expanded={panel === "manage"}
+          onClick={() => openPanel(panel === "manage" ? null : "manage")}><WorkspaceIcon name="sliders" /><span className="colour-dock__manage-label">{manageTitle}</span></button>
+      </div>
+      {(panel === "used" || panel === "manage") && faceColors && <OptionsPopover above title={panel === "used" ? usedTitle : manageTitle}
+        trigger={panel === "used" ? usedButton : manageButton} onClose={() => openPanel(null)}>
+        {panel === "used" ? (
+          showUsed ? <div className="colour-dock__list">
+            {used.map(entry => {
+              const value = toHex(entry.color);
+              const text = t(entry.isDefault ? "color.usedDefaultTooltip" : "color.usedTooltip", value.toUpperCase(), entry.faces.toLocaleString(), entry.regions);
+              const locate = () => setUsedHover([entry.color[0], entry.color[1], entry.color[2]]);
+              return <button type="button" key={value} title={text} aria-pressed={value === hex}
+                onMouseEnter={locate} onMouseLeave={() => setUsedHover(null)} onFocus={locate} onBlur={() => setUsedHover(null)}
+                onClick={() => setCurrent([entry.color[0], entry.color[1], entry.color[2], 255])}>
+                <i aria-hidden="true" style={{ backgroundColor: value }} />{text}
+              </button>;
+            })}
+          </div> : <p>{zh ? "当前模型还没有已用颜色。" : "This model has no painted colours yet."}</p>
+        ) : <>
+          <h3>{t("color.paintColours")}</h3>
+          {groups.length === 0 && <p>{zh ? "当前模型还没有可复用的笔迹。" : "This model has no reusable strokes yet."}</p>}
+          <div className="colour-dock__list">
+            {groups.map(group => {
+              const gradient = "stops" in group;
+              const colour = gradient ? group.stops.map(toHex).join(" → ") : toHex(group.source);
+              const label = t(gradient ? "color.gradientPaintTooltip" : "color.paintTooltip", colour.toUpperCase(), group.faces.toLocaleString());
+              const active = !gradient && selected !== null && selected.join() === group.source.join();
+              return <button type="button" key={colour} title={gradient && texturePlate ? t("gradient.textureUnavailable") : label}
+                disabled={gradient && texturePlate} aria-label={label} aria-pressed={active}
+                onMouseEnter={() => void highlight(group)} onMouseLeave={() => void highlight(null)}
+                onFocus={() => void highlight(group)} onBlur={() => void highlight(null)}
+                onClick={() => {
+                  if (gradient) {
+                    const store = useAppStore.getState();
+                    if (store.activeTool !== PaintTool.Fill) store.setActiveTool(PaintTool.Brush);
+                    store.setGradientStops(group.stops);
+                    store.setGradientEnabled(true);
+                    openPanel(null);
+                  } else {
+                    setSelected(active ? null : group.source);
+                    setRepaintTo(null);
+                  }
+                }}>
+                <i aria-hidden="true" style={{ background: gradient ? gradientRamp(group.stops) : colour }} />
+                <span>{colour.toUpperCase()}</span><small>{group.faces.toLocaleString()} {zh ? "面" : "faces"}</small>
+              </button>;
+            })}
+          </div>
+          {selected && <div className="colour-dock__repaint">
+            <p>{t("color.repaintHint")}</p>
+            <AmsSwatches selected={repaintTo} onSelect={setRepaintTo} />
+            <button type="button" className="colour-dock__apply" disabled={!repaintTo || repainting} onClick={() => void repaint()}>
+              {repainting ? "…" : t("color.repaintApply")}
+            </button>
+            <small>{t("color.repaintNote")}</small>
+          </div>}
+          <button type="button" className="colour-dock__replace-trigger" aria-expanded={replaceOpen} onClick={() => setReplaceOpen(!replaceOpen)}>
+            {t("replace.title")} <span aria-hidden="true">{replaceOpen ? "▴" : "▾"}</span>
+          </button>
+          {replaceOpen && <ReplaceColourSection used={used} />}
+        </>}
+      </OptionsPopover>}
+    </>
+  );
+}

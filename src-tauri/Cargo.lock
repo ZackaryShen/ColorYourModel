@@ -669,6 +669,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "smallvec",
  "stl_io",
  "tauri",
  "tauri-build",

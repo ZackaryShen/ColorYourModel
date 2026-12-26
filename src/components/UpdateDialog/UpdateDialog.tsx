@@ -1,26 +1,17 @@
-import { useEffect } from "react";
+import { WorkspaceIcon } from "../WorkspaceIcon";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useAppStore } from "../../store/appStore";
-import { useUpdateStore } from "../../store/updateStore";
+import { hasUnsavedWork, restartBusy, useUpdateStore } from "../../store/updateStore";
 import { useT } from "../../i18n";
 import { log } from "../../utils/logger";
+import "./updateDialog.css";
 
 const BYTES_PER_MB = 1048576;
 const mb = (bytes: number) => (bytes / BYTES_PER_MB).toFixed(1);
 
-/**
- * Update-module dialog: one component, one phase per render (idle renders
- * nothing). The download-progress listener lives HERE (not in the store
- * module) so jsdom tests never touch Tauri and events are only subscribed
- * while a download is actually running (REFUTE M9).
- *
- * Esc/overlay dismissal follows the other dialogs, EXCEPT: checking (the
- * result must land somewhere — dismissing would let it pop up unannounced
- * later), downloading (cancel is an explicit button), and installing (the
- * process is leaving; a half-dismissed terminal state is worse than a
- * locked dialog for its ~1s lifetime).
- */
+/** Automatic checks stay in Help. Only a user action opens this dialog. */
 export function UpdateDialog() {
   const t = useT();
   const phase = useUpdateStore((s) => s.phase);
@@ -28,8 +19,9 @@ export function UpdateDialog() {
   const errorReason = useUpdateStore((s) => s.errorReason);
   const errorFrom = useUpdateStore((s) => s.errorFrom);
   const progress = useUpdateStore((s) => s.progress);
-  const paintDirty = useAppStore((s) => s.paintDirty);
-  const hasMesh = useAppStore((s) => s.meshData !== null);
+  const dirty = useAppStore(hasUnsavedWork);
+  const busy = useAppStore(restartBusy);
+  const dialog = useRef<HTMLDialogElement>(null);
 
   const store = useUpdateStore;
 
@@ -51,25 +43,32 @@ export function UpdateDialog() {
     };
   }, [phase, store]);
 
-  // Esc = stay, on the phases where dismissing is safe at all.
-  useEffect(() => {
-    const closable = phase === "available" || phase === "upToDate" || phase === "error";
-    if (!closable) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") store.getState().later();
+  const visible = phase !== "idle" && phase !== "background" && phase !== "notice" && phase !== "cancelling";
+  useLayoutEffect(() => {
+    const node = dialog.current;
+    if (!visible || !node) return;
+    const opener = document.activeElement;
+    if (typeof node.showModal === "function") node.showModal();
+    else node.open = true;
+    return () => {
+      node.close?.();
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({preventScroll:true});
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [phase, store]);
+  }, [visible]);
 
-  if (phase === "idle") return null;
+  // Changing phases can replace every button. Keep Enter away from downloads and restarts.
+  useLayoutEffect(() => {
+    const node = dialog.current;
+    if (node) (node.querySelector<HTMLElement>("[data-safe-focus]") ?? node).focus();
+  }, [phase]);
 
-  const dismissable = phase === "available" || phase === "upToDate" || phase === "error";
+  if (!visible) return null;
+  const dismissable = phase === "checking" || phase === "available" || phase === "upToDate" || phase === "error";
 
   // One line, reused: updating closes the app, unexported paint dies with it.
   const unsavedHint =
-    (phase === "available" || phase === "ready") && paintDirty && hasMesh ? (
-      <div style={styles.warnHint}>⚠️ {t("update.unsavedWorkHint")}</div>
+    (phase === "available" || phase === "ready") && dirty ? (
+      <div style={styles.warnHint}><WorkspaceIcon name="warning" size={20} /> {t("update.unsavedWorkHint")}</div>
     ) : null;
 
   let body: React.ReactNode = null;
@@ -77,7 +76,12 @@ export function UpdateDialog() {
   if (phase === "checking") {
     body = (
       <>
-        <div style={styles.body}>{t("update.checking")}</div>
+        <div role="status" style={styles.body}>{t("update.checking")}</div>
+        <div style={styles.btnRow}>
+          <button className="cym-btn" data-safe-focus style={styles.btnSecondary} onClick={() => store.getState().dismiss()}>
+            {t("update.cancel")}
+          </button>
+        </div>
       </>
     );
   } else if (phase === "upToDate") {
@@ -85,11 +89,16 @@ export function UpdateDialog() {
       <>
         <div style={styles.titleRow}>
           <span style={{ fontSize: 20 }} aria-hidden>
-            ✅
+            <WorkspaceIcon name="status" size={20} />
           </span>
           <span style={styles.title}>{t("update.upToDateTitle")}</span>
         </div>
         <div style={styles.body}>{t("update.upToDateBody", info?.current ?? __APP_VERSION__)}</div>
+        <div style={styles.btnRow}>
+          <button className="cym-btn" data-safe-focus style={styles.btnSecondary} onClick={() => store.getState().dismiss()}>
+            {t("update.close")}
+          </button>
+        </div>
       </>
     );
   } else if (phase === "available" && info) {
@@ -97,7 +106,7 @@ export function UpdateDialog() {
       <>
         <div style={styles.titleRow}>
           <span style={{ fontSize: 20 }} aria-hidden>
-            🎉
+            <WorkspaceIcon name="download" size={20} />
           </span>
           <span style={styles.title}>{t("update.availableTitle", `v${info.latest}`)}</span>
         </div>
@@ -125,7 +134,7 @@ export function UpdateDialog() {
               {t("update.goToRelease")}
             </button>
           )}
-          <button className="cym-btn" style={styles.btnSecondary} onClick={() => store.getState().later()}>
+          <button className="cym-btn" data-safe-focus style={styles.btnSecondary} onClick={() => store.getState().later()}>
             {t("update.later")}
           </button>
         </div>
@@ -145,11 +154,11 @@ export function UpdateDialog() {
       <>
         <div style={styles.titleRow}>
           <span style={{ fontSize: 20 }} aria-hidden>
-            ⬇️
+            <WorkspaceIcon name="download" size={20} />
           </span>
           <span style={styles.title}>{t("update.downloading")}</span>
         </div>
-        <div style={styles.track} role="progressbar" aria-valuenow={Math.round(pct)} aria-valuemin={0} aria-valuemax={100}>
+        <div className="workspace-progress" aria-label={t("update.downloading")} style={styles.track} role="progressbar" aria-valuenow={progress.total > 0 ? Math.round(pct) : undefined} aria-valuemin={0} aria-valuemax={100}>
           <div style={{ ...styles.fill, width: `${pct}%` }} />
         </div>
         <div style={styles.body}>
@@ -169,18 +178,20 @@ export function UpdateDialog() {
       <>
         <div style={styles.titleRow}>
           <span style={{ fontSize: 20 }} aria-hidden>
-            📦
+            <WorkspaceIcon name="display" size={20} />
           </span>
           <span style={styles.title}>{t("update.downloadComplete")}</span>
         </div>
-        <div style={styles.body}>{t("update.readyBody", `v${info.latest}`)}</div>
+        <div style={styles.body}>{t(dirty ? "update.returnHint" : "update.readyBody", `v${info.latest}`)}</div>
         {unsavedHint}
         <div style={styles.btnRow}>
-          <button className="cym-btn" style={styles.btnPrimary} onClick={() => store.getState().installNow()}>
-            {t("update.installNow")}
+          <button key={dirty ? "discard" : "install"} className="cym-btn" disabled={busy}
+            style={dirty ? styles.btnDiscard : styles.btnPrimary} onClick={() => void store.getState().installNow(dirty)}>
+            {t(dirty ? "update.discardAndInstall" : "update.installNow")}
           </button>
-          <button className="cym-btn" style={styles.btnSecondary} onClick={() => store.getState().discardAndClose()}>
-            {t("update.cancel")}
+          <button className="cym-btn" data-safe-focus style={dirty ? styles.btnPrimary : styles.btnSecondary}
+            onClick={() => store.getState().discardAndClose()}>
+            {t(dirty ? "update.returnToSave" : "update.cancel")}
           </button>
         </div>
       </>
@@ -190,7 +201,7 @@ export function UpdateDialog() {
       <>
         <div style={styles.titleRow}>
           <span style={{ fontSize: 20 }} aria-hidden>
-            ⚙️
+            <WorkspaceIcon name="settings" size={20} />
           </span>
           <span style={styles.title}>{t("update.installingTitle")}</span>
         </div>
@@ -202,7 +213,7 @@ export function UpdateDialog() {
       <>
         <div style={styles.titleRow}>
           <span style={{ fontSize: 20 }} aria-hidden>
-            ❌
+            <WorkspaceIcon name="error" size={20} />
           </span>
           <span style={styles.title}>{t("update.failedTitle")}</span>
         </div>
@@ -230,7 +241,7 @@ export function UpdateDialog() {
               {t("update.goToRelease")}
             </button>
           ) : null}
-          <button className="cym-btn" style={styles.btnSecondary} onClick={() => store.getState().dismiss()}>
+          <button className="cym-btn" data-safe-focus style={styles.btnSecondary} onClick={() => store.getState().dismiss()}>
             {t("update.close")}
           </button>
         </div>
@@ -239,43 +250,24 @@ export function UpdateDialog() {
   }
 
   return (
-    <div
-      style={styles.overlay}
-      onClick={dismissable ? () => store.getState().later() : undefined}
-    >
-      <div
-        style={styles.dialog}
-        onClick={(e) => e.stopPropagation()}
-        role={phase === "installing" ? "alertdialog" : "dialog"}
-        aria-modal="true"
-        aria-live={phase === "installing" ? "assertive" : undefined}
-      >
-        {body}
-      </div>
-    </div>
+    <dialog ref={dialog} className="workspace-update" tabIndex={-1}
+      role={phase === "installing" ? "alertdialog" : "dialog"}
+      aria-modal="true" aria-label={t("menu.checkUpdates")}
+      aria-live={phase === "installing" ? "assertive" : undefined}
+      onKeyDown={e => {
+        if (e.key !== "Escape" || e.nativeEvent.isComposing || e.keyCode === 229) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (dismissable) store.getState().later();
+      }}
+      onCancel={e => { e.preventDefault(); if (dismissable) store.getState().later(); }}
+      onClick={e => { if (e.target === e.currentTarget && dismissable) store.getState().later(); }}>
+      <div style={{padding:18}}>{body}</div>
+    </dialog>
   );
 }
 
 const styles: Record<string, React.CSSProperties> = {
-  overlay: {
-    position: "fixed",
-    inset: 0,
-    background: "rgba(0,0,0,0.55)",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    zIndex: 1100,
-  },
-  dialog: {
-    width: 420,
-    background: "var(--bg-panel, #2d2d2d)",
-    border: "1px solid var(--border, #555)",
-    borderRadius: 10,
-    padding: 18,
-    color: "var(--text-1, #eee)",
-    fontFamily: "inherit",
-    boxShadow: "0 8px 32px rgba(0,0,0,0.45)",
-  },
   titleRow: {
     display: "flex",
     alignItems: "center",
@@ -307,10 +299,13 @@ const styles: Record<string, React.CSSProperties> = {
     padding: "8px 10px",
   },
   warnHint: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
     marginTop: 10,
     fontSize: 12,
     lineHeight: 1.5,
-    color: "var(--warning, #e0a94c)",
+    color: "var(--text-1)",
   },
   track: {
     marginTop: 12,
@@ -327,21 +322,27 @@ const styles: Record<string, React.CSSProperties> = {
   },
   btnRow: {
     display: "flex",
+    flexWrap: "wrap",
     justifyContent: "flex-end",
     gap: 8,
     marginTop: 14,
   },
   linkRow: {
     display: "flex",
+    flexWrap: "wrap",
     justifyContent: "flex-end",
     gap: 14,
     marginTop: 10,
+  },
+  btnDiscard: {
+    padding: "6px 12px", background: "transparent", color: "var(--danger-border)",
+    border: "1px solid var(--danger-border)", borderRadius: 6, cursor: "pointer", fontSize: 12,
   },
   btnPrimary: {
     padding: "6px 14px",
     border: "1px solid var(--accent-border, #2b6cb0)",
     background: "var(--accent, #3a5a7a)",
-    color: "#fff",
+    color: "var(--on-accent)",
     borderRadius: 6,
     cursor: "pointer",
     fontSize: 13,

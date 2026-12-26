@@ -1,3 +1,4 @@
+import { pendingEdits } from "../utils/pendingEdits";
 import { open } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { useT } from "../i18n";
@@ -6,7 +7,9 @@ import { useTauriCommand } from "./useTauriCommand";
 import { DROPPABLE_EXTENSIONS } from "../utils/stlDrop";
 import { BLENDER_MESH_FORMATS, NATIVE_MESH_FORMATS } from "../types/modelFormats";
 import { log } from "../utils/logger";
-import type { MeshData } from "../types/mesh";
+import { PaintTool, type MeshData } from "../types/mesh";
+import { decodeMeshResponse } from "../utils/meshResponse";
+import { buildSubmarine, samplePayload } from "../components/Welcome/submarine";
 
 /** The import report fields that decide the status-line message. */
 export type ImportStatusFields = Pick<
@@ -64,6 +67,8 @@ export function useImportStl(openTexture?: (path: string) => void) {
   };
 
   const performImport = async (selected: string, geometryOnly = false) => {
+    const pending = pendingEdits();
+    if (pending) await pending;
     if (blocked()) return;
     useAppStore.setState({ importBusy: true });
     log.info("importStl", `Importing: ${selected}`);
@@ -88,9 +93,10 @@ export function useImportStl(openTexture?: (path: string) => void) {
       // No automatic segmentation on import (removed 2026-08-29): the fuse flow
       // (SeedPanel → 融合生成) builds its own vote channels and wipes existing
       // labels, so per-import compute was dead work. Region generation starts
-      // explicitly from the Seed panel.
+      // explicitly from the viewport or the seed editor.
       setImportProgress(1, t("toolbar.importComplete"));
       setStatusMessage(importStatusMessage(data, t));
+      useAppStore.getState().rememberFile(selected);
     } catch (e) {
       log.error("importStl", "Import failed", { error: String(e) });
       // P0 2026-10-12: a status-bar line alone let a broken/unsupported file
@@ -105,6 +111,8 @@ export function useImportStl(openTexture?: (path: string) => void) {
   };
 
   const importFromPath = async (selected: string, confirmLoaded = false) => {
+    const pending = pendingEdits();
+    if (pending) await pending;
     if (blocked()) return;
     const state = useAppStore.getState();
     if (/\.3mf$/i.test(selected) && state.meshData && (state.paintDirty || state.tabs.some(tab => tab.dirty) || confirmLoaded)) {
@@ -123,6 +131,8 @@ export function useImportStl(openTexture?: (path: string) => void) {
   };
 
   const importStl = async () => {
+    const pending = pendingEdits();
+    if (pending) await pending;
     if (blocked()) return;
     useAppStore.setState({ importBusy: true });
     log.info("importStl", "Import action triggered");
@@ -154,5 +164,27 @@ export function useImportStl(openTexture?: (path: string) => void) {
 
   const importGeometry = (path: string) => performImport(path, true);
 
-  return { importStl, importFromPath, importGeometry, pendingReplacePath, confirmReplace, cancelReplace };
+  async function importSample() {
+    if (blocked() || useAppStore.getState().meshData) return;
+    useAppStore.setState({ importBusy: true });
+    try {
+      const parts = buildSubmarine();
+      const sample = samplePayload(parts);
+      parts.forEach(p => p.geometry.dispose());
+      const data = decodeMeshResponse(await invoke<ArrayBuffer | MeshData>("load_studio_sample", { sample }));
+      if (!data) throw new Error("Missing sample mesh");
+      const state = useAppStore.getState();
+      state.setMeshData(data);
+      state.setSegmentView(false);
+      state.setActiveTool(PaintTool.Fill);
+      state.setHistoryPanelOpen(false);
+      setStatusMessage(state.language === "zh" ? "选一种颜色，点潜艇上的分区试试" : "Choose a colour and click a region on the submarine");
+    } catch (error) {
+      setImportError(String(error));
+    } finally {
+      useAppStore.setState({ importBusy: false });
+    }
+  }
+
+  return { importStl, importFromPath, importGeometry, importSample, pendingReplacePath, confirmReplace, cancelReplace };
 }

@@ -159,3 +159,49 @@ it("settles history callers when a tab departure drops the queued operation", as
   release();
   expect(seen).toEqual(["paint"]);
 });
+
+it("keeps accepted edits until both the reply and its local patch finish", async () => {
+  let release!: () => void;
+  const seen: string[] = [];
+  const queue = createSerialPaintQueue<string>(async name => {
+    if (name === "gradient") await new Promise<void>(done => { release = done; });
+    seen.push(name);
+  });
+  expect(queue.whenIdle()).toBeNull();
+  queue.enqueue("gradient", "gesture");
+  queue.enqueue("eraser");
+  queue.enqueue("last dab");
+  expect(queue.queuedJobs()).toEqual(["last dab"]);
+  const saved = queue.whenIdle()!.then(() => seen.push("save"));
+  queue.enqueue("finalize", "gesture");
+  expect(seen).toEqual([]);
+  release();
+  await saved;
+  expect(seen).toEqual(["gradient", "last dab", "finalize", "save"]);
+  expect(queue.whenIdle()).toBeNull();
+});
+
+
+it("reserves input for edits waiting behind a brush gesture and releases it on failure", async () => {
+  let finish!: () => void;
+  const q = createSerialPaintQueue<string>(async job => {
+    if (job === "brush") await new Promise<void>(done => { finish = done; });
+    if (job === "cut") throw Error("stale");
+  });
+  q.enqueue("brush", "gesture");
+  expect(q.hasPendingAction()).toBe(false);
+  const undo = q.enqueueAction("undo");
+  const cut = q.enqueueAction("cut");
+  expect(q.hasPendingAction()).toBe(true);
+  finish();
+  await undo;
+  await expect(cut).rejects.toThrow("stale");
+  expect(q.hasPendingAction()).toBe(false);
+  q.enqueue("brush", "gesture");
+  const pending = q.enqueueAction("undo");
+  q.cancel();
+  await pending;
+  expect(q.hasPendingAction()).toBe(false);
+  finish();
+  await q.whenIdle();
+});

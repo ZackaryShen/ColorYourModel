@@ -112,7 +112,7 @@ pub(crate) fn write_model(
         .map_err(|error| format!("Could not install exported file: {}", error.error))
 }
 
-fn validate_geometry(vertices: &[[f32; 3]], faces: &[[u32; 3]]) -> Result<(), String> {
+pub(crate) fn validate_geometry(vertices: &[[f32; 3]], faces: &[[u32; 3]]) -> Result<(), String> {
     if faces.is_empty() {
         return Err("The model contains no mesh faces".into());
     }

@@ -47,7 +47,7 @@ export function GradientGuide({ preview, saved }: {
   }, [guide]);
 
   useFrame(({ camera, size }) => {
-    const live = preview.current;
+    const live = preview.current?.tool === "brush" ? null : preview.current;
     const gesture = live ?? saved;
     const lastHit = gesture && gesture.points.length > 1 ? gesture.points[gesture.points.length - 1] : null;
     // The orthographic projection maps model millimetres to the CSS pixels

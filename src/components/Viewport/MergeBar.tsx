@@ -74,7 +74,7 @@ const mergeBarStyles: Record<string, React.CSSProperties> = {
     padding: "4px 10px",
     border: "1px solid var(--accent-border, #2b6cb0)",
     background: "var(--accent, #3a5a7a)",
-    color: "#fff",
+    color: "var(--on-accent, #fff)",
     borderRadius: 6,
     cursor: "pointer",
     fontSize: 12,

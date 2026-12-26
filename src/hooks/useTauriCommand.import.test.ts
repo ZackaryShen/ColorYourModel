@@ -139,14 +139,20 @@ it("keeps the workspace save path and unrelated dirty plates after exporting a m
 });
 
 it('a successful reset clears undo and redo availability and refreshes the timeline', async () => {
+  const clearLassoDraft = vi.fn();
   useAppStore.setState({activeTabId:1,tabEpoch:1,importBusy:false,saveBusy:false,meshData:model,canUndo:true,canRedo:true});
+  useAppStore.setState({ clearLassoDraft, seedPoints: [{ x: 0, y: 0, z: 0, faceIndex: 0 }], seedEraseMode: true,
+    selectedSegment: 17, hiddenSegments: new Set([17]), viewSelectedRegions: [17], inspectorHover: 17 });
   const previousVersion = useAppStore.getState().historyVersion;
   vi.mocked(invoke).mockResolvedValue({segmentLabels:[0],segments:[],faceColors:[200,200,200,255]});
   const { result } = renderHook(() => useTauriCommand());
   await act(() => result.current.resetSegmentation());
+  expect(clearLassoDraft).toHaveBeenCalledOnce();
+  useAppStore.setState({clearLassoDraft:null});
   expect(useAppStore.getState().canUndo).toBe(false);
   expect(useAppStore.getState().canRedo).toBe(false);
   expect(useAppStore.getState().historyVersion).toBeGreaterThan(previousVersion);
+  expect(useAppStore.getState()).toMatchObject({ seedPoints: [], seedEraseMode: false, selectedSegment: null, hiddenSegments: new Set(), viewSelectedRegions: [], inspectorHover: null });
 });
 
 it("selects a newly closed lasso region and enables undo right away", async () => {

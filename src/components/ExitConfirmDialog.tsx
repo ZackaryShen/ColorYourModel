@@ -13,7 +13,6 @@ export function ExitConfirmDialog({ onCancel }: { onCancel: () => void }) {
   return (
     <DialogShell
       onCancel={onCancel}
-      icon="⚠️"
       title={t("exit.confirmTitle")}
       body={t("exit.confirmBody")}
     >

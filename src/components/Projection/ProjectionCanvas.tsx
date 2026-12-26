@@ -6,9 +6,11 @@ import { createPreviewGeometry, writePreviewColors } from "../TexturePreview/pre
 import type { MeshData } from "../../types/mesh";
 import { clampProjectionWidth, type Axis, type Params, type SourcePreview } from "./projection";
 import { projectorMaterial, setProjectionGeometry, setProjectionUniforms } from "./projectorMaterial";
+import { projectionFrame, hitFrame, rotationDelta } from "./projectionFrame";
 
 export type Gesture = "move" | "scale" | "rotate" | "orbit";
 export interface ProjectionPlacement {
+  resetView: () => void;
   canPlaceAt: (x: number, y: number) => boolean;
   placeAt: (x: number, y: number) => boolean;
 }
@@ -20,6 +22,8 @@ interface Props {
   autoPlace: boolean;
   source: SourcePreview | null;
   result: MeshData | null;
+  showBaked: boolean;
+  previewLabel: string;
   gesture: Gesture;
   onTransform: (update: Partial<Params>, place?: boolean) => void;
   onDraw: (result: MeshData) => void;
@@ -39,67 +43,52 @@ function visibleGeometry(mesh: MeshData, hidden: Set<number>, whole: boolean) {
   return geometry;
 }
 
-function drawScaleFrame(
-  context: CanvasRenderingContext2D,
-  camera: T.OrthographicCamera,
-  params: Params,
-  aspect: number,
-  width: number,
-  height: number,
-) {
-  const center = new T.Vector3(...params.anchor);
-  const angle = T.MathUtils.degToRad(params.rotationDeg);
-  const right = new T.Vector3(...params.right);
-  const up = new T.Vector3(...params.up);
-  const horizontal = right.clone().multiplyScalar(Math.cos(angle)).addScaledVector(up, Math.sin(angle));
-  const vertical = up.multiplyScalar(Math.cos(angle)).addScaledVector(right, -Math.sin(angle));
-  const toScreen = (point: T.Vector3) => {
-    point.project(camera);
-    return new T.Vector2(((point.x + 1) * width) / 2, ((1 - point.y) * height) / 2);
-  };
-  const corners = [
-    [-1, -1],
-    [1, -1],
-    [1, 1],
-    [-1, 1],
-  ].map(([x, y]) =>
-    toScreen(
-      center
-        .clone()
-        .addScaledVector(horizontal, (x * params.widthMm) / 2)
-        .addScaledVector(vertical, (y * params.widthMm) / (2 * aspect)),
-    ),
-  );
-  context.beginPath();
-  corners.forEach(({ x, y }, i) => (i === 0 ? context.moveTo(x, y) : context.lineTo(x, y)));
-  context.closePath();
-  context.lineWidth = 4;
-  context.strokeStyle = "#101820";
-  context.stroke();
-  context.lineWidth = 2;
-  context.strokeStyle = "#83c5ff";
-  context.stroke();
+type Frame = ReturnType<typeof projectionFrame>;
+
+function drawFrame(ctx: CanvasRenderingContext2D, frame: Frame, accent: string, contrast: string) {
+  const { corners, top, knob } = frame;
+  ctx.beginPath();
+  corners.forEach(({ x, y }, i) => i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y));
+  ctx.closePath();
+  ctx.moveTo(top.x, top.y);
+  ctx.lineTo(knob.x, knob.y);
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = contrast;
+  ctx.stroke();
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = accent;
+  ctx.stroke();
+  ctx.fillStyle = contrast;
   for (const { x, y } of corners) {
-    context.fillStyle = "#101820";
-    context.fillRect(x - 6, y - 6, 12, 12);
-    context.fillStyle = "#83c5ff";
-    context.fillRect(x - 4, y - 4, 8, 8);
+    ctx.fillRect(x - 4.5, y - 4.5, 9, 9);
+    ctx.strokeRect(x - 4.5, y - 4.5, 9, 9);
   }
-  return { corners, center: toScreen(center) };
+  ctx.translate(knob.x, knob.y);
+  ctx.beginPath();
+  ctx.arc(0, 0, 10, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(0, 0, 5, -Math.PI, Math.PI * .78);
+  ctx.moveTo(-5, -4);
+  ctx.lineTo(-5, 0);
+  ctx.lineTo(-1, 0);
+  ctx.stroke();
 }
 
 function mount(host: HTMLDivElement, latest: () => Props) {
   const renderer = new T.WebGLRenderer({ antialias: true, alpha: true });
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   const canvas = renderer.domElement;
-  canvas.setAttribute("aria-label", "3D projection preview");
+  canvas.setAttribute("aria-label", latest().previewLabel);
   const overlay = document.createElement("canvas");
   overlay.className = "projection-scale-overlay";
   overlay.hidden = true;
   overlay.setAttribute("aria-hidden", "true");
   host.append(canvas, overlay);
   const overlayContext = overlay.getContext("2d");
-  let scaleFrame: ReturnType<typeof drawScaleFrame> | null = null;
+  let editFrame: Frame | null = null;
+  const styles = getComputedStyle(host);
 
   const { model, params } = latest();
   const box = new T.Box3(new T.Vector3(...model.bbox.min), new T.Vector3(...model.bbox.max));
@@ -118,6 +107,7 @@ function mount(host: HTMLDivElement, latest: () => Props) {
   const controls = new OrbitControls(camera, canvas);
   controls.target.copy(center);
   controls.update();
+  controls.saveState();
 
   const scene = new T.Scene();
   const projected = new T.Mesh(new T.BufferGeometry(), projectorMaterial());
@@ -168,7 +158,7 @@ function mount(host: HTMLDivElement, latest: () => Props) {
         if (Number.isFinite(best)) placeNdc(nearest.x, nearest.y);
       }
     }
-    converted.visible = !!p.result;
+    converted.visible = p.showBaked && !!p.result;
     projected.visible = !converted.visible;
     const u = projected.material.uniforms;
     u.hasImage.value = !!u.image.value && (p.placed || p.params.mode === "whole");
@@ -176,9 +166,9 @@ function mount(host: HTMLDivElement, latest: () => Props) {
     if (overlayContext) {
       const image = p.source;
       const showFrame =
-        p.gesture === "scale" && p.params.mode === "local" && p.placed && image !== null && p.params.widthMm > 0;
+        p.gesture !== "orbit" && p.params.mode === "local" && p.placed && image !== null && p.params.widthMm > 0;
       overlay.hidden = !showFrame;
-      scaleFrame = null;
+      editFrame = null;
       if (showFrame) {
         const pixelRatio = renderer.getPixelRatio();
         if (overlay.width !== canvas.width || overlay.height !== canvas.height) {
@@ -187,10 +177,11 @@ function mount(host: HTMLDivElement, latest: () => Props) {
         }
         overlayContext.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
         overlayContext.clearRect(0, 0, w, h);
-        scaleFrame = drawScaleFrame(overlayContext, camera, p.params, image.width / image.height, w, h);
+        editFrame = projectionFrame(camera, p.params, image.width / image.height, w, h);
+        drawFrame(overlayContext, editFrame, styles.getPropertyValue("--accent"), styles.getPropertyValue("--on-accent"));
       }
     }
-    if (p.result) p.onDraw(p.result);
+    if (converted.visible && p.result) p.onDraw(p.result);
   }
   const redraw = () => {
     if (!frame) frame = requestAnimationFrame(draw);
@@ -236,85 +227,89 @@ function mount(host: HTMLDivElement, latest: () => Props) {
       camera,
     );
   };
-  function frameHandle(e: PointerEvent) {
-    if (!scaleFrame) return;
+  function screenPoint(e: PointerEvent) {
     const rect = canvas.getBoundingClientRect();
-    const mouse = new T.Vector2(e.clientX - rect.left, e.clientY - rect.top);
-    return scaleFrame.corners
-      .find((corner) => corner.distanceToSquared(mouse) <= 14 * 14)
-      ?.clone()
-      .sub(scaleFrame.center);
+    return new T.Vector2(e.clientX - rect.left, e.clientY - rect.top);
   }
   let drag: {
     id: number;
-    x: number;
-    y: number;
+    pointer: T.Vector2;
     p: Params;
     mode: Gesture;
     plane: T.Plane;
     start: T.Vector3;
+    frame: Frame | null;
     handle?: T.Vector2;
+    pendingClick: boolean;
   } | null = null;
+
   function down(e: PointerEvent) {
     const v = latest();
-    if (e.button !== 0 || v.params.mode !== "local" || v.gesture === "orbit" || !v.source) return;
-    const handle = v.gesture === "scale" ? frameHandle(e) : undefined;
-    const hit = handle ? new T.Vector3(...v.params.anchor) : hitAt(e.clientX, e.clientY);
-    if (!hit) return;
+    if (drag || e.altKey || e.button !== 0 || v.params.mode !== "local" || v.gesture === "orbit" || !v.source) return;
+    const mouse = screenPoint(e);
+    const target = editFrame && hitFrame(editFrame, mouse);
+    const mode = target && target.mode !== "move" ? target.mode : v.gesture;
+    const hit = hitAt(e.clientX, e.clientY);
+    if (!target && !hit) return;
     e.stopImmediatePropagation();
     canvas.setPointerCapture(e.pointerId);
     const p = { ...v.params };
-    if (v.gesture === "move" || !v.placed) {
+    // A drag inside the decal keeps the grabbed point under the pointer.
+    // A simple click there still repositions its centre on the surface.
+    const pendingClick = mode === "move" && !!target && !!hit;
+    if (hit && (!v.placed || (mode === "move" && !target))) {
       Object.assign(p, placement(hit));
       v.onTransform({ anchor: p.anchor, right: p.right, up: p.up }, true);
     }
+    pointer(e);
+    const plane = new T.Plane().setFromNormalAndCoplanarPoint(
+      camera.getWorldDirection(new T.Vector3()), new T.Vector3(...p.anchor),
+    );
     drag = {
-      id: e.pointerId,
-      x: e.clientX,
-      y: e.clientY,
-      p,
-      mode: v.gesture,
-      plane: new T.Plane().setFromNormalAndCoplanarPoint(camera.getWorldDirection(new T.Vector3()), hit),
-      start: hit,
-      handle,
+      id: e.pointerId, pointer: mouse, p, mode, plane,
+      start: ray.ray.intersectPlane(plane, new T.Vector3())!,
+      frame: editFrame, pendingClick,
+      handle: target?.mode === "scale" ? target.handle : undefined,
     };
+    canvas.style.cursor = mode === "scale" ? "nwse-resize" : "grabbing";
   }
   function move(e: PointerEvent) {
+    const mouse = screenPoint(e);
     if (!drag || e.pointerId !== drag.id) {
-      canvas.style.cursor = latest().gesture === "scale" && frameHandle(e) ? "nwse-resize" : "";
+      const target = editFrame && hitFrame(editFrame, mouse);
+      canvas.style.cursor = target?.mode === "scale" ? "nwse-resize"
+        : target?.mode === "rotate" ? "grab" : target && latest().gesture === "move" ? "move" : "";
       return;
     }
     e.stopImmediatePropagation();
+    if (drag.pendingClick && mouse.distanceToSquared(drag.pointer) < 9) return;
+    drag.pendingClick = false;
     const params = drag.p;
+    const delta = mouse.clone().sub(drag.pointer);
     if (drag.mode === "move") {
       pointer(e);
       const point = ray.ray.intersectPlane(drag.plane, new T.Vector3());
-      if (point)
-        latest().onTransform({
-          anchor: point
-            .sub(drag.start)
-            .add(new T.Vector3(...params.anchor))
-            .toArray() as Axis,
-        });
+      if (point) latest().onTransform({
+        anchor: point.sub(drag.start).add(new T.Vector3(...params.anchor)).toArray() as Axis,
+      });
     } else if (drag.mode === "scale") {
-      const dx = e.clientX - drag.x;
-      const dy = e.clientY - drag.y;
       const handle = drag.handle;
-      const ratio =
-        handle && handle.lengthSq() > 4
-          ? 1 + (dx * handle.x + dy * handle.y) / handle.lengthSq()
-          : Math.exp(dx / 120);
+      const ratio = handle && handle.lengthSq() > 4
+        ? 1 + delta.dot(handle) / handle.lengthSq()
+        : Math.exp(delta.x / 120);
       latest().onTransform({ widthMm: clampProjectionWidth(params.widthMm * ratio) });
     } else if (drag.mode === "rotate") {
-      const degrees = params.rotationDeg + drag.y - e.clientY + e.clientX - drag.x;
-      latest().onTransform({
-        rotationDeg: ((((degrees + 180) % 360) + 360) % 360) - 180,
-      });
+      const turn = drag.frame && drag.pointer.distanceToSquared(drag.frame.center) > 36
+        ? rotationDelta(drag.frame, drag.pointer, mouse)
+        : delta.x - delta.y;
+      latest().onTransform({ rotationDeg: ((params.rotationDeg + turn + 540) % 360 + 360) % 360 - 180 });
     }
   }
   function up(e: PointerEvent) {
     if (drag?.id === e.pointerId) {
+      if (e.type === "pointerup" && drag.pendingClick) placeAt(e.clientX, e.clientY);
       drag = null;
+      canvas.style.cursor = "";
       e.stopImmediatePropagation();
     }
   }
@@ -338,6 +333,7 @@ function mount(host: HTMLDivElement, latest: () => Props) {
     projected,
     converted,
     placeAt,
+    resetView: () => controls.reset(),
     canPlaceAt: (x: number, y: number) => !!hitAt(x, y),
     setTree(value: MeshBVH | null) {
       tree = value;
@@ -376,6 +372,7 @@ export const ProjectionCanvas = forwardRef<ProjectionPlacement, Props>(function 
   useImperativeHandle(
     ref,
     () => ({
+      resetView: () => scene.current?.resetView(),
       canPlaceAt: (x, y) => scene.current?.canPlaceAt(x, y) ?? false,
       placeAt: (x, y) => scene.current?.placeAt(x, y) ?? false,
     }),
@@ -445,6 +442,6 @@ export const ProjectionCanvas = forwardRef<ProjectionPlacement, Props>(function 
       props.source ? props.source.width / props.source.height : 1,
     );
     s.redraw();
-  }, [props.params, props.source, props.placed, props.gesture]);
-  return <div className="projection-stage" ref={host} />;
+  }, [props.params, props.source, props.placed, props.gesture, props.showBaked]);
+  return <div className="projection-stage" data-gesture={props.params.mode === "local" ? props.gesture : "orbit"} ref={host} />;
 });

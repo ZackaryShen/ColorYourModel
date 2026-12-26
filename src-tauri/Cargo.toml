@@ -38,6 +38,7 @@ tempfile = "3"
 # Algorithms
 petgraph = "0.6"
 rayon = "1"
+smallvec = "1"
 
 # Logging
 log = "0.4"

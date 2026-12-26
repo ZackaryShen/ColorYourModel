@@ -1,0 +1,1266 @@
+diff --git a/src/components/Reference/BandDialog.tsx b/src/components/Reference/BandDialog.tsx
+index e3667d03ce667d9976b936f1eac0e37bdf8292af..8ec8de9de2b5f26d9ac5593cb88ef28f14f0fc33 100644
+--- a/src/components/Reference/BandDialog.tsx
++++ b/src/components/Reference/BandDialog.tsx
+@@ -10,6 +10,9 @@ import type { RecessPick } from "./recessEdit";
+ import type { BandJob } from "./band.worker";
+ import { captureReference } from "./referenceBinding";
+ import "../Projection/projection.css";
++import "./reference.css";
++import { WorkspaceIcon } from "../WorkspaceIcon";
++import { StudioButton, StudioImpact, StudioSteps } from "./Studio";
+
+ interface Props {
+   tab: number;
+@@ -234,7 +237,7 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
+   return (
+     <dialog
+       ref={dialog}
+-      className="projection-dialog"
++      className="projection-dialog reference-studio band-studio"
+       aria-labelledby="band-title"
+       onKeyDown={(e) => e.stopPropagation()}
+       onCancel={(e) => {
+@@ -243,10 +246,19 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
+       }}
+     >
+       <header>
++        <WorkspaceIcon name="geometry" size={21}/>
+         <h2 id="band-title">{tr("OpenSCAD 局部分区与改形", "OpenSCAD regions and geometry")}</h2>
++        <StudioSteps stage={faces.length ? 2 : picks.length === required ? 1 : 0}
++          labels={zh ? ["取点", "预览", "确认"] : ["Pick", "Preview", "Confirm"]}/>
++        <StudioButton name="close" label={tr("关闭改形窗口","Close geometry workspace")} disabled={saving} run={onClose}/>
+       </header>
+       <div className="projection-body">
+         <div className="projection-scene">
++          <div className="projection-bar">
++            <strong>{faces.length ? tr("结果预览", "Result preview") : tr("模型取点", "Model picks")}</strong>
++            <span className="studio-picks">{Array.from({length:required},(_,i) =>
++              <i key={i} data-picked={i < picks.length}/>)}{picks.length} / {required}</span>
++          </div>
+           <div className="projection-stage">
+             {previewMesh && (
+               <ReferenceViewport
+@@ -271,6 +283,7 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
+               />
+             )}
+           </div>
++          <small><WorkspaceIcon name="view" size={16}/>{tr("拖动旋转，单击取点。", "Drag to orbit. Click to pick.")}</small>
+         </div>
+         <fieldset className="projection-settings" disabled={saving}>
+           <label>
+@@ -290,13 +303,13 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
+               </>}
+             </select>
+           </label>
+-          <strong>{step}</strong>
++          <strong className="studio-step" role="status">{step}</strong>
+           <small>
+             {structural ? tr("沿打印盘坐标调整单个组件，底座只可改宽度与深度。最多 5%，上限 2 mm。请检查接缝和间隙。", "Plate axes. Base width and depth only. Limit 5%, up to 2 mm. Check seams and clearances.") : gear ? tr("适用于平放的车轮或轴向对齐的圆销。最多改动 5%，上限 2 mm。预览后核对装配间隙。",
+               "Use a flat wheel or axis-aligned pin. Limit 5%, up to 2 mm. Check assembly clearance after preview.")
+               : mode === "recess"
+-              ? tr("拖动旋转，单击取点。适用于有对侧内壁和后壁的槽。", "Drag to orbit and click to pick. Use a slot with opposing side walls and a back wall.")
+-              : tr("拖动旋转，单击取点。适用于平整的圆形杯口。", "Drag to orbit and click to pick. Use a planar circular rim.")}
++              ? tr("适用于有对侧内壁和后壁的槽。", "Use a slot with opposing side walls and a back wall.")
++              : tr("适用于平整的圆形杯口。", "Use a planar circular rim.")}
+           </small>
+           <button
+             className="cym-btn"
+@@ -403,11 +416,12 @@ export function BandDialog({ tab, axes, onClose, applying }: Props) {
+         </fieldset>
+       </div>
+       <footer>
++        <StudioImpact copy={editGeometry} zh={zh}/>
+         <button className="cym-btn" disabled={saving} onClick={onClose}>
+           {tr("取消", "Cancel")}
+         </button>
+         <button
+-          className="cym-btn"
++          className="cym-btn projection-apply"
+           disabled={!faces.length || saving || busy || !!error || !!bindError}
+           onClick={() => void apply()}
+         >
+diff --git a/src/components/Reference/GeometryReview.tsx b/src/components/Reference/GeometryReview.tsx
+index f82880d48cb655f0d56853796a6dca6694c730f2..19b3a8a5c65eef268ba50a43163156c0fe2ae242 100644
+--- a/src/components/Reference/GeometryReview.tsx
++++ b/src/components/Reference/GeometryReview.tsx
+@@ -13,6 +13,29 @@ const PAGE = 100;
+ const SEGMENT_NAME_LIMIT = 64;
+ type Range = { firstFace: number; endFace: number };
+ type Review = ReturnType<typeof useGeometryReview>;
++
++// A large review can cover the entire plate on each checkbox change.
++// Reserve one bit per face and keep any external assembly IDs distinct.
++export function regionsOverlap(regions: readonly { faceIndices: readonly number[] }[], faceCount: number) {
++  if (!regions.length) return false;
++  const seen = new Uint8Array(Math.ceil(faceCount / 8));
++  const extra = new Set<number>();
++  for (const { faceIndices } of regions) {
++    for (let i = 0; i < faceIndices.length; i++) {
++      const id = faceIndices[i];
++      if (id < 0 || id >= faceCount || !Number.isInteger(id)) {
++        if (extra.has(id)) return true;
++        extra.add(id);
++        continue;
++      }
++      const index = id >>> 3;
++      const mask = 1 << (id & 7);
++      if (seen[index] & mask) return true;
++      seen[index] |= mask;
++    }
++  }
++  return false;
++}
+ type Classification = { classes: GeometryClass[]; conflicts: GeometryClass[]; guide: string };
+
+ function manualRegionName(value: string) {
+@@ -220,7 +243,7 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
+   const manual = r.conflicts.filter(c => r.choices.get(c)).length;
+   const pending = r.remaining.length;
+   const count = r.remaining.filter(g => r.chosen.has(g.id)).length;
+-  return <fieldset className="reference-geometry-review" disabled={disabled}>
++  return <fieldset className="reference-geometry-review" disabled={disabled} tabIndex={-1}>
+     <legend>{zh ? "CYM 几何分区" : "CYM geometry"}</legend>
+     {!r.local && <label><input type="checkbox" checked={r.enabled} onChange={e => {
+       r.setEnabled(e.target.checked); r.setPicking(false);
+@@ -328,7 +351,7 @@ export function GeometryReview({ review: r, zh, disabled, onPickStart, items, on
+         r.setPicking(!r.picking);
+       }}>{r.picking ? (zh ? "结束点选" : "Finish picking") : (zh ? "在模型上点选分区" : "Pick regions on model")}</button>
+       {r.picking && <small>{zh ? "单击切换选区，拖动旋转。" : "Click to toggle a region. Drag to orbit."}</small>}
+-      <details><summary>{zh ? `已选 ${r.chosen.size} / ${r.groups.length} 区` : `${r.chosen.size} / ${r.groups.length} selected`}</summary>
++      <details open={r.local ? true : undefined}><summary>{zh ? `已选 ${r.chosen.size} / ${r.groups.length} 区` : `${r.chosen.size} / ${r.groups.length} selected`}</summary>
+         <div className="reference-geometry-list">{r.groups.slice(0, r.limit).map(g =>
+           <label key={g.id} title={g.source === null ? undefined : items[g.source].name}>
+             <input type="checkbox" checked={r.chosen.has(g.id)} onChange={() => r.toggle(g)} />
+diff --git a/src/components/Reference/ReferenceDialog.test.tsx b/src/components/Reference/ReferenceDialog.test.tsx
+index ea2afc7112ef20593b607c557aa46422f40e6f65..64186759911f7157f4f95bbe169b6d094e0b9756 100644
+--- a/src/components/Reference/ReferenceDialog.test.tsx
++++ b/src/components/Reference/ReferenceDialog.test.tsx
+@@ -2,6 +2,7 @@ import React from "react";
+ import { act, render, fireEvent, screen, waitFor, within } from "@testing-library/react";
+ import { afterEach, beforeEach, expect, it, vi } from "vitest";
+ import { ReferenceDialog } from "./ReferenceDialog";
++import { regionsOverlap } from "./GeometryReview";
+ import { useAppStore } from "../../store/appStore";
+ import { editProvider } from "./visionProviders";
+ import type { MeshData } from "../../types/mesh";
+@@ -35,8 +36,9 @@ vi.mock("./vision", async (importOriginal) => ({
+   rememberVisionConfig: () => {},
+ }));
+ vi.mock("./VisionSettings", () => ({
+-  VisionSettings: ({ onChange }: any) => (
+-    <button onClick={() => onChange({endpoint: "https://example.test/v1", model: "vision", apiKey: ""})}>test provider</button>
++  VisionSettings: ({ onChange, onSave }: any) => (
++    <><button type="button" onClick={() => onSave?.().catch(() => {})}>save provider</button>
++    <button onClick={() => onChange({endpoint: "https://example.test/v1", model: "vision", apiKey: ""})}>test provider</button></>
+   ),
+ }));
+ vi.mock("./whiteAtlas", () => ({
+@@ -250,12 +252,65 @@ it("does not run side-photo checks for a back photo and an oblique photo", async
+   expect(paintPhoto).not.toHaveBeenCalled();
+ });
+
++it("checks cross-region and internal duplicates without confusing adjacent face bits or assembly IDs", () => {
++  const a = { faceIndices: [0, 7, 8, 31, 32, 70, 83] };
++  expect(regionsOverlap([], 72)).toBe(false);
++  expect(regionsOverlap([a, { faceIndices: [6, 9, 30, 33, 71, 84] }], 72)).toBe(false);
++  for (const i of a.faceIndices) expect(regionsOverlap([a, { faceIndices: [i] }], 72)).toBe(true);
++  expect(regionsOverlap([{ faceIndices: [70, 70] }], 72)).toBe(true);
++});
++
++it("previews and applies a manual wall alongside local geometry, blocking overlapping selections", async () => {
++  stubs.binding.mockResolvedValue({ mesh, revision: 11, hidden: [], authoredAssembly: [{ firstFace: 0, endFace: 3 }] });
++  stubs.assembly.mockResolvedValue({ ...mesh, faceCount: 7 });
++  stubs.manualWall.mockResolvedValueOnce({
++    proposal: { point: [0.4, 0.5], faceIndices: [2] },
++    acceptsPick: () => true,
++  });
++  const { container } = render(<ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={() => {}} />);
++  fireEvent.click(await screen.findByRole("button", { name: "Show assembly placement" }));
++  await screen.findByRole("button", { name: "Back to print layout" });
++  fireEvent.change(container.querySelector("input[type=file]")!, {
++    target: { files: [new File(["a"], "cavity.png", { type: "image/png" })] },
++  });
++  await screen.findByAltText("cavity.png");
++  stubs.invoke.mockResolvedValueOnce([5, 5, 7]);
++  fireEvent.click(screen.getByText("Segment mesh locally"));
++  await screen.findByText("2 / 2 selected");
++  fireEvent.click(screen.getByText(/Part 1 · Geometry region 2/));
++  fireEvent.change(screen.getByLabelText("Parts to look for"), { target: { value: "Left inner wall" } });
++  fireEvent.click(screen.getByRole("button", { name: "Locate left inner wall on model" }));
++  await screen.findByRole("button", { name: "Select highlighted left inner wall" });
++  expect(screen.getByText("Visible faces 0,1,2")).toBeTruthy();
++  expect(screen.getByLabelText("Parts to look for").matches(":disabled")).toBe(true);
++  expect(screen.getByRole("button", { name: "Configure mesh recognition" }).matches(":disabled")).toBe(true);
++  expect(screen.getByRole("button", { name: "Cancel left wall picking" }).closest("footer")).toBeTruthy();
++  expect(document.activeElement?.getAttribute("aria-label")).toBe("Select highlighted left inner wall");
++  fireEvent.click(screen.getByRole("button", { name: "Test pick wall" }));
++  expect(document.activeElement?.textContent).toBe("Add visible left wall from this view");
++  expect(screen.getByLabelText("Parts to look for").matches(":disabled")).toBe(false);
++  expect(screen.getByText("Visible faces 0,1,2")).toBeTruthy();
++  const apply = screen.getByRole<HTMLButtonElement>("button", { name: "Confirm selected regions" });
++  expect(apply.disabled).toBe(false);
++  fireEvent.click(screen.getByText(/Part 1 · Geometry region 2/));
++  expect(apply.disabled).toBe(true);
++  expect(screen.getByText(/overlap/i)).toBeTruthy();
++  fireEvent.click(screen.getByText(/Part 1 · Geometry region 2/));
++  fireEvent.click(apply);
++  await waitFor(() => expect(stubs.invoke).toHaveBeenCalledWith("apply_reference_regions", {
++    tabId: 5, revision: 11, regions: [
++      { name: "Part 1 · Geometry region 1", faceIndices: [0, 1] },
++      { name: "Left inner wall (manual)", faceIndices: [2] },
++    ],
++  }));
++});
++
+ it("previews the left inner wall without references, then combines only explicit picks across locked views", async () => {
+   stubs.binding.mockResolvedValue({ mesh, revision: 11, hidden: [], authoredAssembly: [{}] });
+   stubs.assembly.mockResolvedValue({ ...mesh, faceCount: 7 });
+   const lock = (faces: number[]) => ({ proposal: { point: [.4,.5], faceIndices: faces },
+     acceptsPick: ([x]: number[], face: number) => x === .4 && face === 1 });
+-  stubs.manualWall.mockResolvedValueOnce(lock([0, 1])).mockResolvedValueOnce(lock([1, 2]));
++  stubs.manualWall.mockResolvedValueOnce(lock([0, 1])).mockResolvedValueOnce(lock([0, 1])).mockResolvedValueOnce(lock([1, 2]));
+   const { container } = render(<ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={() => {}} />);
+   fireEvent.click(await screen.findByRole("button", { name: "Show assembly placement" }));
+   await screen.findByRole("button", { name: "Back to print layout" });
+@@ -263,6 +318,11 @@ it("previews the left inner wall without references, then combines only explicit
+   const apply = screen.getByRole<HTMLButtonElement>("button", { name: "Confirm selected regions" });
+   const choose = () => screen.getByRole("checkbox", { name: "Left inner wall (manual)" });
+   fireEvent.click(screen.getByRole("button", { name: "Locate left inner wall on model" }));
++  fireEvent.click(await screen.findByRole("button", { name: "Cancel left wall picking" }));
++  expect(document.activeElement?.textContent).toBe("Locate left inner wall on model");
++  expect(screen.queryByRole("button", { name: "Select highlighted left inner wall" })).toBeNull();
++  expect(screen.getByLabelText("Parts to look for").matches(":disabled")).toBe(false);
++  fireEvent.click(screen.getByRole("button", { name: "Locate left inner wall on model" }));
+   await screen.findByRole("button", { name: "Select highlighted left inner wall" });
+   expect(apply.disabled).toBe(true);
+   expect(screen.queryByRole("checkbox", { name: "Left inner wall (manual)" })).toBeNull();
+@@ -956,6 +1016,11 @@ it("previews plate geometry with no images, provider or assembly and only applie
+   await waitFor(() => expect(local.disabled).toBe(false));
+   fireEvent.click(local);
+   await screen.findByText("2 / 2 selected");
++  const sidebar = local.closest(".projection-settings")!;
++  const review = sidebar.querySelector(".reference-geometry-review")!;
++  expect(sidebar.firstElementChild).toBe(review);
++  expect(document.activeElement === review).toBe(true);
++  expect(sidebar.contains(local)).toBe(true);
+   expect(stubs.invoke.mock.calls).toEqual([["reference_geometry_labels", {tabId: 5, revision: 11, localOnly: true}]]);
+   expect(stubs.analyze).not.toHaveBeenCalled();
+   expect(screen.queryByText("Suggest names and merges")).toBeNull();
+@@ -1064,3 +1129,114 @@ it("offers a second look at a single glued region without applying a no-op", asy
+   expect((screen.getByText("Confirm selected regions") as HTMLButtonElement).disabled).toBe(true);
+   expect(screen.getByText("1 / 1 selected")).toBeTruthy();
+ });
++
++it("retains reviewed regions after an invalid image and asks before discarding for a valid one", async () => {
++  start();
++  const extract = screen.getByText("Extract dark contours locally") as HTMLButtonElement;
++  await waitFor(() => expect(extract.disabled).toBe(false));
++  fireEvent.click(extract);
++  await screen.findByText("Two patches");
++  const right = () => screen.getByRole("checkbox", {name: "Right eye patch"}) as HTMLInputElement;
++  fireEvent.click(right());
++  const add = (name:string, type:string) => fireEvent.change(screen.getByLabelText("Add reference images"), {
++    target: {files: [new File(["b"],name,{type})]},
++  });
++  add("bad.txt","text/plain");
++  await screen.findByText(/Could not load these images/);
++  expect(right().checked).toBe(false);
++  add("extra.png","image/png");
++  fireEvent.click(await screen.findByText("Keep current selection"));
++  expect(screen.queryByAltText("extra.png")).toBeNull();
++  expect(right().checked).toBe(false);
++  add("extra.png","image/png");
++  fireEvent.click(await screen.findByText("Change images"));
++  expect(await screen.findByAltText("extra.png")).toBeTruthy();
++  expect(screen.queryByText("Two patches")).toBeNull();
++});
++it("reports a provider save failure after its settings have closed", async () => {
++  start();
++  await screen.findByAltText("panda.png");
++  fireEvent.click(screen.getByRole("button", {name:/vision providers/i}));
++  fireEvent.click(screen.getByText("test provider"));
++  let fail!: (error:Error)=>void;
++  stubs.invoke.mockImplementationOnce(() => new Promise((_, reject)=>{fail=reject;}));
++  fireEvent.click(screen.getByText("save provider"));
++  await waitFor(() => expect(fail).toBeDefined());
++  fireEvent.click(screen.getByRole("button",{name:"Close panel"}));
++  await act(async () => fail(Error("local save unavailable")));
++  expect(await screen.findByText(/Could not save the vision provider/)).toBeTruthy();
++});
++
++it("keeps manual geometry selections while drafting a new photo request", async () => {
++  editProvider("custom", {endpoint:"https://example.test/v1",model:"vision",apiKey:""});
++  start("semantic");
++  await screen.findByAltText("panda.png");
++  stubs.invoke.mockResolvedValueOnce([5,5,7]);
++  fireEvent.click(screen.getByText("Segment mesh locally"));
++  await screen.findByText("2 / 2 selected");
++  fireEvent.click(screen.getByText(/Part 1 · Geometry region 2/));
++  const input = screen.getByLabelText("Parts to look for");
++  fireEvent.change(input,{target:{value:"mask"}});
++  expect(screen.getByText("1 / 2 selected")).toBeTruthy();
++  expect(screen.getByText("Visible faces 0,1")).toBeTruthy();
++  fireEvent.click(screen.getByRole("button",{name:"Suggest semantic regions"}));
++  fireEvent.click(await screen.findByText("Keep current selection"));
++  expect(screen.getByText("1 / 2 selected")).toBeTruthy();
++  expect(stubs.invoke).not.toHaveBeenCalledWith("analyze_semantic_reference",expect.anything());
++  const original = stubs.invoke.getMockImplementation()!;
++  stubs.invoke.mockImplementation((cmd,params) => cmd === "analyze_semantic_reference" ?
++    Promise.resolve({subject:"Figure", category:"prop", message:"", regions:[
++      {name:"Manual mask",kind:"part",color:"#232323",evidence:{image:1,point:[.5,.6]},partIds:[1],contour:[],anchor:null},
++    ]}) : original(cmd,params));
++  fireEvent.click(screen.getByRole("button",{name:"Suggest semantic regions"}));
++  fireEvent.click(await screen.findByText("Start new analysis"));
++  await screen.findByRole("checkbox",{name:"Manual mask"});
++  expect(screen.queryByText("1 / 2 selected")).toBeNull();
++  await waitFor(()=>expect(stubs.invoke).toHaveBeenCalledWith("analyze_semantic_reference",expect.objectContaining({focus:"mask"})));
++});
++
++it("keeps a reviewed eye selection on cancelled or inconclusive extraction", async () => {
++  start();
++  await screen.findByAltText("panda.png");
++  const extract = () => fireEvent.click(screen.getByRole("button", {name:"Extract dark contours locally"}));
++  extract();
++  await screen.findByText("Two patches");
++  const other = () => screen.getByRole<HTMLInputElement>("checkbox",{name:"Right eye patch"});
++  fireEvent.click(other());
++  extract();
++  fireEvent.click(screen.getByRole("button",{name:"Keep current selection"}));
++  expect(other().checked).toBe(false);
++  stubs.local.mockImplementationOnce(() => { throw new Error("offline extraction failed"); });
++  extract();
++  fireEvent.click(screen.getByRole("button",{name:"Start new analysis"}));
++  await screen.findByText(/offline extraction failed/);
++  expect(other().checked).toBe(false);
++});
++
++it("keeps manual semantic edits while drafting a prompt and after a failed retry", async () => {
++  editProvider("custom",{endpoint:"https://example.test/v1",model:"vision",apiKey:""});
++  const original = stubs.invoke.getMockImplementation()!;
++  let calls = 0;
++  stubs.invoke.mockImplementation((cmd,params) => {
++    if (cmd !== "analyze_semantic_reference") return original(cmd,params);
++    if (++calls > 1) return Promise.reject(new Error("fixture unavailable"));
++    return Promise.resolve({subject:"Toy", category:"prop", message:"", regions:[
++      {name:"Test lid",kind:"part",color:"#FDCF35",evidence:{image:1,point:[.5,.2]},partIds:[2],contour:[],anchor:null},
++      {name:"Test mask",kind:"part",color:"#232323",evidence:{image:1,point:[.5,.6]},partIds:[1],contour:[],anchor:null},
++    ]});
++  });
++  start("semantic");
++  await screen.findByAltText("panda.png");
++  const suggest = () => fireEvent.click(screen.getByRole("button",{name:"Suggest semantic regions"}));
++  suggest();
++  fireEvent.click(await screen.findByRole("checkbox",{name:"Test lid"}));
++  const lid = () => screen.getByRole<HTMLInputElement>("checkbox",{name:"Test lid"});
++  fireEvent.change(screen.getByLabelText("Parts to look for"),{target:{value:"face"}});
++  expect(lid().checked).toBe(false);
++  suggest();
++  expect(calls).toBe(1);
++  fireEvent.click(screen.getByRole("button",{name:"Start new analysis"}));
++  await screen.findByText(/fixture unavailable/);
++  expect(lid().checked).toBe(false);
++  expect(screen.getByRole<HTMLInputElement>("checkbox",{name:"Test mask"}).checked).toBe(true);
++});
+diff --git a/src/components/Reference/ReferenceDialog.tsx b/src/components/Reference/ReferenceDialog.tsx
+index db65bf9b899494d63518014351cf7f65168670cb..13e08dfeee3d677d007ccc25baf49fe6163b1406 100644
+--- a/src/components/Reference/ReferenceDialog.tsx
++++ b/src/components/Reference/ReferenceDialog.tsx
+@@ -57,7 +57,7 @@ import { axleRegistration } from "./geometryAxles";
+ import { matchEvidence, regionBounds, visibleEnd } from "./geometryEvidence";
+ import { geometryAtlas } from "./geometryAtlas";
+ import { adjacentRegions, bindClasses, pairClasses, reviewViews, type GeometryClass, type ViewHistory } from "./geometryClasses";
+-import { GeometryReview, useGeometryReview } from "./GeometryReview";
++import { GeometryReview, regionsOverlap, useGeometryReview } from "./GeometryReview";
+ import type { FinishJob, TireJob, TireResult, WheelResult, ReferenceBandJob, RimMaskJob, WhiteReverseJob,
+   WhiteArticulationJob } from "./band.worker";
+ import type { findReferenceRimBand } from "./referenceRim";
+@@ -80,6 +80,8 @@ import {
+ import { circle, inside, isSimple, type Point } from "./referenceGeometry";
+ import "../Projection/projection.css";
+ import "./reference.css";
++import { WorkspaceIcon } from "../WorkspaceIcon";
++import { StudioSheet, StudioButton, StudioSteps, StudioImpact, StudioZoom } from "./Studio";
+
+ function isMotorcycle({ subject, category }: Pick<SemanticAnalysis, "subject" | "category">) {
+   return /摩托|机车|电单车|motorcycle|motorbike|dirt bike/i.test(subject + " " + category);
+@@ -146,15 +148,24 @@ export function ReferenceDialog({
+   const [hierarchical, setHierarchical] = useState(false);
+   const [focus, setFocus] = useState("");
+   const [semanticItems, setSemanticItems] = useState<SemanticCandidate[]>([]);
++  const semanticDraft = useRef<SemanticCandidate[]>();
++  function propose(items: SemanticCandidate[]) {
++    semanticDraft.current = items;
++    setSemanticItems(items);
++  }
+   const [semanticSubject, setSemanticSubject] = useState<Pick<SemanticAnalysis, "subject" | "category"> | null>(null);
+   const [semanticActive, setSemanticActive] = useState("");
+   const [pickParts, setPickParts] = useState(false);
+   const [sources, setSources] = useState<ReferenceImage[]>([]);
+   const [primary, setPrimary] = useState<number>();
++  const [compare, setCompare] = useState(true);
++  const [zoom, setZoom] = useState<number>();
++  const enlarged = sources.find(image => image.id === zoom);
+   const source = sources.find((item) => item.id === primary) ??
+     sources.find((item) => item.view === "front") ?? sources[0];
+   const orderedReferences = useMemo(() => source ? [source, ...sources.filter(item => item.id !== source.id)] : [], [source, sources]);
+   const [loading, setLoading] = useState(false);
++  const [reviewChange, setReviewChange] = useState<{ kind: "images" | "analysis" | "mode"; apply: () => void }>();
+   const loadingRef = useRef(false);
+   const nextImageId = useRef(0);
+   const [bound, setBound] = useState<Awaited<
+@@ -171,6 +182,18 @@ export function ReferenceDialog({
+     faceIndices: number[]; accepted: boolean; revision: number; mesh: MeshData;
+   }>();
+   const wallLock = manualLock?.revision === revision && manualLock.mesh === assemblyMesh ? manualLock : undefined;
++  const wallTrigger = useRef<HTMLButtonElement>(null);
++  const wallMarker = useRef<HTMLButtonElement>(null);
++  const returnToWall = useRef(false);
++  useLayoutEffect(() => {
++    if (wallLock) {
++      returnToWall.current = true;
++      wallMarker.current?.focus({ preventScroll: true });
++    } else if (returnToWall.current) {
++      returnToWall.current = false;
++      wallTrigger.current?.focus({ preventScroll: true });
++    }
++  }, [wallLock]);
+   const wall = manualWall?.revision === revision && manualWall.mesh === assemblyMesh ? manualWall : undefined;
+   const authoredPreview = !!assemblyMesh && !assembly?.originalObjects;
+   const canLocateWall = authoredPreview && !hidden.size && requestedCavitySides(focus).includes("left");
+@@ -198,6 +221,7 @@ export function ReferenceDialog({
+   const [visionStartedAt, setVisionStartedAt] = useState<number>();
+   const [visionResult, setVisionResult] = useState<{ count: number; seconds: number }>();
+   const [providerError, setProviderError] = useState("");
++  const [savingProvider, setSavingProvider] = useState(false);
+   const chosen = items.find((c) => c.source.side === active);
+   const accepted = useMemo(() => items.filter((c) => c.accepted), [items]);
+   const pairPending = accepted.length === 2 && accepted.some((item) => !item.target);
+@@ -207,6 +231,17 @@ export function ReferenceDialog({
+     [tab, mesh, bound, language, config.model, config.endpoint]);
+   const geometry = useGeometryReview(partitioned, bound?.authoredAssembly, language === "zh");
+   const showPhotoTools = !geometry.local || !!source;
++  const focusReview = useRef(false);
++  useLayoutEffect(() => {
++    if (!geometry.local || busy || !focusReview.current) return;
++    focusReview.current = false;
++    const sidebar = dialog.current?.querySelector<HTMLElement>(".projection-settings");
++    const review = sidebar?.querySelector<HTMLElement>(".reference-geometry-review");
++    if (!sidebar || !review || providerOpen || reviewChange) return;
++    if (document.activeElement?.matches("input, textarea, select, [role=dialog] *")) return;
++    sidebar.scrollTop = 0;
++    review.focus({ preventScroll: true });
++  }, [geometry.local, busy, providerOpen, reviewChange]);
+   const [rimFit, setRimFit] = useState<{
+     original: SemanticCandidate[]; ratio: number;
+   } & ({ prior: WheelPrior[]; tire: TireResult | null } | { prior: null; tire: TireResult })>();
+@@ -221,44 +256,44 @@ export function ReferenceDialog({
+   const visibleGroups = useMemo(() => materials && byMaterial
+     ? materials.filter(m => !excluded.includes(m.color)) : geometry.selected,
+     [materials, byMaterial, excluded, geometry.selected]);
+-  const selected = useMemo(() => visibleGroups
+-    ? visibleGroups.map(({ name, faceIndices }) => ({ name, faceIndices }))
+-    : isSemantic
+-    ? [
+-        ...partitioned.filter(c => c.accepted && c.faceIndices.length).map(c => ({ name: c.name, faceIndices: c.faceIndices })),
+-        ...(wall?.accepted ? [{ name: manualWallName, faceIndices: wall.faceIndices }] : []),
+-      ]
+-    : accepted.map(c => ({
+-        name: c.source.side === "left" ? (language === "zh" ? "左眼圈" : "Left eye patch") : (language === "zh" ? "右眼圈" : "Right eye patch"),
+-        faceIndices: c.faceIndices,
+-      })), [accepted, isSemantic, language, partitioned, wall, manualWallName, visibleGroups]);
+-  const highlights = useMemo(() => visibleGroups ?? (isSemantic
+-    ? [
+-        ...partitioned.flatMap((c, i) => c.accepted && c.faceIndices.length ? [{ faceIndices: c.faceIndices, color: candidateHighlight(c, i) }] : []),
+-        ...(wall?.accepted ? [{ faceIndices: wall.faceIndices, color: semanticHighlight(partitioned.length) }] : []),
+-        ...(wallLock ? [{ faceIndices: wallLock.preview.proposal.faceIndices, color: "#65e9ff" }] : []),
+-      ]
+-    : accepted.map(c => ({ faceIndices: c.faceIndices, color: sideColor(c.source.side) }))),
+-  [accepted, isSemantic, partitioned, wall, wallLock, visibleGroups]);
+-  const overlap = useMemo(() => {
+-    const seen = new Set<number>();
+-    for (const region of selected) for (const face of region.faceIndices) {
+-      if (seen.has(face)) return true;
+-      seen.add(face);
+-    }
+-    return false;
+-  }, [selected]);
++  // A manual wall is independent of how the other regions were made.
++  // Draw and apply the same set. An unconfirmed proposal is preview-only.
++  const checked = useMemo(() => {
++    if (!isSemantic) return accepted.map(c => ({
++      name: c.source.side === "left" ? l("左眼圈", "Left eye patch") : l("右眼圈", "Right eye patch"),
++      faceIndices: c.faceIndices,
++      color: sideColor(c.source.side),
++    }));
++    const groups = visibleGroups ?? partitioned.flatMap((c, i) =>
++      c.accepted && c.faceIndices.length
++        ? [{ name: c.name, faceIndices: c.faceIndices, color: candidateHighlight(c, i) }]
++        : []);
++    return wall?.accepted ? [...groups, {
++      name: manualWallName, faceIndices: wall.faceIndices, color: semanticHighlight(partitioned.length),
++    }] : groups;
++  }, [accepted, isSemantic, language, partitioned, wall, manualWallName, visibleGroups]);
++  const selected = useMemo(() => checked.map(({ name, faceIndices }) => ({ name, faceIndices })), [checked]);
++  const highlights = useMemo(() => isSemantic && wallLock
++    ? [...checked, { faceIndices: wallLock.preview.proposal.faceIndices, color: "#65e9ff" }]
++    : checked, [checked, isSemantic, wallLock]);
++  const overlap = useMemo(() => regionsOverlap(selected, mesh.faceCount), [selected, mesh.faceCount]);
+   const ready = (!!view || !!wall || (!!geometry.local && geometry.groups.length > 1)) && !wallLock && revision !== null && selected.length > 0 &&
+     selected.every(c => c.faceIndices.length > 0) && !overlap && activeTab === tab &&
+     (isSemantic || accepted.every(c => isSimple(c.contour)));
+   const hasCandidates = isSemantic ? semanticItems.length > 0 : items.length > 0;
++  // Untouched AI suggestions expire with their prompt. A manual review is a separate draft.
++  const reviewed = !!geometry.local || !!wall || !!items.length || !!(semanticItems.length &&
++    (semanticDraft.current !== semanticItems || !geometry.pristine || excluded.length || !byMaterial));
+   const selectedSemanticItems = semanticItems.filter(item => item.accepted && item.faceIndices.length);
+   const canAppendView = !semanticItems.some(item => item.structural) && !!assemblyMesh && !overlap && selectedSemanticItems.length > 0 &&
+     selectedSemanticItems.every(item => !item.contour.length && !item.projection && !item.geometryRelief);
+   const aspect = source ? source.pixels.width / source.pixels.height : 1;
+   useLayoutEffect(() => {
+     const el = dialog.current!;
+-    if (!el.open) el.showModal();
++    if (!el.open) {
++      el.showModal();
++      el.querySelector<HTMLElement>("#reference-title")?.focus({preventScroll:true});
++    }
+     live.current = true;
+     let binding = true;
+     captureReference(tab)
+@@ -298,11 +333,9 @@ export function ReferenceDialog({
+     return () => { mounted = false; };
+   }, [providerId]);
+
+-  function clearResult(keepManualWall = false) {
+-    serial.current++;
+-    preserveOnStop.current = false;
++  function discardSelection(keepManualWall = false) {
+     setItems([]);
+-    setSemanticItems([]);
++    propose([]);
+     geometry.reset();
+     setInitialBike(undefined);
+     setByMaterial(true);
+@@ -317,12 +350,29 @@ export function ReferenceDialog({
+     setView(null);
+     setEdit(false);
+     setEdgePick(false);
++  }
++  function clearResult(keepManualWall = false) {
++    serial.current++;
++    preserveOnStop.current = false;
++    discardSelection(keepManualWall);
+     setError("");
+     setNote("");
+     setVisionStartedAt(undefined);
+     setVisionResult(undefined);
+     setBusy(false);
+   }
++  // Keep a valid review until a matching request yields a usable replacement.
++  function beginReview() {
++    const request = ++serial.current;
++    preserveOnStop.current = true;
++    setError("");
++    setNote("");
++    setEdit(false);
++    setPickParts(false);
++    setVisionResult(undefined);
++    setBusy(true);
++    return request;
++  }
+   async function toggleAssemblyView(originalObjects = false) {
+     if (!bound || busy || saving) return;
+     clearResult();
+@@ -344,9 +394,21 @@ export function ReferenceDialog({
+     }
+   }
+
++  function beforeReplacing(kind: "images" | "analysis" | "mode", action: () => void) {
++    const apply = () => { setReviewChange(undefined); action(); };
++    if (geometry.local || hasCandidates || edit || (kind === "mode" && wall))
++      setReviewChange({ kind, apply });
++    else apply();
++  }
++
++  function changeImages(change: () => void) {
++    beforeReplacing("images", () => { clearResult(true); change(); });
++  }
++  // A replacement can supersede an in-flight suggestion, but never a manual edit.
++  const canReplace = busy && visionStartedAt !== undefined && !!source && !hasCandidates && !geometry.local && !edit && !wallLock;
+   async function addImages(files: File[]) {
+-    if (!files.length || loadingRef.current) return;
+-    clearResult(true);
++    if (!files.length || loadingRef.current || saving || wallLock || (busy && !canReplace)) return;
++    const request = serial.current;
+     const selected = files.slice(0, MAX_REFERENCE_IMAGES - sources.length);
+     const id = nextImageId.current;
+     nextImageId.current += selected.length;
+@@ -356,20 +418,37 @@ export function ReferenceDialog({
+     loadingRef.current = false;
+     if (!live.current) return;
+     setLoading(false);
+-    setSources((previous) => [
+-      ...previous,
+-      ...results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []),
+-    ]);
++    if (serial.current !== request) return;
++    const images = results.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
+     const problems = results.flatMap((result, index) =>
+       result.status === "rejected" ? [selected[index].name] : [],
+     );
+-    if (problems.length)
+-      setError(l("无法读取以下图片（支持不超过 25 MB 的 PNG、JPEG、WebP）", "Could not load these images (PNG, JPEG or WebP up to 25 MB)") + " · " + problems.join(", "));
+-    else if (selected.length < files.length)
+-      setError(l("最多保留 5 张参考图。", "Up to five reference images can be kept."));
++    const message = problems.length
++      ? l("无法读取以下图片（支持不超过 25 MB 的 PNG、JPEG、WebP）", "Could not load these images (PNG, JPEG or WebP up to 25 MB)") + " · " + problems.join(", ")
++      : selected.length < files.length ? l("最多保留 5 张参考图。", "Up to five reference images can be kept.") : "";
++    if (!images.length) { setError(message); return; }
++    changeImages(() => {
++      setSources(previous => [...previous, ...images]);
++      setError(message);
++    });
++  }
++  async function saveCurrentProvider() {
++    if (savingProvider) return;
++    setSavingProvider(true);
++    setProviderError("");
++    try {
++      await saveProvider(providerId, config);
++    } catch (error) {
++      const message = l("视觉服务未保存，请重新打开设置并重试。", "Could not save the vision provider. Open settings to retry.");
++      if (live.current) setProviderError(message);
++      else useAppStore.getState().setToast(message);
++      throw error;
++    } finally {
++      if (live.current) setSavingProvider(false);
++    }
+   }
+   function updateProvider(id: string, next: VisionConfig) {
+-    if (!geometry.local) clearResult(true);
++    if (!reviewed && (busy || hasCandidates || view || edit)) clearResult(true);
+     providerRevision.current++;
+     setProviderError("");
+     editProvider(id, next);
+@@ -430,7 +509,7 @@ export function ReferenceDialog({
+   async function inspectMesh() {
+     const local = geometry.local;
+     const scene = viewport.current;
+-    if (!bound || !local || !scene || !providerConfigured || busy || saving || loading || applying.current) return;
++    if (!bound || !local || !scene || !providerConfigured || busy || saving || loading || applying.current || wallLock) return;
+     const request = ++serial.current;
+     const current = () => request === serial.current && live.current;
+     preserveOnStop.current = true;
+@@ -491,9 +570,7 @@ export function ReferenceDialog({
+   }
+   async function previewLocalGeometry() {
+     if (!bound || busy || saving || loading || applying.current || hidden.size || wallLock || wall) return;
+-    clearResult();
+-    const request = serial.current;
+-    setBusy(true);
++    const request = beginReview();
+     setVisionStartedAt(performance.now());
+     setAnalysisStatus(l("正在本地分析折角、平面和多视角边界…", "Analyzing creases, planes and multiple views locally…"));
+     try {
+@@ -507,6 +584,11 @@ export function ReferenceDialog({
+         [{ firstFace: 0, endFace: bound.mesh.faceCount }];
+       const preview = labels.length === bound.mesh.faceCount && geometryPreview([], labels, ranges, language === "zh");
+       if (!preview) throw Error(l("分区与白模不匹配，请重新打开预览。", "Mesh mismatch. Reopen the preview."));
++      if (preview.groups.length < 2 && (hasCandidates || geometry.local)) {
++        throw Error(l("只识别到一个整体，保留了原来的选择。", "Only one region was found. Your previous selection was kept."));
++      }
++      discardSelection();
++      focusReview.current = true;
+       const count = geometry.showLocal(preview);
+       if (preview.groups.length < 2) {
+         setNote(l("仅识别到一个整体。可用 AI 检查连接处，或用种子工具手动分区。",
+@@ -520,6 +602,7 @@ export function ReferenceDialog({
+       if (request === serial.current) setError(e instanceof Error ? e.message : String(e));
+     } finally {
+       if (request === serial.current) {
++        preserveOnStop.current = false;
+         setVisionStartedAt(undefined);
+         setBusy(false);
+       }
+@@ -538,21 +621,10 @@ export function ReferenceDialog({
+       return;
+     const previousView = strategy === "append" && canAppendView ? view : null;
+     const retained = previousView ? selectedSemanticItems : [];
+-    if (retained.length) {
+-      serial.current++;
+-      preserveOnStop.current = true;
+-      setError("");
+-      setNote("");
+-      setEdit(false);
+-      setPickParts(false);
+-      setVisionResult(undefined);
+-    } else {
+-      clearResult(true);
+-    }
+-    const request = serial.current;
+-    setBusy(true);
++    const request = beginReview();
++    const replacing = hasCandidates || !!geometry.local;
+     const startedAt = performance.now();
+-    if (ai) setVisionStartedAt(startedAt);
++    setVisionStartedAt(ai ? startedAt : undefined);
+     setAnalysisStatus(l("正在准备白模视图…", "Preparing the model view…"));
+     try {
+       await afterPaint();
+@@ -629,6 +701,7 @@ export function ReferenceDialog({
+           if (!stillCurrent()) return;
+           if (!groups.length) throw Error(l("定位点相互冲突，请调整视角。", "Conflicting landmarks. Adjust the view."));
+           const counts = new Map<string, number>();
++          discardSelection(true);
+           setView(frame);
+           setVisionResult({ count: groups.length, seconds: Math.round((performance.now() - startedAt) / 1000) });
+           setSemanticSubject({ subject: l("人物与场景", "Figure and scene"),
+@@ -647,7 +720,7 @@ export function ReferenceDialog({
+               evidence: { image: 0, point: [0, 0] },
+             };
+           });
+-          setSemanticItems(preview);
++          propose(preview);
+           const pending = preview.filter(item => item.figureReview).length;
+           const traits = plan?.refine.traits.map(t => traitNames[t][language === "zh" ? 0 : 1]).join(" · ");
+           const used = groups.reduce((sum, g) => sum + g.seeds.length, 0);
+@@ -679,9 +752,10 @@ export function ReferenceDialog({
+           if (!stillCurrent()) return;
+           if (!groups?.length) throw Error(l("未找到可分离的零件或圆底座。可改用「建议语义分区」。",
+             "No separate parts or circular base found. Try Suggest semantic regions."));
++          discardSelection(true);
+           setView(frame);
+           setSemanticSubject({ subject: check.matched ? check.subject : l("仅几何", "Geometry only"), category: l("结构初筛", "Structure") });
+-          setSemanticItems(groups.map(({kind,faceIndices}, i) => ({
++          propose(groups.map(({kind,faceIndices}, i) => ({
+             id: "structure-" + i, kind: "part", faceIndices, accepted: true, partIds: [], contour: [],
+             name: kind === "cap" ? l("顶部组件", "Top assembly") : kind === "body" ? l("主体", "Body") : kind === "plinth" ? l("圆底座", "Round base")
+               : l("独立件 ", "Piece ") + (i+1),
+@@ -739,8 +813,11 @@ export function ReferenceDialog({
+           const candidates = matched.map(region => ({ ...region, evidence: {
+             ...region.evidence, image: sourceSlots[region.evidence.image - 1] + 1,
+           } }));
++          if (!candidates.length && replacing) throw Error(l("没有匹配的局部表面，保留了原来的选择。",
++            "No matching surface was found. Your previous selection was kept."));
++          discardSelection(true);
+           setView(frame);
+-          setSemanticItems(candidates);
++          propose(candidates);
+           setSemanticActive(candidates.find(candidate => candidate.accepted)?.id ?? candidates[0]?.id ?? "");
+           if (candidates.length) {
+             setVisionResult({ count: candidates.length, seconds: Math.round((performance.now() - startedAt) / 1000) });
+@@ -836,6 +913,8 @@ export function ReferenceDialog({
+               "The band was fitted around the rim. Rotate the model to check the back.");
+           }
+         }
++        let nextRim: typeof rimFit;
++        let nextBike: typeof initialBike;
+         let bodyFit: BodyFit | undefined;
+         const bike = isMotorcycle(result);
+         if (bike && sourceObjectMaterials && assemblyMesh && bound?.authoredAssembly) {
+@@ -851,7 +930,7 @@ export function ReferenceDialog({
+             const templated = prior && bindWheelPrior(candidates, prior, language === "zh", tire);
+             if (templated && prior) {
+               bodyFit = fit?.bodyFit;
+-              setRimFit({ prior, tire, original: candidates, ratio: 50 });
++              nextRim = { prior, tire, original: candidates, ratio: 50 };
+               candidates = templated;
+               analysisNote = tire
+                 ? l("OpenSCAD 已按侧图与双面折线分轮。请核对轮心和轮缘过渡区。", "OpenSCAD fitted both wheels to the side photo and lip creases. Check centres and transitions.")
+@@ -860,7 +939,7 @@ export function ReferenceDialog({
+               const refined = bindTireBands(candidates, tire, ranges, frame.semantic.parts, language === "zh");
+               if (refined) {
+                 const hasRims = refined.some(c => c.id === "paired-rims");
+-                if (hasRims) setRimFit({ prior: null, tire, original: candidates, ratio: 50 });
++                if (hasRims) nextRim = { prior: null, tire, original: candidates, ratio: 50 };
+                 candidates = refined;
+                 analysisNote = hasRims
+                   ? l("已按侧图分开轮胎外圈和轮辋，请核对轮心和边缘。", "Photo-based tire bands and rims. Check hubs and edges.")
+@@ -906,9 +985,17 @@ export function ReferenceDialog({
+               stillCurrent,
+             );
+             if (!stillCurrent()) return;
+-            setInitialBike({items:combined,finishes});
++            nextBike = {items:combined,finishes};
+           }
+         }
++        if (replacing && !combined.some(c => c.accepted && c.faceIndices.length)) {
++          throw Error(l("未匹配到可用分区，保留了原来的选择。", "No matching regions were found. Your previous selection was kept."));
++        }
++        if (!retained.length) {
++          discardSelection(true);
++          setInitialBike(nextBike);
++          setRimFit(nextRim);
++        }
+         const earlierParts = previousView?.semantic?.parts;
+         setView(earlierParts ? { ...frame, semantic: {
+           ...frame.semantic, parts: new Map([...earlierParts, ...frame.semantic.parts]),
+@@ -924,7 +1011,8 @@ export function ReferenceDialog({
+           geometry.setLabels(labels ?? undefined, bodyFit);
+           geometrySources.current = sourceSlots;
+         }
+-        setSemanticItems(combined);
++        if (retained.length) setSemanticItems(combined);
++        else propose(combined);
+         setSemanticActive(additions[0]?.id ?? retained[0]?.id ?? "");
+         setNote([analysisNote, reflected > 0
+           ? l(`已跳过 ${reflected} 张左右镜像参考图。`, `Skipped ${reflected} mirrored reference images.`) : "",
+@@ -959,6 +1047,10 @@ export function ReferenceDialog({
+       const mapped = selectCandidates(placePair(seeded, aspect), frame);
+       const placed = ai ? await fitInitialMarkings(mapped, frame, aspect, () => request === serial.current) : mapped;
+       if (request !== serial.current) return;
++      if (replacing && !placed.some(c => c.accepted)) {
++        throw Error(l("没有可用轮廓，保留了原来的修边。", "No usable outline was found. Your previous edits were kept."));
++      }
++      discardSelection(true);
+       setView(frame);
+       setItems(placed);
+       setActive(
+@@ -998,6 +1090,7 @@ export function ReferenceDialog({
+     } finally {
+       if (request === serial.current) {
+         preserveOnStop.current = false;
++        setVisionStartedAt(undefined);
+         setBusy(false);
+       }
+     }
+@@ -1320,31 +1413,47 @@ export function ReferenceDialog({
+           "拖动色块移动眼圈，拖动轮廓点调整局部边界。",
+           "Drag a patch to move it, or drag a vertex to edit its outline.",
+         );
++  const regionReview = !showMaterials && geometry.preview && <GeometryReview review={geometry} items={partitioned}
++    references={orderedReferences} onClassify={() => void classifyGeometry()} zh={language === "zh"}
++    disabled={busy || saving} onPickStart={() => { setPickParts(false); setEdit(false); }} />;
+   return (
+     <dialog
+       ref={dialog}
+-      className="projection-dialog reference-dialog"
++      className="projection-dialog reference-dialog reference-studio"
+       aria-modal="true"
+       aria-labelledby="reference-title"
+       onKeyDown={(e) => e.stopPropagation()}
+       onCancel={(e) => {
+         e.preventDefault();
+-        if (providerOpen) closeProvider();
++        if (reviewChange) setReviewChange(undefined);
++        else if (providerOpen) closeProvider();
+         else if (wallLock) cancelWallLock();
+         else if (!applying.current) onClose();
+       }}
+     >
+       <header>
+-        <h2 id="reference-title">
++        <WorkspaceIcon name="reference" size={21}/>
++        <h2 id="reference-title" tabIndex={-1}>
+           {l("参考图辅助分区", "Reference-guided regions")}
+         </h2>
++        <StudioSteps stage={ready ? 2 : hasCandidates || view || geometry.local || wall || busy ? 1 : 0}
++          labels={language === "zh" ? ["准备", "检查分区", "确认"] : ["Prepare", "Review", "Confirm"]}/>
+         <button ref={providerButton} type="button" className="cym-btn reference-provider-button"
+           aria-expanded={providerOpen} aria-controls="reference-provider-panel"
+           onClick={() => providerOpen ? closeProvider() : setProviderOpen(true)}
+           disabled={saving || busy || !!wallLock}
+-        >{l("⚙ 视觉服务", "⚙ Vision providers")}</button>
++          aria-haspopup="dialog">
++          <WorkspaceIcon name="settings" size={16}/>{l("视觉服务", "Vision providers")}
++        </button>
++        <StudioButton name="close" label={l("关闭分区窗口","Close reference workspace")}
++          disabled={saving} run={() => { if (!applying.current) onClose(); }}/>
++      </header>
+         {providerOpen && (
+-          <section id="reference-provider-panel" className="reference-provider-panel">
++          <StudioSheet id="reference-provider-panel" className="reference-provider-panel"
++            title={l("视觉服务", "Vision providers")} zh={language === "zh"} close={closeProvider}>
++            <div className="studio-provider-body">
++            <p>{l("白模分区可在本机完成。使用 AI 前，请确认服务地址与发送内容。",
++              "Local regions need no provider. Review the destination and shared data before using AI.")}</p>
+             <VisionSettings
+               key={providerId}
+               providerId={providerId}
+@@ -1354,13 +1463,31 @@ export function ReferenceDialog({
+               config={config}
+               verified={verified}
+               onVerify={setVerified}
+-              onSave={() => saveProvider(providerId, config)}
++              disabled={savingProvider}
++              onSave={saveCurrentProvider}
+               onChange={(next) => updateProvider(providerId, next)}
+             />
+             {providerError && <small role="alert">{providerError}</small>}
+-          </section>
++            </div>
++          </StudioSheet>
+         )}
+-      </header>
++      {reviewChange && <StudioSheet title={reviewChange.kind === "images" ? l("更改参考图？", "Change reference images?")
++        : reviewChange.kind === "mode" ? l("切换分区模式？", "Switch segmentation mode?")
++        : l("重新分析？", "Start a new analysis?")}
++        close={() => setReviewChange(undefined)} zh={language === "zh"} className="studio-confirm">
++        <p>{reviewChange.kind === "analysis"
++          ? l("取得新结果后会替换当前选择和修边。分析失败或停止时会保留原结果。",
++            "New results will replace your selection and outline edits. If analysis fails or stops, your work stays intact.")
++          : l("继续操作会清除当前勾选和手动修边。已确认的模型分区保持不变。",
++            "Continuing clears this selection and any outline edits. Applied regions stay intact.")}</p>
++        <div>
++          <button type="button" className="cym-btn" onClick={() => setReviewChange(undefined)}>{l("保留当前选择", "Keep current selection")}</button>
++          <button type="button" className="cym-btn" onClick={reviewChange.apply}>{reviewChange.kind === "images"
++            ? l("更改图片", "Change images") : reviewChange.kind === "mode"
++            ? l("切换模式", "Switch mode") : l("重新分析", "Start new analysis")}</button>
++        </div>
++      </StudioSheet>}
++      {enlarged && <StudioZoom title={enlarged.name} image={enlarged.url} zh={language === "zh"} close={() => setZoom(undefined)}/>}
+       <div className="projection-body reference-body">
+         <section className="projection-scene">
+           <div className="projection-bar">
+@@ -1369,8 +1496,12 @@ export function ReferenceDialog({
+                 ? isSemantic ? l("语义分区修边", "Edit semantic outlines") : l("眼圈定位与修边", "Patch placement")
+                 : l("模型预览", "Model preview")}
+             </strong>
++            {source && <button type="button" className="cym-btn studio-compare" aria-pressed={compare}
++              disabled={!!wallLock} onClick={() => setCompare(!compare)}>
++              <WorkspaceIcon name="compare"/>{l("主图对照","Compare photo")}
++            </button>}
+             {isSemantic && bound?.authoredAssembly && (
+-              <button className="cym-btn" type="button" onClick={() => toggleAssemblyView()}
++              <button className="cym-btn" type="button" onClick={() => beforeReplacing("mode", () => void toggleAssemblyView())}
+                 disabled={busy || saving || !!wallLock} aria-pressed={!!assemblyMesh}>
+                 {assemblyMesh ? l("返回打印盘", "Back to print layout") : l("查看装配位置", "Show assembly placement")}
+               </button>
+@@ -1378,7 +1509,7 @@ export function ReferenceDialog({
+             {isSemantic && !assemblyMesh && bound?.authoredAssembly && bound.authoredAssembly.length > 1 &&
+               bound.authoredAssembly.every(placement => placement.toObjectSpace) && (
+               <button className="cym-btn" type="button" disabled={busy || saving}
+-                onClick={() => toggleAssemblyView(true)}
++                onClick={() => beforeReplacing("mode", () => void toggleAssemblyView(true))}
+                 title={l("按 3MF 内各零件的原始坐标预览，请核对位置后再识别。", "Preview source object coordinates and check the placement before recognition.")}>
+                 {l("试看零件原位", "Preview source positions")}
+               </button>
+@@ -1395,6 +1526,7 @@ export function ReferenceDialog({
+               </button>
+             )}
+           </div>
++          <div className="studio-pair" data-compare={!!source && compare}>
+           <div className="reference-stage">
+             {edit && placing && (
+               <div className="reference-placement-prompt" role="status">
+@@ -1418,7 +1550,7 @@ export function ReferenceDialog({
+                   orbit={!busy && !saving && !wallLock}
+                   regions={highlights}
+                   onLockedPick={wallLock ? pickManualWall : undefined}
+-                  onPick={isSemantic && pickParts ? pickSemanticPart
++                  onPick={wallLock ? undefined : isSemantic && pickParts ? pickSemanticPart
+                     : geometry.picking && !busy && !saving ? geometry.pick : undefined}
+                   onError={setViewError}
+                 />
+@@ -1426,7 +1558,7 @@ export function ReferenceDialog({
+             </div>
+             {wallLock && (
+               <div className="reference-wall-marker-layer">
+-                <button type="button" className="reference-wall-marker"
++                <button type="button" className="reference-wall-marker" ref={wallMarker}
+                   aria-label={l("选中高亮左内壁", "Select highlighted left inner wall")}
+                   style={{ left: `${wallLock.preview.proposal.point[0] * 100}%`, top: `${wallLock.preview.proposal.point[1] * 100}%` }}
+                   onClick={() => pickManualWall(wallLock.preview.proposal.point)} />
+@@ -1463,7 +1595,21 @@ export function ReferenceDialog({
+               />
+             )}
+           </div>
++          {source && compare && (
++            <figure className="studio-original">
++              <figcaption><WorkspaceIcon name="projection" size={15}/>
++                <b>{l("主图","Primary")}</b><span title={source.name}>{source.name}</span>
++              </figcaption>
++              <button type="button" onClick={() => setZoom(source.id)}
++                aria-label={l("放大主图","Enlarge primary image")}>
++                <img src={source.url} alt="" draggable={false}/>
++                <i><WorkspaceIcon name="zoomIn" size={18}/></i>
++              </button>
++            </figure>
++          )}
++          </div>
+           <small>
++            <WorkspaceIcon name={edit || wallLock ? "smart" : "view"} size={16}/>
+             {wallLock
+               ? l("已锁定当前视角。点选高亮的左内壁，或取消点选后旋转。", "View locked. Pick the highlighted left inner wall, or cancel picking to rotate.")
+               : isSemantic && pickParts && semanticChosen
+@@ -1480,22 +1626,23 @@ export function ReferenceDialog({
+                 : l("将白模转到近正面，再分析参考图。", "Orient the unpainted model near frontal before analysis.")}
+           </small>
+         </section>
+-        <fieldset className="projection-settings" disabled={saving}>
++        <fieldset className="projection-settings" disabled={saving || loading || !!wallLock}>
++          {geometry.local && regionReview}
+           <label className="reference-semantic-input">
+             {l("分区模式", "Segmentation mode")}
+             <select disabled={busy} value={mode} onChange={e => {
+-              clearResult();
+-              setMode(e.target.value === "panda" ? "panda" : "semantic");
++              const next = e.target.value === "panda" ? "panda" : "semantic";
++              if (next !== mode) beforeReplacing("mode", () => { clearResult(); setMode(next); });
+             }}>
+               <option value="semantic">{l("通用语义分区", "Semantic regions")}</option>
+               <option value="panda">{l("熊猫眼圈", "Panda eye patches")}</option>
+             </select>
+           </label>
+           {isSemantic && !wall && !wallLock && <>
+-            <button className="cym-btn" type="button"
++            <button className="cym-btn studio-local" type="button"
+               disabled={!bound || busy || loading || providerOpen || !!hidden.size || !!viewError}
+-              onClick={() => void previewLocalGeometry()}>
+-              {l("仅用白模分区", "Segment mesh locally")}
++              onClick={() => beforeReplacing("analysis", () => void previewLocalGeometry())}>
++              <WorkspaceIcon name="geometry"/>{l("仅用白模分区", "Segment mesh locally")}
+             </button>
+             <small>{hidden.size
+               ? l("请先显示所有隐藏分区。", "Show all hidden regions first.")
+@@ -1504,7 +1651,7 @@ export function ReferenceDialog({
+           </>}
+           {geometry.local && !geometry.white && <>
+             <button type="button" className="cym-btn"
+-              disabled={busy || loading || providerOpen || !!viewError}
++              disabled={busy || loading || providerOpen || !!viewError || !!wallLock}
+               onClick={() => providerConfigured ? void inspectMesh() : setProviderOpen(true)}>
+               {providerConfigured ? l("用 AI 多视角识别白模", "Identify mesh parts with AI") :
+                 l("配置白模识别服务", "Configure mesh recognition")}
+@@ -1516,39 +1663,39 @@ export function ReferenceDialog({
+             </small>}
+           </>}
+           <ReferenceImages
++            onZoom={setZoom}
+             images={sources}
+             primary={source?.id}
+             semantic={isSemantic}
+-            disabled={saving || loading}
++            disabled={saving || loading || busy || !!wallLock}
++            canReplace={canReplace}
+             zh={language === "zh"}
+             onAdd={(files) => void addImages(files)}
+-            onPrimary={(id) => {
+-              clearResult(true);
+-              setPrimary(id);
+-            }}
+-            onView={(id, view: ReferenceView) => {
+-              clearResult(true);
++            onPrimary={(id) => changeImages(() => setPrimary(id))}
++            onView={(id, view: ReferenceView) => changeImages(() => {
+               setSources((previous) => previous.map((item) =>
+                 item.id === id ? { ...item, view } : item,
+               ));
+-            }}
+-            onRemove={(id) => {
+-              clearResult(true);
++            })}
++            onRemove={(id) => changeImages(() => {
+               setSources((previous) => previous.filter((item) => item.id !== id));
+               if (id === primary) setPrimary(undefined);
+-            }}
++            })}
+           />
+           {isSemantic && showPhotoTools && (
+             <label className="reference-semantic-input">
+               {l("想识别的部位（可选）", "Parts to look for")}
+-              <input disabled={busy} value={focus} maxLength={240}
++              <input disabled={busy} value={focus} maxLength={240} aria-describedby={reviewed ? "reference-prompt-note" : undefined}
+                 placeholder={l("例如：盒盖、面罩、前后轮", "e.g. lid, faceplate, wheels")}
+                 onChange={e => {
+-                  clearResult();
++                  if (!reviewed) clearResult();
+                   setFocus(e.target.value);
+                 }} />
+             </label>
+           )}
++          {isSemantic && showPhotoTools && reviewed && <small id="reference-prompt-note">
++            {l("新描述将在下次分析时使用。当前选择已保留。", "This prompt applies to the next analysis. Your selection is kept.")}
++          </small>}
+           {providerEndpointReady && (showPhotoTools || needsHttpPermission) && (
+             <small>
+               {needsHttpPermission
+@@ -1557,10 +1704,10 @@ export function ReferenceDialog({
+             </small>
+           )}
+           {showPhotoTools && <button
+-            className="cym-btn"
++            className="cym-btn studio-vision"
+             disabled={loading || providerOpen || busy || !!wallLock ||
+               (providerConfigured && (!source || revision === null || !!viewError))}
+-            onClick={() => providerConfigured ? void analyze(true) : setProviderOpen(true)}
++            onClick={() => providerConfigured ? beforeReplacing("analysis", () => void analyze(true)) : setProviderOpen(true)}
+           >
+             {providerConfigured
+               ? isSemantic
+@@ -1572,13 +1719,13 @@ export function ReferenceDialog({
+             <>
+               <button type="button" className="cym-btn"
+                 disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
+-                onClick={() => void analyze(true, "figure")}>
++                onClick={() => beforeReplacing("analysis", () => void analyze(true, "figure"))}>
+                 {l("AI 人物分区（实验）", "AI figure regions (experimental)")}
+               </button>
+               <label className="reference-semantic-choice">
+                 {l("人物范围", "Figure extent")}
+                 <select value={figureScope} disabled={busy || saving}
+-                  onChange={e => { clearResult(true); setFigureScope(e.target.value as FigureScope); }}>
++                  onChange={e => { if (!reviewed) clearResult(true); setFigureScope(e.target.value as FigureScope); }}>
+                   <option value="auto">{l("自动判断", "Automatic")}</option>
+                   <option value="whole">{l("全身", "Full figure")}</option>
+                   {Object.entries(figureExtents).map(([key, item]) =>
+@@ -1595,14 +1742,14 @@ export function ReferenceDialog({
+           {providerConfigured && showPhotoTools && isSemantic && !assemblyMesh && !hidden.size && !focus.trim() && !wall && (
+             <button type="button" className="cym-btn"
+               disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
+-              onClick={() => void analyze(true, "structure")}>
++              onClick={() => beforeReplacing("analysis", () => void analyze(true, "structure"))}>
+               {l("AI 初筛独立件与底座", "Check parts and base with AI")}
+             </button>
+           )}
+           {providerConfigured && showPhotoTools && isSemantic && focus.trim() && (
+             <button type="button" className="cym-btn"
+               disabled={loading || providerOpen || busy || !!wallLock || !source || revision === null || !!viewError}
+-              onClick={() => void analyze(true, "relief")}>
++              onClick={() => beforeReplacing("analysis", () => void analyze(true, "relief"))}>
+               {l("建议浮雕与凹槽分区", "Suggest relief surfaces")}
+             </button>
+           )}
+@@ -1614,10 +1761,9 @@ export function ReferenceDialog({
+             </button>
+           )}
+           {canLocateWall && (
+-            <button type="button" className="cym-btn" disabled={busy || loading || providerOpen || !!viewError}
+-              onClick={() => wallLock ? cancelWallLock() : void locateManualWall()}>
+-              {wallLock ? l("取消左壁点选", "Cancel left wall picking") :
+-                wall ? l("追加当前视角的左内壁", "Add visible left wall from this view") :
++            <button type="button" ref={wallTrigger} className="cym-btn" disabled={busy || loading || providerOpen || !!viewError}
++              onClick={() => void locateManualWall()}>
++              {wall ? l("追加当前视角的左内壁", "Add visible left wall from this view") :
+                 l("在白模上定位左内壁", "Locate left inner wall on model")}
+             </button>
+           )}
+@@ -1625,7 +1771,7 @@ export function ReferenceDialog({
+             <button
+               className="cym-btn"
+               disabled={!source || loading || providerOpen || busy || revision === null || !!viewError}
+-              onClick={() => void analyze(false)}
++              onClick={() => beforeReplacing("analysis", () => void analyze(false))}
+             >
+               {l("本地提取暗色轮廓", "Extract dark contours locally")}
+             </button>
+@@ -1686,9 +1832,7 @@ export function ReferenceDialog({
+               </label>)}
+             </>}
+           </fieldset>}
+-          {!showMaterials && geometry.preview && <GeometryReview review={geometry} items={partitioned}
+-            references={orderedReferences} onClassify={() => void classifyGeometry()} zh={language === "zh"}
+-            disabled={busy || saving} onPickStart={() => { setPickParts(false); setEdit(false); }} />}
++          {!geometry.local && regionReview}
+           {!showMaterials && rimFit && <label className="reference-geometry-review">
+             {l("轮心留白 · OpenSCAD", "Hub clearance · OpenSCAD")}
+             <select value={rimFit.ratio} disabled={busy || saving}
+@@ -1752,7 +1896,7 @@ export function ReferenceDialog({
+               <small>{wall.faceIndices.length} {l("面", "faces")}</small>
+             </div>
+           )}
+-          {!isSemantic && items.map((c) => (
++          {!isSemantic && !busy && items.map((c) => (
+             <div key={c.source.side} className="reference-candidate">
+               <label>
+                 <input
+@@ -1887,13 +2031,17 @@ export function ReferenceDialog({
+         </fieldset>
+       </div>
+       <footer>
+-        {(viewError || error) && <span role="alert">{viewError || error}</span>}
+-        <button className="cym-btn" disabled={saving} onClick={onClose}>
+-          {l("取消", "Cancel")}
++        {!viewError && !error && !providerError && !savingProvider && <StudioImpact copy={false} zh={language === "zh"}>
++          {!!selected.length && <b aria-live="polite">{l("已选 " + selected.length + " 区", selected.length + (selected.length === 1 ? " region" : " regions"))}</b>}
++        </StudioImpact>}
++        {!providerOpen && savingProvider && <span role="status">{l("正在保存视觉服务…", "Saving vision provider…")}</span>}
++        {(viewError || error || (!providerOpen && providerError)) && <span role="alert">{viewError || error || providerError}</span>}
++        <button className="cym-btn" disabled={saving} onClick={wallLock ? cancelWallLock : onClose}>
++          {wallLock ? l("取消左壁点选", "Cancel left wall picking") : l("取消", "Cancel")}
+         </button>
+         <button
+           className="cym-btn projection-apply"
+-          disabled={!ready || saving || busy}
++          disabled={!ready || saving || busy || loading}
+           onClick={() => void apply()}
+         >
+           {saving
+diff --git a/src/components/Reference/ReferenceImages.tsx b/src/components/Reference/ReferenceImages.tsx
+index 5cfeaee4b13bef7ebff90a7f9b88275539796443..1bf0ccc4f3ed3f720ae4fcd388fce9aefc50940a 100644
+--- a/src/components/Reference/ReferenceImages.tsx
++++ b/src/components/Reference/ReferenceImages.tsx
+@@ -1,3 +1,4 @@
++import { WorkspaceIcon } from "../WorkspaceIcon";
+ import { MAX_REFERENCE_IMAGES, referenceViews, type ReferenceView } from "./vision";
+
+ export type ReferenceImage = {
+@@ -64,12 +65,14 @@ const viewLabels: Record<ReferenceView, [string, string]> = {
+   back: ["背面", "Back"],
+ };
+
+-export function ReferenceImages({ images, primary, disabled, zh, semantic, onAdd, onPrimary, onView, onRemove }: {
++export function ReferenceImages({ images, primary, disabled, canReplace, zh, semantic, onZoom, onAdd, onPrimary, onView, onRemove }: {
+   images: ReferenceImage[];
+   primary?: number;
+   disabled: boolean;
++  canReplace?: boolean;
+   zh: boolean;
+   semantic?: boolean;
++  onZoom?: (id:number) => void;
+   onAdd: (files: File[]) => void;
+   onPrimary: (id: number) => void;
+   onView: (id: number, view: ReferenceView) => void;
+@@ -84,13 +87,15 @@ export function ReferenceImages({ images, primary, disabled, zh, semantic, onAdd
+         <small>{images.length} / {MAX_REFERENCE_IMAGES}</small>
+       </div>
+       <label className="reference-upload cym-btn">
+-        {l("＋ 添加参考图", "+ Add reference images")}
++        <WorkspaceIcon name="reference" size={images.length ? 16 : 22}/>
++        {canReplace ? l("停止分析并添加图片", "Stop analysis and add images") : l("添加参考图", "Add reference images")}
++        {!images.length && <small>PNG · JPEG · WebP　≤ 25 MB</small>}
+         <input
+           type="file"
+           multiple
+           accept="image/png,image/jpeg,image/webp"
+-          aria-label={l("添加参考图", "Add reference images")}
+-          disabled={disabled || images.length >= MAX_REFERENCE_IMAGES}
++          aria-label={canReplace ? l("停止分析并添加图片", "Stop analysis and add images") : l("添加参考图", "Add reference images")}
++          disabled={(disabled && !canReplace) || images.length >= MAX_REFERENCE_IMAGES}
+           onChange={(event) => {
+             const files = Array.from(event.currentTarget.files ?? []);
+             event.currentTarget.value = "";
+@@ -107,7 +112,10 @@ export function ReferenceImages({ images, primary, disabled, zh, semantic, onAdd
+         aria-label={l("参考图列表", "Reference image list")}>
+         {ordered.map((image) => (
+           <li key={image.id} className={primary === image.id ? "is-primary" : undefined}>
+-            <img src={image.url} alt={image.name} />
++            <button type="button" className="studio-thumb" disabled={!onZoom}
++              aria-label={l("放大查看 ", "Enlarge ") + image.name} onClick={() => onZoom?.(image.id)}>
++              <img src={image.url} alt={image.name} />
++            </button>
+             <div className="reference-image-details">
+               <span title={image.name}>{image.name}</span>
+               <div>
+@@ -128,7 +136,7 @@ export function ReferenceImages({ images, primary, disabled, zh, semantic, onAdd
+             <button type="button" className="cym-btn reference-remove"
+               aria-label={l("移除 " + image.name, "Remove " + image.name)}
+               disabled={disabled} onClick={() => onRemove(image.id)}
+-            >×</button>
++            ><WorkspaceIcon name="close" size={15}/></button>
+           </li>
+         ))}
+       </ul>
+diff --git a/src/components/Reference/ReferenceProgress.tsx b/src/components/Reference/ReferenceProgress.tsx
+index 71bac7af7ce573b2479e5af3618f68ff8a792e62..c0faebd6cb22c9ba733b8366ac1e6bd226d7f4d6 100644
+--- a/src/components/Reference/ReferenceProgress.tsx
++++ b/src/components/Reference/ReferenceProgress.tsx
+@@ -8,7 +8,7 @@ export function ReferenceProgress({ label, startedAt, formatElapsed }: {
+   const [now, setNow] = useState(() => performance.now());
+   useEffect(() => {
+     if (startedAt === undefined) return;
+-    const interval = window.setInterval(() => setNow(performance.now()), 250);
++    const interval = window.setInterval(() => setNow(performance.now()), 1000);
+     return () => window.clearInterval(interval);
+   }, [startedAt]);
+   const elapsed = startedAt === undefined ? null : Math.max(0, Math.floor((now - startedAt) / 1000));
