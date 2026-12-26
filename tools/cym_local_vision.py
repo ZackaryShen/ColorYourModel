@@ -603,7 +603,15 @@ def _prompt(review, state, remaining):
         for line in TASK.splitlines()
         if not line.startswith('{"action"') or json.loads(line)["action"] in actions
     ]
-    if remaining == 1:
+    if state.get("finalCheck"):
+        data["checks"] = []
+        lines = [
+            "Check the current named views after excluding pending candidates. "
+            "Return exactly one JSON object. Confirm only the visible edits you accept. "
+            "If the last edit is wrong, undo it when available.",
+            *[line for line in lines if line.startswith('{"action"')],
+        ]
+    elif remaining == 1:
         lines.append("Final review. Use finish now.")
     elif state.get("inconclusive"):
         lines.append("Skip this inconclusive target unless a corrected box would change the evidence.")

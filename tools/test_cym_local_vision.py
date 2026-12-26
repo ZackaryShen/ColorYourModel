@@ -177,6 +177,42 @@ class LocalVisionTests(unittest.TestCase):
         self.assertFalse(self.calls("split_panel_cuts"))
         self.assertFalse(self.output_replays()[0]["steps"])
 
+    def _broken_turns_after_edit(self, last):
+        self.sockets()
+        replies = iter([
+            lambda data: json.dumps(self.inspect_sockets(data)),
+            lambda data: json.dumps(self.choice("accept", parts=[
+                {"id": item, "name": f"Port {item}"} for item in data["readyIDs"]
+            ])),
+            "not valid JSON", "{", "[] trailing prose", last,
+            json.dumps(self.choice("finish")),
+        ])
+
+        def provider(prompt, card):
+            data = json.loads(prompt.splitlines()[-1])
+            reply = next(replies)
+            return reply(data) if callable(reply) else reply
+
+        return asyncio.run(explore_local(self.mesh, self.prior, self.out, "broken/text", provider, turns=12))
+
+    def test_repeated_parse_errors_offer_a_checked_named_result_with_an_undo(self):
+        def reconsider(data):
+            self.assertTrue(data["current"]["finalCheck"])
+            self.assertEqual(data["current"]["stage"], "overview")
+            self.assertEqual(set(data["allowed"]), {"finish", "undo"})
+            return json.dumps(self.choice("undo"))
+
+        result = self._broken_turns_after_edit(reconsider)
+        self.assertEqual((result["errors"], result["revision"], result["turns"]), (3, 2, 7))
+        self.assertEqual(self.output_replays()[1].names, {1: "Body"})
+        self.assertEqual(len(self.calls("submit_preview")), 1)
+
+    def test_repeated_parse_errors_cannot_publish_without_a_fresh_decision(self):
+        with self.assertRaisesRegex(ValueError, "Too many invalid"):
+            self._broken_turns_after_edit("bad again")
+        self.assertFalse((self.out / "preview.json").exists())
+        self.assertNotIn("submit_preview", (self.out / "events.jsonl").read_text())
+
     def test_last_turn_expires_unaccepted_overlay_and_shows_named_view(self):
         self.sockets()
 

@@ -787,14 +787,26 @@ async def _turns(review, decide, turns, *, prompt_for=_prompt, validate_decision
     directory = review.directory
     state, card = await review.overview()
     errors = 0
+    malformed = 0
+    final_turn = turns
     with (directory / "decisions.jsonl").open("x", encoding="utf-8") as output:
         for turn in range(1, turns + 1):
-            remaining = turns - turn + 1
+            if malformed == 3 and scene.history:
+                # Expire any unapplied overlay. The reviewer still has to confirm or undo.
+                final_turn = min(turns, turn + 1)
+                state, card = await review.overview()
+                state["finalCheck"] = True
+            remaining = final_turn - turn + 1
             if remaining == 1 and review.review is not None:
                 # Never request a final assessment on an uncommitted proposal image.
                 state, card = await review.overview(views=state.get("views"))
                 state["expired"] = True
             prompt = prompt_for(review, state, remaining)
+            if malformed and not state.get("finalCheck"):
+                prompt = (
+                    "The last response was not a JSON action. Send only one JSON object. "
+                    "Do not include commentary or Markdown. Keep the reason brief.\n" + prompt
+                )
             log = {
                 "frame": sha256(card).hexdigest(),
                 "prompt": sha256(prompt.encode()).hexdigest(),
@@ -819,10 +831,12 @@ async def _turns(review, decide, turns, *, prompt_for=_prompt, validate_decision
                     state, card = await review.act(choice)
                 log["decision"] = choice
                 review.history.append(choice)
+                malformed = 0
             except (ValueError, ToolError) as error:
                 if before != scene.revision or scene.exported:
                     raise
                 errors += 1
+                malformed = malformed + 1 if step == "json" else 0
                 log["rejected"] = type(error).__name__
                 log["during"] = step
                 if review.review is None and state.get("choices"):
@@ -839,6 +853,8 @@ async def _turns(review, decide, turns, *, prompt_for=_prompt, validate_decision
                 }
             if errors > 3:
                 raise ValueError("Too many invalid provider actions")
+            if turn == final_turn:
+                break
     raise ValueError("Provider did not submit a preview")
 
 
