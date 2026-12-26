@@ -113,6 +113,30 @@ class PaintGroupTests(unittest.TestCase):
             self.assertEqual(self.s.paint_groups, [])
         asyncio.run(check())
 
+    def test_assembly_evidence_is_optional_cached_and_respects_preserved_parts(self):
+        from cym_mcp import create_server
+
+        async def exercise():
+            suggestions = [{'members': [34, 8], 'method': 'native_axial_cap'}]
+            with patch('cym_assembly_geometry.propose_assembly_groups',
+                       return_value=(suggestions, {})) as propose:
+                plain = create_server(self.s)
+                self.assertNotIn('assemblySuggestions', str(await plain.call_tool('describe_model', {})))
+                propose.assert_not_called()
+                server = create_server(self.s, organize_only=True)
+                for _ in range(2):
+                    reply = str(await server.call_tool('describe_model', {}))
+                    self.assertIn('assemblySuggestions', reply)
+                    self.assertIn('native_axial_cap', reply)
+                self.assertEqual(propose.call_count, 1)
+                self.assertEqual(self.s.paint_groups, [])
+                self.s.kept_parts = [{'name': 'Reserved', 'members': [8, 1]}]
+                fixed = create_server(self.s, organize_only=True)
+                reply = str(await fixed.call_tool('describe_model', {}))
+                self.assertIn('fixedParts', reply)
+                self.assertNotIn('native_axial_cap', reply)
+        asyncio.run(exercise())
+
     def test_sparse_export_and_unknowns_keep_their_own_ids(self):
         from cym_export import project_layers
         raw = np.array([34, 8, 1, 99, 0, 102], dtype=np.uint32)

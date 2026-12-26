@@ -67,6 +67,9 @@ reversible parent selections over immutable individual paint regions of an unkno
 First call describe_model. Its repeatedGeometry shows rigid, reflected or approximate
 sampledNear shape matches among leaves. Check their centers, coordinate bands and neighbors.
 A repeated shape alone never establishes a shared function. A missing match proves nothing.
+If assemblySuggestions is present, test those candidate members from the suggested
+cameras. Check contact, axes, and the rest of the object. These are reversible options,
+not proof of assembly. Reject accidental alignments and preserve all fixedParts.
 Inspect all supplied reference images. Rotate the model in
 named mode from multiple complementary directions. Locate real leaf IDs with region_atlas,
 inspect_regions, query_adjacency or pick_surface. Resolve ambiguity using a measurement.

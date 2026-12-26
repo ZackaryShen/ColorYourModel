@@ -86,9 +86,14 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         from cym_structure import prompt_structure, structure_evidence
 
         @lru_cache(maxsize=1)
-        def repeated_leaves():
+        def leaf_evidence():
+            from cym_assembly_geometry import propose_assembly_groups
             data = structure_evidence(scene.v, scene.f, scene.regions.labels, tuple(scene.names))
-            return prompt_structure(data), data.get('majorSurfacesPct', [])
+            groups, _ = propose_assembly_groups(
+                scene.v, scene.f, scene.regions.labels, named=scene.names)
+            fixed = {key for part in scene.kept_parts for key in part['members']}
+            optional = [group for group in groups if fixed.isdisjoint(group['members'])]
+            return prompt_structure(data), data.get('majorSurfacesPct', []), optional
 
     # Native face IDs survive view eviction, label edits and undo on this fixed mesh.
     sampled = set()
@@ -103,7 +108,10 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
             scene.v.min(0).tolist(), scene.v.max(0).tolist()], revision=scene.revision,
             regions=len(np.unique(scene.regions.labels)), names=scene.names)
         if organize_only:
-            result['repeatedGeometry'], result['majorSurfacesPct'] = deepcopy(repeated_leaves())
+            repeated, major, optional = deepcopy(leaf_evidence())
+            result.update(repeatedGeometry=repeated, majorSurfacesPct=major)
+            if optional:
+                result['assemblySuggestions'] = optional
             if scene.kept_parts:
                 result['fixedParts'] = deepcopy(scene.kept_parts)
         if organize_only or scene.paint_groups:
