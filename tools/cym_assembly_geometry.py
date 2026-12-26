@@ -6,6 +6,7 @@ from itertools import combinations
 from math import asin, atan2, degrees
 
 import numpy as np
+from cym_coaxial_groups import propose_coaxial_groups
 from cym_patch import native_manifold_edges
 from cym_regions import _label
 from cym_surface import _face_geometry
@@ -496,6 +497,7 @@ def propose_assembly_groups(vertices, faces, labels, *, named):
     if len(leaves) < 2:
         return [], stats
     rings = _rings(leaves, contact, perimeter, total)
+    coaxial, stats["coaxial"] = propose_coaxial_groups(vertices, faces, labels, named=named)
     pairs = []
     for a, b in combinations(leaves.values(), 2):
         delta = b.center - a.center
@@ -519,7 +521,7 @@ def propose_assembly_groups(vertices, faces, labels, *, named):
     stack_budget = len(faces) <= _MAX_STACK_CONTEXT_FACES and stack_count <= _MAX_STACK_VISIBILITY_TRIALS
     result = []
     used = set()
-    for row in sorted(_exclusive(rings) + pairs, key=lambda item: -item["confidence"]):
+    for row in sorted(_exclusive(rings) + pairs + coaxial, key=lambda item: -item["confidence"]):
         if not used.isdisjoint(row["members"]):
             continue
         if row["method"] == "native_axial_cap":

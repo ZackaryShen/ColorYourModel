@@ -74,6 +74,8 @@ A repeated shape alone never establishes a shared function. A missing match prov
 If assemblySuggestions is present, test those candidate members from the suggested
 cameras. Check contact, axes, and the rest of the object. These are reversible options,
 not proof of assembly. Reject accidental alignments and preserve all fixedParts.
+For paired_coaxial_rims, check both open ends and the tube wall. If they form one
+unit, group the three leaves. Keep inserts, caps and adjacent units separate.
 For an ambiguous named leaf, call inspect_selection_scopes(leaf), then use the
 proposal and one scope ID with preview_selection_scope on an unfiltered view.
 This also exposes temporary geometry that crosses a fixed or saved group.
