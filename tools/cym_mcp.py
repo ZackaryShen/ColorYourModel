@@ -548,11 +548,28 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
     def inspect_islands(label: Index | None = None, limit: Index = 6) -> dict:
         """Omit label to flag named groups with separate pieces. Supply one label for
         its largest 1-30 connected pieces and camera hints. Confirm paired parts from
-        both sides. Use pick_surface and partition_surface to give them separate names."""
+        both sides. Use inspect_named_pieces for meaningful disconnected details."""
         from cym_islands import inspect_islands as inspect, inspect_named_islands
         if label is None:
             return inspect_named_islands(scene.regions, scene.names)
         return inspect(scene.regions, label, limit)
+
+    @server.tool(annotations=READ, structured_output=False)
+    def inspect_named_pieces(label: Index, view_ids: list[str]):
+        """Show up to 64 disconnected pieces of one named selection, with numbered
+        overlays. Use 2–4 current unfiltered views 30° apart. Choose clear functions
+        or motifs. Ignore flecks, uncertain fragments and partial occlusions."""
+        from cym_island_review import inspect_named_pieces as inspect
+        data, images = inspect(scene, label, view_ids)
+        return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
+
+    @server.tool(annotations=EDIT)
+    def split_named_pieces(proposal: str, groups: list[dict[str, str | list[Index]]]) -> dict:
+        """Separate ready whole pieces from the latest inspect_named_pieces.
+        Supply 1–8 groups like [{"name":"Front fasteners","pieces":[2,3]}].
+        Leave a meaningful remainder with the original name. No painting."""
+        from cym_island_review import accept_named_pieces
+        return accept_named_pieces(scene, proposal, groups)
 
     @server.tool(annotations=EDIT)
     def split_silhouettes(parents: list[Index], name: str,

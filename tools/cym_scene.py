@@ -262,6 +262,10 @@ class Scene:
                 from cym_color_review import partition_colors
                 result = partition_colors(self, **params)
                 params = deepcopy(params)
+            elif operation == 'island_split':
+                from cym_island_review import partition_named_pieces
+                result = partition_named_pieces(self, **params)
+                params = deepcopy(params)
             elif operation == 'surface_detail':
                 from cym_detail_review import partition_detail
                 result = partition_detail(self, **params)

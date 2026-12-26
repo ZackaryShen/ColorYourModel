@@ -42,9 +42,13 @@ accidental fragments, stripe interruptions, shadow lines and unsupported backsid
 Check other references for contradictions. Decline ambiguous cuts even if ready. You can
 retry from different directions. Apply useful ready IDs in ONE split_color_cuts call,
 then examine the actual result in named views including the opposite side. Undo a bad
-split. Give the NEW leaves short, concrete, unique surface names with rename_regions.
+split. For each NEW selection that spans different features, inspect_named_pieces on
+the new label in 2–4 fresh unfiltered views. Use split_named_pieces to separate distinct
+parts with strong visible support. Keep repeats of the same motif together. Leave
+scraps with the remainder. Reinspect after editing. Give the NEW leaves including
+the remainder short, concrete, unique surface names with rename_regions.
 Keep all original names unchanged so the original parts remain selectable. Allowed edits
-are split_color_cuts, rename_regions for new labels and undo only. Submit once, even when
+are split_color_cuts, split_named_pieces or rename_regions for new labels, and undo. Submit once, even when
 abstaining. State what remains uncertain."""
 
 
@@ -63,8 +67,10 @@ def _color_check(mesh, prior, images):
 
 def _verify_colors(initial_names, final_names, preview, check):
     for step in preview['steps']:
-        if step['operation'] not in ('color_cuts', 'rename', 'undo'):
+        if step['operation'] not in ('color_cuts', 'island_split', 'rename', 'undo'):
             raise ValueError('Unexpected geometry edit during color review')
+        if step['operation'] == 'island_split' and step['parameters']['parent'] in initial_names:
+            raise ValueError('Only separate disconnected pieces of newly extracted accents')
         if step['operation'] == 'color_cuts':
             params = step['parameters']
             if params['index'] != check['index'] or params['proposal'] != check['proposal']:
