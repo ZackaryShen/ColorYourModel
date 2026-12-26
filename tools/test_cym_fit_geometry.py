@@ -97,6 +97,38 @@ class FitGeometryTests(TestCase):
                 self.assertGreater(facts["evidence"]["concaveShoulderFraction"], 0.80)
                 self.assertTrue(validate_fit_constraint(v, f, ids, facts))
 
+    def test_oblique_walls_transport_the_cap_profile_to_the_shoulder(self):
+        rotation = Rotation.from_euler("xyz", [39, 158, 70], degrees=True)
+        for square, slope, refined in [(True, (0.42, -0.14), False), (False, (-0.65, 0.35), True)]:
+            with self.subTest(square=square):
+                v, f, source = _fixture("tenon", count=48, square=square)
+                v[:, :2] += np.maximum(v[:, 2:] - 0.72, 0) * slope
+                if refined:
+                    v, f, source = _subdivide(v, f, source)
+                v = rotation.apply(v) * 2.1 + [2, 13, -6]
+                rows, _ = propose_fit_candidates(v, f, np.full(len(f), 7), parent=7)
+                ((ids, facts),) = rows
+                np.testing.assert_array_equal(ids, np.flatnonzero(np.isin(source, [-2, 2])))
+                self.assertEqual(facts["method"], "protruding_tenon")
+                self.assertGreater(facts["evidence"]["sharpConcaveShoulderFraction"], 0.98)
+                constraint = facts["constraint"]
+                inward = np.array(constraint["basisWorld"]) @ [*constraint["inwardSlope"], -1]
+                np.testing.assert_allclose(inward, rotation.apply([-slope[0], -slope[1], -1]), atol=1e-8)
+                self.assertTrue(validate_fit_constraint(v, f, ids, facts))
+                for bad in ([0, 0], [np.nan, 0], [0, 1, 0]):
+                    invalid = deepcopy(facts)
+                    invalid["constraint"]["inwardSlope"] = bad
+                    with self.assertRaises(ValueError):
+                        validate_fit_constraint(v, f, ids, invalid)
+
+    def test_slanted_prism_and_cavity_cannot_borrow_a_shoulder(self):
+        for kind in ("prism", "socket", "taper"):
+            with self.subTest(kind=kind):
+                v, f, _ = _fixture(kind, count=48)
+                v[:, :2] += v[:, 2:] * [-0.45, 0.26]
+                rows, _ = propose_fit_candidates(v, f, np.full(len(f), 5), parent=5)
+                self.assertNotIn("protruding_tenon", [facts["method"] for _, facts in rows])
+
     def test_prism_socket_and_unshouldered_flare_do_not_make_tenons(self):
         for kind in ("prism", "socket", "taper"):
             with self.subTest(kind=kind):

@@ -302,6 +302,32 @@ def _distance_summary(points, halfplanes, width):
     return d, edge_index
 
 
+def _wall_slope(mesh, cap):
+    """Estimate the common inward tangent to the walls at a cap's perimeter."""
+    seed = np.zeros(len(mesh.faces), dtype=bool)
+    seed[cap.seed] = True
+    rim = seed[mesh.a] != seed[mesh.b]
+    outside = np.where(seed[mesh.a[rim]], mesh.b[rim], mesh.a[rim])
+    length = mesh.lengths[rim]
+    normals = mesh.normals[outside] @ cap.frame
+    # Admit tilts up to 45 degrees. An inward vector (u,v,-1) is
+    # orthogonal to each wall normal, even when side triangles are narrow.
+    good = np.abs(normals[:, 2]) <= np.sqrt(0.5)
+    for _ in range(2):
+        if good.sum() < 3 or length[good].sum() < 0.72 * length.sum():
+            return None
+        weighted = normals[good] * np.sqrt(length[good, None])
+        slope, _, _, spread = np.linalg.lstsq(weighted[:, :2], weighted[:, 2], rcond=None)
+        if spread[1] < 0.25 * spread[0]:
+            return None
+        residual = normals[:, :2] @ slope - normals[:, 2]
+        good &= np.abs(residual) < np.sin(np.deg2rad(5))
+    tilt = np.linalg.norm(slope)
+    if not np.tan(np.deg2rad(8)) < tilt <= 1 or length[good].sum() < 0.72 * length.sum():
+        return None
+    return slope, float(length[good].sum() / length.sum())
+
+
 def _tenon(mesh, cap, local, normal_fit, sections):
     initial = (sections[1] > 0.82) & (sections[1] < 1.18)
     shoulders = np.isfinite(sections[3:]) & (sections[3:] > 1.18)
@@ -425,12 +451,26 @@ def propose_fit_candidates(vertices, faces, labels, *, parent):
         local = (mesh.triangles - cap.center) @ cap.frame
         local[:, :, 2] *= -1
         normal_fit = mesh.normals @ cap.frame[:, 2]
-        sections = _cross_sections(local[mesh.shell == cap.shell], cap)
+        projection = _wall_slope(mesh, cap)
+        sampled = local
+        wall_fit = normal_fit
+        if projection is not None:
+            slope, support = projection
+            sampled = local.copy()
+            sampled[:, :, :2] -= sampled[:, :, 2:] * slope
+            wall_fit = normal_fit - mesh.normals @ (cap.frame[:, :2] @ slope)
+        sections = _cross_sections(sampled[mesh.shell == cap.shell], cap)
         if sections is None:
             continue
-        during = _tenon(mesh, cap, local, normal_fit, sections)
+        during = _tenon(mesh, cap, sampled, wall_fit, sections)
         method = "protruding_tenon"
         if during is None:
+            if projection is not None:
+                sampled = local
+                projection = None
+                sections = _cross_sections(local[mesh.shell == cap.shell], cap)
+                if sections is None:
+                    continue
             during = _planar_fit(mesh, cap, local[:, :, 2], normal_fit, sections)
             method = "planar_fit"
         if during is None:
@@ -445,7 +485,7 @@ def propose_fit_candidates(vertices, faces, labels, *, parent):
         world_normal = cap.frame[:, 2]
         detail_zoom = float(np.clip(0.94 * mesh.size / cap.width, 0.68, 2.8))
         zoom = min(1.05, detail_zoom)
-        local_points = local[keep].reshape(-1, 3)
+        local_points = sampled[keep].reshape(-1, 3)
         low, high = -float(local_points[:, 2].max()), -float(local_points[:, 2].min())
         constraint = {
             "kind": "profile_extrusion",
@@ -454,6 +494,10 @@ def propose_fit_candidates(vertices, faces, labels, *, parent):
             "profile": _profile_solid(local_points, cap.width),
             "bounds": [low - 0.025 * cap.width, high + 0.025 * cap.width],
         }
+        if projection is not None:
+            constraint["inwardSlope"] = slope.tolist()
+            evidence["wallSupportLengthFraction"] = support
+            evidence["inwardVectorWorld"] = (cap.frame @ [*slope, -1]).tolist()
         top = _camera(world_normal, zoom, cap.center)
         oblique = _camera(world_normal + 0.90 * cap.frame[:, 0], zoom, cap.center)
         rim = keep[mesh.a] != keep[mesh.b]
@@ -519,8 +563,22 @@ def validate_fit_constraint(vertices, faces, ids, facts):
             or near >= far
         ):
             raise ValueError("Invalid OpenSCAD constraint")
-        rim = solid_profile(shape["profile"], near, far)
         section = (v[np.unique(f[ids])] - origin) @ frame
+        if "inwardSlope" in shape or "inwardVectorWorld" in facts["evidence"]:
+            slope = np.asarray(shape["inwardSlope"], dtype=float)
+            inward = np.asarray(facts["evidence"]["inwardVectorWorld"], dtype=float)
+            if (
+                facts["method"] != "protruding_tenon"
+                or slope.shape != (2,)
+                or inward.shape != (3,)
+                or not np.isfinite(slope).all()
+                or np.linalg.norm(slope) > 1
+                or not np.allclose(inward, frame @ [*slope, -1], atol=1e-8, rtol=0)
+            ):
+                raise ValueError("Invalid extrusion slope")
+            # Local z is outward, whereas discovery measures depth inward.
+            section[:, :2] += section[:, 2:] * slope
+        rim = solid_profile(shape["profile"], near, far)
         cutoff = 0.0004 * float(facts["width"])
         if not np.isfinite(cutoff) or cutoff <= 0:
             raise ValueError("Invalid native fit width")
