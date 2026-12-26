@@ -692,7 +692,9 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
     def inspect_piece_rows(label: Index | None = None, row: str | None = None,
                            view_ids: list[str] | None = None,
                            arrangement: Literal['circumferential'] | None = None):
-        """Find rows, parallel banks or circles of native pieces. Check context for
+        """Find rows, parallel banks, circular pieces or connected radial arms.
+        For radial_arms verify complete spokes or fins from root fold to free tip.
+        These are paint selections on a shared surface. Check context for
         shared supports and interlock for pieces threaded through each other.
         A parent-only query can reveal interlocks without a straight row. For
         circular_pieces use the row ID and omit the arrangement parameter.

@@ -27,6 +27,13 @@ _MAX_GLOBAL_ACTIVE_FACES = 85_000
 _MAX_GLOBAL_PARENTS = 24
 
 
+def may_have_arms(face_count, label_sizes):
+    """A connected support may have arms even if the island inventory is empty."""
+    return face_count <= _MAX_GLOBAL_FACES and any(
+        _MIN_PARENT_FACES <= size <= _MAX_PARENT_FACES for size in label_sizes
+    )
+
+
 def _angle_distance(a, b):
     return np.abs(np.angle(np.exp(1j * (np.asarray(a) - np.asarray(b)))))
 

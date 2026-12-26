@@ -283,6 +283,35 @@ class VisualReviewTests(unittest.TestCase):
 
 
 class OrderedReviewTests(unittest.TestCase):
+    def test_connected_support_is_reviewed_even_without_any_disconnected_islands(self):
+        from cym_scene import mesh_fingerprint
+        from test_cym_radial_arms import _brace_fixture
+
+        v, f, labels, _ = _brace_fixture(8, close=False)
+        v = v.astype("<f4")
+        blank = np.ones(len(f), "<u4")
+        with TemporaryDirectory() as folder:
+            mesh, prior = Path(folder) / "mesh.json", Path(folder) / "prior.json"
+            mesh.write_text(json.dumps(dict(vertices=v.tolist(), faces=f.tolist(), labels=blank.tolist())))
+            prior.write_text(json.dumps(dict(
+                meshSha256=mesh_fingerprint(v, f, blank), labels=labels.tolist(), names={7: "Arms"}
+            )))
+            scene = Scene(mesh, prior=prior)
+            review = Review(scene, Path(folder))
+
+            async def trial():
+                await review.overview()
+                self.assertFalse(review.repeats)
+                row = next(item for item in review.catalog["rows"] if item.get("arms"))
+                self.assertEqual(row["arms"]["tipCount"], 8)
+                state, _ = await review.inspect_row(row["index"])
+                self.assertTrue(state["ready"])
+                self.assertEqual(state["arms"], row["arms"])
+                await review.number("Strut")
+                self.assertEqual(len(scene.names), 8)
+
+            asyncio.run(trial())
+
     def test_dependency_checks_precede_the_anchor_and_keep_physical_evidence(self):
         from cym_visual_review import _public, _row_context, _row_priority
 

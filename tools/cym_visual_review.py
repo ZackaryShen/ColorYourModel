@@ -16,6 +16,7 @@ from cym_disagreement_views import _raster_faces
 from cym_mcp import create_server
 from cym_paint_plan import CONTROL_GUIDANCE, SURFACE_GUIDANCE, _inputs, _verify_structure
 from cym_preview import name_key, unique_fields
+from cym_radial_arms import may_have_arms
 from cym_receipts import VERSION
 from cym_scene import Scene
 from cym_views import _camera
@@ -55,6 +56,8 @@ Once you decide on functional sections, leave the inner and outer skins alone.
 For repeated independent controls and prominent trim, inspect rows first. Use row
 with the index at THIS revision. Check every numbered member in both views. A row
 can be straight, repeat a pitch pattern, occupy part of a larger bank or follow a circle.
+For radial_arms inspect each distinct support from the inner crease to its free tip.
+These can be independently paintable even though they share a hub. Keep flat motifs intact.
 """ + CONTROL_GUIDANCE + """
 Interlocked pieces pass through one another in two checked views. Keep the whole chain
 together unless individual links have independent roles. Number only complete, individually
@@ -220,6 +223,8 @@ def _row_context(row):
         detail["anchor"] = {key: value for key, value in bank.items() if key != "bankId"}
     if attached := row.get("dependentControlRows"):
         detail["dependentGroups"] = len(attached)
+    if arms := row.get("radialArmEvidence"):
+        detail["arms"] = arms
     if proof := row.get("periodicEvidence"):
         detail["pitchCycle"] = proof["pattern"]
         detail["completeCycles"] = proof["completeCycles"]
@@ -240,6 +245,8 @@ def _row_priority(item):
         return (3, index)
     if row.get("arrangement") == "control_bank":
         return (-1, index)
+    if row.get("arrangement") == "radial_arms":
+        return (0, 0, index)
     if "series" in row:
         return (0, row["series"]["bank"], row["series"]["lane"])
     return (1 if row.get("arrangement") in ("circular_pieces", "periodic_pitches") else 2, index)
@@ -356,7 +363,7 @@ class Review:
         ]
         self.rows = {}
         series = []
-        if any(count >= 3 for _, count in repeats):
+        if any(count >= 3 for _, count in repeats) or may_have_arms(len(idx), np.bincount(idx.ravel())):
             menu, _ = await self.call("inspect_piece_rows")
             self.lanes.remember(menu["rows"])
             for row in menu["rows"]:
@@ -691,6 +698,13 @@ def _prompt(review, state, remaining):
         )
     if "number" in actions:
         assessment = state.get("context", {}).get("assessment")
+        if state.get("arms"):
+            return (
+                text
+                + "\nThese connected sectors have distinct tips and native root folds. Inspect their "
+                + "whole shapes. Number complete spokes, blades or struts if they follow separate "
+                + "paths to the hub. They need not move. Skip a decorative pattern or broad solid disc."
+            )
         if state.get("threads"):
             return (
                 text

@@ -102,8 +102,11 @@ names. Compare overlapping alternatives separately. Slate is the part left behin
 
 Next look for repeated independent instances. An ordered row of user-operated surfaces,
 moving parts, controls, strings, keys or prominent trim can deserve individual selection.
-When the island inventory includes three or more pieces in a part, run inspect_piece_rows
-without arguments. The menu includes straight rows, parallel arrays, periodic spacing
+Run inspect_piece_rows without arguments for repeated pieces, and also for radiating
+supports or fins even when inspect_islands is empty. For radial_arms look at both views
+from the root folds to the free tips. Give each complete spoke, blade or strut its own
+selection when they are individually paintable despite sharing a hub. Keep flat stars
+and patterns on a solid disc intact. The menu includes straight rows, parallel arrays, periodic spacing
 and circles of separate pieces. Check every lane of a control bank. In a periodic row
 the larger gaps can separate repeating groups within one ordered series of controls.
 """ + CONTROL_GUIDANCE + """
