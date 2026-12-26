@@ -361,7 +361,13 @@ def structure_evidence(vertices, faces, leaf_labels=None, leaf_ids=None, *, limi
     source = 'indexedShells' if leaf_labels is None else 'existingLeaves'
     result = dict(source=source, families=[], approximateFamilies=[], approximatePairs=[])
     if len(faces) > MAX_FACES or len(vertices) > MAX_VERTICES:
-        return {**result, 'status': 'mesh_budget_exceeded'}
+        if leaf_labels is None:
+            return {**result, 'status': 'mesh_budget_exceeded'}
+        from cym_large_structure import large_structure
+        coarse = large_structure(vertices, faces, leaf_labels, leaf_ids, limit=limit, reason='meshBudget')
+        result['majorSurfacesPct'] = [[item['label'], round(100 * item['sceneAreaFraction'], 3)]
+                                      for item in coarse['largeLeaves']]
+        return {**result, 'status': coarse['status'], 'coarse': coarse}
     if leaf_labels is None:
         labels = shell_ids(vertices, faces)
         wanted = None
@@ -387,7 +393,15 @@ def structure_evidence(vertices, faces, leaf_labels=None, leaf_ids=None, *, limi
         if not np.isin(wanted, present).all():
             raise ValueError('Selected leaf IDs are absent from the mesh')
         allowed &= np.isin(present, wanted)
+        oversized = present[(counts > MAX_PART_FACES) & np.isin(present, wanted)]
+        if len(oversized):
+            from cym_large_structure import large_structure
+            result['coarse'] = large_structure(vertices, faces, labels, wanted, limit=limit,
+                                               oversized_ids=oversized, reason='partBudget')
     ranking = np.argsort(-areas, kind='stable')
+    if wanted is not None:
+        result['majorSurfacesPct'] = [[int(present[i]), round(float(100 * areas[i] / total_area), 3)]
+                                      for i in ranking[:24] if np.any(wanted == present[i])]
     eligible = ranking[allowed[ranking]]
     selected = eligible[:MAX_CANDIDATES]
     order = np.argsort(inverse, kind='stable')
@@ -499,9 +513,23 @@ def prompt_structure(evidence, *, limit=8):
         if bands is not None:
             row['coordinateBands'] = bands
         rows.append(row)
-    return dict(source=evidence['source'], status=evidence['status'], families=rows,
-                checked={key: evidence[key] for key in ('sourceCount', 'candidateCount',
-                         'comparedPairs') if key in evidence},
-                omittedFamilies=max(0, len(candidates) - limit),
-                coverageLimits={key: value for key, value in evidence.get('omitted', {}).items()
-                                if value})
+    result = dict(source=evidence['source'], status=evidence['status'], families=rows,
+                  checked={key: evidence[key] for key in ('sourceCount', 'candidateCount',
+                           'comparedPairs') if key in evidence},
+                  omittedFamilies=max(0, len(candidates) - limit),
+                  coverageLimits={key: value for key, value in evidence.get('omitted', {}).items() if value})
+    if 'coarse' in evidence:
+        coarse = evidence['coarse']
+        fields = ('label', 'faceCount', 'area', 'sceneAreaFraction', 'centroid', 'aabb', 'rmsRadius',
+                  'positionSpectrum', 'normalSpectrum', 'shapeFingerprint')
+        result.update(
+            largeLeaves=[{key: leaf[key] for key in fields} for leaf in coarse['largeLeaves'][:limit]],
+            coarsePairs=coarse['coarsePairs'][:limit],
+            coarseMode={key: coarse[key] for key in ('mode', 'reason', 'status', 'scanFaces', 'sourceCount',
+                                                     'candidateCount', 'comparedPairs') if key in coarse},
+        )
+        omissions = dict(coarse.get('omitted', {}))
+        omissions['inventoryLeaves'] = omissions.get('inventoryLeaves', 0) + max(0, len(coarse['largeLeaves']) - limit)
+        omissions['coarsePairs'] = omissions.get('coarsePairs', 0) + max(0, len(coarse['coarsePairs']) - limit)
+        result['coverageLimits'].update({key: value for key, value in omissions.items() if value})
+    return result
