@@ -59,6 +59,7 @@ class RowContextTests(unittest.TestCase):
         mesh = _welded_sections()
         report = self._evaluate(mesh, 7)
         self.assertEqual(report["assessment"], "structural_continuation")
+        self.assertEqual(report["evidence"]["wholeIndexedIslands"], 0)
         self.assertEqual(report["evidence"]["exactTwoEndJoinFraction"], 1.0)
         self.assertGreater(report["evidence"]["medianRowOccupancy"], 0.90)
 
@@ -81,6 +82,7 @@ class RowContextTests(unittest.TestCase):
         )
         profile = self._evaluate(frets, 10)
         self.assertEqual(profile["assessment"], "independent_candidates")
+        self.assertEqual(profile["evidence"]["wholeIndexedIslands"], len(positions))
         self.assertEqual(profile["reason"], "progressively_spaced_transverse_members")
 
     def test_advice_is_invariant_to_pose_scale_and_label_number_and_keeps_inputs(self):

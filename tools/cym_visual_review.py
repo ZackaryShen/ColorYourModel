@@ -54,15 +54,18 @@ ambiguous keep the geometric split and use numbered roles.
 Keep the middle span as the original role and assign one role name to each end.
 Once you decide on functional sections, leave the inner and outer skins alone.
 For repeated independent controls and prominent trim, inspect rows first. Use row
-with the index at THIS revision. Check every numbered member in both views. A row
+with the index at THIS revision. Check each member in at least two views. A row
 can be straight, repeat a pitch pattern, occupy part of a larger bank or follow a circle.
 For radial_arms inspect each distinct support from the inner crease to its free tip.
 These can be independently paintable even though they share a hub. Keep flat motifs intact.
 """ + CONTROL_GUIDANCE + """
 Interlocked pieces pass through one another in two checked views. Keep the whole chain
 together unless individual links have independent roles. Number only complete, individually
-paintable instances. Skip fragments of continuous rails between intersections and
-rows forming one stationary grille. Shared appearance alone does not imply independence.
+paintable instances. Skip fragments of continuous rails between intersections.
+wholeIndexedIslands counts members with no vertex indices shared with other faces.
+That alone does not prove a joint or clearance. Look for complete individually
+paintable inserts, slats, trim or brackets within a support. Preserve welded spans,
+fused grids, lettering and fine relief patterns together. Skip ordinary fasteners.
 If the instances qualify, number the row with one new singular prefix. When no
 remainder exists, the last piece keeps its original label and name. For a series
 outside a recognized row use pieces. Give each independently moving handle or dial
@@ -425,11 +428,17 @@ class Review:
             raise ValueError("Choose a listed row on this revision")
         self.review = None
         row = self.rows[index]
-        ids, _ = await self.suggested(row["cameras"], "solid")
-        views = [[cam["azimuth"], cam["elevation"]] for cam in row["cameras"]]
-        data, images = await self.call(
-            "inspect_piece_rows", label=row["parent"], row=row["rowId"], view_ids=ids
-        )
+        key = {"label": row["parent"], "row": row["rowId"]}
+        cameras = row["cameras"]
+        ids, _ = await self.suggested(cameras, "solid")
+        data, images = await self.call("inspect_piece_rows", **key, view_ids=ids)
+        if not data["ready"] and row.get("arrangement") in ("line", "parallel_array"):
+            plan, _ = await self.call("plan_piece_row_views", **key)
+            if plan["cameraEvidence"]["status"] == "verified" and plan["cameras"] != cameras:
+                cameras = plan["cameras"]
+                ids, _ = await self.suggested(cameras, "solid")
+                data, images = await self.call("inspect_piece_rows", **key, view_ids=ids)
+        views = [[cam["azimuth"], cam["elevation"]] for cam in cameras]
         self.inspected_rows.add(row["rowId"])
         self.catalog["pendingRows"] = self.pending_rows()
         if not data["ready"]:

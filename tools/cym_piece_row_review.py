@@ -606,6 +606,35 @@ def _review_interlocks(scene, row, overlay, revision, labels):
             row["interlock"] = {**linked, "pairs": deepcopy(relevant)}
 
 
+def plan_piece_row_views(scene, label, row):
+    """Search one native linear row only. Hints never create a split receipt."""
+    from cym_row_cameras import suggest_row_cameras
+
+    parent, token = _parent(scene, label), _row_id(row)
+    revision = scene.revision
+    original = scene.regions.labels.copy()
+    options, _ = propose_piece_rows(scene.v, scene.f, original, parent=parent)
+    match = next((item for item in options if item["rowId"] == token), None)
+    if match is None:
+        raise ValueError("Unknown, non-linear or stale native piece row")
+    hints = [
+        {key: hint[key] for key in ("azimuth", "elevation", "zoom", "focus") if key in hint}
+        for hint in match.get("cameraHints", [])
+    ]
+    for hint in hints:
+        hint.setdefault("zoom", 1.0)
+    cameras, evidence = suggest_row_cameras(scene, match, existing=reviewable_views(scene, hints))
+    if revision != scene.revision or not np.array_equal(original, scene.regions.labels):
+        raise ValueError("The row changed during view planning")
+    return dict(
+        parent=parent,
+        rowId=token,
+        revision=revision,
+        cameras=cameras,
+        cameraEvidence=evidence,
+    )
+
+
 def inspect_piece_rows(scene, label=None, row=None, view_ids=None, arrangement=None):
     """List geometric rows or review an exact row in fresh unfiltered views."""
     scene._piece_row_review = None

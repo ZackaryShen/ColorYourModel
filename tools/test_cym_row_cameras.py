@@ -1,0 +1,111 @@
+"""Single-row hints still need an exact native, unfiltered receipt."""
+
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+import numpy as np
+from cym_piece_row_review import accept_piece_row, inspect_piece_rows
+from cym_piece_rows import propose_piece_rows
+from cym_row_cameras import _Observation, _plan, suggest_row_cameras
+from cym_scene import Scene
+from test_cym_piece_rows import _box, _join
+
+
+class RowCameraTests(TestCase):
+    def scene(self, obscured=False, *, lid=False):
+        bars = [(*_box([x, 0.0, 0.0], [0.16, 2.4, 0.18]), 7) for x in (-1.8, -0.6, 0.6, 1.8)]
+        if obscured:
+            walls = [
+                ([0, -1.45, 0.65], [6.0, 0.25, 2.2]),
+                ([0, 1.45, 0.65], [6.0, 0.25, 2.2]),
+                ([-2.90, 0, 0.65], [0.25, 3.1, 2.2]),
+                ([2.90, 0, 0.65], [0.25, 3.1, 2.2]),
+                ([0, 0, -0.50], [6.0, 3.2, 0.50]),
+            ]
+            if lid:
+                walls.append(([0, 0, 1.80], [6.0, 3.2, 0.25]))
+            bars.extend((*_box(center, span), 8) for center, span in walls)
+        v, f, labels = _join(bars)
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "mesh.json"
+        path.write_text(json.dumps({"vertices": v.tolist(), "faces": f.tolist(), "labels": labels.tolist()}))
+        scene = Scene(path)
+        scene.names = {7: "Array", 8: "Shell"} if obscured else {7: "Array"}
+        options, _ = propose_piece_rows(scene.v, scene.f, scene.regions.labels, parent=7, camera_hints=False)
+        self.assertEqual(len(options), 1)
+        return scene, options[0]
+
+    def test_preserves_working_hints_without_running_fallback(self):
+        scene, row = self.scene()
+        summary, _ = inspect_piece_rows(scene, 7)
+        existing = summary["rows"][0]["cameras"]
+        with patch("cym_row_cameras._probe", side_effect=AssertionError("already visible")):
+            cameras, evidence = suggest_row_cameras(scene, row, existing=existing)
+        self.assertEqual(cameras, existing)
+        self.assertTrue(evidence["preservedExisting"])
+        self.assertEqual(evidence["rasterSize"], 768)
+        self.assertEqual(evidence["membersSeenTwice"], 4)
+
+    def test_recess_cameras_pass_the_existing_inspect_accept_and_replay(self):
+        scene, row = self.scene(obscured=True)
+        empty = [
+            {"azimuth": azimuth, "elevation": 0.0, "zoom": 1.0, "focus": [0.0, 0.0, 0.0]}
+            for azimuth in (0.0, 180.0)
+        ]
+        original = scene.regions.labels.copy()
+        old_views = [scene.render(**camera)[1]["view_id"] for camera in empty]
+        blocked, _ = inspect_piece_rows(scene, 7, row["rowId"], old_views)
+        self.assertFalse(blocked["ready"])
+        cameras, evidence = suggest_row_cameras(scene, row, existing=empty)
+        self.assertEqual(evidence["status"], "verified")
+        self.assertFalse(evidence["preservedExisting"])
+        np.testing.assert_array_equal(scene.regions.labels, original)
+        renderer = scene.views
+        self.assertEqual(len(renderer._history), 2)
+        ids = [scene.render(**camera)[1]["view_id"] for camera in cameras]
+        current, _ = inspect_piece_rows(scene, 7, row["rowId"], ids)
+        self.assertTrue(current["ready"])
+        self.assertEqual(evidence["memberPixels"], [piece["visiblePixels"] for piece in current["pieces"]])
+        accept_piece_row(scene, current["proposal"], "Rod")
+        replay, _ = self.scene(obscured=True)
+        replay.modify("piece_row_split", **scene.steps[-1]["parameters"])
+        np.testing.assert_array_equal(replay.regions.labels, scene.regions.labels)
+
+    def test_opaque_shell_cannot_generate_visibility_and_wrong_row_stays_invalid(self):
+        scene, row = self.scene(obscured=True, lid=True)
+        with patch("cym_row_cameras._SLOPES", ((0.0, 0.0), (0.67, 0.0))):
+            cameras, evidence = suggest_row_cameras(scene, row)
+        self.assertEqual(cameras, [])
+        self.assertEqual(evidence["status"], "insufficient_views")
+        with self.assertRaisesRegex(ValueError, "Unknown or stale"):
+            suggest_row_cameras(scene, {**row, "rowId": "row-invalid"})
+
+    def test_four_views_can_support_disjoint_regions_and_remainder(self):
+        def view(y, z, pixels):
+            toward = np.array([0.0, y, z])
+            return _Observation({}, toward, np.array(pixels))
+
+        observed = [
+            view(1, 0, [9, 9, 0, 0]),
+            view(0, 1, [13, 9, 0, 0]),
+            view(-1, 0, [0, 0, 10, 11]),
+            view(0, -1, [0, 0, 9, 9]),
+        ]
+        self.assertEqual(_plan(observed, 9, 4), (0, 1, 2, 3))
+        observed[-1].counts[-1] = 8
+        self.assertFalse(_plan(observed, 9, 4))
+        observed[-1] = view(-1, 0, [0, 0, 9, 9])
+        self.assertFalse(_plan(observed, 9, 4))
+
+    def test_four_views_can_need_three_different_pairs(self):
+        observations = [
+            _Observation({}, np.array([1, 0, 0]), np.array([9, 9, 9])),
+            _Observation({}, np.array([0, 1, 0]), np.array([9, 0, 0])),
+            _Observation({}, np.array([0, 0, 1]), np.array([0, 9, 0])),
+            _Observation({}, np.array([0, -1, 0]), np.array([0, 0, 9])),
+        ]
+        self.assertEqual(_plan(observations, 9, 3), (0, 1, 2, 3))

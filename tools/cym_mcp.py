@@ -715,6 +715,14 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         from cym_island_review import accept_named_pieces
         return accept_named_pieces(scene, proposal, groups)
 
+    @server.tool(annotations=READ)
+    def plan_piece_row_views(label: Index, row: str) -> dict:
+        """Find alternate views for one occluded line or parallel_array from inspect_piece_rows.
+        Pass the exact label and rowId. For verified cameras, render them with rotate_model
+        and inspect the row again. This search neither edits nor authorizes a split."""
+        from cym_piece_row_review import plan_piece_row_views as plan
+        return plan(scene, label, row)
+
     @server.tool(annotations=READ, structured_output=False)
     def inspect_piece_rows(label: Index | None = None, row: str | None = None,
                            view_ids: list[str] | None = None,
@@ -727,6 +735,7 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         circular_pieces use the row ID and omit the arrangement parameter.
         To review one row, supply its row ID, parent label and two to four current unfiltered
         views. Check each piece and any remainder from two directions before numbering.
+        Try plan_piece_row_views for an obscured line or parallel_array.
         Use arrangement='circumferential' only when the user explicitly wants optional
         angular selections on one specified wall label. Review them with 4–8 unfiltered
         orbit views. Circumferential selectors do not establish physical joins."""

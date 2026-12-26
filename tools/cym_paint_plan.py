@@ -129,13 +129,18 @@ the larger gaps can separate repeating groups within one ordered series of contr
 Interlock reports indicate pieces threaded through each other in two verified views.
 If outsideRowPairIds are present, look for a chain alternating between rows. Preserve
 the chain as one leaf unless individual links serve distinct roles.
-Read context when available. For structural_continuation or common_support, look for
-spans of one panel cut at each intersection, or slats of one fixed grille. Preserve
-these as a unit unless there is evidence of independent function or ornament.
+Read context when available. wholeIndexedIslands counts members sharing no vertex
+indices with other faces. This does not prove a physical joint or clearance.
+Separate complete, individually paintable inserts, trim, slats and brackets on a
+support. Preserve spans of one panel cut at intersections, fused grids, lettering,
+and continuous relief. For structural_continuation or common_support, keep them as
+a unit unless you can see evidence of independent function or ornament.
 Inspect useful rows first. For each
 row render its suggested cameras using rotate_model with the exact azimuth, elevation,
 focus and zoom. Call inspect_piece_rows(label, row, view_ids) with its parent, rowId and
-fresh views. Check that each member really is a full separate instance. When ready, use
+fresh views. If a line or parallel_array is occluded, use plan_piece_row_views(label, row)
+for that row. Render its verified cameras and inspect again. A member and the remainder
+may need different pairs among four views. Check each whole instance. When ready, use
 split_piece_row(proposal, prefix) to number the whole row in one action. Give different
 rows distinct prefixes. Keep the original ID and name for the residual piece. Refresh
 the list after a split before using another row ID. Prefer this over manual batches.

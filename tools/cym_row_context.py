@@ -47,6 +47,17 @@ class _Context:
         self.edges = None
         self.shells = None
         self.spatial = None
+        self.valence = None
+
+    def whole_islands(self, parts):
+        """Count connected candidates sharing no vertex index with other faces."""
+        if self.valence is None:
+            self.valence = np.bincount(self.faces.ravel().astype(np.intp, copy=False))
+        count = 0
+        for ids, *_ in parts:
+            keys, local = np.unique(self.faces[ids], return_counts=True)
+            count += int(np.array_equal(self.valence[keys], local))
+        return count
 
     def _topology(self):
         if self.edges is None:
@@ -269,6 +280,7 @@ def _evaluate(context, labels, row, world_scale, work):
     if shape is None:
         return _assessment("undetermined", "invalid_or_stale_row", evidence)
     parts, row_ids, pitch, evidence = shape
+    evidence["wholeIndexedIslands"] = context.whole_islands(parts)
     row_mask = np.zeros(len(labels), dtype=bool)
     row_mask[row_ids] = True
     aspect = evidence["medianAspect"]

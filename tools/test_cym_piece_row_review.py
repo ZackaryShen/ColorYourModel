@@ -13,6 +13,7 @@ import numpy as np
 from cym_character_evidence import audit_events
 from cym_interlock import propose_interlock_evidence
 from cym_mcp import create_server
+from mcp.server.fastmcp.exceptions import ToolError
 from cym_piece_row_review import (
     _add_array_rows,
     _add_periodic_rows,
@@ -111,6 +112,27 @@ class PieceRowReviewTests(unittest.TestCase):
             key: (scene.revision, np.array(scene.frames[key]["camera"]["toward_camera"])) for key in views
         }
         return report, jpegs, observed
+
+    def test_single_row_camera_search_is_read_only_and_cannot_replace_visible_review(self):
+        scene = self.scene
+        server = create_server(scene)
+        row = self.read()
+        call = {"label": 7, "row": row["rowId"]}
+        blocks = asyncio.run(server.call_tool("plan_piece_row_views", call))
+        plan = json.loads(blocks[0].text)
+        self.assertEqual(plan["revision"], 0)
+        self.assertEqual(plan["rowId"], row["rowId"])
+        self.assertEqual(plan["cameras"], row["cameras"])
+        self.assertEqual(plan["cameraEvidence"]["status"], "verified")
+        self.assertNotIn("proposal", plan)
+        self.assertFalse(scene.frames)
+        self.assertFalse(scene.steps)
+        with self.assertRaises(ValueError):
+            accept_piece_row(scene, row["rowId"], "Bar")
+        check, _, _ = self.inspect(cameras=plan["cameras"])
+        accept_piece_row(scene, check["proposal"], "Bar")
+        with self.assertRaisesRegex(ToolError, "stale"):
+            asyncio.run(server.call_tool("plan_piece_row_views", call))
 
     def test_suggested_camera_with_tiny_negative_elevation_replays(self):
         rows, diagnostics = propose_piece_rows(
