@@ -433,6 +433,11 @@ class Review:
         if remaining == 1:
             return ["finish"]
         actions = ["skip"] if self.review else ["finish"]
+        # The overview cannot show whether a ranked surface and the named leaf coincide.
+        if remaining >= 3 and self.panels and not self.review and not any(
+            item["action"] in ("panels", "pieces", "row") for item in self.history
+        ):
+            actions.remove("finish")
         if remaining >= 2 and self.edits:
             actions.append("undo")
         if remaining >= 2 and self.review:
@@ -537,6 +542,16 @@ def _prompt(review, state, remaining):
         return (
             text
             + "\nThis proposal has NOT been applied. Apply only ready IDs with distinct NEW names, inspect a different proposal or skip to discard it."
+        )
+    if "finish" not in actions and "panels" in actions:
+        first = review.catalog["rankedChecks"][0]
+        ids = [row["id"] for row in first.get("checkTogether") or first["checkSeparately"]]
+        example = {"action": "panels", "label": first["label"], "ids": ids, "why": "Inspect boundary"}
+        return (
+            text
+            + "\nInspect one listed candidate before finishing. Existing names alone cannot show its boundary. "
+            + "You can skip after inspection. No change has been applied. Example for the first check "
+            + json.dumps(example, separators=(",", ":"))
         )
     if review.rows and remaining >= 3:
         return (

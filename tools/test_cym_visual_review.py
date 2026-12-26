@@ -79,6 +79,20 @@ class VisualReviewTests(unittest.TestCase):
             )
         )
 
+    def test_ranked_checks_require_one_inspection_but_never_force_an_edit(self):
+        result = self.review(
+            {"action": "finish"},
+            {"action": "panels", "ids": [1, 2], "label": 1},
+            {"action": "skip"},
+            {"action": "finish"},
+            {"action": "finish"},
+            {"action": "finish"},
+        )
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(result["revision"], 0)
+        self.assertIn('"label":1,"ids":[1,2]', (self.out / "01.txt").read_text().splitlines()[-1])
+        self.assertEqual(len((self.out / "decisions.jsonl").read_text().splitlines()), 4)
+
     def test_collision_can_be_fixed_without_losing_oblique_proof(self):
         result = self.review(
             {"action": "panels", "ids": [1, 2], "label": 1},
