@@ -1,4 +1,4 @@
-"""Review and replay a whole spatially ordered row of existing native islands."""
+"""Review and replay rows of islands and explicitly requested angular selections."""
 
 import json
 import re
@@ -25,14 +25,36 @@ from cym_views import SIZE, _image
 
 _OPERATION = "piece_row_split"
 _ROW_ID = re.compile(r"row-[0-9a-f]{20}")
+_RING_ID = re.compile(r"ring-[0-9a-f]{20}")
+_CIRCUMFERENTIAL = "circumferential"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _MAX_PIECES = 64
 
 
-def _row_id(value):
-    if not isinstance(value, str) or not _ROW_ID.fullmatch(value):
-        raise ValueError("Choose a listed native piece row")
+def _row_id(value, arrangement=None):
+    pattern = _RING_ID if arrangement == _CIRCUMFERENTIAL else _ROW_ID
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise ValueError("Choose a listed selection of the requested arrangement")
     return value
+
+
+def _check_arrangement(arrangement, label):
+    if arrangement is None:
+        return
+    if arrangement != _CIRCUMFERENTIAL or label is None:
+        raise ValueError("Circumferential selections require an explicitly selected parent")
+
+
+def _review_ids(ids, arrangement):
+    if arrangement != _CIRCUMFERENTIAL:
+        return _view_ids(ids)
+    if not isinstance(ids, (tuple, list)) or not 4 <= len(ids) <= 8:
+        raise ValueError("Choose four to eight distinct current orbit views")
+    _view_ids(ids[:4])
+    _view_ids(ids[-4:])
+    if len(set(ids)) != len(ids):
+        raise ValueError("Choose distinct current orbit views")
+    return list(ids)
 
 
 def _digest(value):
@@ -46,8 +68,19 @@ def _parent(scene, label):
     return label
 
 
-def _summary(scene, parent, labels):
-    rows, diagnostics = propose_piece_rows(scene.v, scene.f, labels, parent=parent)
+def _ring_geometry(scene, parent, labels, *, camera_hints):
+    from cym_circumferential_geometry import propose_circumferential_sections
+
+    return propose_circumferential_sections(
+        scene.v, scene.f, labels, parent=parent, camera_hints=camera_hints
+    )
+
+
+def _summary(scene, parent, labels, arrangement):
+    if arrangement == _CIRCUMFERENTIAL:
+        rows, diagnostics = _ring_geometry(scene, parent, labels, camera_hints=True)
+    else:
+        rows, diagnostics = propose_piece_rows(scene.v, scene.f, labels, parent=parent)
     counts = {int(label): int(count) for label, count in zip(*np.unique(labels, return_counts=True))}
     public = []
     for row in rows:
@@ -77,6 +110,9 @@ def _summary(scene, parent, labels):
             ],
             "cameraEvidence": row.get("cameraEvidence", {}),
         }
+        if arrangement == _CIRCUMFERENTIAL:
+            data["geometryEvidence"] = row["geometryEvidence"]
+            data["cameraEvidence"] = {"status": "suggested_orbit", "reviewViewRange": [4, 8]}
         public.append(data)
     return public, diagnostics
 
@@ -131,9 +167,45 @@ def _native_row(scene, parent, row_id, old_labels):
     )
 
 
-def _directions(cameras):
-    if not isinstance(cameras, list) or not 2 <= len(cameras) <= 4:
-        raise ValueError("Require two to four exact row-review cameras")
+def _native_ring(scene, parent, row_id, labels):
+    rows, _ = _ring_geometry(scene, parent, labels, camera_hints=False)
+    if len(rows) != 1 or rows[0]["rowId"] != row_id:
+        raise ValueError("Unknown or stale circumferential selection")
+    group = rows[0]["members"]
+    original = labels == parent
+    overlay = np.zeros(len(labels), dtype=np.uint8)
+    for rank, (native, evidence) in enumerate(group, 1):
+        if (
+            evidence["pieceId"] != rank
+            or not len(native)
+            or not original[native].all()
+            or overlay[native].any()
+        ):
+            raise ValueError("Circumferential native faces overlap or cross the parent")
+        overlay[native] = rank
+    leftover = original & (overlay == 0)
+    overlay[leftover] = len(group) + 1
+    rest = scene.v[scene.f[leftover]].astype(float)
+    area = np.cross(rest[:, 1] - rest[:, 0], rest[:, 2] - rest[:, 0])
+    positive = bool(np.any(area))
+    pieces = [
+        {
+            "id": rank,
+            "rank": rank,
+            "pieceId": rank,
+            "faces": len(native),
+            "displayColor": _group_color(rank - 1),
+            "visiblePixels": [],
+        }
+        for rank, (native, _) in enumerate(group, 1)
+    ]
+    return overlay, pieces, int(original.sum()), int(leftover.sum()), positive
+
+
+def _directions(cameras, arrangement=None):
+    lo, hi = (4, 8) if arrangement == _CIRCUMFERENTIAL else (2, 4)
+    if not isinstance(cameras, list) or not lo <= len(cameras) <= hi:
+        raise ValueError(f"Require {lo} to {hi} exact row-review cameras")
     values = [_camera_values(camera) for camera in cameras]
     if not _separated(values):
         raise ValueError("Use current cameras at least 30 degrees apart")
@@ -170,20 +242,21 @@ def _proof(scene, labels, names, overlay, row, cameras):
         row["remainderVisiblePixels"],
         [(item["pieceId"], item["faces"], item["visiblePixels"]) for item in row["pieces"]],
     ]
+    if row.get("arrangement") == _CIRCUMFERENTIAL:
+        head.append(_CIRCUMFERENTIAL)
     digest = sha256(json.dumps(head, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode())
     digest.update(np.ascontiguousarray(labels, dtype="<u4").data)
     digest.update(overlay.data)
     return digest.hexdigest()
 
 
-def _sample(scene, parent, row_id, cameras):
-    direction = _directions(cameras)
+def _sample(scene, parent, row_id, cameras, arrangement=None):
+    direction = _directions(cameras, arrangement)
     revision = scene.revision
     names = sorted(scene.names.items())
     labels = scene.regions.labels.copy()
-    overlay, pieces, old_count, remaining_count, positive_remainder = _native_row(
-        scene, parent, row_id, labels
-    )
+    select = _native_ring if arrangement == _CIRCUMFERENTIAL else _native_row
+    overlay, pieces, old_count, remaining_count, positive_remainder = select(scene, parent, row_id, labels)
     rest = len(pieces) + 1
     colors = {0: "#c4ccd4", rest: "#526277", **{p["rank"]: p["displayColor"] for p in pieces}}
     pictures, raster_proofs, remainder = [], [], []
@@ -231,30 +304,33 @@ def _sample(scene, parent, row_id, cameras):
         "ready": ready and label_budget,
         "cameras": cameras,
     }
+    if arrangement == _CIRCUMFERENTIAL:
+        data["arrangement"] = arrangement
     data["proposal"] = _proof(scene, labels, names, overlay, data, cameras) if data["ready"] else None
     if not data["ready"]:
         data["reason"] = "label_budget" if not label_budget else "insufficient_visible_support"
     return overlay, data, pictures
 
 
-def inspect_piece_rows(scene, label=None, row=None, view_ids=None):
+def inspect_piece_rows(scene, label=None, row=None, view_ids=None, arrangement=None):
     """List geometric rows or review an exact row in fresh unfiltered views."""
     scene._piece_row_review = None
+    _check_arrangement(arrangement, label)
     parent = _parent(scene, label) if label is not None else None
     if view_ids is None:
         if row is not None:
             raise ValueError("Render fresh views before choosing one piece row")
         revision = scene.revision
-        catalog, diagnostics = _summary(scene, parent, scene.regions.labels.copy())
+        catalog, diagnostics = _summary(scene, parent, scene.regions.labels.copy(), arrangement)
         if revision != scene.revision:
             raise ValueError("The preview changed during row discovery")
         return {"revision": revision, "rows": catalog, "diagnostics": diagnostics}, []
     if parent is None:
         raise ValueError("Specify the current parent of the piece row")
-    chosen = _row_id(row)
-    ids = _view_ids(view_ids)
+    chosen = _row_id(row, arrangement)
+    ids = _review_ids(view_ids, arrangement)
     revision, original, history, metadata, _, cameras, _ = _snapshot_views(scene, ids)
-    _, data, images = _sample(scene, parent, chosen, cameras)
+    _, data, images = _sample(scene, parent, chosen, cameras, arrangement)
     _check_current(scene, ids, revision, original, history, metadata)
     data["views"] = ids
     if data["ready"]:
@@ -273,15 +349,19 @@ def _prefix(value):
     return value
 
 
-def _parameters(receipt, proposal, prefix, keep):
+def _parameters(receipt, proposal, prefix, keep, arrangement=None, label=None):
+    _check_arrangement(arrangement, label)
     if (
         not isinstance(receipt, dict)
         or not _digest(proposal)
         or receipt.get("proposal") != proposal
         or receipt.get("ready") is not True
+        or receipt.get("arrangement") != arrangement
     ):
-        raise ValueError("Review all pieces of one row in two current views first")
+        raise ValueError("Review all pieces of the selected arrangement in current views first")
     parent, prefix = _label(receipt["parent"]), _prefix(prefix)
+    if arrangement == _CIRCUMFERENTIAL and _label(label) != parent:
+        raise ValueError("The circumferential review belongs to a different parent")
     pieces = [part["pieceId"] for part in receipt["pieces"]]
     keep = _label(keep) if keep is not None else None
     if receipt["hasRemainder"]:
@@ -291,15 +371,18 @@ def _parameters(receipt, proposal, prefix, keep):
         keep = pieces[-1]
     elif keep not in pieces:
         raise ValueError("Keep exactly one original piece ID from the reviewed row")
-    return {
+    params = {
         "parent": parent,
-        "row_id": _row_id(receipt["rowId"]),
+        "row_id": _row_id(receipt["rowId"], arrangement),
         "proposal": proposal,
         "prefix": prefix,
         "keep": keep,
         "cameras": deepcopy(receipt["cameras"]),
         "image_hashes": list(receipt["images"]),
     }
+    if arrangement == _CIRCUMFERENTIAL:
+        params["arrangement"] = arrangement
+    return params
 
 
 def _numbered(revision, prefix, keep):
@@ -324,10 +407,10 @@ def _numbered(revision, prefix, keep):
     return rows
 
 
-def accept_piece_row(scene, proposal, prefix, keep=None):
+def accept_piece_row(scene, proposal, prefix, keep=None, arrangement=None, label=None):
     review = getattr(scene, "_piece_row_review", None)
-    params = _parameters(review, proposal, prefix, keep)
-    revision, _, _, _, _, cameras, _ = _snapshot_views(scene, _view_ids(review["views"]))
+    params = _parameters(review, proposal, prefix, keep, arrangement, label)
+    revision, _, _, _, _, cameras, _ = _snapshot_views(scene, _review_ids(review["views"], arrangement))
     if (
         revision != review["revision"]
         or cameras != review["cameras"]
@@ -339,13 +422,16 @@ def accept_piece_row(scene, proposal, prefix, keep=None):
     return result
 
 
-def partition_piece_row(scene, *, parent, row_id, proposal, prefix, keep, cameras, image_hashes):
+def partition_piece_row(
+    scene, *, parent, row_id, proposal, prefix, keep, cameras, image_hashes, arrangement=None
+):
     """Replay the exact visible ordered row, preserving a used original label."""
-    parent, row_id = _parent(scene, parent), _row_id(row_id)
-    overlay, data, _ = _sample(scene, parent, row_id, cameras)
+    _check_arrangement(arrangement, parent)
+    parent, row_id = _parent(scene, parent), _row_id(row_id, arrangement)
+    overlay, data, _ = _sample(scene, parent, row_id, cameras, arrangement)
     if data["images"] != image_hashes:
         raise ValueError("The row review images do not match native replay")
-    params = _parameters(data, proposal, prefix, keep)
+    params = _parameters(data, proposal, prefix, keep, arrangement, parent)
     if params["keep"] != keep:
         raise ValueError("Replay requires the exact retained original piece")
     result = _numbered(data, params["prefix"], params["keep"])
@@ -362,7 +448,7 @@ def partition_piece_row(scene, *, parent, row_id, proposal, prefix, keep, camera
     labels[selected] = mapping[overlay[selected]]
     for item in result:
         scene.names[item["label"]] = item["name"]
-    return {
+    evidence = {
         "parent": parent,
         "rowId": row_id,
         "proposal": proposal,
@@ -370,6 +456,9 @@ def partition_piece_row(scene, *, parent, row_id, proposal, prefix, keep, camera
         "remainderFaces": data["remainderFaces"],
         "splits": result,
     }
+    if arrangement == _CIRCUMFERENTIAL:
+        evidence["arrangement"] = arrangement
+    return evidence
 
 
 def _pixels(counts, length):
@@ -380,12 +469,30 @@ def _pixels(counts, length):
     )
 
 
-def verify_review(views, args, data, result):
+def verify_review(views, args, data, result, *, camera_arguments=None):
     """Bind ordered review metadata to raw MCP images and observed cameras."""
     from cym_mcp import parse_index
 
-    ids = _view_ids(args.get("view_ids"))
-    directions = _directions(data.get("cameras"))
+    arrangement = args.get("arrangement")
+    _check_arrangement(arrangement, args.get("label"))
+    ids = _review_ids(args.get("view_ids"), arrangement)
+    directions = _directions(data.get("cameras"), arrangement)
+    if arrangement == _CIRCUMFERENTIAL:
+        if camera_arguments is None or any(key not in camera_arguments for key in ids):
+            raise ValueError("Missing exact circumferential orbit cameras")
+        expected = []
+        for key in ids:
+            observed = camera_arguments[key]
+            expected.append(
+                [
+                    float(observed["azimuth"]) % 360,
+                    float(observed["elevation"]) % 360,
+                    float(observed.get("zoom", 1)),
+                    observed.get("focus"),
+                ]
+            )
+        if expected != data["cameras"]:
+            raise ValueError("Circumferential review used different camera settings")
     images = [
         sha256(b64decode(b["data"], validate=True)).hexdigest()
         for b in result.get("content", ())
@@ -398,7 +505,8 @@ def verify_review(views, args, data, result):
         type(revision) is not int
         or revision < 0
         or parent != parse_index(args.get("label"))
-        or _row_id(data.get("rowId")) != _row_id(args.get("row"))
+        or data.get("arrangement") != arrangement
+        or _row_id(data.get("rowId"), arrangement) != _row_id(args.get("row"), arrangement)
         or data.get("views") != ids
         or len(ids) != len(directions)
         or not isinstance(data.get("parentName"), str)
@@ -433,6 +541,8 @@ def verify_review(views, args, data, result):
             type(code) is not int
             or not 1 <= code <= _MAX_PIECES
             or code in seen
+            or arrangement == _CIRCUMFERENTIAL
+            and code != index
             or piece.get("rank") != index
             or piece.get("id") != index
             or type(piece.get("faces")) is not int
@@ -465,12 +575,15 @@ def verify_edit(receipt, args, data):
     from cym_mcp import parse_index
 
     keep = parse_index(args["keep"]) if args.get("keep") is not None else None
-    params = _parameters(receipt, args.get("proposal"), args.get("prefix"), keep)
+    arrangement = args.get("arrangement")
+    parent = parse_index(args["label"]) if args.get("label") is not None else None
+    params = _parameters(receipt, args.get("proposal"), args.get("prefix"), keep, arrangement, parent)
     expected = _numbered(receipt, params["prefix"], params["keep"])
     changed = sum(item["faces"] for item in expected if item["label"] != params["parent"])
     if (
         data.get("parent") != params["parent"]
         or data.get("rowId") != params["row_id"]
+        or data.get("arrangement") != arrangement
         or data.get("proposal") != params["proposal"]
         or data.get("keptPiece") != params["keep"]
         or data.get("remainderFaces") != receipt["remainderFaces"]

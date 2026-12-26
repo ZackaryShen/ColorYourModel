@@ -102,7 +102,7 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
     current_views, terrace_receipt, terrace_edits = {}, None, []
     color_receipt, color_edits = None, []
     piece_receipt, piece_edits = None, []
-    row_receipt, row_edits = None, []
+    row_receipt, row_edits, row_camera_args = None, [], {}
     panel_receipt, panel_edits = None, []
     tube_receipt, tube_edits = None, []
     detail_receipt, detail_edits, detail_cameras = None, [], {}
@@ -172,7 +172,8 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             row_receipt = None
             if data.get('proposal') and image:
                 from cym_piece_row_review import verify_review
-                row_receipt = verify_review(current_views, args, data, result)
+                row_receipt = verify_review(current_views, args, data, result,
+                                            camera_arguments=row_camera_args)
                 measured = True
         elif tool == 'split_piece_row':
             from cym_piece_row_review import verify_edit
@@ -199,6 +200,7 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
                 if data.get('view_id') and data.get('filtered') is False:
                     current_views[data['view_id']] = (data.get('revision'), direction)
                     detail_cameras[data['view_id']] = data['camera']
+                    row_camera_args[data['view_id']] = args
                 if all(direction @ prev < .99999 for prev in directions):
                     directions.append(direction)
                 measured |= data.get('filtered') is True and any(args.get(key) for key in ('only', 'hide', 'clip'))

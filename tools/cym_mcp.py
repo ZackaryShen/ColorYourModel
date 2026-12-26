@@ -615,23 +615,30 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
 
     @server.tool(annotations=READ, structured_output=False)
     def inspect_piece_rows(label: Index | None = None, row: str | None = None,
-                           view_ids: list[str] | None = None):
+                           view_ids: list[str] | None = None,
+                           arrangement: Literal['circumferential'] | None = None):
         """Find ordered rows of separate, similar native pieces, optionally within one parent.
         To review one row, supply its row ID, parent label and two to four current unfiltered
-        views. The overlay shows the spatial order. Check every piece and any remaining part
-        from two directions before assigning numbered names."""
+        views. Check each piece and any remainder from two directions before numbering.
+        Use arrangement='circumferential' only when the user explicitly wants optional
+        angular selections on one specified wall label. Review them with 4–8 unfiltered
+        orbit views. Circumferential selectors do not establish physical joins."""
         from cym_piece_row_review import inspect_piece_rows as inspect
-        data, images = inspect(scene, label, row, view_ids)
+        data, images = inspect(scene, label, row, view_ids, arrangement)
         return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
 
     @server.tool(annotations=EDIT)
-    def split_piece_row(proposal: str, prefix: str, keep: Index | None = None) -> dict:
+    def split_piece_row(proposal: str, prefix: str, keep: Index | None = None,
+                        arrangement: Literal['circumferential'] | None = None,
+                        label: Index | None = None) -> dict:
         """Name the new pieces 'String 1', 'String 2', etc. in the reviewed spatial order.
         Existing non-row faces keep the original label and name. If the whole named part
         is the row, the last piece keeps the original label and name by default. Set keep to
-        a listed pieceId to retain them on a different piece. Undo is available."""
+        a listed pieceId to retain them on a different piece. For optional angular
+        selections use arrangement='circumferential' with the same explicitly requested
+        wall label. Undo is available."""
         from cym_piece_row_review import accept_piece_row
-        return accept_piece_row(scene, proposal, prefix, keep)
+        return accept_piece_row(scene, proposal, prefix, keep, arrangement, label)
 
     @server.tool(annotations=EDIT)
     def split_silhouettes(parents: list[Index], name: str,
