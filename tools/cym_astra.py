@@ -133,8 +133,15 @@ a small unresolved mark or missing observations do not disqualify a useful share
 base coat. Describe the exception. Keep strongly mixed, unrelated surfaces independent.
 Distinguish cast shadows from real separate inlays. Use the area of each whole leaf,
 not the number of pixels facing the camera. Check that a large unobserved counterpart
-has not been forgotten. If registration abstains, inspect the image visually
-and rely on geometry. Do not force a match or combine unrelated objects by hue."""
+has not been forgotten.
+If a photograph has a cluttered or opaque background and registration abstains,
+choose the best recognizable example. Find a matching unfiltered rotate_model view.
+Call review_reference_pose with no pairs to get PHOTO and MODEL grids. If enough
+features match, try 10-12 [photoX,photoY,modelX,modelY] pairs spread across the
+object and in depth. Use the grids, visible surfaces just inside precise features,
+not paint, silhouettes or shadows. Check the returned overlay and correct at most
+twice. Only trust observations at clearly matched local features. Otherwise rely
+on geometry. Do not force a match or combine unrelated objects by hue."""
 
 
 def prompt_for(task, *, organize_only=False, families=False, keep_parts=None, with_references=False):

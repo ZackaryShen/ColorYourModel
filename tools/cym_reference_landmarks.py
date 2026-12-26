@@ -179,6 +179,12 @@ def _shading_correlation(normals, interior, photo):
     return float(np.mean(scores)) if len(scores)==2 else None
 
 
+def supported_edges(matches):
+    """Require a match above local chance in several separate image cells."""
+    return any(m['count']>=40 and m['fraction']>=.25 and m['lift']>=_MIN_EDGE_LIFT
+               and m['matchedCells']>=_MIN_CELLS for m in matches)
+
+
 def _score(v,f,image,photo,candidate):
     ids,depth=render_fit(v,f,image,candidate)
     fit=ids>=0
@@ -194,8 +200,7 @@ def _score(v,f,image,photo,candidate):
     max_lift=max(depth_match['lift'],crease_match['lift'])
     combined=.75*max_lift+.25*min(depth_match['lift'],crease_match['lift'])
     score=combined+.08*max(0.,light or 0.)
-    supported=any(m['count']>=40 and m['fraction']>=.25 and m['lift']>=_MIN_EDGE_LIFT
-                  and m['matchedCells']>=_MIN_CELLS for m in (depth_match,crease_match))
+    supported=supported_edges((depth_match,crease_match))
     return dict(iou=iou,interiorPixels=int(interior.sum()),depth=depth_match,
                 normalCrease=crease_match,lightCorrelation=light,
                 score=float(score),geometricallySupported=supported)

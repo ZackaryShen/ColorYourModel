@@ -33,7 +33,7 @@ EDIT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=
 ORGANIZE_TOOLS = {
     'describe_model', 'reference_image', 'inspect_reference_colors', 'rotate_model', 'inspect_regions', 'inspect_folds',
     'inspect_cross_section', 'query_adjacency', 'region_atlas', 'pick_surface', 'inspect_islands',
-    'set_paint_groups', 'revert_preview', 'submit_preview',
+    'set_paint_groups', 'revert_preview', 'submit_preview', 'review_reference_pose',
 }
 
 
@@ -145,6 +145,18 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
             from cym_photo_review import inspect_reference_colors as inspect
             data, images = inspect(scene, index, view_ids or [], analyze)
             return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
+
+        @server.tool(annotations=READ, structured_output=False)
+        def review_reference_pose(index: Index, view_id: str,
+                                  pairs: list[tuple[Index, Index, Index, Index]] | None = None):
+            """Check a cluttered photo against a current unfiltered model view. Read only.
+            Omit pairs for gridded PHOTO then MODEL. Supply 6–12 matching points as
+            [photoX, photoY, modelX, modelY] in those grids. Use visible, distinct
+            features across image and depth, not silhouettes, shadows or paint marks.
+            An alignment is only a cue. Check the overlay for contradictory details."""
+            from cym_anchor_review import review_pose
+            report, cards = review_pose(scene, index, view_id, pairs)
+            return [json.dumps(report, allow_nan=False), *(Image(data=p, format='jpeg') for p in cards)]
 
         @server.tool(annotations=READ, structured_output=False)
         def inspect_color_cuts(index: Index, view_ids: list[str]):
