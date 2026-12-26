@@ -545,8 +545,8 @@ fn write_project(
         if world.iter().flatten().any(|value| !value.is_finite()) {
             return Err("Model placement exceeds the supported numeric range".into());
         }
-        let (history, history_truncated) =
-            project_state::encode_history_report(&plate.mesh.history);
+        let (history, history_truncated, history_kept) =
+            project_state::encode_project_history(&plate.mesh.history);
         let fingerprint = project_state::fingerprint_of(&world, &plate.mesh.faces);
         headers.push(project_state::PlateStateHeader {
             plater_id: i as u32 + 1,
@@ -566,8 +566,16 @@ fn write_project(
             entries.push(entry);
         }
         if purpose == ProjectWritePurpose::EngineeringSave {
-            if let Some(entry) = crate::threemf::paint_groups::engineering_entry(i, plate.mesh, fingerprint)? {
-                entries.push(entry);
+            use crate::threemf::paint_groups::{engineering_entry, label_stamp, GroupLayer};
+            if GroupLayer::ALL.iter().any(|layer| layer.stored(plate.mesh).is_some())
+                && plate.mesh.segment_labels.len() == plate.mesh.faces.len()
+            {
+                let stamp = label_stamp(&plate.mesh.segment_labels);
+                for layer in GroupLayer::ALL {
+                    if let Some(entry) = engineering_entry(i, plate.mesh, fingerprint, layer, stamp, history_kept)? {
+                        entries.push(entry);
+                    }
+                }
             }
             if let Some(entry) =
                 crate::threemf::assembly_hints::engineering_entry(i, plate.mesh, fingerprint)

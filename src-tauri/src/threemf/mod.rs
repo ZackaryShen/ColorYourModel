@@ -1011,16 +1011,6 @@ fn try_restore(
     mesh.next_manual_label = state.next_manual_label;
     mesh.projection_faces = state.projection_faces;
 
-    let groups_part = paint_groups::part_name(header_index);
-    if part_exists(package, &groups_part) {
-        match package.read_at_most(&groups_part, paint_groups::MAX_SIDECAR_BYTES)
-            .and_then(|bytes| paint_groups::read_engineering(mesh, &bytes, header.fingerprint))
-        {
-            Ok(groups) => mesh.paint_groups = Some(groups),
-            Err(error) => log::warn!("3mf: {groups_part} ignored ({error})"),
-        }
-    }
-
     // In a CYM engineering file, public paint slots encode the current
     // print appearance. The original assignments belong to this sidecar.
     mesh.source_material_slots.clear();
@@ -1084,6 +1074,23 @@ fn try_restore(
         history_dropped = true;
     }
     mesh.history.set_persisted_truncated(history_dropped);
+    let mut label_stamp = None;
+    for layer in paint_groups::GroupLayer::ALL {
+        let groups_part = layer.part_name(header_index);
+        if !part_exists(package, &groups_part) {
+            continue;
+        }
+        let stamp = *label_stamp.get_or_insert_with(|| paint_groups::label_stamp(&mesh.segment_labels));
+        match package.read_at_most(&groups_part, paint_groups::MAX_SIDECAR_BYTES)
+            .and_then(|bytes| paint_groups::read_engineering(mesh, &bytes, header.fingerprint, stamp))
+        {
+            Ok(groups) => match layer {
+                paint_groups::GroupLayer::Assembly => mesh.paint_groups = Some(groups),
+                paint_groups::GroupLayer::Family => mesh.paint_families = Some(groups),
+            },
+            Err(error) => log::warn!("3mf: {groups_part} ignored ({error})"),
+        }
+    }
     mesh.recover_gradient_ramps();
     if !project.paint_sources_complete {
         legacy_paint::recover_missing(mesh);

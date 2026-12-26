@@ -65,7 +65,7 @@ fn persisted_state(mesh: &crate::mesh::model::MeshModel) -> PersistedState {
         mesh.face_colors.clone(),
         (mesh.gradient_faces.len(), mesh.projection_faces.len()),
         mesh.segment_names.clone(),
-        mesh.paint_groups.is_some(),
+        mesh.paint_groups.is_some() || mesh.paint_families.is_some(),
         mesh.next_manual_label,
         (
             mesh.history.undo_depth(),
@@ -98,6 +98,7 @@ pub fn auto_segment(
     });
 
     mesh.paint_groups = None;
+    mesh.paint_families = None;
     let segments = segment_by_dihedral_angle(mesh, angle_threshold, &*progress_cb);
     // Auto segmentation rewrites all labels; drop stale history so undo cannot
     // restore pre-auto labels onto the new result — every recorded diff was
@@ -545,6 +546,7 @@ pub(crate) fn reset_mesh_state(mesh: &mut MeshModel) {
     mesh.segments.clear();
     mesh.segment_names.clear();
     mesh.paint_groups = None;
+    mesh.paint_families = None;
     mesh.next_manual_label = MANUAL_SEGMENT_OFFSET;
     mesh.init_default_colors();
     mesh.history.clear();
@@ -1141,7 +1143,7 @@ mod reset_tests {
     #[ignore = "uses the frozen operator study cases and independent project copies"]
     fn operator_reference_projects() {
         use crate::export::threemf::{write_project_3mf, ProjectPlate, ProjectWritePurpose};
-        use crate::threemf::paint_groups::{PaintGroup, PaintGroups};
+        use crate::threemf::paint_groups::{GroupLayer, PaintGroup, PaintGroups};
         use std::{fs, path::PathBuf};
 
         #[derive(Deserialize)]
@@ -1155,6 +1157,10 @@ mod reset_tests {
             paint_groups: Vec<PaintGroup>,
             #[serde(rename = "paintGroupsReadback")]
             paint_groups_readback: Option<PathBuf>,
+            #[serde(default, rename = "paintFamilies")]
+            paint_families: Vec<PaintGroup>,
+            #[serde(rename = "paintFamiliesReadback")]
+            paint_families_readback: Option<PathBuf>,
             #[serde(rename = "segmentsReadback")]
             segments_readback: Option<PathBuf>,
         }
@@ -1181,6 +1187,9 @@ mod reset_tests {
                 if !trial.paint_groups.is_empty() {
                     mesh.paint_groups = Some(PaintGroups::seal(&mesh, trial.paint_groups).unwrap());
                 }
+                if !trial.paint_families.is_empty() {
+                    mesh.paint_families = Some(PaintGroups::seal(&mesh, trial.paint_families).unwrap());
+                }
                 mesh.init_default_colors();
                 mesh.compute_bbox();
                 mesh.rebuild_segments();
@@ -1199,19 +1208,21 @@ mod reset_tests {
             } else {
                 assert_eq!(saved.segment_labels, mesh.segment_labels);
                 assert_eq!(saved.segment_names, mesh.segment_names);
-                assert_eq!(
-                    saved.active_paint_groups().map(PaintGroups::groups),
-                    mesh.active_paint_groups().map(PaintGroups::groups)
-                );
+                for layer in GroupLayer::ALL {
+                    assert_eq!(saved.active_group_layer(layer).map(PaintGroups::groups),
+                        mesh.active_group_layer(layer).map(PaintGroups::groups));
+                }
             }
             if let Some(out) = trial.segments_readback {
                 let mut rows: Vec<_> = saved.segments.values().collect();
                 rows.sort_by_key(|s| s.id);
                 serde_json::to_writer(fs::File::create(out).unwrap(), &rows).unwrap();
             }
-            if let Some(out) = trial.paint_groups_readback {
-                let groups = saved.active_paint_groups().map(PaintGroups::groups).unwrap_or_default();
-                serde_json::to_writer(fs::File::create(out).unwrap(), groups).unwrap();
+            for (layer, out) in GroupLayer::ALL.into_iter().zip([trial.paint_groups_readback, trial.paint_families_readback]) {
+                if let Some(out) = out {
+                    let groups = saved.active_group_layer(layer).map(PaintGroups::groups).unwrap_or_default();
+                    serde_json::to_writer(fs::File::create(out).unwrap(), groups).unwrap();
+                }
             }
         }
     }
@@ -1244,6 +1255,7 @@ mod reset_tests {
                 color: None,
                 face_count: 2,
                 paint_group: None,
+                paint_family: None,
             },
         );
         m.segment_names.insert(1, "Left arm".to_string());

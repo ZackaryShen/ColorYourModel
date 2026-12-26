@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::mesh::face_colors::mix_color;
 use crate::mesh::history::{GradientContext, History, OpKind};
-use crate::threemf::paint_groups::PaintGroups;
+use crate::threemf::paint_groups::{label_stamp, GroupLayer, PaintGroups};
 
 /// Bounding box for a mesh
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +26,8 @@ pub struct Segment {
     pub face_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paint_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint_family: Option<String>,
 }
 
 /// One distinct colour currently present on the model, for the colour
@@ -198,6 +200,7 @@ pub struct MeshModel {
     pub segment_names: HashMap<u32, String>,
 
     pub(crate) paint_groups: Option<PaintGroups>,
+    pub(crate) paint_families: Option<PaintGroups>,
 
     /// Monotonic high-water mark for manual-segment label allocation.
     ///
@@ -362,6 +365,7 @@ impl MeshModel {
             segments: HashMap::new(),
             segment_names: HashMap::new(),
             paint_groups: None,
+            paint_families: None,
             next_manual_label: MANUAL_SEGMENT_OFFSET,
             history: History::new(),
             face_kdtree: kiddo::KdTree::new(),
@@ -774,11 +778,10 @@ impl MeshModel {
         }
     }
 
-    pub(crate) fn active_paint_groups(&self) -> Option<&PaintGroups> {
-        let groups = self.paint_groups.as_ref()?;
-        (self.segment_labels.len() == self.faces.len())
-            .then(|| groups.for_labels(&self.segment_labels))
-            .flatten()
+    pub(crate) fn active_group_layer(&self, layer: GroupLayer) -> Option<&PaintGroups> {
+        let groups = layer.stored(self).as_ref()?;
+        (self.segment_labels.len() == self.faces.len()
+            && groups.matches_stamp(label_stamp(&self.segment_labels))).then_some(groups)
     }
 
     /// Rebuild `self.segments` (segment metadata) from current per-face labels.
@@ -791,7 +794,10 @@ impl MeshModel {
         for &label in &self.segment_labels {
             *label_counts.entry(label).or_insert(0) += 1;
         }
-        let groups = self.active_paint_groups();
+        let stamp = ((self.paint_groups.is_some() || self.paint_families.is_some())
+            && self.segment_labels.len() == self.faces.len()).then(|| label_stamp(&self.segment_labels));
+        let groups = self.paint_groups.as_ref().filter(|g| stamp.is_some_and(|s| g.matches_stamp(s)));
+        let families = self.paint_families.as_ref().filter(|g| stamp.is_some_and(|s| g.matches_stamp(s)));
         let mut segments: Vec<Segment> = label_counts
             .iter()
             .map(|(&label, &count)| Segment {
@@ -804,6 +810,7 @@ impl MeshModel {
                 color: (label >= MANUAL_SEGMENT_OFFSET).then(|| Self::manual_label_color(label)),
                 face_count: count,
                 paint_group: groups.and_then(|groups| groups.name_for_label(label)).map(str::to_owned),
+                paint_family: families.and_then(|groups| groups.name_for_label(label)).map(str::to_owned),
             })
             .collect();
         segments.sort_by_key(|s| s.id);

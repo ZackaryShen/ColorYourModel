@@ -660,7 +660,12 @@ pub fn encode_history(history: &History) -> Vec<u8> {
 
 /// Return the encoded history and whether some earlier history was lost.
 pub fn encode_history_report(history: &History) -> (Vec<u8>, bool) {
-    encode_history_with_budget_report(history, MAX_PERSISTED_HISTORY_BYTES)
+    let (bytes, truncated, _) = encode_project_history(history);
+    (bytes, truncated)
+}
+
+pub(crate) fn encode_project_history(history: &History) -> (Vec<u8>, bool, [usize; 2]) {
+    encode_history_with_retention(history, MAX_PERSISTED_HISTORY_BYTES)
 }
 
 // A record has a face ID, native slot and presence bits; brush swatches
@@ -848,7 +853,13 @@ fn encode_history_with_budget(history: &History, budget: usize) -> Vec<u8> {
     encode_history_with_budget_report(history, budget).0
 }
 
+#[cfg(test)]
 fn encode_history_with_budget_report(history: &History, budget: usize) -> (Vec<u8>, bool) {
+    let (bytes, truncated, _) = encode_history_with_retention(history, budget);
+    (bytes, truncated)
+}
+
+fn encode_history_with_retention(history: &History, budget: usize) -> (Vec<u8>, bool, [usize; 2]) {
     let (undo, redo) = history.to_raw();
     let mut remaining = budget.saturating_sub(HISTORY_HEADER_BYTES);
 
@@ -870,7 +881,7 @@ fn encode_history_with_budget_report(history: &History, budget: usize) -> (Vec<u
     // empty the redo branch is still a legitimate state; it is budgeted
     // below.)
     if !undo.is_empty() && kept_undo == 0 {
-        return (empty_history_container(), true);
+        return (empty_history_container(), true, [0, 0]);
     }
 
     let mut kept_redo = 0usize;
@@ -896,7 +907,7 @@ fn encode_history_with_budget_report(history: &History, budget: usize) -> (Vec<u
     }
     let truncated =
         history.persisted_truncated() || kept_undo < undo.len() || kept_redo < redo.len();
-    (out, truncated)
+    (out, truncated, [kept_undo, kept_redo])
 }
 
 /// A valid container with neither stack populated.

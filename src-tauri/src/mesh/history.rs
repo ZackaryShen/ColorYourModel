@@ -598,6 +598,10 @@ impl History {
         self.undo.iter()
     }
 
+    pub(crate) fn redo_entries(&self) -> impl DoubleEndedIterator<Item = &HistoryEntry> {
+        self.redo.iter()
+    }
+
     /// Project both stacks into owned payloads, for the project file.
     ///
     /// `.0` is the undo stack oldest→newest; `.1` is the redo stack with its

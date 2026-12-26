@@ -495,13 +495,14 @@ pub fn apply_fill_segments(
 /// A queued click must still refer to the same complete, visible assembly.
 fn fill_paint_group(
     mesh: &mut crate::mesh::model::MeshModel,
+    layer: crate::threemf::paint_groups::GroupLayer,
     name: &str,
     labels: &[u32],
     color: [u8; 4],
 ) -> Result<PaintResult, String> {
     use std::collections::HashSet;
     let members = mesh
-        .active_paint_groups()
+        .active_group_layer(layer)
         .and_then(|groups| groups.groups().iter().find(|group| group.name == name))
         .ok_or("Paint group is no longer available")?;
     let expected: HashSet<_> = members.members.iter().copied().collect();
@@ -518,6 +519,7 @@ fn fill_paint_group(
 #[tauri::command]
 pub fn fill_segments_paint(
     group_name: String,
+    group_layer: Option<crate::threemf::paint_groups::GroupLayer>,
     labels: Vec<u32>,
     color: [u8; 4],
     tab_id: u64,
@@ -525,7 +527,7 @@ pub fn fill_segments_paint(
 ) -> Result<PaintResult, String> {
     let mut mesh_guard = state.lock_mesh(tab_id)?;
     let mesh = mesh_guard.as_mut().ok_or("No mesh loaded")?;
-    let result = fill_paint_group(mesh, &group_name, &labels, color)?;
+    let result = fill_paint_group(mesh, group_layer.unwrap_or_default(), &group_name, &labels, color)?;
     log::info!(
         "[cmd:fill_segments_paint] labels={} faces={}",
         labels.len(),
@@ -1311,7 +1313,7 @@ mod fill_segments_tests {
 
     #[test]
     fn group_fill_preserves_other_faces_and_undo_never_dissolves_the_group() {
-        use crate::threemf::paint_groups::{PaintGroup, PaintGroups};
+        use crate::threemf::paint_groups::{GroupLayer, PaintGroup, PaintGroups};
         let mut m = two_region_mesh();
         m.segment_labels = vec![1, 2, 3, 0];
         let rotor = PaintGroup {
@@ -1319,34 +1321,42 @@ mod fill_segments_tests {
             members: vec![1, 2],
         };
         m.paint_groups = Some(PaintGroups::seal(&m, vec![rotor]).unwrap());
+        m.paint_families = Some(PaintGroups::seal(&m, vec![PaintGroup {
+            name: "Rotor".into(),
+            members: vec![1, 3],
+        }]).unwrap());
         m.rebuild_segments();
         let original = m.face_colors.clone();
         let color = [18, 73, 129, 255];
         for ids in [&[1][..], &[1, 1], &[1, 2, 3], &[0, 1], &[1, 3]] {
-            assert!(fill_paint_group(&mut m, "Rotor", ids, color).is_err());
+            assert!(fill_paint_group(&mut m, GroupLayer::Assembly, "Rotor", ids, color).is_err());
         }
-        assert!(fill_paint_group(&mut m, "Body", &[1, 2], color).is_err());
+        assert!(fill_paint_group(&mut m, GroupLayer::Assembly, "Body", &[1, 2], color).is_err());
         m.hidden_labels.insert(2);
-        assert!(fill_paint_group(&mut m, "Rotor", &[1, 2], color).is_err());
+        assert!(fill_paint_group(&mut m, GroupLayer::Assembly, "Rotor", &[1, 2], color).is_err());
         m.hidden_labels.clear();
         m.segment_labels.swap(1, 2);
-        assert!(fill_paint_group(&mut m, "Rotor", &[1, 2], color).is_err());
+        assert!(fill_paint_group(&mut m, GroupLayer::Assembly, "Rotor", &[1, 2], color).is_err());
         m.segment_labels.swap(1, 2);
         assert_eq!(m.history.undo_depth(), 0);
         assert_eq!(m.face_colors, original);
-        let patch = fill_paint_group(&mut m, "Rotor", &[2, 1], color).unwrap();
+        let patch = fill_paint_group(&mut m, GroupLayer::Assembly, "Rotor", &[2, 1], color).unwrap();
         assert_eq!(patch.updated_faces, vec![0, 1]);
-        let no_op = fill_paint_group(&mut m, "Rotor", &[1, 2], color).unwrap();
+        let no_op = fill_paint_group(&mut m, GroupLayer::Assembly, "Rotor", &[1, 2], color).unwrap();
         assert!(no_op.updated_faces.is_empty());
         assert_eq!(m.face_colors, vec![color, color, original[2], original[3]]);
         assert_eq!(m.history.undo_depth(), 1);
         m.history.jump_to(0, &mut m.face_colors, &mut m.segment_labels);
         assert_eq!(m.face_colors, original);
         assert_eq!(m.segment_labels, vec![1, 2, 3, 0]);
-        assert!(m.active_paint_groups().is_some());
+        assert!(m.active_group_layer(GroupLayer::Assembly).is_some());
         m.history.jump_to(1, &mut m.face_colors, &mut m.segment_labels);
         assert_eq!(m.face_colors, vec![color, color, original[2], original[3]]);
-        assert!(m.active_paint_groups().is_some());
+        assert!(m.active_group_layer(GroupLayer::Assembly).is_some());
+        assert!(fill_paint_group(&mut m, GroupLayer::Family, "Rotor", &[1, 2], color).is_err());
+        let family = fill_paint_group(&mut m, GroupLayer::Family, "Rotor", &[1, 3], [15, 93, 35, 255]).unwrap();
+        assert_eq!(family.updated_faces, vec![0, 2]);
+        assert_eq!(m.history.undo_depth(), 2);
     }
 
     #[test]
