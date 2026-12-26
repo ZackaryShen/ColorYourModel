@@ -25,3 +25,24 @@
   color: var(--text-2, #bbbbbb);
   font-size: 11px;
 }
+
+.cym-segment-group-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 5px;
+}
+
+.cym-segment-group-tabs button {
+  padding: 3px 6px;
+  border: 1px solid var(--border, #555555);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-2, #bbbbbb);
+  font-size: 11px;
+}
+
+.cym-segment-group-tabs button[aria-pressed="true"] {
+  background: var(--bg-active, #3a5a7a);
+  color: var(--text-1, #eeeeee);
+}

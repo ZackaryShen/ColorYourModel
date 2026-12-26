@@ -9,7 +9,7 @@ import { displaySegmentName } from "../../utils/segmentLabel";
 import { toggleHiddenLabels, isolateLabel, pruneHiddenLabels } from "../../utils/segmentVisibility";
 import { resetGateTransition, type ResetPhase } from "../../utils/resetGate";
 import { ResetConfirmDialog } from "../ResetConfirmDialog";
-import type { Segment } from "../../types/mesh";
+import { availablePaintGroupLayer, paintGroupLayers, paintGroupName, type PaintGroupLayer, type Segment } from "../../types/mesh";
 import "./segmentsPanel.css";
 import {
   buildAlgorithm,
@@ -40,6 +40,8 @@ export function SegmentsPanel() {
   const currentColor = useAppStore((s) => s.currentColor);
   const selectedGroup = useAppStore(s => s.viewSelectedPaintGroup);
   const togglePaintGroupSelection = useAppStore(s => s.togglePaintGroupSelection);
+  const preferredLayer = useAppStore(s => s.paintGroupLayer);
+  const setPaintGroupLayer = useAppStore(s => s.setPaintGroupLayer);
   const setViewSelectedRegions = useAppStore(s => s.setViewSelectedRegions);
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const [groupScrollHint, setGroupScrollHint] = useState(false);
@@ -47,19 +49,21 @@ export function SegmentsPanel() {
   const listRef = useRef<HTMLDivElement>(null);
   const expandedRow = useRef<HTMLElement | null>(null);
   const tabEpoch = useAppStore(s => s.tabEpoch);
+  const groupLayers = useMemo(() => paintGroupLayers(segments), [segments]);
+  const layer = availablePaintGroupLayer(groupLayers, preferredLayer);
   const paintGroups = useMemo(() => {
     const groups = new Map<string, Segment[]>();
     for (const segment of segments) {
-      const name = segment.paintGroup;
+      const name = paintGroupName(segment, layer);
       if (!name) continue;
       const group = groups.get(name);
       if (group) group.push(segment);
       else groups.set(name, [segment]);
     }
     return groups;
-  }, [segments]);
+  }, [segments, layer]);
   const hasPaintGroups = [...paintGroups.values()].some(members => members.length > 1);
-  useEffect(() => setExpandedGroups(new Set()), [tabEpoch]);
+  useEffect(() => setExpandedGroups(new Set()), [tabEpoch, layer]);
   useEffect(() => {
     setExpandedGroups(previous => {
       const live = new Set([...previous].filter(name => paintGroups.has(name)));
@@ -98,6 +102,14 @@ export function SegmentsPanel() {
     if (selectedSegment !== null && next.has(selectedSegment)) {
       setSelectedSegment(null);
     }
+  };
+
+  const switchGroupLayer = (next: PaintGroupLayer) => {
+    if (layer === next) return;
+    if (listRef.current) listRef.current.scrollTop = 0;
+    expandedRow.current = null;
+    setExpandedGroups(new Set());
+    setPaintGroupLayer(next);
   };
 
   const onEyeClick = (e: React.MouseEvent, segId: number) => {
@@ -562,6 +574,14 @@ export function SegmentsPanel() {
           </button>
         </div>
       </div>
+      {groupLayers.assembly && groupLayers.family && (
+        <div className="cym-segment-group-tabs" role="group" aria-label={t("segments.paintGroupLayers")}>
+          <button type="button" className="cym-btn" aria-pressed={layer === "assembly"}
+            onClick={() => switchGroupLayer("assembly")}>{t("segments.groupByAssembly")}</button>
+          <button type="button" className="cym-btn" aria-pressed={layer === "family"}
+            onClick={() => switchGroupLayer("family")}>{t("segments.groupByFamily")}</button>
+        </div>
+      )}
       <div
         ref={listRef}
         className={hasPaintGroups ? "cym-segment-group-list" : undefined}
@@ -572,7 +592,7 @@ export function SegmentsPanel() {
         aria-describedby={hasPaintGroups && groupScrollHint ? groupScrollHintId : undefined}
       >
         {segments.map(seg => {
-          const name = seg.paintGroup;
+          const name = paintGroupName(seg, layer);
           const members = name ? paintGroups.get(name) : undefined;
           if (!name || !members || members.length < 2) return renderSegment(seg);
           if (members[0].id !== seg.id) return null;
@@ -633,7 +653,7 @@ export function SegmentsPanel() {
                   disabled={!groupFillReady || hidden > 0}
                   title={hidden > 0 ? t("segments.paintGroupShowMembers") : fillLabel}
                   style={styles.groupFill}
-                  onClick={() => void fillSegments(name, labels, currentColor)}
+                  onClick={() => void fillSegments(layer, name, labels, currentColor)}
                 >
                   <span style={{ ...styles.groupSwatch, backgroundColor: `rgb(${currentColor.slice(0, 3).join(",")})` }} />
                   {t("segments.paintGroupFillShort")}

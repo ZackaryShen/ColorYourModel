@@ -4,6 +4,7 @@ import { invokeTab, carryTabResult, isCurrentTabResult } from "../utils/tabComma
 import { useT, translateError } from "../i18n";
 import { useAppStore } from "../store/appStore";
 import { MeshData, ManualPointResult, Segment, SegmentResult, HistoryResult, HistoryState, HistoryEntriesResult, UsedColorEntry, SeedPoint, PlanarRegion, MultiViewRegion, CrossSectionRegion, EyeRegion , PaintResult, TabInfo } from "../types/mesh";
+import { availablePaintGroupLayer, paintGroupLayers, paintGroupName, type PaintGroupLayer } from "../types/mesh";
 import type { ExportSelection, TextureMappingRequest } from "../types/export";
 import type { GeometryExportFormat } from "../types/modelFormats";
 import type { SegmentationAlgorithm, SplitMethod, SplitResult } from "../types/segment";
@@ -475,6 +476,7 @@ export function useTauriCommand() {
   };
 
   const fillSegments = (
+    groupLayer: PaintGroupLayer,
     groupName: string,
     labels: number[],
     color: [number, number, number, number]
@@ -484,7 +486,8 @@ export function useTauriCommand() {
       if (!owned()) return;
       const state = useAppStore.getState();
       if (!canFillPaintGroup(state)) return;
-      const members = new Set(state.segments.filter(s => s.paintGroup === groupName).map(s => s.id));
+      if (availablePaintGroupLayer(paintGroupLayers(state.segments), state.paintGroupLayer) !== groupLayer) return;
+      const members = new Set(state.segments.filter(s => paintGroupName(s, groupLayer) === groupName).map(s => s.id));
       if (members.size < 2 || members.size !== labels.length
         || new Set(labels).size !== members.size || labels.some(id => !members.has(id))) {
         setStatusMessage("segments.paintGroupChanged");
@@ -495,12 +498,14 @@ export function useTauriCommand() {
         return;
       }
       try {
-        const result = await invoke<PaintResult>("fill_segments_paint", { labels, color, groupName });
+        const result = await invoke<PaintResult>("fill_segments_paint", { labels, color, groupName, groupLayer });
         if (!owned() || !isCurrentTabResult(result)) return;
         applyQueuedPaintResult(result);
         const current = useAppStore.getState();
-        if (current.viewSelectedPaintGroup === groupName) current.setViewSelectedRegions([]);
-        if (startedInSegmentView) current.setSegmentView(false);
+        if (availablePaintGroupLayer(paintGroupLayers(current.segments), current.paintGroupLayer) === groupLayer) {
+          if (current.viewSelectedPaintGroup === groupName) current.setViewSelectedRegions([]);
+          if (startedInSegmentView) current.setSegmentView(false);
+        }
         setStatusMessage(result.updatedFaces.length
           ? t("segments.paintGroupFilled", result.updatedFaces.length)
           : "segments.paintGroupNoChange");

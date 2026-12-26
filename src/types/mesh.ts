@@ -13,6 +13,28 @@ export interface Segment {
   color: [number, number, number, number] | null;
   faceCount: number;
   paintGroup?: string;
+  paintFamily?: string;
+}
+
+export type PaintGroupLayer = "assembly" | "family";
+
+export function paintGroupName(segment: Segment, layer: PaintGroupLayer): string | undefined {
+  return layer === "family" ? segment.paintFamily : segment.paintGroup;
+}
+
+export function paintGroupLayers(segments: Segment[]) {
+  let assembly = false;
+  let family = false;
+  for (const segment of segments) {
+    assembly ||= Boolean(segment.paintGroup);
+    family ||= Boolean(segment.paintFamily);
+    if (assembly && family) break;
+  }
+  return { assembly, family };
+}
+
+export function availablePaintGroupLayer(layers: ReturnType<typeof paintGroupLayers>, preferred: PaintGroupLayer): PaintGroupLayer {
+  return layers[preferred] ? preferred : layers.family ? "family" : "assembly";
 }
 
 export interface MeshData {

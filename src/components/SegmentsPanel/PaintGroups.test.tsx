@@ -33,6 +33,14 @@ function sample(tabId = 7): MeshData {
   };
 }
 
+function withPaintFamily(keepAssembly = true): MeshData {
+  const data = sample();
+  data.segments[0].paintFamily = "Rotor";
+  data.segments[2].paintFamily = "Rotor";
+  if (!keepAssembly) for (const segment of data.segments) delete segment.paintGroup;
+  return data;
+}
+
 function controlledResult() {
   let resolve!: (value: PaintResult) => void;
   const promise = new Promise<PaintResult>(finish => { resolve = finish; });
@@ -97,6 +105,41 @@ describe("paint groups in the regions panel", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it("switches between overlapping layers without changing leaves, selection, or visibility on the new layer", () => {
+    act(() => useAppStore.getState().setMeshData(withPaintFamily()));
+    act(() => useAppStore.getState().setHiddenSegments(new Set([8])));
+    render(<SegmentsPanel />);
+    const byPart = screen.getByRole("button", { name: "By part" });
+    expect(byPart.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(group());
+    fireEvent.click(screen.getByRole("button", { name: "Expand group: Rotor" }));
+    expect(useAppStore.getState().viewSelectedRegions).toEqual([2, 4]);
+    expect(screen.getByText("Blade")).toBeTruthy();
+    const byUse = screen.getByRole("button", { name: "By paint use" });
+    fireEvent.click(byUse);
+    expect(byUse.getAttribute("aria-pressed")).toBe("true");
+    expect(useAppStore.getState().viewSelectedRegions).toEqual([]);
+    expect(useAppStore.getState().hiddenSegments).toEqual(new Set([8]));
+    expect(screen.queryByText("Blade")).toBeNull();
+    expect(screen.getByText("Hub")).toBeTruthy();
+    expect((fill() as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(group());
+    expect(useAppStore.getState().viewSelectedRegions).toEqual([2, 8]);
+    expect(useAppStore.getState().meshData?.segmentLabels).toEqual([2, 4, 8]);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("opens a family-only file with its groups and no grouping controls", async () => {
+    act(() => useAppStore.getState().setMeshData(withPaintFamily(false)));
+    invoke.mockResolvedValueOnce({ updatedFaces: [], updatedColors: [] });
+    render(<SegmentsPanel />);
+    expect(screen.queryByRole("group", { name: "Region grouping" })).toBeNull();
+    fireEvent.click(fill());
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("fill_segments_paint", {
+      labels: [2, 8], color: red, groupName: "Rotor", groupLayer: "family", tabId: 7,
+    }));
+  });
+
   it("clears the parent's outline when the underlying partition loses the group", () => {
     render(<SegmentsPanel />);
     fireEvent.click(group());
@@ -142,7 +185,7 @@ describe("paint groups in the regions panel", () => {
     fireEvent.click(fill());
     await waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
     expect(invoke).toHaveBeenNthCalledWith(1, "fill_segments_paint", {
-      labels: [2, 4], color: red, groupName: "Rotor", tabId: 7,
+      labels: [2, 4], color: red, groupName: "Rotor", groupLayer: "assembly", tabId: 7,
     });
     act(() => useAppStore.getState().setCurrentColor(blue));
     fireEvent.click(fill());
@@ -153,7 +196,7 @@ describe("paint groups in the regions panel", () => {
       await queueHistoryAction(async () => {});
     });
     expect(invoke).toHaveBeenNthCalledWith(2, "fill_segments_paint", {
-      labels: [2, 4], color: blue, groupName: "Rotor", tabId: 7,
+      labels: [2, 4], color: blue, groupName: "Rotor", groupLayer: "assembly", tabId: 7,
     });
     expect(invoke).toHaveBeenNthCalledWith(3, "undo", { tabId: 7 });
     expect(faceColors()).toEqual([...red, ...gray, ...gray]);
@@ -179,6 +222,34 @@ describe("paint groups in the regions panel", () => {
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(faceColors()).toEqual([...gray, ...gray, ...gray]);
     expect(useAppStore.getState().canUndo).toBe(false);
+  });
+
+  it("cancels a queued fill on layer switch and applies any completed old-layer patch to its original faces", async () => {
+    act(() => useAppStore.getState().setMeshData(withPaintFamily()));
+    const pending = controlledResult();
+    invoke.mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce({ updatedFaces: [0, 2], updatedColors: [blue, blue] });
+    render(<SegmentsPanel />);
+    fireEvent.click(fill());
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(1));
+    fireEvent.click(fill());
+    fireEvent.click(screen.getByRole("button", { name: "By paint use" }));
+    fireEvent.click(group());
+    await act(async () => {
+      pending.resolve({ updatedFaces: [0, 1], updatedColors: [red, red] });
+      await queueHistoryAction(async () => {});
+    });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().viewSelectedRegions).toEqual([2, 8]);
+    expect(faceColors()).toEqual([...red, ...red, ...gray]);
+
+    act(() => useAppStore.getState().setCurrentColor(blue));
+    fireEvent.click(fill());
+    await act(async () => { await queueHistoryAction(async () => {}); });
+    expect(invoke).toHaveBeenNthCalledWith(2, "fill_segments_paint", {
+      labels: [2, 8], color: blue, groupName: "Rotor", groupLayer: "family", tabId: 7,
+    });
+    expect(faceColors()).toEqual([...blue, ...red, ...blue]);
   });
 
   it("re-checks visibility when a queued fill reaches the backend", async () => {

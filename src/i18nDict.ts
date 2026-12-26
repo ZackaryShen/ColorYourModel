@@ -232,6 +232,9 @@ const dict: Record<string, Record<Lang, string>> = {
   // SegmentsPanel
   "segments.title": { zh: "分区", en: "Regions" },
   "segments.paintGroupList": { zh: "分区组列表", en: "Region groups" },
+  "segments.paintGroupLayers": { zh: "分组方式", en: "Region grouping" },
+  "segments.groupByAssembly": { zh: "按部件", en: "By part" },
+  "segments.groupByFamily": { zh: "按涂色用途", en: "By paint use" },
   "segments.paintGroupScroll": { zh: "滚动查看其他分区", en: "Scroll for more regions" },
   "segments.paintGroupExpand": { zh: "展开组：{0}", en: "Expand group: {0}" },
   "segments.paintGroupCollapse": { zh: "折叠组：{0}", en: "Collapse group: {0}" },

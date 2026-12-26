@@ -2,6 +2,7 @@ import { DEFAULT_GRADIENT_STOPS, MAX_GRADIENT_STOPS, MIN_GRADIENT_STOPS, type Gr
 import { create, type StateCreator } from "zustand";
 import { persist, createJSONStorage, type StateStorage } from "zustand/middleware";
 import { MeshData, TabInfo, PaintTool, Segment, SeedPoint, PlanarRegion, MultiViewRegion, CrossSectionRegion, EyeRegion, type GradientPaintContext } from "../types/mesh";
+import { availablePaintGroupLayer, paintGroupLayers, paintGroupName, type PaintGroupLayer } from "../types/mesh";
 import type { PersistedExportSelection } from "../types/export";
 import { translate, type Lang } from "../i18nDict";
 import { log } from "../utils/logger";
@@ -230,6 +231,8 @@ interface AppStore {
   setViewSelectedRegions: (v: number[]) => void;
   viewSelectedPaintGroup: string | null;
   togglePaintGroupSelection: (name: string) => void;
+  paintGroupLayer: PaintGroupLayer;
+  setPaintGroupLayer: (layer: PaintGroupLayer) => void;
   setSnapEnabled: (enabled: boolean) => void;
   setSegmentView: (enabled: boolean) => void;
   /** One-shot suggestion card (Viewport top-centre): raised right after the
@@ -454,12 +457,17 @@ const projectSegments = (segments: Segment[]): Segment[] =>
     color: s.color,
     faceCount: s.faceCount,
     ...(s.paintGroup === undefined ? {} : { paintGroup: s.paintGroup }),
+    ...(s.paintFamily === undefined ? {} : { paintFamily: s.paintFamily }),
   }));
 
 function retirePaintGroupSelection(state: AppStore, segments: Segment[]): Partial<AppStore> {
   if (state.viewSelectedPaintGroup === null) return {};
-  const members = new Set(segments.filter(s => s.paintGroup === state.viewSelectedPaintGroup).map(s => s.id));
-  if (members.size === state.viewSelectedRegions.length && state.viewSelectedRegions.every(id => members.has(id))) return {};
+  const from = availablePaintGroupLayer(paintGroupLayers(state.segments), state.paintGroupLayer);
+  const to = availablePaintGroupLayer(paintGroupLayers(segments), state.paintGroupLayer);
+  if (from === to) {
+    const members = new Set(segments.filter(s => paintGroupName(s, to) === state.viewSelectedPaintGroup).map(s => s.id));
+    if (members.size === state.viewSelectedRegions.length && state.viewSelectedRegions.every(id => members.has(id))) return {};
+  }
   return { viewSelectedPaintGroup: null, viewSelectedRegions: [] };
 }
 
@@ -584,6 +592,7 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
   hiddenSegments: new Set<number>(),
   viewSelectedRegions: [],
   viewSelectedPaintGroup: null,
+  paintGroupLayer: "assembly",
   snapEnabled: false,
   segmentView: false,
   toast: null,
@@ -663,6 +672,7 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
       hiddenSegments: new Set(data.tabId != null && data.tabId === previous.activeTabId ? previous.hiddenSegments : data.tabId == null ? [] : previous.tabViews[data.tabId] ?? []),
       viewSelectedRegions: [],
       viewSelectedPaintGroup: null,
+      paintGroupLayer: "assembly",
       segments: projectSegments(data.segments),
       statusMessage: translate("status.loaded", get().language, data.faceCount.toLocaleString()),
     })),
@@ -804,9 +814,14 @@ const createAppState: StateCreator<AppStore, [], []> = (set, get) => ({
   setMergePicked: (list) => set({ mergePicked: list }),
   setHiddenSegments: (s) => set({ hiddenSegments: s }),
   setViewSelectedRegions: (v) => set({ viewSelectedRegions: v, viewSelectedPaintGroup: null }),
+  setPaintGroupLayer: (layer) => set((state) => state.paintGroupLayer === layer ? state : {
+    paintGroupLayer: layer,
+    ...(state.viewSelectedPaintGroup === null ? {} : { viewSelectedPaintGroup: null, viewSelectedRegions: [] }),
+  }),
   togglePaintGroupSelection: (name) => set((state) => {
     if (state.viewSelectedPaintGroup === name) return { viewSelectedPaintGroup: null, viewSelectedRegions: [] };
-    const members = state.segments.filter(s => s.paintGroup === name).map(s => s.id);
+    const layer = availablePaintGroupLayer(paintGroupLayers(state.segments), state.paintGroupLayer);
+    const members = state.segments.filter(s => paintGroupName(s, layer) === name).map(s => s.id);
     if (members.length < 2) return state;
     return { viewSelectedRegions: members, viewSelectedPaintGroup: name, selectedSegment: null, hoveredSegment: null, mergePicked: [] };
   }),
