@@ -16,6 +16,9 @@ errors where preview_patch.enclosedTarget agrees with the photo. Keep real accen
 open seams and uncertain material changes for later review. Never force a repair.
 Inspect what is actually on this plate. The subject may be partial or in print orientation.
 Use a measurement, pick, section, or isolation to resolve a real ambiguity.
+For a named leaf with several plausible painting scopes, inspect_selection_scopes
+lists exact alternatives. Preview one with preview_selection_scope on a current
+unfiltered view. Orange is temporary inspection only.
 The initial labels are geometry patches, not verified semantics. Decide which to combine or split.
 Inspect the candidate in labels mode before submit_preview. Submit exactly once, then stop.
 State the unresolved limitations. Do not claim an accuracy score. Be economical with calls.
@@ -70,6 +73,10 @@ A repeated shape alone never establishes a shared function. A missing match prov
 If assemblySuggestions is present, test those candidate members from the suggested
 cameras. Check contact, axes, and the rest of the object. These are reversible options,
 not proof of assembly. Reject accidental alignments and preserve all fixedParts.
+For an ambiguous named leaf, call inspect_selection_scopes(leaf), then use the
+proposal and one scope ID with preview_selection_scope on an unfiltered view.
+This also exposes temporary geometry that crosses a fixed or saved group.
+Only change the saved layer with set_paint_groups under its exact membership rules.
 Inspect all supplied reference images. Rotate the model in
 named mode from multiple complementary directions. Locate real leaf IDs with region_atlas,
 inspect_regions, query_adjacency or pick_surface. Resolve ambiguity using a measurement.
@@ -93,7 +100,9 @@ FAMILIES = """Use only CYM MCP tools to build a reversible quick-paint selection
 Call describe_model. Examine every supplied reference. Inspect the named model in several
 directions, including hidden backs or undersides. Use region_atlas and a measurement
 such as inspect_regions, query_adjacency, pick_surface or inspect_cross_section to resolve
-a real ambiguity. Labels are immutable.
+a real ambiguity. Labels are immutable. For an ambiguous named leaf use
+inspect_selection_scopes and preview_selection_scope to compare existing and
+temporary geometry ranges. The orange overlay makes no saved group change.
 Think how someone coloring a physical print would lay down its broad base surfaces,
 then different fabrics, accent trim, local insets, structural details and tiny features.
 Prefer a few high-utility paint selections spanning the model over functional assemblies.

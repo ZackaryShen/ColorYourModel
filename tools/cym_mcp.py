@@ -34,6 +34,7 @@ ORGANIZE_TOOLS = {
     'describe_model', 'reference_image', 'inspect_reference_colors', 'rotate_model', 'inspect_regions', 'inspect_folds',
     'inspect_cross_section', 'query_adjacency', 'region_atlas', 'pick_surface', 'inspect_islands',
     'set_paint_groups', 'revert_preview', 'submit_preview', 'review_reference_pose',
+    'inspect_selection_scopes', 'preview_selection_scope',
 }
 
 
@@ -80,6 +81,40 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
             items = [dict(name=name, members=ids) for name, ids in groups.items()]
             return scene.modify('paint_groups', groups=items)
 
+    assembly_cache = None
+
+    def raw_assembly_groups(labels, named):
+        nonlocal assembly_cache
+        if (assembly_cache is not None and named == assembly_cache[1]
+                and (labels is assembly_cache[0] or np.array_equal(labels, assembly_cache[0]))):
+            return assembly_cache[2]
+        from cym_assembly_geometry import propose_assembly_groups
+        groups, _ = propose_assembly_groups(scene.v, scene.f, labels, named=named)
+        assembly_cache = labels, named, groups
+        return groups
+
+    @server.tool(annotations=READ)
+    def inspect_selection_scopes(leaf: Index) -> dict:
+        """List alternative whole-face selections containing one existing named leaf.
+        The first scope is the leaf itself. Original, saved and geometric scopes
+        keep their exact members. An overlap never adds members to another scope.
+        Use the returned proposal and scope ID to preview one on a current view.
+        This is read only and does not save or apply groups."""
+        from cym_selection_scopes import inspect_selection_scopes as inspect_scopes
+        return inspect_scopes(scene, leaf, assembly_candidates=raw_assembly_groups)
+
+    @server.tool(annotations=READ, structured_output=False)
+    def preview_selection_scope(proposal: str, scope_id: Index, view_id: str):
+        """Show one scope from the latest inspect_selection_scopes result.
+        Use a current rotate_model view without only, hide or clip. Orange
+        shows the exact selection and gray shows native context. Partial and
+        not_visible list hiddenMembers and unfiltered fallbackCameras. Visible
+        means every member contributed pixels, not that every face is exposed.
+        This overlay cannot change names, labels or paint."""
+        from cym_selection_scopes import preview_selection_scope as preview_scope
+        report, jpeg = preview_scope(scene, proposal, scope_id, view_id)
+        return [json.dumps(report), Image(data=jpeg, format='jpeg')]
+
     if organize_only:
         # All edits in this mode keep the named leaves and their geometry immutable.
         from functools import lru_cache
@@ -87,13 +122,8 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
 
         @lru_cache(maxsize=1)
         def leaf_evidence():
-            from cym_assembly_geometry import propose_assembly_groups
             data = structure_evidence(scene.v, scene.f, scene.regions.labels, tuple(scene.names))
-            groups, _ = propose_assembly_groups(
-                scene.v, scene.f, scene.regions.labels, named=scene.names)
-            fixed = {key for part in scene.kept_parts for key in part['members']}
-            optional = [group for group in groups if fixed.isdisjoint(group['members'])]
-            return prompt_structure(data), data.get('majorSurfacesPct', []), optional
+            return prompt_structure(data), data.get('majorSurfacesPct', [])
 
     # Native face IDs survive view eviction, label edits and undo on this fixed mesh.
     sampled = set()
@@ -108,10 +138,17 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
             scene.v.min(0).tolist(), scene.v.max(0).tolist()], revision=scene.revision,
             regions=len(np.unique(scene.regions.labels)), names=scene.names)
         if organize_only:
-            repeated, major, optional = deepcopy(leaf_evidence())
+            repeated, major = deepcopy(leaf_evidence())
             result.update(repeatedGeometry=repeated, majorSurfacesPct=major)
+            fixed = {key for part in scene.kept_parts for key in part['members']}
+            with scene.views._lock:
+                labels = scene.views._labels
+            optional = [
+                group for group in raw_assembly_groups(labels, tuple(scene.names))
+                if fixed.isdisjoint(group['members'])
+            ]
             if optional:
-                result['assemblySuggestions'] = optional
+                result['assemblySuggestions'] = deepcopy(optional)
             if scene.kept_parts:
                 result['fixedParts'] = deepcopy(scene.kept_parts)
         if organize_only or scene.paint_groups:
