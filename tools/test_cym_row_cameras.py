@@ -84,10 +84,14 @@ class RowCameraTests(TestCase):
 
     def test_opaque_shell_cannot_generate_visibility_and_wrong_row_stays_invalid(self):
         scene, row = self.scene(obscured=True, lid=True)
-        with patch("cym_row_cameras._SLOPES", ((0.0, 0.0), (0.67, 0.0))):
-            cameras, evidence = suggest_row_cameras(scene, row)
-        self.assertEqual(cameras, [])
-        self.assertEqual(evidence["status"], "insufficient_views")
+        with (
+            patch("cym_row_cameras._SLOPES", ((0.0, 0.0), (0.67, 0.0))),
+            patch("cym_row_cameras._oblique_directions", side_effect=lambda frame: iter(frame)),
+        ):
+            for limit in (4, 6):
+                cameras, evidence = suggest_row_cameras(scene, row, max_views=limit)
+                self.assertEqual(cameras, [])
+                self.assertEqual(evidence["status"], "insufficient_views")
         with self.assertRaisesRegex(ValueError, "Unknown or stale"):
             suggest_row_cameras(scene, {**row, "rowId": "row-invalid"})
 
@@ -175,3 +179,31 @@ class RowCameraTests(TestCase):
         expanded = plan_piece_row_views(scene, 7, row["rowId"], extended=True)
         self.assertEqual(normal, expanded)
         self.assertNotIn("extended", expanded)
+
+    def test_dense_row_only_skips_fallback_after_all_six_native_views_agree(self):
+        scene, row = self.scene()
+        row = {**row, "spacingWorld": [0.2, 0.2, 0.2]}
+        directions = np.vstack((np.eye(3), -np.eye(3)))
+        support = np.vstack((np.array([[1, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]),) * 2)
+        observations = [
+            _Observation({"azimuth": float(index * 52), "elevation": 25.0}, axis, pixels * 9)
+            for index, (axis, pixels) in enumerate(zip(directions, support, strict=True))
+        ]
+
+        def native(_scene, camera, _overlay, _regions):
+            return observations[int(camera["azimuth"] // 52)]
+
+        with (
+            patch("cym_row_cameras._oblique_probe", return_value=[(observations, 6)]),
+            patch("cym_row_cameras._observation", side_effect=native),
+            patch("cym_row_cameras._probe") as fallback,
+        ):
+            selected, evidence = suggest_row_cameras(scene, row, max_views=6)
+            self.assertEqual(len(selected), 6)
+            self.assertEqual(evidence["membersSeenTwice"], 4)
+            fallback.assert_not_called()
+            observations[-1].counts[-1] = 8
+            selected, evidence = suggest_row_cameras(scene, row, max_views=6)
+            self.assertEqual(selected, [])
+            self.assertEqual(evidence["status"], "insufficient_views")
+            fallback.assert_called_once()

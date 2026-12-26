@@ -18,6 +18,8 @@ _MAX_FULL_VIEWS = 24
 _MAX_EXTENDED_FACE_VISITS = 2_800_000
 _MAX_EXTENDED_FULL_VIEWS = 20
 _MAX_PLAN_VISITS = 30_000
+_OBLIQUE_BATCH_DIRECTIONS = 16
+_DENSE_ROW_PART_PITCH = 6.0
 # Observe nearly along an opening, then add tilt in either in-plane direction.
 _SLOPES = (
     (0.0, 0.0),
@@ -247,20 +249,23 @@ def _oblique_probe(scene, frame, parents, overlay, regions):
     points = np.unique(faces[parents])
     budget = _MAX_EXTENDED_FACE_VISITS // len(faces)
     observed = []
-    for direction in _oblique_directions(frame):
+    for i, direction in enumerate(_oblique_directions(frame)):
+        if i > 0 and i % _OBLIQUE_BATCH_DIRECTIONS == 0 and _extended_plan(observed, 1, regions):
+            yield observed, 6
         hint, projected, span = _projected_hint(vertices, points, direction)
         zoom = hint["zoom"]
         # A wide frame retains the opposite lane or the lower part of a
         # deep recess when a tight frame exhausts the real raster budget.
         for attempt in dict.fromkeys((min(0.8, zoom), min(1.2, zoom))):
             if budget <= 0:
-                return observed
+                yield observed, _MAX_EXTENDED_FULL_VIEWS
+                return
             budget -= 1
             pixels = _visible_pixels(projected, faces, renderer._face_ids, overlay, attempt, span)
             if pixels is not None and pixels.max(initial=0):
                 camera = {key: hint[key] for key in ("azimuth", "elevation", "focus")}
                 observed.append(_Observation(dict(camera, zoom=attempt), direction, pixels[:regions]))
-    return observed
+    yield observed, _MAX_EXTENDED_FULL_VIEWS
 
 
 def _shortlist(probes, regions, has_remainder):
@@ -306,9 +311,7 @@ def _verify_probes(scene, batches, overlay, observed, keys, count, has_remainder
             key = _camera_key(camera)
             if key in keys:
                 continue
-            if remaining <= 0:
-                return ()
-            if batch_limit <= 0:
+            if remaining <= 0 or batch_limit <= 0:
                 break
             batch_limit -= 1
             remaining -= 1
@@ -319,6 +322,12 @@ def _verify_probes(scene, batches, overlay, observed, keys, count, has_remainder
                 plan = _plan(observed, _MIN_PIXELS, regions)
                 if plan:
                     return plan
+        if extended:
+            plan = _extended_plan(observed, _MIN_PIXELS, regions)
+            if plan:
+                return plan
+        if remaining <= 0:
+            break
     return ()
 
 
@@ -351,13 +360,27 @@ def suggest_row_cameras(scene, row, *, existing=(), max_views=4):
         frame = _frame(row)
         result = previous, {"status": "insufficient_views"}
         if frame is not None:
-            probes = _probe(scene, frame, original == parent, overlay, regions)
-            plan = _verify_probes(scene, probes, overlay, observed, keys, count, positive_remainder)
-            if not plan and max_views == 6:
+            # Deep rows with many stations over each part's length benefit
+            # from a shell-opening fan before running the generic orbit scan.
+            wide_first = False
+            if max_views == 6:
+                spans = [part["extent"][-1] for _, part in row["members"]]
+                pitch = np.median(row["spacingWorld"])
+                wide_first = np.median(spans) >= _DENSE_ROW_PART_PITCH * pitch
+            plan = ()
+            if wide_first:
+                wide = _oblique_probe(scene, frame, original == parent, overlay, regions)
+                plan = _verify_probes(
+                    scene, wide, overlay, observed, keys, count, positive_remainder, extended=True
+                )
+            if not plan:
+                probes = _probe(scene, frame, original == parent, overlay, regions)
+                plan = _verify_probes(scene, probes, overlay, observed, keys, count, positive_remainder)
+            if not plan and max_views == 6 and not wide_first:
                 wide = _oblique_probe(scene, frame, original == parent, overlay, regions)
                 plan = _verify_probes(
                     scene,
-                    [(wide, _MAX_EXTENDED_FULL_VIEWS)],
+                    wide,
                     overlay,
                     observed,
                     keys,
@@ -365,8 +388,8 @@ def suggest_row_cameras(scene, row, *, existing=(), max_views=4):
                     positive_remainder,
                     extended=True,
                 )
-                if not plan:
-                    plan = _extended_plan(observed, _MIN_PIXELS, regions)
+            if not plan and max_views == 6:
+                plan = _extended_plan(observed, _MIN_PIXELS, regions)
             if plan:
                 result = _verified(observed, plan, count)
         if result[1]["status"] == "insufficient_views":
