@@ -4,12 +4,13 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
+from cym_outline_diagnostics import SilhouetteCutters, outline_error
 from cym_patch import native_manifold_edges
 from cym_regions import _label
 from cym_surface import _face_geometry
 
 
-def contact_samples(scene, observations):
+def contact_samples(scene, observations, *, pick_sources=None):
     """Resolve current pixels before edits invalidate the camera history."""
     if not 2 <= len(observations) <= 8:
         raise ValueError('Pick the target in 2-8 current views')
@@ -27,6 +28,8 @@ def contact_samples(scene, observations):
                 raise ValueError(f'Target sample hit the background in view {view!r} at pixel [{x}, {y}]. '
                                  'Pick a point inside the visible target.')
             seeds.add(hit['face'])
+            if pick_sources is not None:
+                pick_sources.setdefault(hit['face'], []).append((view, x, y))
     # Same-direction zooms do not add depth evidence.
     axes = np.asarray(directions)
     if np.min(axes @ axes.T) >= .99999:
@@ -46,7 +49,11 @@ def _profile_faces(vertices, faces, axis, span, profile):
     from cym_solid import solid_profile
 
     lo, hi = span
-    ring = solid_profile(profile, lo, hi)
+    return _face_mask_for_ring(vertices, faces, axis, span, solid_profile(profile, lo, hi))
+
+
+def _face_mask_for_ring(vertices, faces, axis, span, ring):
+    lo, hi = span
     depth = 'xyz'.index(axis)
     x, y = np.delete(vertices, depth, axis=1).T
     odd = np.zeros(len(vertices), dtype=bool)
@@ -89,8 +96,13 @@ def silhouette_cutters(scene, outlines, observations):
     if not 2 <= len(outlines) <= 4:
         raise ValueError('Use the same 2-4 current views for outlines and target samples. '
                          f'Received {len(outlines)} views.')
-    seeds = contact_samples(scene, observations)
-    cutters = []
+    picks = {}
+    seeds = contact_samples(scene, observations, pick_sources=picks)
+    order = {view: i for i, view in enumerate(outlines, 1)}
+    source_pixels = {face: [(order[view], x, y) for view, x, y in sources] for face, sources in picks.items()}
+    views = [(view, scene.frames[view]['camera'].get('azimuth'), scene.frames[view]['camera'].get('elevation'))
+             for view in outlines]
+    cutters = SilhouetteCutters(views, source_pixels)
     for view, polygon in outlines.items():
         camera = scene.frames[view]['camera']
         points = np.asarray(polygon, float)
@@ -113,6 +125,9 @@ def silhouette_cutters(scene, outlines, observations):
 
 def _intersect_silhouettes(vertices, faces, cutters, seeds):
     """Intersect each rendered extrusion on the original mesh, without remeshing."""
+    from cym_solid import solid_profile
+
+    diagnostics = cutters.take_diagnostics() if isinstance(cutters, SilhouetteCutters) else None
     if not 2 <= len(cutters) <= 4:
         raise ValueError('Expected 2-4 camera extrusions')
     bases = np.asarray([c['basis'] for c in cutters], float)
@@ -130,16 +145,12 @@ def _intersect_silhouettes(vertices, faces, cutters, seeds):
         if origin.shape != (3,) or not np.isfinite(origin).all():
             raise ValueError('Invalid camera origin')
         local = (vertices - origin) @ basis.T
-        valid[valid] = _profile_faces(local, faces[valid], 'z', cut['span'], cut['profile'])
+        lo, hi = cut['span']
+        ring = solid_profile(cut['profile'], lo, hi)
+        valid[valid] = _face_mask_for_ring(local, faces[valid], 'z', cut['span'], ring)
         lost = [k for k in seeds if not valid[k]]
         if lost:
-            triangles = local[faces[lost[:4]], :2] * cut['pixels_per_unit'] + cut['center_pixel']
-            examples = dict(zip(lost, triangles.round(1).tolist()))
-            polygon = np.asarray(cut['profile']) * cut['pixels_per_unit'] + cut['center_pixel']
-            bounds = np.stack((polygon.min(axis=0), polygon.max(axis=0))).round(1).tolist()
-            raise ValueError(f'Outline {i} clips sampled triangles {lost}. '
-                             f'Projected corners (pixels): {examples}. Outline bounds (pixels): {bounds}. '
-                             'Check occlusion, adjust the outline, or choose another seed or view.')
+            raise outline_error(i, cut, ring, local[faces[lost[:4]]], lost, diagnostics)
     return valid
 
 
