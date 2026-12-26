@@ -43,6 +43,22 @@ def _suggested_views(scene, facts):
     return views
 
 
+def reviewable_views(scene, cameras):
+    """Preserve the viewing direction and target when widening expensive close-ups."""
+    result = []
+    r = scene.views
+    for shot in cameras:
+        zoom = shot["zoom"]
+        for scale in dict.fromkeys(min(z, zoom) for z in (zoom, 2, 1.5, 1, 0.75, 0.5, 0.35)):
+            camera = {**shot, "zoom": scale}
+            screen, *_ = r._project(**camera)
+            offered = _raster_faces(screen, r._f, r._face_ids)
+            if offered is not None and len(offered):
+                result.append(camera)
+                break
+    return result
+
+
 def fitting_options(scene, parent):
     from cym_fit_geometry import propose_fit_candidates
     from cym_socket_geometry import propose_socket_candidates

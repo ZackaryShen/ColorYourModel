@@ -114,6 +114,10 @@ def panel_summary(scene, parent=None, *, feature=None):
     groups, stats = _options(scene, parent, feature)
 
     def summary(row):
+        if feature == "fittings":
+            from cym_local_surfaces import reviewable_views
+
+            return {**row, "suggestedViews": reviewable_views(scene, row["suggestedViews"])}
         if parent is not None:
             return dict(row)
         # Keep the first pass small enough for a full plate. Scoped requests include 3D anchors.

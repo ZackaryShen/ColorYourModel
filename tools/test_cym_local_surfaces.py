@@ -17,6 +17,20 @@ from test_cym_socket_geometry import _RECTANGLE, _recess
 
 
 class LocalSurfaceTests(unittest.TestCase):
+    def test_camera_suggestions_respect_actual_raster_limits_and_leave_inputs_intact(self):
+        from cym_local_surfaces import reviewable_views
+
+        v, f, _, _ = _recess(_RECTANGLE)
+        scene = self.scene(v, f)
+        shots = [{"azimuth": 0, "elevation": 85, "zoom": 4, "focus": [0, 0, 0]}]
+        with patch("cym_local_surfaces._raster_faces", side_effect=[None, np.array([0, 2])]):
+            result = reviewable_views(scene, shots)
+        self.assertEqual(len(result), 1)
+        self.assertLess(result[0]["zoom"], 4)
+        self.assertEqual(shots[0]["zoom"], 4)
+        with patch("cym_local_surfaces._raster_faces", return_value=None):
+            self.assertEqual(reviewable_views(scene, shots), [])
+
     def scene(self, v, f):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
