@@ -59,6 +59,55 @@ class LocalSurfaceTests(unittest.TestCase):
         accept_panels(scene, report["proposal"], {"Joint": row["id"]})
         np.testing.assert_array_equal(scene.regions.labels == 2, np.isin(role, [-2, 2]))
 
+    def test_dome_proof_requires_its_native_profile_at_confirmation_and_replay(self):
+        from test_cym_domed_geometry import _spherical_cap
+
+        v, f, bands = _spherical_cap()
+        scene = self.scene(v, f)
+        with patch("cym_domed_geometry.validate_domed_constraint", return_value=False) as reject:
+            options, _ = inspect_panels(scene, label=1, feature="domes")
+            row = options["parents"][0]["candidates"][0]
+            self.assertEqual(row["method"], "domed_detail")
+            ids = [scene.render(**c)[1]["view_id"] for c in row["suggestedViews"]]
+            report, _ = inspect_panels(scene, 1, ids, [1], feature="domes")
+            self.assertTrue(report["candidates"][0]["ready"])
+            reject.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "constraint"):
+                accept_panels(scene, report["proposal"], {"Fastener": 1})
+            reject.assert_called_once()
+            self.assertFalse(scene.steps)
+        report, _ = inspect_panels(scene, 1, ids, [1], feature="domes")
+        accept_panels(scene, report["proposal"], {"Fastener": 1})
+        self.assertTrue(np.array_equal(scene.regions.labels == 2, bands >= 3))
+        params = scene.steps[-1]["parameters"]
+        other = self.scene(v, f)
+        other.modify("panel_cuts", **params)
+        np.testing.assert_array_equal(other.regions.labels, scene.regions.labels)
+        with self.assertRaises(ValueError):
+            self.scene(v, f).modify("panel_cuts", **{**params, "feature": "fittings"})
+
+    def test_flat_plaque_review_is_bound_to_its_view_boxes_and_surface_model(self):
+        from test_cym_plaque_geometry import _surface as plaque
+
+        v, f, lift = plaque("pad")
+        scene = self.scene(v, f)
+        ids = [scene.render(az, 0)[1]["view_id"] for az in (-19, 19)]
+        boxes = [[152, 152, 615, 615]] * 2
+        review, images = inspect_panels(scene, 1, ids, feature="plaque", boxes=boxes)
+        self.assertEqual(len(images), 2)
+        self.assertTrue(review["candidates"][0]["ready"])
+        self.assertEqual(review["candidates"][0]["method"], "raised_plaque")
+        accept_panels(scene, review["proposal"], {"Plate": 1})
+        selected = scene.regions.labels == 2
+        self.assertGreater(selected[lift > 0.95 * lift.max()].mean(), 0.82)
+        self.assertLess(selected[lift == 0].mean(), 0.01)
+        params = scene.steps[-1]["parameters"]
+        other = self.scene(v, f)
+        other.modify("panel_cuts", **params)
+        np.testing.assert_array_equal(scene.regions.labels, other.regions.labels)
+        with self.assertRaises(ValueError):
+            self.scene(v, f).modify("panel_cuts", **{**params, "feature": "relief"})
+
     def test_socket_and_remainder_are_independently_visible_and_replayable(self):
         v, f, _, inside = _recess(_RECTANGLE)
         scene = self.scene(v, f)
@@ -119,6 +168,9 @@ class LocalSurfaceTests(unittest.TestCase):
         scene = self.scene(v, f)
         ids = [scene.render(0, el)[1]["view_id"] for el in (90, 50)]
         bad = [
+            {"feature": "plaque", "label": 1, "view_ids": ids},
+            {"feature": "domes"},
+            {"feature": "domes", "label": 1, "view_ids": ids, "boxes": [[9, 12, 50, 60]] * 2},
             {"feature": "relief", "label": 1},
             {"feature": "fittings"},
             {"feature": "arbitrary", "label": 1},

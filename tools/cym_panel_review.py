@@ -43,8 +43,8 @@ def _options(scene, parent, feature=None):
     previous = getattr(scene, "_last_panels", None)
     if previous is not None and previous[0] == key:
         return previous[1]
-    if feature == "fittings":
-        result = fitting_options(scene, parent)
+    if feature in ("fittings", "domes"):
+        result = fitting_options(scene, parent, feature)
         scene._last_panels = key, result
         return result
     options, stats = _generate(
@@ -121,7 +121,7 @@ def panel_summary(scene, parent=None, *, feature=None):
     groups, stats = _options(scene, parent, feature)
 
     def summary(row):
-        if feature == "fittings":
+        if feature in ("fittings", "domes"):
             from cym_local_surfaces import reviewable_views
 
             return {**row, "suggestedViews": reviewable_views(scene, row["suggestedViews"])}
@@ -222,8 +222,10 @@ def _sample(scene, parent, candidates, cameras, frames=None, *, query):
     if parent not in scene.names:
         raise ValueError("Choose an existing named part")
     rasters = None
-    if query.get("feature") == "relief":
-        options, rasters = relief_options(scene, parent, cameras, query["boxes"], frames)
+    if query.get("feature") in ("relief", "plaque"):
+        options, rasters = relief_options(
+            scene, parent, cameras, query["boxes"], frames, plaque=query["feature"] == "plaque"
+        )
     else:
         options = _options(scene, parent, query.get("feature"))[0].get(parent, [])
     overlay, rows = _overlay(scene, parent, candidates, options)
@@ -331,8 +333,8 @@ def partition_panels(scene, *, parent, candidates, cameras, proposal, names, fea
         name_key(n) for n in scene.names.values()
     }:
         raise ValueError("Panel labels or names conflict with existing parts")
-    if feature == "fittings":
-        verify_fits(scene, parent, rows, overlay, chosen)
+    if feature in ("fittings", "domes"):
+        verify_fits(scene, parent, rows, overlay, chosen, feature)
     splits = []
     for key, row in enumerate(rows, 2):
         i = row["id"]

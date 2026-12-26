@@ -602,7 +602,7 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
     @server.tool(annotations=READ, structured_output=False)
     def inspect_panel_cuts(label: Index | None = None, view_ids: list[str] | None = None,
                            candidates: list[Index] | None = None,
-                           feature: Literal['fittings', 'relief'] | None = None,
+                           feature: Literal['fittings', 'relief', 'domes', 'plaque'] | None = None,
                            boxes: list[tuple[Index, Index, Index, Index]] | None = None):
         """Find separable skins, folded supports and inset panels in named parts.
         With no views, list options and suggested [azimuth,elevation]. The alternatives
@@ -614,8 +614,9 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
         remainder. Visible pixel pairs count candidate and remainder. Check physical
         roles from both sides. Some geometric alternatives must be declined.
         Optional feature="fittings" on ONE label discovers sockets, tenons and joint
-        surfaces. Use suggestedViews to inspect, passing feature again. For a visible
-        raised motif use feature="relief" with 2-4 current close-ups and boxes, one
+        surfaces. Use "domes" for small round protrusions with a physical rim.
+        Inspect suggestedViews, passing feature again. For a raised motif use "relief"
+        or "plaque" for a flat raised pad with 2-4 current close-ups and boxes, one
         [left,top,right,bottom] in 0..767 per view. Leave smooth surface around it.
         No boxes for other modes. Do not cut ordinary facial contours as relief."""
         from cym_panel_review import inspect_panels

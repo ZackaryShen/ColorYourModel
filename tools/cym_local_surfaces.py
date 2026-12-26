@@ -12,10 +12,10 @@ def local_request(feature, boxes, parent, views):
         return {}
     if type(parent) is not int or parent <= 0:
         raise ValueError("Choose one named parent for a local review")
-    if feature == "fittings" and boxes is None:
+    if feature in ("fittings", "domes") and boxes is None:
         return {"feature": feature}
-    if feature != "relief" or not isinstance(boxes, list) or not views or len(boxes) != len(views):
-        raise ValueError("Only relief needs a pixel box in each current view")
+    if feature not in ("relief", "plaque") or not isinstance(boxes, list) or not views or len(boxes) != len(views):
+        raise ValueError("Relief and plaque reviews need one pixel box in each current view")
     for box in boxes:
         if (
             not isinstance(box, (tuple, list))
@@ -65,37 +65,49 @@ def reviewable_views(scene, cameras):
     return result
 
 
-def fitting_options(scene, parent):
-    from cym_fit_geometry import propose_fit_candidates
-    from cym_socket_geometry import propose_socket_candidates
-
+def fitting_options(scene, parent, feature):
     args = (scene.v, scene.f, scene.regions.labels)
-    caps, raised = propose_fit_candidates(*args, parent=parent)
-    holes, recessed = propose_socket_candidates(*args, parent=parent)
+    if feature == "domes":
+        from cym_domed_geometry import propose_domed_candidates
+
+        candidates, stats = propose_domed_candidates(*args, parent=parent)
+    else:
+        from cym_fit_geometry import propose_fit_candidates
+        from cym_socket_geometry import propose_socket_candidates
+
+        caps, raised = propose_fit_candidates(*args, parent=parent)
+        holes, recessed = propose_socket_candidates(*args, parent=parent)
+        candidates = caps + holes
+        stats = {"positive": raised, "negative": recessed}
     rows = []
-    for ids, facts in caps + holes:
+    for ids, facts in candidates:
         row = {k: v for k, v in facts.items() if k not in ("cameras", "constraint", "nativeDigest")}
         row.setdefault("family", "fit")
         row.update(id=len(rows) + 1, faceCount=len(ids), suggestedViews=_suggested_views(scene, facts))
         rows.append((ids, row))
-    return {parent: rows} if rows else {}, {"positive": raised, "negative": recessed}
+    return {parent: rows} if rows else {}, stats
 
 
-def verify_fits(scene, parent, rows, overlay, chosen):
+def verify_fits(scene, parent, rows, overlay, chosen, feature):
     """Only requested positive fits compile a fixed OpenSCAD template."""
-    selected = [(key, r) for key, r in enumerate(rows, 2) if r["id"] in chosen and r["family"] == "fit"]
+    selected = [(key, r) for key, r in enumerate(rows, 2) if r["id"] in chosen and r["family"] != "socket"]
     if not selected:
         return
-    from cym_fit_geometry import propose_fit_candidates, validate_fit_constraint
+    if feature == "domes":
+        from cym_domed_geometry import propose_domed_candidates as discover
+        from cym_domed_geometry import validate_domed_constraint as validate
+    else:
+        from cym_fit_geometry import propose_fit_candidates as discover
+        from cym_fit_geometry import validate_fit_constraint as validate
 
-    caps, _ = propose_fit_candidates(scene.v, scene.f, scene.regions.labels, parent=parent)
+    caps, _ = discover(scene.v, scene.f, scene.regions.labels, parent=parent)
     for key, row in selected:
         if row["id"] > len(caps):
             raise ValueError("Fit candidate changed during validation")
         ids, facts = caps[row["id"] - 1]
         if not np.array_equal(np.sort(ids), np.flatnonzero(overlay == key)):
             raise ValueError("Selected geometry differs from the regenerated fit")
-        if not validate_fit_constraint(scene.v, scene.f, ids, facts):
+        if not validate(scene.v, scene.f, ids, facts):
             raise ValueError("The fit failed its three-dimensional constraint")
 
 
@@ -103,7 +115,7 @@ def _detail_samples(scene, camera, box):
     from cym_relief_geometry import RELIEF_SAMPLE_SCALE
 
     r = scene.views
-    screen, _, _, _ = r._project(*camera)
+    screen, _, _, pixels_per_unit = r._project(*camera)
     scale = RELIEF_SAMPLE_SCALE
     x, y, right, bottom = box
     screen[:, :2] -= [x, y]
@@ -113,21 +125,24 @@ def _detail_samples(scene, camera, box):
     offered = _raster_faces(screen, r._f, r._face_ids, viewport=size)
     if offered is None:
         raise ValueError("Relief close-up exceeds the raster budget. Use a wider view.")
-    return _rasterize(screen, r._f, offered, None, viewport=size)[0]
+    return _rasterize(screen, r._f, offered, None, viewport=size)[0], pixels_per_unit
 
 
-def relief_options(scene, parent, cameras, boxes, frames):
+def relief_options(scene, parent, cameras, boxes, frames, *, plaque=False):
+    from cym_plaque_geometry import PlaqueView, propose_plaque_candidate
     from cym_relief_geometry import ReliefView, propose_relief_candidate
 
     views = []
     rasters = []
     for i, (camera, box) in enumerate(zip(cameras, boxes, strict=True)):
         ids, depth, basis = _replay_raster(scene, camera, None if frames is None else frames[i])
-        high = _detail_samples(scene, camera, box)
-        views.append(ReliefView(ids, depth, high, tuple(box), basis[2]))
+        high, scale = _detail_samples(scene, camera, box)
+        view = ReliefView(ids, depth, high, tuple(box), basis[2])
+        views.append(PlaqueView(view, basis, scale) if plaque else view)
         rasters.append((ids, depth, basis))
     mask = scene.regions.labels == parent
-    candidate = propose_relief_candidate(scene.f, views, allowed_faces=mask)
+    propose = propose_plaque_candidate if plaque else propose_relief_candidate
+    candidate = propose(scene.f, views, allowed_faces=mask)
     if not len(candidate.face_ids):
         raise ValueError("No shared raised detail. Check the boxes and leave some smooth surface around it.")
     evidence = {
@@ -138,8 +153,8 @@ def relief_options(scene, parent, cameras, boxes, frames):
     }
     row = {
         "id": 1,
-        "method": "raised_relief",
-        "family": "relief",
+        "method": "raised_plaque" if plaque else "raised_relief",
+        "family": "plaque" if plaque else "relief",
         "evidence": evidence,
         "faceCount": len(candidate.face_ids),
     }

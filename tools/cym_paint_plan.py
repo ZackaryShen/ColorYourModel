@@ -107,7 +107,7 @@ LOCAL_REVIEW = """Inspect the existing named white model for local paint details
 Work independently from the visible geometry. Find the pose of each object with several
 complementary views, including the undersides. A missing side, detached pieces, support
 base or print orientation may be deliberate. Do not assume the object is whole.
-Use only inspect_panel_cuts with feature="fittings" or "relief", split_panel_cuts
+Use inspect_panel_cuts with feature="fittings", "domes", "plaque" or "relief", split_panel_cuts
 and undo for local refinements. Never change existing names or merge base parts.
 
 First identify substantial bodies by region_atlas, pick_surface and inspect_regions.
@@ -126,11 +126,18 @@ candidate ID and 2–4 fresh view_ids. Inspect BOTH the colored patch and the da
 remainder. Split only a coherent ready surface. Re-query the parent on the new revision
 before considering another, never subdivide a fitting or reuse an old view.
 
+For small buttons, rivets or studs, inspect "domes" on their supporting parts,
+including adjoining panels where an existing boundary cuts across a series. Use
+suggestedViews, then check matched sets together in two unfiltered close-ups.
+Confirm each separate ready detail with its own concise role and stable position.
+Reject natural bumps, fabric folds and anatomy. A circular rim alone proves no role.
+
 Then look for visible raised ornament or relief on a curved surface. Inspect with
 unfiltered white close-ups after using pick_surface to find the parent and XYZ.
 Keep the ornament near the center of each view. Use 2-3 close-ups from directions
 at least 30 degrees apart, with a clear margin of smooth skin around the entire
-ornament. In inspect_panel_cuts use feature="relief", label, view_ids and boxes,
+ornament. For a broad flat raised pad with a continuous step choose feature="plaque".
+For fine motifs choose "relief". In inspect_panel_cuts include label, view_ids and boxes,
 one inclusive [left,top,right,bottom] in each 768x768 image. This is a search window,
 not a traced boundary. Keep surrounding edges outside. Review the highlighted geometry.
 Do not split skin folds, anatomy, ordinary ridges, or ambiguous natural bumps as ornament.
@@ -311,7 +318,7 @@ def _verify_local(scene, prior, preview, trace):
         if step['operation'] == 'undo':
             continue
         if (step['operation'] != 'panel_cuts'
-                or step['parameters'].get('feature') not in ('fittings', 'relief')):
+                or step['parameters'].get('feature') not in ('fittings', 'relief', 'domes', 'plaque')):
             raise ValueError('Unexpected edit during local review')
     return preserved_parts(scene, prior)[0]
 
