@@ -357,6 +357,13 @@ class Views:
         return (_image(frame.ids, frame.depth, self._normals, frame.basis, labels, "labels", colors),
                 _visible_face_ids(frame.ids))
 
+    def variant_pixels(self, view_id, labels):
+        """Count visible pixels of a dense review overlay without re-rendering the model."""
+        frame, original = self._get_frame(view_id, touch=True)
+        if labels.shape != original.shape or labels.dtype != np.uint8:
+            raise ValueError("Expected a byte key per face")
+        return np.bincount(labels[frame.ids[frame.ids >= 0]], minlength=256)
+
     def label_raster(self, view_id):
         """Return a face raster copy, its row-major visible labels, and a pseudocolor JPEG."""
         frame, labels = self._get_frame(view_id, touch=True)

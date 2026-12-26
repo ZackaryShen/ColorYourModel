@@ -127,7 +127,13 @@ a shared selection. A small repeated accent may matter. Preserve contrasting ins
 The image may be a different variant or part. Treat grey unknowns, cast shadows,
 unseen backs, poorly supported leaves and contradictory views as unknown. Local color
 IDs do not match across references. A mixed leaf cannot be repaired by grouping it.
-Report its label for later work. If registration abstains, inspect the image visually
+Report its label for later work. Plan reversible base coats as well as final accents.
+If an immutable leaf is predominantly the same physical surface as a larger body,
+a small unresolved mark or missing observations do not disqualify a useful shared
+base coat. Describe the exception. Keep strongly mixed, unrelated surfaces independent.
+Distinguish cast shadows from real separate inlays. Use the area of each whole leaf,
+not the number of pixels facing the camera. Check that a large unobserved counterpart
+has not been forgotten. If registration abstains, inspect the image visually
 and rely on geometry. Do not force a match or combine unrelated objects by hue."""
 
 

@@ -71,7 +71,7 @@ def _snapshot_references(paths, directory):
     return snapshots, mapping
 
 
-def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare):
+def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare, required_color_review=None):
     request = _read(directory / 'request.json')
     for field in ('inputs', 'prior', 'peer', 'keepParts', 'groupLayer'):
         if request.get(field) != inputs.get(field):
@@ -99,7 +99,7 @@ def _audit_stage(directory, scene, trace, reference_count, inputs, *, compare):
         raise ValueError('Request mode mismatch: organizeOnly')
     audit_events(directory / 'events.jsonl', trace, preview, reference_count, compare=compare,
                  organize_only=organizing, receipts=request.get('editReceipts'),
-                 preview_digest=output_snapshot['sha256'])
+                 preview_digest=output_snapshot['sha256'], required_color_review=required_color_review)
 
     labels, names, groups, output_digest = read_layers(output, scene)
     if output_digest != output_snapshot['sha256']:

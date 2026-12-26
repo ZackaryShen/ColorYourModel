@@ -44,10 +44,13 @@ class PaintPlanTests(unittest.TestCase):
         self.assertEqual(set(scene.base.tolist()), {1})
         server = create_server(scene, organize_only=organize_only, edit_receipts=True)
         meta = dict(model='gpt-6.3-astra', editReceipts=VERSION,
-                    prompt=prompt_for(task, organize_only=organize_only, families=families),
-                    inputs=[_file(mesh / k) for k in ('v', 'f', 'labels')])
+                    prompt=prompt_for(task, organize_only=organize_only, families=families,
+                                      keep_parts=keep_parts, with_references=bool(images)),
+                    inputs=[_file(mesh / k) for k in ('v', 'f', 'labels')] + [_file(p) for p in images])
         if prior:
             meta['prior'] = _file(prior)
+        if keep_parts:
+            meta['keepParts'] = _file(keep_parts)
         if organize_only:
             meta.update(organizeOnly=True, groupLayer='family' if families else 'assembly')
         events = []
@@ -60,9 +63,21 @@ class PaintPlanTests(unittest.TestCase):
             content = [item.model_dump(mode='json') for item in blocks]
             events.append(dict(type='item.completed', item=dict(type='mcp_tool_call', **call,
                                                                result=dict(content=content))))
+            return json.loads(blocks[0].text) if blocks[0].type == 'text' else None
 
         async def act():
-            if organize_only:
+            for index in range(len(images)):
+                await request('reference_image', index=index)
+            if path.name == 'details':
+                ids = [(await request('rotate_model', azimuth=a, elevation=45))['view_id']
+                       for a in (15, 130)]
+                if self.corrupt != 'skipped':
+                    check = await request('inspect_color_cuts', index=0, view_ids=ids)
+                    if self.corrupt != 'declined':
+                        await request('split_color_cuts', index=0, proposal=check['proposal'], candidates=[1])
+            elif organize_only and keep_parts:
+                self.assertEqual(scene.kept_parts, [dict(name='Foot', members=[1, 4])])
+            elif organize_only:
                 await request('set_paint_groups', groups={'Pair': [1, 3] if families else [1, 2]})
             else:
                 await request('propose_parts')
@@ -99,6 +114,38 @@ class PaintPlanTests(unittest.TestCase):
     def run_plan(self, dest=None):
         with patch('cym_solid.solid_profile'):
             return paint_plan(self.mesh, dest or self.dest, runner=self.explore)
+
+    def test_optional_color_pass_and_resume(self):
+        from PIL import Image
+        from cym_photo_review import Review
+        ref = self.root / 'photo.png'
+        Image.new('RGB', (128, 128), 'red').save(ref)
+        with self.assertRaisesRegex(ValueError, 'reference'):
+            paint_plan(self.mesh, self.dest, review_colors=True, runner=self.explore)
+        palette = [dict(id=1, rgb=[233, 21, 23], kind='chromatic'), dict(id=2, rgb=[91] * 3, kind='neutral')]
+        colors = np.full(36, 2, np.uint16)
+        colors[2:4] = 1
+        review = Review(dict(status='observations', reason='ok', palette=palette, direction={}),
+                        b'card', colors, np.full(36, 32, np.int32), 32)
+        options = dict(references=[ref], review_colors=True, runner=self.explore)
+        with patch('cym_solid.solid_profile'), patch('cym_color_review.analyze_reference', return_value=review):
+            result = paint_plan(self.mesh, self.dest, **options)
+            self.assertEqual([x['stage'] for x in result['stages']], ['base', 'details', 'assembly', 'family'])
+            self.assertEqual([x['leaves'] for x in result['stages']], [3, 4, 4, 4])
+            resumed = paint_plan(self.mesh, self.root / 'replay', resume_from=self.dest, **options)
+            self.assertTrue(all(x['replayed'] for x in resumed['stages']))
+            self.corrupt = 'skipped'
+            with self.assertRaisesRegex(ValueError, 'Inspect the preflight'):
+                paint_plan(self.mesh, self.root / 'missing', **options)
+
+    def test_no_matching_camera_skips_extra_call(self):
+        from PIL import Image
+        ref = self.root / 'plain.png'
+        Image.new('RGB', (128, 128), 'white').save(ref)
+        with patch('cym_solid.solid_profile'):
+            result = paint_plan(self.mesh, self.dest, references=[ref], review_colors=True, runner=self.explore)
+        self.assertIsNone(result['colorCheck']['index'])
+        self.assertEqual([x['stage'] for x in result['stages']], ['base', 'assembly', 'family'])
 
     def test_same_leaves_two_independent_views_and_original_untouched(self):
         result = self.run_plan()

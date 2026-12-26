@@ -258,6 +258,10 @@ class Scene:
                 from cym_relief_review import partition_terraces
                 result = partition_terraces(self, **params)
                 params = deepcopy(params)
+            elif operation == 'color_cuts':
+                from cym_color_review import partition_colors
+                result = partition_colors(self, **params)
+                params = deepcopy(params)
             elif operation == 'paint_groups':
                 from cym_paint_groups import validate_groups
                 self.paint_groups = validate_groups(params['groups'], self.names)

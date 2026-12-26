@@ -4,7 +4,7 @@ import hashlib
 import json
 
 
-CHANGES = {'set_paint_groups', 'split_silhouettes', 'split_contact', 'split_profile', 'split_terraces',
+CHANGES = {'set_paint_groups', 'split_silhouettes', 'split_contact', 'split_profile', 'split_terraces', 'split_color_cuts',
            'apply_boundary', 'fill_enclosed', 'apply_relief', 'use_intersection', 'absorb_gaps', 'rename_regions', 'partition_surface', 'outline_detail',
            'refine_region', 'claim_regions', 'propose_parts',
            'propose_rim_band', 'propose_motorcycle', 'propose_split',

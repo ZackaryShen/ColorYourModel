@@ -90,7 +90,7 @@ def _direction(data):
 
 
 def audit_events(path, trace, preview, reference_count, *, compare=False, organize_only=False,
-                 receipts=None, preview_digest=None):
+                 receipts=None, preview_digest=None, required_color_review=None):
     from cym_receipts import VERSION, CHANGES, check_edit
     if receipts is not None and (type(receipts) is not int or receipts != VERSION):
         raise ValueError('Unknown edit receipt protocol')
@@ -99,7 +99,9 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
         raise ValueError('Missing CYM MCP event evidence')
     directions, seen = [], set()
     group_views, edits = [], []
-    terrace_views, terrace_receipt, terrace_edits = {}, None, []
+    current_views, terrace_receipt, terrace_edits = {}, None, []
+    color_receipt, color_edits = None, []
+    reviewed_color = required_color_review is None
     measured = inspected = compared = submitted = False
     for expected, event in zip_longest(trace['calls'], _event_calls(path)):
         if event is None or event[0] != expected:
@@ -116,11 +118,23 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             terrace_receipt = None
             if data.get('proposal') and image:
                 from cym_relief_review import verify_review
-                terrace_receipt = verify_review(terrace_views, args, data, result)
+                terrace_receipt = verify_review(current_views, args, data, result)
         elif tool == 'split_terraces':
             from cym_relief_review import verify_edit
             terrace_edits.append(verify_edit(terrace_receipt, args, data))
             terrace_receipt = None
+        elif tool == 'inspect_color_cuts':
+            color_receipt = None
+            if data.get('proposal') and image:
+                from cym_color_review import verify_review
+                color_receipt = verify_review(current_views, args, data, result)
+                if required_color_review is not None:
+                    reviewed_color |= (color_receipt[0] == required_color_review['proposal']
+                                       and color_receipt[2] == required_color_review['index'])
+        elif tool == 'split_color_cuts':
+            from cym_color_review import verify_edit
+            color_edits.append(verify_edit(color_receipt, args, data))
+            color_receipt = None
         if organize_only and tool in ('set_paint_groups', 'revert_preview'):
             from cym_paint_groups import verify_group_edit
             edits.append(verify_group_edit(tool, args, data, len(edits) + 1))
@@ -128,7 +142,7 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             direction = _direction(data)
             if direction is not None:
                 if data.get('view_id') and data.get('filtered') is False:
-                    terrace_views[data['view_id']] = (data.get('revision'), direction)
+                    current_views[data['view_id']] = (data.get('revision'), direction)
                 if all(direction @ prev < .99999 for prev in directions):
                     directions.append(direction)
                 measured |= data.get('filtered') is True and any(args.get(key) for key in ('only', 'hide', 'clip'))
@@ -169,6 +183,10 @@ def audit_events(path, trace, preview, reference_count, *, compare=False, organi
             measured |= _measured(tool, data)
     if terrace_edits != [step for step in preview.get('steps', []) if step['operation'] == 'terraces']:
         raise ValueError('Replayed relief steps differ from the reviewed plate edits')
+    if not reviewed_color:
+        raise ValueError('Inspect the preflight reference cuts before submitting this review')
+    if color_edits != [step for step in preview.get('steps', []) if step['operation'] == 'color_cuts']:
+        raise ValueError('Replayed reference cuts differ from the visible proposals')
     if organize_only and edits != preview['steps']:
         raise ValueError('Recorded paint group commands differ from replay steps')
     if organize_only or preview.get('paintGroups'):

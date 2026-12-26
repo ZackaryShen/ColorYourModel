@@ -17,6 +17,8 @@ class Review:
     data: dict
     image: bytes | None = None
     face_colors: np.ndarray | None = None
+    samples: np.ndarray | None = None
+    scale: float | None = None
 
 
 def _camera_card(v, f, image, camera, colors, palette):
@@ -108,7 +110,7 @@ def analyze_reference(scene, index):
                                elevation=round(float(np.degrees(np.arcsin(np.clip(z, -1., 1.)))), 2)),
                 visiblePixels=pixels, supportedPixels=int(support.samples.sum()), palette=palette,
                 leaves=_report_rows(rows), omittedLeaves=max(0, len(rows) - 48))
-    return Review(data, jpeg, support.colors)
+    return Review(data, jpeg, support.colors, support.samples, candidate['camera']['scale'])
 
 
 def inspect_reference_colors(scene, index, view_ids, analyze):

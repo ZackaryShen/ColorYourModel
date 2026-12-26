@@ -32,6 +32,47 @@ materials or colors. Only use split_terraces, rename_regions and undo for edits.
 Abstain if no supported raised pattern. Review and submit the actual current revision."""
 
 
+COLOR_REVIEW = """Check one or more photo-supported cuts inside the existing named parts.
+Start with describe_model, examine every reference_image and inspect_regions for scale and roles.
+Use inspect_color_cuts on the suggested reference with 2 to 4 current unfiltered views.
+Look from the fitted direction AND another side. Judge the photo / aligned white / supported
+pixels card before the overlays. Each visiblePixels pair counts detail and remainder.
+The vivid preview is the proposed selection, slate is the rest of its parent. Check for
+accidental fragments, stripe interruptions, shadow lines and unsupported backside spill.
+Check other references for contradictions. Decline ambiguous cuts even if ready. You can
+retry from different directions. Apply useful ready IDs in ONE split_color_cuts call,
+then examine the actual result in named views including the opposite side. Undo a bad
+split. Give the NEW leaves short, concrete, unique surface names with rename_regions.
+Keep all original names unchanged so the original parts remain selectable. Allowed edits
+are split_color_cuts, rename_regions for new labels and undo only. Submit once, even when
+abstaining. State what remains uncertain."""
+
+
+def _color_check(mesh, prior, images):
+    from cym_color_review import _proposal
+    scene = Scene(mesh, images, prior=prior)
+    attempts = []
+    for index in range(len(images)):
+        result = _proposal(scene, index)
+        attempts.append(dict(index=index, reason=result['reason'], candidates=len(result['candidates']),
+                             skippedBudget=result.get('skippedBudget', [])))
+        if result['candidates']:
+            return dict(index=index, attempts=attempts, proposal=result['proposal'])
+    return dict(index=None, attempts=attempts)
+
+
+def _verify_colors(initial_names, final_names, preview, check):
+    for step in preview['steps']:
+        if step['operation'] not in ('color_cuts', 'rename', 'undo'):
+            raise ValueError('Unexpected geometry edit during color review')
+        if step['operation'] == 'color_cuts':
+            params = step['parameters']
+            if params['index'] != check['index'] or params['proposal'] != check['proposal']:
+                raise ValueError('Changed color proposal after preflight')
+    if any(final_names.get(k) != v for k, v in initial_names.items()):
+        raise ValueError('Color review must preserve existing leaf names')
+
+
 def _probe_writer(native, directory):
     """Check an actual two-layer round trip before any paid request."""
     with TemporaryDirectory(dir=directory) as scratch:
@@ -97,7 +138,7 @@ def _resume_stages(folder, manifest):
         if item['status'] != 'verified':
             break
         name = item['stage']
-        if name in rows or name not in ('base', 'relief', 'assembly', 'family'):
+        if name in rows or name not in ('base', 'relief', 'details', 'assembly', 'family'):
             raise ValueError('Invalid stage history')
         rows[name] = item
     return rows
@@ -129,7 +170,7 @@ def _resume_stage(folder, path, row, expected):
 
 
 def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=None,
-               timeout=1200, relief=True, resume_from=None, runner=run):
+               timeout=1200, relief=True, review_colors=False, resume_from=None, runner=run):
     """Run the fixed stages once each. Never publish an unverified or one-sided result."""
     source = Path(source).resolve(strict=True)
     directory = Path(directory).resolve()
@@ -146,6 +187,8 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
         raise ValueError('Provide a stage timeout from 1 to 86400 seconds')
     if len(references) > 5:
         raise ValueError('Choose up to five references')
+    if review_colors and not references:
+        raise ValueError('Supply at least one --reference for --review-colors')
     inputs = _inputs(source)
     if prior:
         initial = Scene(source, prior=prior)
@@ -191,6 +234,8 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
             path = directory / name
             grouping = name in ('assembly', 'family')
             task = ADAPTIVE if name == 'base' else RELIEF if name == 'relief' else ''
+            if name == 'details':
+                task = COLOR_REVIEW + f" Suggested zero-based reference index {manifest['colorCheck']['index']}."
             expected = dict(inputs=submitted, model='gpt-6.3-astra', editReceipts=VERSION,
                             prompt=prompt_for(task, organize_only=grouping, families=name == 'family',
                                               keep_parts=keep_parts, with_references=bool(images)))
@@ -213,12 +258,17 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
                                    organize_only=grouping, families=name == 'family', keep_parts=keep_parts)
                 _check_files(watched)
                 scene = Scene(mesh, images, prior=base, keep_parts=keep_parts)
-                output = _audit_stage(path, scene, trace, len(images), expected, compare=False)
+                initial_names = scene.names.copy()
+                color_check = manifest.get('colorCheck') if name == 'details' else None
+                output = _audit_stage(path, scene, trace, len(images), expected, compare=False,
+                                      required_color_review=color_check)
                 doc = _read(path / 'preview.json')
                 if grouping and any(step['operation'] not in ('undo', 'paint_groups') for step in doc['steps']):
                     raise ValueError('Grouping changed the immutable leaves')
                 if name == 'relief':
                     _verify_relief(Scene(mesh, prior=base), doc)
+                if name == 'details':
+                    _verify_colors(initial_names, scene.names, doc, color_check)
                 if name == 'base':
                     source_code = scad(doc['steps'], allow_empty=True)
                     if source_code:
@@ -244,6 +294,10 @@ def paint_plan(source, directory, *, native=None, plate=0, references=(), prior=
             manifest['relief'] = _relief_candidates(mesh, prior)
             if manifest['relief']['candidates']:
                 keep_parts, prior = prior, stage('relief', prior)
+        if review_colors:
+            manifest['colorCheck'] = _color_check(mesh, prior, images)
+            if manifest['colorCheck']['index'] is not None:
+                keep_parts, prior = keep_parts or prior, stage('details', prior)
         # Both reviews start at exactly the same leaves. Neither gets to see its peer.
         assembly = stage('assembly', prior, keep_parts=keep_parts)
         family = stage('family', prior)
@@ -275,6 +329,8 @@ def main():
     cli.add_argument('--reference', dest='references', action='append', type=Path, default=[])
     cli.add_argument('--timeout', type=int, default=1200, help='Wall-clock seconds per stage')
     cli.add_argument('--no-relief', dest='relief', action='store_false', help='Keep existing detail boundaries')
+    cli.add_argument('--review-colors', action='store_true',
+                     help='Review stable color and fold splits on the first supported reference')
     print(json.dumps(paint_plan(**vars(cli.parse_args())), ensure_ascii=False, indent=2))
 
 

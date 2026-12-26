@@ -146,6 +146,25 @@ def create_server(scene, *, defer_renames=False, organize_only=False, edit_recei
             data, images = inspect(scene, index, view_ids or [], analyze)
             return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
 
+        @server.tool(annotations=READ, structured_output=False)
+        def inspect_color_cuts(index: Index, view_ids: list[str]):
+            """Preview stable native cuts inside named leaves using one reference.
+            Choose 2–4 current unfiltered views at least 30° apart. Check the fitted
+            photo card first. Vivid overlays show candidate faces, slate the rest of
+            the parent. Colors are keys, not paint. Check for unseen spill, shadows
+            and disconnected scraps. Decline ambiguous cuts."""
+            from cym_color_review import inspect_color_cuts as inspect
+            data, images = inspect(scene, index, view_ids)
+            return [json.dumps(data, allow_nan=False), *(Image(data=p, format='jpeg') for p in images)]
+
+        @server.tool(annotations=EDIT)
+        def split_color_cuts(index: Index, proposal: str, candidates: list[Index]) -> dict:
+            """Split only ready IDs from the latest inspect_color_cuts for this reference.
+            Leaves each remainder intact. Keep its original name and rename the NEW
+            detail by physical feature after checking. Does not paint. Undo is available."""
+            from cym_color_review import accept_colors
+            return accept_colors(scene, index, proposal, candidates)
+
     @server.tool(annotations=READ, structured_output=False)
     def rotate_model(azimuth: float, elevation: float, mode: Literal['solid', 'labels', 'named', 'gaps', 'grouped'] = 'solid',
                      only: list[Index] | None = None, hide: list[Index] | None = None,
