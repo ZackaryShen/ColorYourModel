@@ -272,4 +272,14 @@ class Inspection:
             evidence = self._observations(parents, alternatives)
             if not evidence or any(views is not None for views in evidence.values()):
                 raise ValueError('Inspect each cyan intersection from two current angles 20-160 degrees apart')
-        return self.scene.modify('intersection', parents=parents, alternatives=alternatives, name=name)
+        # On production meshes, require a measurable 3D boundary before a
+        # semantic name can turn an anonymous vote into a new paint region.
+        # The helper is imported lazily to keep the peer reader lightweight.
+        from cym_fusion_peer import fusion_boundary_evidence
+        boundary = fusion_boundary_evidence(self.scene, parents, alternatives)
+        if not boundary['ok']:
+            raise ValueError('Fusion candidate lacks 3D boundary evidence: '
+                             + str(boundary))
+        result = self.scene.modify('intersection', parents=parents, alternatives=alternatives, name=name)
+        result['boundaryEvidence'] = boundary
+        return result

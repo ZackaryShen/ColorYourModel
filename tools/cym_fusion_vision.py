@@ -205,6 +205,11 @@ class FusionReview:
         self.review = None
         self.catalog_revision = None
         self.peer_cards = {}
+        # A fusion candidate must compete with another independent overlap
+        # whenever the geometry exposes more than one candidate. This keeps a
+        # single salient facet from winning by default while preserving the
+        # single-candidate path for small or already clean meshes.
+        self.inspected_pairs = set()
         self.skipped = set()
         self.inspect_count = 0
         self.explicit_confirmation = bool(user_confirmed)
@@ -342,7 +347,12 @@ class FusionReview:
             if any(("pieces", label) not in self.skipped for label in self.islands):
                 allowed.add("pieces")
         if remaining >= 2 and self.review and self.review[2]:
-            allowed.add(_EDITS[self.review[0]])
+            kind = self.review[0]
+            can_accept = True
+            if kind == "peer" and len(self.peers) > 1:
+                can_accept = len(self.inspected_pairs) >= 2
+            if can_accept:
+                allowed.add(_EDITS[kind])
         return allowed
 
     async def _inspect_peer(self, choice):
@@ -379,6 +389,7 @@ class FusionReview:
             seen.append((camera, report, images[0], named))
         self.review = ("peer", self.scene.revision, report["ready"], pair, index)
         self.inspect_count += 1
+        self.inspected_pairs.add(pair)
         return {
             "stage": "Cyan intersection",
             "index": index,

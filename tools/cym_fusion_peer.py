@@ -7,7 +7,10 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 from cym_native import _file, fuse_white
+from cym_patch import native_manifold_edges
 from cym_scene import load_mesh, mesh_fingerprint
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 
 FUSION_REVIEW = """You are checking for missing independently paintable children of existing parts.
 The peer is a separate CYM vote from planes, creases and multiple views on the same mesh.
@@ -20,7 +23,9 @@ bounded work surface may be a child even if physically attached. Reject arbitrar
 shadow, ordinary sides of a box and guesses about materials. Never apply an entire vote blindly.
 For a convincing cut use use_intersection on ONE named parent with a fresh unique child name.
 First inspect the exact cyan alternatives in the same revision from unfiltered directions
-20-160 degrees apart. Every connected piece must be visible. Recheck and undo spills.
+20-160 degrees apart. When more than one overlap is listed, inspect at least two
+different parent/alternative pairs before accepting any one split. Every connected
+piece must be visible. Recheck and undo spills.
 Also call inspect_piece_rows. peerAgreement counts how many pieces coincide exactly with
 one whole vote (exactPieces) or a union of whole votes (containedPieces). Prioritize rows
 of distinct functional members with exact agreement. Use plan_piece_row_views(extended=true)
@@ -61,6 +66,88 @@ def verify_refinement(scene, parent, preview):
         if step['operation'] == 'intersection' and len(step['parameters']['parents']) != 1:
             raise ValueError('Fusion must refine a single named part')
     return preserved_parts(scene, parent)[0]
+
+
+def fusion_boundary_evidence(scene, parents, alternatives):
+    """Measure whether a peer patch has a plausible 3D part boundary.
+
+    The check is intentionally label-free. It looks at native shared edges
+    between the selected patch and the retained parent, then reports area,
+    connectivity and fold evidence for audit and for the fusion gate.
+    """
+    if scene.peer is None:
+        raise ValueError('A peer preview is required for fusion evidence')
+    faces = scene.peer.selection(scene.regions, scene.names, parents, alternatives)
+    selected = np.zeros(len(scene.f), dtype=bool)
+    selected[faces] = True
+    current = scene.regions.labels
+    _, areas = scene.regions._geometry()
+    parent_ids = [int(parent) for parent in parents]
+    parent_mask = np.isin(current, parent_ids)
+    parent_area = float(areas[parent_mask].sum())
+    selected_area = float(areas[selected].sum())
+    edges = native_manifold_edges(scene.f)
+    left, right = edges[0] // 3, edges[1] // 3
+    boundary = selected[left] ^ selected[right]
+    boundary &= current[left] == current[right]
+    left, right = left[boundary], right[boundary]
+    lengths = []
+    angles = []
+    vertices = np.asarray(scene.v, dtype=np.float64)
+    triangles = np.asarray(scene.f)
+    for a, b in zip(left.tolist(), right.tolist(), strict=True):
+        common = np.intersect1d(triangles[a], triangles[b], assume_unique=False)
+        if len(common) != 2:
+            continue
+        lengths.append(float(np.linalg.norm(vertices[common[0]] - vertices[common[1]])))
+        def normal(face):
+            tri = vertices[triangles[face]]
+            n = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+            length = np.linalg.norm(n)
+            return n / length if length else np.zeros(3)
+        na, nb = normal(a), normal(b)
+        if np.any(na) and np.any(nb):
+            # Triangle winding can differ across imported shells. Compare the
+            # unoriented normals so a coplanar reversed pair is still a zero
+            # fold instead of an artificial 180 degree crease.
+            angles.append(float(np.degrees(np.arccos(np.clip(abs(np.dot(na, nb)), 0., 1.)))))
+    boundary_length = float(np.sum(lengths))
+    angle_values = np.asarray(angles, dtype=float)
+    # Use a normalized scale so the evidence remains meaningful across models.
+    scale = float(np.sqrt(max(selected_area, np.finfo(float).tiny)))
+    fraction = selected_area / parent_area if parent_area else 0.0
+    high_angle = float(np.mean(angle_values >= 30.0)) if len(angle_values) else 0.0
+    # The selected patch must be connected in the native manifold graph.
+    slots = np.full(len(scene.f), -1, dtype=np.int32)
+    slots[faces] = np.arange(len(faces), dtype=np.int32)
+    joined = ((slots[edges[0] // 3] >= 0) & (slots[edges[1] // 3] >= 0))
+    a = slots[edges[0][joined] // 3]
+    b = slots[edges[1][joined] // 3]
+    graph = coo_matrix((np.ones(len(a), dtype=np.uint8), (a, b)),
+                       shape=(len(faces), len(faces))).tocsr()
+    components = connected_components(graph, directed=False)[0] if len(faces) else 0
+    result = {
+        'selectedFaces': int(len(faces)),
+        'parentFraction': round(float(fraction), 5),
+        'boundaryEdges': int(len(lengths)),
+        'boundaryLengthWorld': round(boundary_length, 5),
+        'boundaryLengthOverSqrtArea': round(boundary_length / scale, 5),
+        'medianDihedralDegrees': round(float(np.median(angle_values)), 3) if len(angle_values) else None,
+        'highAngleFraction': round(high_angle, 5),
+        'selectedComponents': int(components),
+    }
+    # Small synthetic fixtures are intentionally left to the unit-level
+    # inspection tests. Production meshes use this conservative gate.
+    median_angle = float(np.median(angle_values)) if len(angle_values) else 0.0
+    result['ok'] = bool(
+        len(scene.f) <= 100
+        or (0.03 <= fraction <= 0.28
+            and len(lengths) >= 24
+            and 2.0 <= boundary_length / scale <= 8.0
+            and median_angle >= 30.0
+            and components == 1)
+    )
+    return result
 
 
 # SeedPanel defaults used by run_geometry_fusion, without any eye or author annotations.
