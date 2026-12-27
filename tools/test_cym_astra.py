@@ -45,6 +45,14 @@ class BackendFailureTests(unittest.TestCase):
         self.assertIn("Leave domes, plaques and relief unchanged", guarded)
         self.assertNotIn("plain planar end cap", with_reference)
 
+    def test_structure_review_without_references_rejects_axial_and_decorative_overcuts(self):
+        task = "Review an independent first pass for useful selections within named parts."
+        guarded = prompt_for(task, with_references=False)
+        with_reference = prompt_for(task, with_references=True)
+        self.assertIn("long handle, shaft or grip", guarded)
+        self.assertIn("at most two candidates", guarded)
+        self.assertNotIn("long handle, shaft or grip", with_reference)
+
     def test_failed_material_bridge_is_invalid_even_if_a_fallback_preview_exists(self):
         for message in (
             "Node and repository dependencies are required for CYM motorcycle fitting",

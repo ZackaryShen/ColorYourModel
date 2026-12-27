@@ -258,6 +258,18 @@ or attachment function, and survives two opposite unfiltered views with a cohere
 remainder. Leave domes, plaques and relief unchanged without photo or explicit
 functional evidence. If the role is uncertain, abstain and keep the parent intact.
 """
+        if task.lstrip().startswith("Review an independent first pass") and not with_references:
+            prompt += """
+
+No reference images are available for this structure pass. Apply an extra abstention
+gate to broad surfaces. Do not split a long handle, shaft or grip into axial segments
+without a visible joint, seam, end fitting or independently attached function. Do not
+split a fan guard, cover, fascia, scalloped edge or ornamental rim merely because a
+planar patch or fold is measurable. A structure cut needs a closed boundary, distinct
+thickness or attachment evidence, and a second paintable function visible from two
+opposed views. A single panel proposal may select at most two candidates unless the
+geometry exposes a confirmed repeated row. Otherwise keep the original named leaf.
+"""
         return prompt
     review_prompt = FAMILIES if families else ORGANIZE
     if families and with_references:
