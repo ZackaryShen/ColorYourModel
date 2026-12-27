@@ -42,7 +42,7 @@ class BackendFailureTests(unittest.TestCase):
         guarded = prompt_for(task, with_references=False)
         with_reference = prompt_for(task, with_references=True)
         self.assertIn("plain planar end cap", guarded)
-        self.assertIn("Leave domes, plaques and relief unchanged", guarded)
+        self.assertIn("Leave domes, plaques", guarded)
         self.assertNotIn("plain planar end cap", with_reference)
 
     def test_structure_review_without_references_rejects_axial_and_decorative_overcuts(self):

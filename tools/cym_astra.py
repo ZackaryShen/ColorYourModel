@@ -255,8 +255,11 @@ semantics. A plain planar end cap, ordinary wall, smooth circular bump, mirrored
 end face, or decorative-looking ridge is not an independent detail by itself.
 Accept a fitting only when the same candidate has a closed rim, a distinct socket
 or attachment function, and survives two opposite unfiltered views with a coherent
-remainder. Leave domes, plaques and relief unchanged without photo or explicit
-functional evidence. If the role is uncertain, abstain and keep the parent intact.
+remainder. A mating face at the boundary between two already named parts belongs to
+the host part unless it is a standalone insert with its own thickness and clearance.
+Do not make an assembly contact surface into a new paint leaf. Leave domes, plaques
+and relief unchanged without photo or explicit functional evidence. If the role is
+uncertain, abstain and keep the parent intact.
 """
         if task.lstrip().startswith("Review an independent first pass") and not with_references:
             prompt += """
