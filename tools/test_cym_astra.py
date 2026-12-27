@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from cym_astra import required_backend_failure, run
+from cym_astra import prompt_for, required_backend_failure, run
 
 _NODE_REASON = "OpenSCAD backend blocked by Node filesystem access (EPERM lstat)"
 _PRIVATE_FIXTURE = "/redacted-fixture/never-in-trace-summary"
@@ -37,6 +37,14 @@ def tool_item(tool, status, result, *, arguments=None):
 
 
 class BackendFailureTests(unittest.TestCase):
+    def test_local_review_without_references_is_conservative(self):
+        task = "Inspect the existing named white model for local paint details."
+        guarded = prompt_for(task, with_references=False)
+        with_reference = prompt_for(task, with_references=True)
+        self.assertIn("plain planar end cap", guarded)
+        self.assertIn("Leave domes, plaques and relief unchanged", guarded)
+        self.assertNotIn("plain planar end cap", with_reference)
+
     def test_failed_material_bridge_is_invalid_even_if_a_fallback_preview_exists(self):
         for message in (
             "Node and repository dependencies are required for CYM motorcycle fitting",

@@ -246,7 +246,19 @@ on geometry. Do not force a match or combine unrelated objects by hue."""
 
 def prompt_for(task, *, organize_only=False, families=False, keep_parts=None, with_references=False):
     if not (organize_only or families):
-        return PROMPT + task
+        prompt = PROMPT + task
+        if task.lstrip().startswith("Inspect the existing named white model") and not with_references:
+            prompt += """
+
+No reference images are available for this local pass. Be conservative with paint
+semantics. A plain planar end cap, ordinary wall, smooth circular bump, mirrored
+end face, or decorative-looking ridge is not an independent detail by itself.
+Accept a fitting only when the same candidate has a closed rim, a distinct socket
+or attachment function, and survives two opposite unfiltered views with a coherent
+remainder. Leave domes, plaques and relief unchanged without photo or explicit
+functional evidence. If the role is uncertain, abstain and keep the parent intact.
+"""
+        return prompt
     review_prompt = FAMILIES if families else ORGANIZE
     if families and with_references:
         review_prompt += REFERENCE_FAMILIES
