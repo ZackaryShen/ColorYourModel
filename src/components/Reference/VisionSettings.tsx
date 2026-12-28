@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../../store/appStore";
-import { isAstraConfig, isVisionConfigReady, needsHttpOptIn, probeVision, type VisionConfig } from "./vision";
+import { isAstraConfig, isVisionConfigReady, MAX_VISION_ENDPOINT_LENGTH, needsHttpOptIn, probeVision, type VisionConfig } from "./vision";
 import {
-  availableVisionProviders, createCustomProvider, removeCustomProvider,
+  availableVisionProviders, createCustomProvider, removeProviderCredential,
   updateCustomProvider,
 } from "./visionProviders";
 import { ReferenceProgress } from "./ReferenceProgress";
@@ -35,6 +35,19 @@ export function VisionSettings({
   const epoch = useRef(0);
   const needsOptIn = !isAstraConfig(config) && needsHttpOptIn(config.endpoint);
   const canVerify = isVisionConfigReady(config);
+  const invalidMessage = !config.model.trim()
+    ? (zh ? "请输入模型 ID。" : "Enter a model ID.")
+    : config.model.length > 256
+      ? (zh ? "模型 ID 最多 256 个字符。" : "Model IDs are limited to 256 characters.")
+      : isAstraConfig(config) && !(config.command ?? "codex").trim()
+        ? (zh ? "请输入 Codex 命令路径，或保留 codex 使用默认路径。" : "Enter a Codex command path, or keep codex to use the default path.")
+      : isAstraConfig(config) && (config.command ?? "codex").trim().length > 512
+        ? (zh ? "Codex 命令路径最多 512 个字符。" : "Codex command paths are limited to 512 characters.")
+        : !isAstraConfig(config) && !config.endpoint.trim()
+          ? (zh ? "请输入视觉服务端点。" : "Enter a vision endpoint.")
+          : !isAstraConfig(config) && !canVerify
+            ? (zh ? "请输入有效的 HTTPS 端点，或明确允许 HTTP。" : "Enter a valid HTTPS endpoint, or explicitly allow HTTP.")
+            : "";
   const providers = availableVisionProviders();
   const selected = providers.find((preset) => preset.id === providerId);
   useEffect(
@@ -92,12 +105,27 @@ export function VisionSettings({
       if (id === epoch.current) setSaving(false);
     }
   }
+  async function removeProfile() {
+    if (!providerId?.startsWith("custom-") || saving || !onProvider) return;
+    const id = ++epoch.current;
+    setSaving(true);
+    setMessage("");
+    try {
+      await removeProviderCredential(providerId, config);
+      if (id === epoch.current) onProvider("custom");
+    } catch (error) {
+      if (id === epoch.current)
+        setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (id === epoch.current) setSaving(false);
+    }
+  }
   return (
     <fieldset
       className="ref-provider"
       disabled={disabled || saving}
     >
-      <legend>{zh ? "Provider 管理器" : "Provider manager"}</legend>
+      <legend id="reference-provider-heading">{zh ? "Provider 管理器" : "Provider manager"}</legend>
       {onProvider && (
         <label>
           {zh ? "配置档案" : "Provider profile"}
@@ -111,7 +139,10 @@ export function VisionSettings({
               <optgroup key={group} label={label}>
                 {providers.filter((preset) => preset.group === group).map((preset) => (
                   <option key={preset.id} value={preset.id}>
-                    {zh ? preset.name.replace("Custom · OpenAI compatible", "自定义 · OpenAI 兼容") : preset.name}
+                    {zh
+                      ? preset.name.replace("Custom · OpenAI compatible", "自定义 · OpenAI 兼容")
+                        .replace("Custom provider", "自定义服务")
+                      : preset.name}
                   </option>
                 ))}
               </optgroup>
@@ -139,6 +170,9 @@ export function VisionSettings({
               autoComplete="off"
               spellCheck={false}
               value={config.model}
+              maxLength={256}
+              required
+              aria-invalid={!config.model.trim() || config.model.length > 256}
               onChange={(event) => update({ ...config, model: event.target.value })}
             />
           </label>
@@ -149,6 +183,9 @@ export function VisionSettings({
               spellCheck={false}
               placeholder="codex"
               value={config.command ?? "codex"}
+              maxLength={512}
+              required
+              aria-invalid={!(config.command ?? "codex").trim() || (config.command ?? "codex").trim().length > 512}
               onChange={(event) => update({ ...config, command: event.target.value })}
             />
           </label>
@@ -166,6 +203,9 @@ export function VisionSettings({
             spellCheck={false}
             placeholder="http://localhost:1234/v1"
             value={config.endpoint}
+            maxLength={MAX_VISION_ENDPOINT_LENGTH}
+            required
+            aria-invalid={!config.endpoint.trim() || !canVerify}
             onChange={(event) => update({ ...config, endpoint: event.target.value })}
           />
         </label>
@@ -176,6 +216,9 @@ export function VisionSettings({
           autoComplete="off"
           spellCheck={false}
           value={config.model}
+          maxLength={256}
+          required
+          aria-invalid={!config.model.trim() || config.model.length > 256}
           onChange={(event) => update({ ...config, model: event.target.value })}
         />
       </label>}
@@ -232,15 +275,20 @@ export function VisionSettings({
       {saving && <ReferenceProgress label={zh ? "正在保存视觉服务…" : "Saving vision provider…"} />}
       {onSave && (
         <>
-          <button type="button" className="cym-btn" disabled={busy || !config.endpoint.trim() || !config.model.trim()} onClick={() => void save()}>
+          <button type="button" className="cym-btn" disabled={busy || saving || !isVisionConfigReady(config)} onClick={() => void save()}>
             {zh ? "保存配置" : "Save configuration"}
           </button>
           <small>{zh
-            ? "密钥保存到 macOS 钥匙串。清空密钥后再次保存可移除。"
-            : "The API key is saved in macOS Keychain. Clear the key and save again to remove it."}
+            ? isAstraConfig(config)
+              ? "Astra 使用本机 Codex 登录态，配置保存在本机。"
+              : "密钥保存到 macOS 钥匙串。清空密钥后再次保存可移除。"
+            : isAstraConfig(config)
+              ? "Astra uses the local Codex login. The profile is saved on this device."
+              : "The API key is saved in macOS Keychain. Clear the key and save again to remove it."}
           </small>
         </>
       )}
+      {!canVerify && invalidMessage && <small role="alert">{invalidMessage}</small>}
       {onProvider && (
         <div className="reference-provider-actions">
           <button
@@ -248,7 +296,7 @@ export function VisionSettings({
             className="cym-btn"
             disabled={disabled || saving}
             onClick={() => {
-              const id = createCustomProvider();
+              const id = createCustomProvider(zh ? "自定义服务" : "Custom provider");
               onProvider(id);
             }}
           >{zh ? "新建 OpenAI 兼容配置" : "New OpenAI-compatible profile"}</button>
@@ -258,8 +306,7 @@ export function VisionSettings({
               className="cym-btn"
               disabled={disabled || saving}
               onClick={() => {
-                removeCustomProvider(providerId);
-                onProvider("custom");
+                void removeProfile();
               }}
             >{zh ? "删除当前配置" : "Remove profile"}</button>
           )}

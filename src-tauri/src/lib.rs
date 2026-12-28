@@ -51,6 +51,7 @@ pub fn run() {
             commands::reference::apply_reference_regions,
             commands::reference::apply_reference_geometry_variant,
             commands::vision::probe_reference_vision,
+            commands::vision::cancel_reference_vision,
             commands::vision_credentials::load_vision_credential,
             commands::vision_credentials::save_vision_credential,
             commands::vision::analyze_reference_vision,

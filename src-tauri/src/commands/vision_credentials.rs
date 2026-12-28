@@ -11,7 +11,10 @@ fn account(provider_id: &str, endpoint: &str) -> Result<String, String> {
     let url = super::vision::chat_url(endpoint, true)?;
     if provider_id.is_empty()
         || provider_id.len() > 64
-        || !provider_id.bytes().all(|c| c.is_ascii_alphanumeric())
+        || !provider_id
+            .bytes()
+            .enumerate()
+            .all(|(index, c)| c.is_ascii_alphanumeric() || (index > 0 && c == b'-'))
         || url.as_str().len() > 2048
     {
         return Err("Invalid vision credential account.".into());
@@ -111,5 +114,7 @@ mod tests {
             account("custom", "https://example.org/v2").unwrap()
         );
         assert!(account("custom", "https://user:abc@example.org/v1").is_err());
+        assert!(account("custom-abc", "https://example.org/v1").is_ok());
+        assert!(account("-custom", "https://example.org/v1").is_err());
     }
 }

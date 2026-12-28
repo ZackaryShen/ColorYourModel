@@ -182,6 +182,7 @@ export function ReferenceDialog({
   const [providerOpen, setProviderOpen] = useState(false);
   const [providerId, setProviderId] = useState(loadProviderId);
   const providerButton = useRef<HTMLButtonElement>(null);
+  const providerPanel = useRef<HTMLElement>(null);
   const providerRevision = useRef(0);
   const [config, setConfig] = useState<VisionConfig>(() => loadProvider(providerId)),
     [verified, setVerified] = useState(() => wasVisionVerified(config));
@@ -272,9 +273,13 @@ export function ReferenceDialog({
       live.current = false;
       binding = false;
       serial.current++;
+      void invoke("cancel_reference_vision").catch(() => undefined);
       el.close();
     };
   }, [tab, mesh]);
+  useEffect(() => {
+    if (providerOpen) providerPanel.current?.focus();
+  }, [providerOpen]);
   useEffect(() => {
     if (activeTab !== tab && !applying.current) onClose();
   }, [activeTab, tab, onClose, applying]);
@@ -1341,10 +1346,12 @@ export function ReferenceDialog({
         <button ref={providerButton} type="button" className="cym-btn reference-provider-button"
           aria-expanded={providerOpen} aria-controls="reference-provider-panel"
           onClick={() => providerOpen ? closeProvider() : setProviderOpen(true)}
-          disabled={saving || busy || !!wallLock}
+          disabled={loading || saving || busy || !!wallLock}
         >{l("⚙ 视觉服务", "⚙ Vision providers")}</button>
         {providerOpen && (
-          <section id="reference-provider-panel" className="reference-provider-panel">
+          <section id="reference-provider-panel" className="reference-provider-panel"
+            ref={providerPanel} tabIndex={-1} role="region"
+            aria-labelledby="reference-provider-heading">
             <VisionSettings
               key={providerId}
               providerId={providerId}
@@ -1356,6 +1363,7 @@ export function ReferenceDialog({
               onVerify={setVerified}
               onSave={() => saveProvider(providerId, config)}
               onChange={(next) => updateProvider(providerId, next)}
+              disabled={loading || busy || saving || !!wallLock}
             />
             {providerError && <small role="alert">{providerError}</small>}
           </section>
@@ -1640,6 +1648,7 @@ export function ReferenceDialog({
               />
               {visionStartedAt !== undefined && (
                 <button type="button" className="cym-btn" onClick={() => {
+                  void invoke("cancel_reference_vision").catch(() => undefined);
                   if (preserveOnStop.current) {
                     serial.current++;
                     preserveOnStop.current = false;

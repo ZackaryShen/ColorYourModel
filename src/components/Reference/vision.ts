@@ -13,6 +13,8 @@ export interface VisionConfig {
   command?: string;
 }
 
+export const MAX_VISION_ENDPOINT_LENGTH = 2000;
+
 const storageKey = "cym-reference-provider";
 let sessionConfig: VisionConfig | null = null;
 const checks = new Map<string, { apiKey: string; valid: boolean }>();
@@ -30,8 +32,11 @@ export function isAstraConfig(config: VisionConfig): boolean {
 }
 
 export function isVisionConfigReady(config: VisionConfig): boolean {
-  if (!config.model.trim()) return false;
-  if (isAstraConfig(config)) return !!(config.command ?? "codex").trim();
+  if (!config.model.trim() || config.model.length > 256) return false;
+  if (isAstraConfig(config)) {
+    const command = (config.command ?? "codex").trim();
+    return !!command && command.length <= 512;
+  }
   return canStoreEndpoint(config.endpoint) &&
     (!needsHttpOptIn(config.endpoint) || !!config.allowPlainHttp);
 }
@@ -53,6 +58,7 @@ export function canStoreEndpoint(endpoint: string): boolean {
     const url = new URL(endpoint);
     return (
       ["http:", "https:"].includes(url.protocol) &&
+      endpoint.length <= MAX_VISION_ENDPOINT_LENGTH &&
       !url.username &&
       !url.password &&
       !url.search &&

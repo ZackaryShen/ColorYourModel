@@ -20,7 +20,6 @@ export const visionPresets: VisionProviderPreset[] = [
   { id: "astra", name: "Astra · Codex CLI", group: "astra", providerType: "astra", endpoint: "", model: "gpt-6.3-astra", command: "codex" },
   { id: "openai", name: "OpenAI · GPT-4.1 mini", group: "global", providerType: "openai-compatible", endpoint: "https://api.openai.com/v1", model: "gpt-4.1-mini" },
   { id: "google", name: "Google · Gemini 3.1 Flash-Lite", group: "global", providerType: "openai-compatible", endpoint: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.1-flash-lite" },
-  { id: "claude", name: "Anthropic · Claude Sonnet 4.6", group: "global", providerType: "openai-compatible", endpoint: "https://api.anthropic.com/v1", model: "claude-sonnet-4-6" },
   { id: "qwen", name: "Alibaba · Qwen3-VL Plus", group: "china", providerType: "openai-compatible", endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3-vl-plus" },
   { id: "glm", name: "Zhipu · GLM-4.6V", group: "china", providerType: "openai-compatible", endpoint: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4.6v" },
   { id: "kimi", name: "Moonshot · Kimi K3", group: "china", providerType: "openai-compatible", endpoint: "https://api.moonshot.cn/v1", model: "kimi-k3" },
@@ -60,12 +59,15 @@ export function availableVisionProviders(): VisionProviderPreset[] {
   return [...visionPresets, ...customProviders()];
 }
 
-export function createCustomProvider(): string {
-  const id = `custom-${Date.now().toString(36)}`;
+export function createCustomProvider(name = "Custom provider"): string {
   const values = customProviders();
+  const base = `custom-${Date.now().toString(36)}`;
+  let id = base;
+  let suffix = 1;
+  while (values.some((provider) => provider.id === id)) id = `${base}-${suffix++}`;
   values.push({
     id,
-    name: "Custom provider",
+    name,
     group: "custom",
     providerType: "openai-compatible",
     endpoint: "",
@@ -173,6 +175,24 @@ interface SavedCredential {
   verifiedModel: string | null;
 }
 
+function storedProviderEndpoint(id: string): string | undefined {
+  try {
+    const raw = JSON.parse(localStorage.getItem(activeKey + "." + id) || "null");
+    return raw && typeof raw.endpoint === "string" ? raw.endpoint : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function deleteProviderCredential(id: string, endpoint: string) {
+  if (!canStoreEndpoint(endpoint)) return;
+  await invoke("save_vision_credential", {
+    providerId: id,
+    endpoint,
+    credential: { apiKey: "", verifiedModel: null },
+  });
+}
+
 export async function restoreSavedProvider(id: string, config: VisionConfig): Promise<VisionConfig> {
   if (isAstraConfig(config) || !canStoreEndpoint(config.endpoint) || config.apiKey) return config;
   const saved = await invoke<SavedCredential | null>("load_vision_credential", {
@@ -188,6 +208,7 @@ export async function restoreSavedProvider(id: string, config: VisionConfig): Pr
 export async function saveProvider(id: string, config: VisionConfig) {
   if (!isAstraConfig(config)) {
     if (!canStoreEndpoint(config.endpoint)) throw Error("Invalid vision endpoint.");
+    const previousEndpoint = storedProviderEndpoint(id);
     await invoke("save_vision_credential", {
       providerId: id,
       endpoint: config.endpoint,
@@ -196,6 +217,19 @@ export async function saveProvider(id: string, config: VisionConfig) {
         verifiedModel: wasVisionVerified(config) ? config.model : null,
       },
     });
+    if (previousEndpoint && previousEndpoint !== config.endpoint) {
+      // Keep the old slot in localStorage until cleanup succeeds so a transient
+      // Keychain error can be retried without losing the previous credential.
+      await deleteProviderCredential(id, previousEndpoint);
+    }
   }
   rememberProvider(id, config, true);
+}
+
+export async function removeProviderCredential(id: string, config: VisionConfig) {
+  if (!isAstraConfig(config)) {
+    const endpoints = new Set([config.endpoint, storedProviderEndpoint(id)]);
+    for (const endpoint of endpoints) await deleteProviderCredential(id, endpoint ?? "");
+  }
+  removeCustomProvider(id);
 }

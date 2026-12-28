@@ -1,8 +1,12 @@
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::sync::Mutex;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use tempfile::NamedTempFile;
+
+static ASTRA_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn test_endpoint(
     count: usize,
@@ -66,8 +70,10 @@ fn test_endpoint_for(
     (config, server)
 }
 
+#[cfg(unix)]
 #[test]
 fn astra_adapter_passes_images_to_codex_and_reads_last_message() {
+    let _lock = ASTRA_TEST_LOCK.lock().unwrap();
     let script = NamedTempFile::new().unwrap();
     std::fs::write(
         script.path(),
@@ -91,6 +97,38 @@ fn astra_adapter_passes_images_to_codex_and_reads_last_message() {
         .block_on(complete_astra(&config, "Reply with JSON", &[&image]))
         .unwrap();
     assert!(result.contains("astra"));
+}
+
+#[cfg(unix)]
+#[test]
+fn astra_adapter_reaps_a_cancelled_child() {
+    let _lock = ASTRA_TEST_LOCK.lock().unwrap();
+    let script = NamedTempFile::new().unwrap();
+    std::fs::write(
+        script.path(),
+        b"#!/bin/sh\nsleep 5\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(script.path()).unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(script.path(), permissions).unwrap();
+    let (image, _) = probe_image(9).unwrap();
+    let config = VisionConfig {
+        provider_type: "astra".into(),
+        endpoint: String::new(),
+        model: "gpt-6.3-astra".into(),
+        api_key: String::new(),
+        allow_plain_http: false,
+        command: Some(script.path().to_string_lossy().into_owned()),
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let task = tokio::spawn(async move { complete_astra(&config, "Reply", &[&image]).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel_reference_vision().await.unwrap();
+        let error = task.await.unwrap().unwrap_err();
+        assert_eq!(error, "Astra request cancelled.");
+    });
 }
 
 fn completion(text: &str) -> String {
@@ -201,6 +239,7 @@ fn endpoint_preserves_prefix_and_requires_opt_in_for_non_loopback_http() {
     assert!(chat_url("http://user:secret@gateway.example.test/v1", true).is_err());
     assert!(endpoint("https://user:secret@example.org/v1").is_err());
     assert!(endpoint("https://example.org/?token=abc").is_err());
+    assert!(endpoint(&format!("https://example.org/{}", "a".repeat(1990))).is_err());
 }
 
 #[test]
