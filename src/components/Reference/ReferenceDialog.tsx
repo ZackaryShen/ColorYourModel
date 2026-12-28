@@ -32,7 +32,7 @@ import {
 import { ContourEditor, sideColor } from "./ContourEditor";
 import {
   analyzeVision,
-  canStoreEndpoint,
+  isVisionConfigReady,
   needsHttpOptIn,
   extractLocalPatches,
   MAX_REFERENCE_IMAGES,
@@ -185,8 +185,8 @@ export function ReferenceDialog({
   const providerRevision = useRef(0);
   const [config, setConfig] = useState<VisionConfig>(() => loadProvider(providerId)),
     [verified, setVerified] = useState(() => wasVisionVerified(config));
-  const providerEndpointReady = canStoreEndpoint(config.endpoint) && !!config.model.trim();
-  const needsHttpPermission = needsHttpOptIn(config.endpoint) && !config.allowPlainHttp;
+  const providerEndpointReady = isVisionConfigReady(config);
+  const needsHttpPermission = config.providerType !== "astra" && needsHttpOptIn(config.endpoint) && !config.allowPlainHttp;
   const providerConfigured = providerEndpointReady && !needsHttpPermission;
   const [edgePick, setEdgePick] = useState(false);
   const [busy, setBusy] = useState(false),

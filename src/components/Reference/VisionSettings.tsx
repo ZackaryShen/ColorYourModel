@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../../store/appStore";
-import { needsHttpOptIn, probeVision, type VisionConfig } from "./vision";
-import { visionPresets } from "./visionProviders";
+import { isAstraConfig, isVisionConfigReady, needsHttpOptIn, probeVision, type VisionConfig } from "./vision";
+import {
+  availableVisionProviders, createCustomProvider, removeCustomProvider,
+  updateCustomProvider,
+} from "./visionProviders";
 import { ReferenceProgress } from "./ReferenceProgress";
 
 interface Props {
@@ -30,9 +33,10 @@ export function VisionSettings({
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const epoch = useRef(0);
-  const needsOptIn = needsHttpOptIn(config.endpoint);
-  const canVerify = !!config.endpoint.trim() && !!config.model.trim() &&
-    (!needsOptIn || !!config.allowPlainHttp);
+  const needsOptIn = !isAstraConfig(config) && needsHttpOptIn(config.endpoint);
+  const canVerify = isVisionConfigReady(config);
+  const providers = availableVisionProviders();
+  const selected = providers.find((preset) => preset.id === providerId);
   useEffect(
     () => () => {
       epoch.current++;
@@ -93,20 +97,21 @@ export function VisionSettings({
       className="ref-provider"
       disabled={disabled || saving}
     >
-      <legend>{zh ? "视觉服务" : "Vision provider"}</legend>
+      <legend>{zh ? "Provider 管理器" : "Provider manager"}</legend>
       {onProvider && (
         <label>
-          {zh ? "服务商预设" : "Provider preset"}
+          {zh ? "配置档案" : "Provider profile"}
           <select value={providerId} onChange={(event) => onProvider(event.target.value)}>
             {([
+              ["astra", zh ? "Astra" : "Astra"],
               ["global", zh ? "海外服务" : "International"],
               ["china", zh ? "国内服务" : "Chinese providers"],
               ["custom", zh ? "本地与自定义" : "Local and custom"],
             ] as const).map(([group, label]) => (
               <optgroup key={group} label={label}>
-                {visionPresets.filter((preset) => preset.group === group).map((preset) => (
+                {providers.filter((preset) => preset.group === group).map((preset) => (
                   <option key={preset.id} value={preset.id}>
-                    {zh && preset.id === "custom" ? "自定义（OpenAI 兼容）" : preset.name}
+                    {zh ? preset.name.replace("Custom · OpenAI compatible", "自定义 · OpenAI 兼容") : preset.name}
                   </option>
                 ))}
               </optgroup>
@@ -114,18 +119,58 @@ export function VisionSettings({
           </select>
         </label>
       )}
-      <label>
-        {zh ? "兼容端点（含 API 前缀）" : "Endpoint with API prefix"}
-        <input
-          type="url"
-          autoComplete="off"
-          spellCheck={false}
-          placeholder="http://localhost:1234/v1"
-          value={config.endpoint}
-          onChange={(event) => update({ ...config, endpoint: event.target.value })}
-        />
-      </label>
-      <label>
+      {providerId?.startsWith("custom-") && (
+        <label>
+          {zh ? "配置名称" : "Profile name"}
+          <input
+            autoComplete="off"
+            spellCheck={false}
+            defaultValue={selected?.name ?? ""}
+            onChange={(event) => updateCustomProvider(providerId, event.target.value)}
+            onBlur={() => setMessage(zh ? "名称已更新" : "Name updated")}
+          />
+        </label>
+      )}
+      {isAstraConfig(config) ? (
+        <>
+          <label>
+            {zh ? "Astra 模型 ID" : "Astra model ID"}
+            <input
+              autoComplete="off"
+              spellCheck={false}
+              value={config.model}
+              onChange={(event) => update({ ...config, model: event.target.value })}
+            />
+          </label>
+          <label>
+            {zh ? "Codex 命令路径" : "Codex command path"}
+            <input
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="codex"
+              value={config.command ?? "codex"}
+              onChange={(event) => update({ ...config, command: event.target.value })}
+            />
+          </label>
+          <small>{zh
+            ? "Astra 通过本机 Codex CLI 调用，沿用 Codex 登录态，不保存 API 密钥。"
+            : "Astra runs through the local Codex CLI and uses its login state. No API key is stored."
+          }</small>
+        </>
+      ) : (
+        <label>
+          {zh ? "OpenAI 兼容端点（含 API 前缀）" : "Endpoint with API prefix (OpenAI-compatible)"}
+          <input
+            type="url"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="http://localhost:1234/v1"
+            value={config.endpoint}
+            onChange={(event) => update({ ...config, endpoint: event.target.value })}
+          />
+        </label>
+      )}
+      {!isAstraConfig(config) && <label>
         {zh ? "模型 ID" : "Model ID"}
         <input
           autoComplete="off"
@@ -133,8 +178,8 @@ export function VisionSettings({
           value={config.model}
           onChange={(event) => update({ ...config, model: event.target.value })}
         />
-      </label>
-      <label>
+      </label>}
+      {!isAstraConfig(config) && <label>
         {zh ? "API 密钥" : "API key"}
         <input
           type="password"
@@ -143,7 +188,7 @@ export function VisionSettings({
           value={config.apiKey}
           onChange={(event) => update({ ...config, apiKey: event.target.value })}
         />
-      </label>
+      </label>}
       {needsOptIn && (
         <div className="reference-http-opt-in">
           <label>
@@ -160,8 +205,8 @@ export function VisionSettings({
         </div>
       )}
       <small>{zh
-        ? "模型 ID 可编辑。自定义服务需支持 OpenAI Chat Completions 的图片输入。"
-        : "Model IDs are editable. Custom endpoints must support images in OpenAI Chat Completions."
+        ? "模型 ID 可编辑。OpenAI 兼容端点需支持 Chat Completions 图片输入。"
+        : "Model IDs are editable. OpenAI-compatible endpoints must accept images in Chat Completions."
       }</small>
       <button
         type="button"
@@ -195,6 +240,30 @@ export function VisionSettings({
             : "The API key is saved in macOS Keychain. Clear the key and save again to remove it."}
           </small>
         </>
+      )}
+      {onProvider && (
+        <div className="reference-provider-actions">
+          <button
+            type="button"
+            className="cym-btn"
+            disabled={disabled || saving}
+            onClick={() => {
+              const id = createCustomProvider();
+              onProvider(id);
+            }}
+          >{zh ? "新建 OpenAI 兼容配置" : "New OpenAI-compatible profile"}</button>
+          {providerId?.startsWith("custom-") && (
+            <button
+              type="button"
+              className="cym-btn"
+              disabled={disabled || saving}
+              onClick={() => {
+                removeCustomProvider(providerId);
+                onProvider("custom");
+              }}
+            >{zh ? "删除当前配置" : "Remove profile"}</button>
+          )}
+        </div>
       )}
       {message && <div role="status">{message}</div>}
     </fieldset>

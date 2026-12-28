@@ -4,6 +4,8 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   analyzeVision,
   extractLocalPatches,
+  isVisionConfigReady,
+  isAstraConfig,
   loadVisionConfig,
   rememberVisionConfig,
   wasVisionVerified,
@@ -31,6 +33,11 @@ const patch = {
 };
 const response = { patches: [patch], message: "One side is visible." };
 describe("vision adapter", () => {
+  it("treats Astra as a local CLI profile and keeps endpoint validation for HTTP profiles", () => {
+    expect(isAstraConfig({ providerType: "astra", endpoint: "", model: "gpt-6.3-astra", apiKey: "" })).toBe(true);
+    expect(isVisionConfigReady({ providerType: "astra", endpoint: "", model: "gpt-6.3-astra", apiKey: "" })).toBe(true);
+    expect(isVisionConfigReady({ providerType: "openai-compatible", endpoint: "", model: "vision", apiKey: "" })).toBe(false);
+  });
   it("restores only non-secret fields from storage and rechecks changed configurations", async () => {
     const selected = {
       ...config,

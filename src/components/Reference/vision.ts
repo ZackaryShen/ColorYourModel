@@ -2,18 +2,39 @@ import { invoke } from "@tauri-apps/api/core";
 import { inside, isSimple } from "./referenceGeometry";
 export { extractLocalPatches } from "./localPatches";
 
+export type VisionProviderType = "openai-compatible" | "astra";
+
 export interface VisionConfig {
+  providerType?: VisionProviderType;
   endpoint: string;
   model: string;
   apiKey: string;
   allowPlainHttp?: boolean;
+  command?: string;
 }
 
 const storageKey = "cym-reference-provider";
 let sessionConfig: VisionConfig | null = null;
 const checks = new Map<string, { apiKey: string; valid: boolean }>();
 const providerId = (config: VisionConfig) =>
-  JSON.stringify([config.endpoint, config.model, !!config.allowPlainHttp]);
+  JSON.stringify([
+    config.providerType ?? "openai-compatible",
+    config.endpoint,
+    config.model,
+    config.command ?? "codex",
+    !!config.allowPlainHttp,
+  ]);
+
+export function isAstraConfig(config: VisionConfig): boolean {
+  return config.providerType === "astra";
+}
+
+export function isVisionConfigReady(config: VisionConfig): boolean {
+  if (!config.model.trim()) return false;
+  if (isAstraConfig(config)) return !!(config.command ?? "codex").trim();
+  return canStoreEndpoint(config.endpoint) &&
+    (!needsHttpOptIn(config.endpoint) || !!config.allowPlainHttp);
+}
 
 export function needsHttpOptIn(endpoint: string): boolean {
   try {
@@ -50,23 +71,38 @@ export function loadVisionConfig(): VisionConfig {
       stored &&
       typeof stored.endpoint === "string" &&
       typeof stored.model === "string" &&
-      canStoreEndpoint(stored.endpoint)
+      (stored.providerType === "astra"
+        ? true
+        : canStoreEndpoint(stored.endpoint))
     ) {
-      return { endpoint: stored.endpoint, model: stored.model, apiKey: "" };
+      return {
+        providerType: stored.providerType === "astra" ? "astra" : "openai-compatible",
+        endpoint: stored.endpoint,
+        model: stored.model,
+        apiKey: "",
+        ...(typeof stored.command === "string" ? { command: stored.command } : {}),
+      };
     }
   } catch {
     /* Private browser sessions can disable local storage. */
   }
-  return { endpoint: "", model: "", apiKey: "" };
+  return { providerType: "openai-compatible", endpoint: "", model: "", apiKey: "" };
 }
 
 export function rememberVisionConfig(config: VisionConfig) {
   sessionConfig = { ...config };
   try {
-    if (canStoreEndpoint(config.endpoint)) {
+    if (isAstraConfig(config) || canStoreEndpoint(config.endpoint)) {
       localStorage.setItem(
         storageKey,
-        JSON.stringify({ endpoint: config.endpoint, model: config.model }),
+        JSON.stringify({
+          ...(config.providerType && config.providerType !== "openai-compatible"
+            ? { providerType: config.providerType }
+            : {}),
+          endpoint: config.endpoint,
+          model: config.model,
+          ...(config.command ? { command: config.command } : {}),
+        }),
       );
     } else {
       localStorage.removeItem(storageKey);

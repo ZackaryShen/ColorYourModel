@@ -5,16 +5,26 @@ use serde_json::{json, Value};
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::io::Cursor;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisionConfig {
+    #[serde(default = "default_provider_type")]
+    provider_type: String,
     endpoint: String,
     model: String,
     api_key: String,
     #[serde(default)]
     allow_plain_http: bool,
+    #[serde(default)]
+    command: Option<String>,
+}
+
+fn default_provider_type() -> String {
+    "openai-compatible".into()
 }
 
 pub(super) fn chat_url(endpoint: &str, allow_plain_http: bool) -> Result<Url, String> {
@@ -76,6 +86,9 @@ pub(super) async fn complete(
     prompt: &str,
     images: &[&str],
 ) -> Result<String, String> {
+    if config.provider_type == "astra" {
+        return complete_astra(config, prompt, images).await;
+    }
     complete_request(config, prompt, images, false).await
 }
 
@@ -84,6 +97,9 @@ pub(super) async fn complete_semantic(
     prompt: &str,
     images: &[&str],
 ) -> Result<String, String> {
+    if config.provider_type == "astra" {
+        return complete_astra(config, prompt, images).await;
+    }
     // This gateway model otherwise spends its timeout reasoning before returning JSON.
     let disable_thinking = config.model.trim().eq_ignore_ascii_case("deepseek-flash");
     complete_request(config, prompt, images, disable_thinking).await
@@ -177,6 +193,103 @@ async fn complete_request(
         }
     }
     Err("The provider returned no text result.".into())
+}
+
+async fn complete_astra(
+    config: &VisionConfig,
+    prompt: &str,
+    images: &[&str],
+) -> Result<String, String> {
+    if config.model.trim().is_empty() || config.model.len() > 256 {
+        return Err("Enter an Astra model ID.".into());
+    }
+    let command = config
+        .command
+        .as_deref()
+        .unwrap_or("codex")
+        .trim()
+        .to_owned();
+    if command.is_empty() || command.len() > 512 {
+        return Err("Enter a valid Codex command path.".into());
+    }
+    let prompt = prompt.to_owned();
+    let model = config.model.trim().to_owned();
+    let images = images.iter().map(|image| (*image).to_owned()).collect::<Vec<_>>();
+    tauri::async_runtime::spawn_blocking(move || {
+        let temp = tempfile::tempdir().map_err(|_| "Unable to prepare Astra images.".to_owned())?;
+        let mut image_paths = Vec::with_capacity(images.len());
+        for (index, uri) in images.iter().enumerate() {
+            validate_image(uri)?;
+            let (format, encoded) = uri
+                .split_once(',')
+                .ok_or_else(|| "Invalid reference image".to_owned())?;
+            let extension = if format.starts_with("data:image/jpeg") { "jpg" } else { "png" };
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| "Invalid reference image".to_owned())?;
+            let path = temp.path().join(format!("reference-{index}.{extension}"));
+            std::fs::write(&path, bytes).map_err(|_| "Unable to prepare Astra images.".to_owned())?;
+            image_paths.push(path);
+        }
+        let output_path = temp.path().join("reply.txt");
+        let mut child = Command::new(&command)
+            .args([
+                "exec",
+                "--ignore-user-config",
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "--no-read-memories",
+                "--no-subagents",
+                "--web-search",
+                "disabled",
+                "-s",
+                "read-only",
+                "-m",
+                &model,
+                "-o",
+            ])
+            .arg(&output_path)
+            .args(image_paths.iter().flat_map(|path| ["-i", path.to_str().unwrap_or("")]))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "Unable to start Astra through the Codex CLI.".to_owned())?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(prompt.as_bytes())
+                .map_err(|_| "Unable to send the Astra prompt.".to_owned())?;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|_| "Unable to read the Astra process status.".to_owned())?
+            {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Astra request timed out.".into());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        if !status.success() {
+            return Err("Astra process failed before returning a result.".into());
+        }
+        if !output_path.exists() {
+            return Err("Astra returned no text result.".into());
+        }
+        let text = std::fs::read_to_string(output_path)
+            .map_err(|_| "Unable to read the Astra result.".to_owned())?;
+        if text.trim().is_empty() {
+            return Err("Astra returned no text result.".into());
+        }
+        Ok(text)
+    })
+    .await
+    .map_err(|_| "Astra request failed.".to_owned())?
 }
 
 fn transport_error(error: reqwest::Error) -> &'static str {

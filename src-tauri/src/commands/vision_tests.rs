@@ -1,6 +1,8 @@
 use super::*;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use tempfile::NamedTempFile;
 
 fn test_endpoint(
     count: usize,
@@ -18,10 +20,12 @@ fn test_endpoint_for(
 ) -> (VisionConfig, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let config = VisionConfig {
+        provider_type: "openai-compatible".into(),
         endpoint: format!("http://{}/test/v1", listener.local_addr().unwrap()),
         model: model.into(),
         api_key: "sample-test-key".into(),
         allow_plain_http: false,
+        command: None,
     };
     let server = std::thread::spawn(move || {
         for i in 0..count {
@@ -60,6 +64,33 @@ fn test_endpoint_for(
         }
     });
     (config, server)
+}
+
+#[test]
+fn astra_adapter_passes_images_to_codex_and_reads_last_message() {
+    let script = NamedTempFile::new().unwrap();
+    std::fs::write(
+        script.path(),
+        b"#!/bin/sh\nout=\nprev=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf '{\"patches\":[],\"message\":\"astra\"}' > \"$out\"\n",
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(script.path()).unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(script.path(), permissions).unwrap();
+    let (image, _) = probe_image(7).unwrap();
+    let config = VisionConfig {
+        provider_type: "astra".into(),
+        endpoint: String::new(),
+        model: "gpt-6.3-astra".into(),
+        api_key: String::new(),
+        allow_plain_http: false,
+        command: Some(script.path().to_string_lossy().into_owned()),
+    };
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(complete_astra(&config, "Reply with JSON", &[&image]))
+        .unwrap();
+    assert!(result.contains("astra"));
 }
 
 fn completion(text: &str) -> String {
