@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../../store/appStore";
-import { isAstraConfig, isVisionConfigReady, MAX_VISION_ENDPOINT_LENGTH, needsHttpOptIn, probeVision, type VisionConfig } from "./vision";
+import { canStoreEndpoint, isAstraConfig, isVisionConfigReady, MAX_VISION_ENDPOINT_LENGTH, needsHttpOptIn, probeVision, type VisionConfig } from "./vision";
 import {
   availableVisionProviders, createCustomProvider, removeProviderCredential,
   updateCustomProvider,
@@ -35,6 +35,11 @@ export function VisionSettings({
   const epoch = useRef(0);
   const needsOptIn = !isAstraConfig(config) && needsHttpOptIn(config.endpoint);
   const canVerify = isVisionConfigReady(config);
+  const endpointInvalid = !isAstraConfig(config) && (
+    !config.endpoint.trim() ||
+    !canStoreEndpoint(config.endpoint) ||
+    (needsOptIn && !config.allowPlainHttp)
+  );
   const invalidMessage = !config.model.trim()
     ? (zh ? "请输入模型 ID。" : "Enter a model ID.")
     : config.model.length > 256
@@ -205,7 +210,7 @@ export function VisionSettings({
             value={config.endpoint}
             maxLength={MAX_VISION_ENDPOINT_LENGTH}
             required
-            aria-invalid={!config.endpoint.trim() || !canVerify}
+            aria-invalid={endpointInvalid}
             onChange={(event) => update({ ...config, endpoint: event.target.value })}
           />
         </label>

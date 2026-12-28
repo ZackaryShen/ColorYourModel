@@ -96,3 +96,13 @@ it("shows progress while the vision check is pending", async () => {
   fireEvent.click(screen.getByRole("button", { name: /verify vision/i }));
   expect(screen.getByRole("progressbar", { name: /waiting for the model/i })).toBeTruthy();
 });
+
+it("marks only the invalid field when the model is missing", () => {
+  useAppStore.setState({ language: "en" });
+  render(<VisionSettings
+    config={{ endpoint: "https://example.test/v1", model: "", apiKey: "" }}
+    verified={false} onVerify={() => {}} onChange={() => {}}
+  />);
+  expect(screen.getByLabelText(/endpoint with api prefix/i).getAttribute("aria-invalid")).toBe("false");
+  expect(screen.getByLabelText("Model ID").getAttribute("aria-invalid")).toBe("true");
+});

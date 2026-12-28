@@ -333,7 +333,15 @@ fn stop_astra_child(child: &mut Child) {
     {
         let pid = child.id().to_string();
         let group = format!("-{pid}");
-        let _ = Command::new("kill").args(["-TERM", &group]).status();
+        let _ = Command::new("kill")
+            .args(["-TERM", &group])
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = Command::new("kill")
+            .args(["-KILL", &group])
+            .stderr(Stdio::null())
+            .status();
     }
     #[cfg(windows)]
     {
