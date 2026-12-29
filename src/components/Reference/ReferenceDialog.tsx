@@ -62,7 +62,7 @@ import type { FinishJob, TireJob, TireResult, WheelResult, ReferenceBandJob, Rim
   WhiteArticulationJob } from "./band.worker";
 import type { findReferenceRimBand } from "./referenceRim";
 import { ReferenceImages, loadReferenceImages, type ReferenceImage } from "./ReferenceImages";
-import { editProvider, loadProvider, loadProviderId, restoreSavedProvider, saveProvider } from "./visionProviders";
+import { editProvider, loadProvider, loadProviderId, removeProviderCredential, restoreSavedProvider, saveProvider } from "./visionProviders";
 import { afterPaint, ReferenceProgress } from "./ReferenceProgress";
 import { VisionSettings } from "./VisionSettings";
 import { captureAssemblyReference, captureReference, readAssemblyPhotoParity } from "./referenceBinding";
@@ -116,6 +116,10 @@ function requestRimBand(mesh: MeshData, images: ReferenceImage[], active: () => 
 }
 
 type ManualWallPreview = NonNullable<Awaited<ReturnType<typeof prepareManualCavityLeftWall>>>;
+
+// A credential write can outlive the settings panel and even the entire dialog.
+type ProviderWrite = { remove: boolean; result: Promise<void>; panel: symbol };
+const providerWrites = new Map<string, ProviderWrite>();
 
 export function ReferenceDialog({
   tab,
@@ -184,8 +188,11 @@ export function ReferenceDialog({
   const [providerId, setProviderId] = useState(loadProviderId);
   const providerButton = useRef<HTMLButtonElement>(null);
   const providerPanel = useRef<HTMLElement>(null);
+  const panelSession = useRef(Symbol());
   const providerRevision = useRef(0);
   const [loadingProvider, setLoadingProvider] = useState(true);
+  const [providerWrite, setProviderWrite] = useState(() => providerWrites.get(providerId));
+  const [writeError, setWriteError] = useState("");
   const [reloadProvider, setReloadProvider] = useState(0);
   const [visionAction] = useState(() => new VisionRequest());
   const [providerConfig, setConfig] = useState<VisionConfig>(() => loadProvider(providerId)),
@@ -194,7 +201,7 @@ export function ReferenceDialog({
   const destination = providerConfig.providerType === "astra"
     ? "Astra · Codex CLI (" + providerConfig.model + ")" : providerConfig.endpoint;
   const needsHttpPermission = providerConfig.providerType !== "astra" && needsHttpOptIn(providerConfig.endpoint) && !providerConfig.allowPlainHttp;
-  const providerConfigured = providerEndpointReady && !needsHttpPermission && !loadingProvider;
+  const providerConfigured = providerEndpointReady && !needsHttpPermission && !loadingProvider && !providerWrite;
   const [edgePick, setEdgePick] = useState(false);
   const [busy, setBusy] = useState(false),
     [saving, setSaving] = useState(false),
@@ -291,6 +298,7 @@ export function ReferenceDialog({
   }, [activeTab, tab, onClose, applying]);
 
   useEffect(() => {
+    if (providerWrites.has(providerId)) return;
     let mounted = true;
     const revision = providerRevision.current;
     setLoadingProvider(true);
@@ -384,8 +392,44 @@ export function ReferenceDialog({
     else if (selected.length < files.length)
       setError(l("最多保留 5 张参考图。", "Up to five reference images can be kept."));
   }
-  function updateProvider(id: string, next: VisionConfig) {
-    if (!geometry.local) clearResult(true);
+  function writeProvider(remove: boolean) {
+    const pending = providerWrites.get(providerId);
+    if (pending) return pending.result;
+    const result = (remove
+      ? removeProviderCredential(providerId, providerConfig)
+      : saveProvider(providerId, providerConfig)
+    ).finally(() => providerWrites.delete(providerId));
+    const write = { remove, result, panel: panelSession.current };
+    providerWrites.set(providerId, write);
+    setWriteError("");
+    setProviderWrite(write);
+    return result;
+  }
+  useEffect(() => {
+    if (!providerWrite) return;
+    const revision = providerRevision.current;
+    let mounted = true;
+    function finish() {
+      if (!mounted || revision !== providerRevision.current) return false;
+      setProviderWrite(undefined);
+      setLoadingProvider(false);
+      return true;
+    }
+    providerWrite.result.then(() => {
+      if (!finish()) return;
+      if (providerWrite.remove) updateProvider("custom", loadProvider("custom"), true);
+      else setProviderError("");
+    }, error => {
+      if (finish() && providerWrite.panel !== panelSession.current)
+        setWriteError(error instanceof Error ? error.message : String(error));
+    });
+    return () => { mounted = false; };
+  }, [providerWrite]);
+
+  function updateProvider(id: string, next: VisionConfig, keepPreview = false) {
+    if (!keepPreview && !geometry.local) clearResult(true);
+    setWriteError("");
+    setProviderWrite(providerWrites.get(id));
     providerRevision.current++;
     if (providerId !== id) {
       setLoadingProvider(true);
@@ -397,6 +441,7 @@ export function ReferenceDialog({
     setVerified(wasVisionVerified(next));
   }
   function closeProvider() {
+    panelSession.current = Symbol();
     setProviderOpen(false);
     providerButton.current?.focus();
   }
@@ -1385,18 +1430,17 @@ export function ReferenceDialog({
               verified={verified}
               onVerify={setVerified}
               onSave={loadingProvider || (providerError && !providerConfig.apiKey) ? undefined
-                : async () => {
-                  const revision = providerRevision.current;
-                  await saveProvider(providerId, providerConfig);
-                  if (live.current && revision === providerRevision.current) setProviderError("");
-                }}
+                : () => writeProvider(false)}
+              onRemove={() => writeProvider(true)}
               onChange={(next) => updateProvider(providerId, next)}
-              disabled={loadingProvider || loading || busy || saving || !!wallLock}
+              disabled={!!providerWrite || loadingProvider || loading || busy || saving || !!wallLock}
             />
-            {loadingProvider && <ReferenceProgress label={l("正在读取视觉服务配置…", "Reading provider configuration…")} />}
+            {providerWrite && <ReferenceProgress label={l("正在更新视觉服务配置…", "Updating provider configuration…")} />}
+            {writeError && <small role="alert">{writeError}</small>}
+            {loadingProvider && !providerWrite && <ReferenceProgress label={l("正在读取视觉服务配置…", "Reading provider configuration…")} />}
             {providerError && <>
               <small role="alert">{providerError}</small>
-              <button type="button" className="cym-btn" disabled={loadingProvider || !!providerConfig.apiKey}
+              <button type="button" className="cym-btn" disabled={!!providerWrite || loadingProvider || !!providerConfig.apiKey}
                 onClick={() => setReloadProvider(value => value + 1)}>
                 {l("重新读取密钥", "Retry loading key")}
               </button>
@@ -1547,14 +1591,14 @@ export function ReferenceDialog({
           </>}
           {geometry.local && !geometry.white && <>
             <button type="button" className="cym-btn"
-              disabled={busy || loading || providerOpen || !!viewError}
+              disabled={!!providerWrite || busy || loading || providerOpen || !!viewError}
               onClick={() => providerConfigured ? void inspectMesh() : setProviderOpen(true)}>
               {providerConfigured ? l("用 AI 多视角识别白模", "Identify mesh parts with AI") :
                 l("配置白模识别服务", "Configure mesh recognition")}
             </button>
             {providerConfigured && <small style={{overflowWrap:"anywhere"}}>
-              {l("发送白模与局部视图、编号、相对尺寸、共边、支撑截面、人物连接路径和局部折角。不发送参考图或网格文件。最多请求 3 次。服务地址 ",
-                "Sends renders, IDs, normalized bounds, seams, support sections, possible limb connections and local bend angles. No photos or mesh files. Up to 3 requests to ")}
+              {l("发送白模与局部视图、编号、相对尺寸、共边、支撑截面、人物连接路径和局部折角。不发送参考图或网格文件。最多分析 3 轮，兼容性重试可能增加请求次数。服务地址 ",
+                "Sends renders, IDs, normalized bounds, seams, support sections, possible limb connections and local bend angles. No photos or mesh files. Up to 3 rounds. Compatibility retries may add requests. Destination ")}
               {destination}
             </small>}
           </>}
@@ -1601,7 +1645,7 @@ export function ReferenceDialog({
           )}
           {showPhotoTools && <button
             className="cym-btn"
-            disabled={loading || providerOpen || busy || !!wallLock ||
+            disabled={!!providerWrite || loading || providerOpen || busy || !!wallLock ||
               (providerConfigured && (!source || revision === null || !!viewError))}
             onClick={() => providerConfigured ? void analyze(true) : setProviderOpen(true)}
           >
@@ -1631,7 +1675,7 @@ export function ReferenceDialog({
               <label className="reference-semantic-choice">
                 <input type="checkbox" checked={hierarchical} disabled={busy || saving}
                   onChange={e => setHierarchical(e.target.checked)} />
-                {l("人物层级识别（最多 3 次请求）", "Hierarchical figure recognition (up to 3 requests)")}
+                {l("人物层级识别（最多 3 轮）", "Hierarchical figure recognition (up to 3 rounds)")}
               </label>
             </>
           )}

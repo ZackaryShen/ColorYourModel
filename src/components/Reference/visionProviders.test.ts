@@ -266,6 +266,24 @@ describe("credential replacement recovery", () => {
     expect(JSON.stringify(localStorage)).not.toContain("secret");
   });
 
+  it.each(["registry", "endpoint"])("keeps a failed %s removal visible for retry", async target => {
+    const custom = createCustomProvider("retry removal");
+    await saveProvider(custom, replacement);
+    const failure = target === "registry" ? failStorage("cym-reference-provider-profiles")
+      : vi.spyOn(Storage.prototype, "removeItem").mockImplementationOnce(() => { throw Error("locked"); });
+    try {
+      await expect(removeProviderCredential(custom, replacement)).rejects.toThrow(/retry/i);
+      expect(availableVisionProviders().some(item => item.id === custom)).toBe(true);
+      expect(JSON.stringify(localStorage)).not.toContain("new-secret");
+    } finally {
+      failure.mockRestore();
+    }
+    await removeProviderCredential(custom, replacement);
+    expect(availableVisionProviders().some(item => item.id === custom)).toBe(false);
+    expect(localStorage.getItem(active + "." + custom)).toBeNull();
+    expect(loadProvider(custom).apiKey).toBe("");
+  });
+
   it("removes pending credentials along with a custom profile", async () => {
     const custom = createCustomProvider();
     localStorage.setItem(active + "." + custom, JSON.stringify(previous));

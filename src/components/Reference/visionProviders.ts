@@ -100,12 +100,12 @@ export function updateCustomProvider(id: string, name: string) {
 
 export function removeCustomProvider(id: string) {
   if (!id.startsWith("custom-")) return;
-  pendingNames.delete(id);
   try {
-    persistNames(id);
+    // Remove the registry entry last so a failed deletion can be retried.
     localStorage.removeItem(activeKey + "." + id);
+    persistNames(id);
   } catch {
-    // Storage may be unavailable in private sessions.
+    throw Error("未能完整删除档案，请重试。Profile removal incomplete. Retry deletion.");
   }
   session.delete(id);
 }

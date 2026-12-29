@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../../store/appStore";
 import { canStoreEndpoint, isAstraConfig, isVisionConfigReady, isVisionProfileValid, sameVisionEndpoint, MAX_VISION_ENDPOINT_LENGTH, needsHttpOptIn, probeVision, type VisionConfig } from "./vision";
 import {
-  availableVisionProviders, createCustomProvider, removeProviderCredential,
+  availableVisionProviders, createCustomProvider,
   updateCustomProvider,
 } from "./visionProviders";
 import { VisionRequest } from "./visionRequest";
@@ -17,6 +17,7 @@ interface Props {
   providerId?: string;
   onProvider?: (id: string) => void;
   onSave?: () => Promise<void>;
+  onRemove?: () => Promise<void>;
 }
 
 export function VisionSettings({
@@ -28,6 +29,7 @@ export function VisionSettings({
   providerId,
   onProvider,
   onSave,
+  onRemove,
 }: Props) {
   const zh = useAppStore((state) => state.language === "zh");
   const [busy, setBusy] = useState(false);
@@ -131,14 +133,13 @@ export function VisionSettings({
     }
   }
   async function removeProfile() {
-    if (!providerId?.startsWith("custom-") || saving || !onProvider) return;
+    if (!providerId?.startsWith("custom-") || saving || !onRemove) return;
     cancelProbe();
     const id = ++epoch.current;
     setSaving(true);
     setFeedback(undefined);
     try {
-      await removeProviderCredential(providerId, config);
-      if (id === epoch.current) onProvider("custom");
+      await onRemove();
     } catch (error) {
       if (id === epoch.current)
         setFeedback({ kind: "error", text: error instanceof Error ? error.message : String(error) });
@@ -333,7 +334,7 @@ export function VisionSettings({
               onProvider(id);
             }}
           >{zh ? "新建 OpenAI 兼容配置" : "New OpenAI-compatible profile"}</button>
-          {providerId?.startsWith("custom-") && (
+          {onRemove && providerId?.startsWith("custom-") && (
             <button
               type="button"
               className="cym-btn"

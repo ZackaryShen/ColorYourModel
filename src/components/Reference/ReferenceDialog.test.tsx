@@ -3,10 +3,11 @@ import { act, render, fireEvent, screen, waitFor, within } from "@testing-librar
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ReferenceDialog } from "./ReferenceDialog";
 import { useAppStore } from "../../store/appStore";
-import { editProvider } from "./visionProviders";
+import { createCustomProvider, editProvider, rememberProvider } from "./visionProviders";
 import type { MeshData } from "../../types/mesh";
 
 const stubs = vi.hoisted(() => ({
+  realSettings: false,
   invoke: vi.fn(),
   analyze: vi.fn(),
   local: vi.fn(),
@@ -34,13 +35,20 @@ vi.mock("./vision", async (importOriginal) => ({
   wasVisionVerified: () => false,
   rememberVisionConfig: () => {},
 }));
-vi.mock("./VisionSettings", () => ({
-  VisionSettings: ({ onChange, onSave, onProvider }: any) => (<>
-    <button onClick={() => onChange({endpoint: "https://example.test/v1", model: "vision", apiKey: ""})}>test provider</button>
-    <button onClick={() => onProvider("openai")}>switch provider</button>
-    {onSave && <button onClick={() => void onSave()}>save profile</button>}
-  </>),
-}));
+vi.mock("./VisionSettings", async (original) => {
+  const { VisionSettings: Settings } = await original<typeof import("./VisionSettings")>();
+  return {
+    VisionSettings: (props: React.ComponentProps<typeof Settings>) => {
+      if (stubs.realSettings) return <Settings {...props} />;
+      const { onChange, onSave, onProvider } = props;
+      return <>
+        <button onClick={() => onChange({endpoint: "https://example.test/v1", model: "vision", apiKey: ""})}>test provider</button>
+        <button onClick={() => onProvider?.("openai")}>switch provider</button>
+        {onSave && <button onClick={() => void onSave()}>save profile</button>}
+      </>;
+    },
+  };
+});
 vi.mock("./whiteAtlas", () => ({
   whiteAtlas: (images: string[], groups: { id: string }[], _count: number, numbers = new Map()) => {
     // Only the visible region receives a badge in the real atlas.
@@ -119,6 +127,7 @@ function start(mode: "panda" | "semantic" = "panda") {
   return close;
 }
 beforeEach(() => {
+  stubs.realSettings = false;
   vi.clearAllMocks();
   localStorage.clear();
   editProvider("custom", { endpoint: "", model: "", apiKey: "" });
@@ -1101,3 +1110,65 @@ it("keeps the current profile's recovery action after a different profile finish
   expect(screen.getByText("Retry loading key")).toBeTruthy();
   expect(screen.queryByText("save profile")).toBeNull();
 });
+
+it.each(["Escape", "toggle", "reopen", "failure", "save", "other profile"])(
+  "tracks a pending profile write across %s",
+  async scenario => {
+    stubs.realSettings = true;
+    const id = createCustomProvider("Temporary gateway");
+    rememberProvider(id, { endpoint: "https://temporary.test/v1", model: "vision", apiKey: "fixture" });
+    let finish!: () => void;
+    stubs.invoke.mockImplementation(async cmd => {
+      if (cmd !== "save_vision_credential") throw Error(cmd);
+      return new Promise<void>((resolve, reject) => {
+        finish = () => scenario === "failure" ? reject(Error("Delete failed")) : resolve();
+      });
+    });
+    const open = () => render(<ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={vi.fn()} />);
+    const view = open();
+    fireEvent.change(view.container.querySelector("input[type=file]")!, {
+      target: { files: [new File(["image"], "ready.png", { type: "image/png" })] },
+    });
+    await screen.findByAltText("ready.png");
+    await waitFor(() => expect((screen.getByText("Suggest semantic regions") as HTMLButtonElement).disabled).toBe(false));
+    const panel = () => screen.getByRole("button", { name: /vision providers/i });
+    fireEvent.click(panel());
+    const action = await screen.findByRole("button", { name: scenario === "save" ? "Save configuration" : "Remove profile" });
+    await waitFor(() => expect(action.closest("fieldset")!.disabled).toBe(false));
+    fireEvent.click(action);
+    expect(finish).toBeTypeOf("function");
+    if (scenario === "other profile") {
+      view.unmount();
+      rememberProvider("astra", { providerType: "astra", endpoint: "", model: "second", apiKey: "" });
+      open();
+      fireEvent.click(panel());
+      await act(async () => finish());
+      expect((screen.getByLabelText("Provider profile") as HTMLSelectElement).value).toBe("astra");
+      expect((screen.getByLabelText("Astra model ID") as HTMLInputElement).value).toBe("second");
+      return;
+    }
+    if (scenario === "reopen" || scenario === "save") {
+      view.unmount();
+      open();
+    } else if (scenario === "toggle") fireEvent.click(panel());
+    else fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+    expect(screen.queryByLabelText("Provider profile")).toBeNull();
+    const suggest = screen.getByText("Set up vision provider") as HTMLButtonElement;
+    expect(suggest.disabled).toBe(true);
+    fireEvent.click(suggest);
+    expect(stubs.invoke).toHaveBeenCalledTimes(1);
+    fireEvent.click(panel());
+    expect(screen.getByLabelText("Provider profile").closest("fieldset")!.disabled).toBe(true);
+    await act(async () => finish());
+    if (scenario === "failure" || scenario === "save") {
+      if (scenario === "failure") expect(await screen.findByText("Delete failed")).toBeTruthy();
+      expect((screen.getByLabelText("Provider profile") as HTMLSelectElement).value).toBe(id);
+      expect(screen.getByLabelText("Provider profile").closest("fieldset")!.disabled).toBe(false);
+    } else {
+      expect((screen.getByLabelText("Provider profile") as HTMLSelectElement).value).toBe("custom");
+      expect((screen.getByLabelText(/API key/i) as HTMLInputElement).value).toBe("");
+      expect(screen.queryByRole("option", { name: "Temporary gateway" })).toBeNull();
+      expect(screen.queryByText(/temporary\.test/)).toBeNull();
+    }
+  },
+);
