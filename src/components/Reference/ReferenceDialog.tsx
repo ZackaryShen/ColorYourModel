@@ -120,6 +120,8 @@ type ManualWallPreview = NonNullable<Awaited<ReturnType<typeof prepareManualCavi
 // A credential write can outlive the settings panel and even the entire dialog.
 type ProviderWrite = { remove: boolean; result: Promise<void>; panel: symbol };
 const providerWrites = new Map<string, ProviderWrite>();
+// Preserve only the retry action across dialog lifetimes, never credential errors.
+const failedWrites = new Map<string, "save" | "remove">();
 
 export function ReferenceDialog({
   tab,
@@ -192,7 +194,12 @@ export function ReferenceDialog({
   const providerRevision = useRef(0);
   const [loadingProvider, setLoadingProvider] = useState(true);
   const [providerWrite, setProviderWrite] = useState(() => providerWrites.get(providerId));
-  const [writeError, setWriteError] = useState("");
+  const [writeFailure, setWriteFailure] = useState(() => failedWrites.get(providerId));
+  const writeError = writeFailure === "remove"
+    ? l("上次删除未完成。请核对档案并重试删除。", "Previous removal did not complete. Check the profile and retry removal.")
+    : writeFailure === "save"
+      ? l("上次保存未完成。请核对档案并再次保存。", "Previous save did not complete. Check the profile and save again.")
+      : "";
   const [reloadProvider, setReloadProvider] = useState(0);
   const [visionAction] = useState(() => new VisionRequest());
   const [providerConfig, setConfig] = useState<VisionConfig>(() => loadProvider(providerId)),
@@ -398,10 +405,15 @@ export function ReferenceDialog({
     const result = (remove
       ? removeProviderCredential(providerId, providerConfig)
       : saveProvider(providerId, providerConfig)
-    ).finally(() => providerWrites.delete(providerId));
+    ).then(() => {
+      failedWrites.delete(providerId);
+    }, error => {
+      failedWrites.set(providerId, remove ? "remove" : "save");
+      throw error;
+    }).finally(() => providerWrites.delete(providerId));
     const write = { remove, result, panel: panelSession.current };
     providerWrites.set(providerId, write);
-    setWriteError("");
+    setWriteFailure(undefined);
     setProviderWrite(write);
     return result;
   }
@@ -417,18 +429,19 @@ export function ReferenceDialog({
     }
     providerWrite.result.then(() => {
       if (!finish()) return;
+      setWriteFailure(undefined);
       if (providerWrite.remove) updateProvider("custom", loadProvider("custom"), true);
       else setProviderError("");
-    }, error => {
+    }, () => {
       if (finish() && providerWrite.panel !== panelSession.current)
-        setWriteError(error instanceof Error ? error.message : String(error));
+        setWriteFailure(failedWrites.get(providerId));
     });
     return () => { mounted = false; };
   }, [providerWrite]);
 
   function updateProvider(id: string, next: VisionConfig, keepPreview = false) {
     if (!keepPreview && !geometry.local) clearResult(true);
-    setWriteError("");
+    setWriteFailure(failedWrites.get(id));
     setProviderWrite(providerWrites.get(id));
     providerRevision.current++;
     if (providerId !== id) {
@@ -442,6 +455,7 @@ export function ReferenceDialog({
   }
   function closeProvider() {
     panelSession.current = Symbol();
+    setWriteFailure(failedWrites.get(providerId));
     setProviderOpen(false);
     providerButton.current?.focus();
   }
@@ -1415,11 +1429,12 @@ export function ReferenceDialog({
           aria-expanded={providerOpen} aria-controls="reference-provider-panel"
           onClick={() => providerOpen ? closeProvider() : setProviderOpen(true)}
           disabled={loading || saving || busy || !!wallLock}
-        >{l("⚙ 视觉服务", "⚙ Vision providers")}</button>
+        >{l("⚙ 视觉服务", "⚙ Vision providers")}{writeError && !providerWrite && !providerOpen && " ⚠"}</button>
         {providerOpen && (
           <section id="reference-provider-panel" className="reference-provider-panel"
             ref={providerPanel} tabIndex={-1} role="region"
             aria-labelledby="reference-provider-heading">
+            {writeError && !providerWrite && <small role="alert">{writeError}</small>}
             <VisionSettings
               key={providerId}
               providerId={providerId}
@@ -1436,7 +1451,6 @@ export function ReferenceDialog({
               disabled={!!providerWrite || loadingProvider || loading || busy || saving || !!wallLock}
             />
             {providerWrite && <ReferenceProgress label={l("正在更新视觉服务配置…", "Updating provider configuration…")} />}
-            {writeError && <small role="alert">{writeError}</small>}
             {loadingProvider && !providerWrite && <ReferenceProgress label={l("正在读取视觉服务配置…", "Reading provider configuration…")} />}
             {providerError && <>
               <small role="alert">{providerError}</small>

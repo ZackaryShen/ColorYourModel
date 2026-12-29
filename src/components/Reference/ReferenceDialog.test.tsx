@@ -1161,7 +1161,7 @@ it.each(["Escape", "toggle", "reopen", "failure", "save", "other profile"])(
     expect(screen.getByLabelText("Provider profile").closest("fieldset")!.disabled).toBe(true);
     await act(async () => finish());
     if (scenario === "failure" || scenario === "save") {
-      if (scenario === "failure") expect(await screen.findByText("Delete failed")).toBeTruthy();
+      if (scenario === "failure") expect(await screen.findByText(/previous removal did not complete/i)).toBeTruthy();
       expect((screen.getByLabelText("Provider profile") as HTMLSelectElement).value).toBe(id);
       expect(screen.getByLabelText("Provider profile").closest("fieldset")!.disabled).toBe(false);
     } else {
@@ -1172,3 +1172,49 @@ it.each(["Escape", "toggle", "reopen", "failure", "save", "other profile"])(
     }
   },
 );
+
+it.each(["save", "remove"])("reports a late %s failure only on the affected profile until retry succeeds", async action => {
+  stubs.realSettings = true;
+  const id = createCustomProvider("Retry gateway");
+  rememberProvider(id, { endpoint: "https://retry.test/v1", model: "vision", apiKey: "fixture" });
+  let fail!: () => void;
+  stubs.invoke.mockImplementationOnce(() => new Promise<void>((_, reject) => {
+    fail = () => reject(Error("sensitive diagnostic"));
+  }));
+  const open = () => {
+    const view = render(<ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /vision providers/i }));
+    return view;
+  };
+  const button = () => screen.getByRole("button", { name: action === "save" ? "Save configuration" : "Remove profile" });
+  const message = action === "save" ? /previous save did not complete/i : /previous removal did not complete/i;
+  const view = open();
+  await waitFor(() => expect(button().closest("fieldset")!.disabled).toBe(false));
+  fireEvent.click(button());
+  view.unmount();
+  await act(async () => fail());
+  const next = open();
+  expect(await screen.findByText(message)).toBeTruthy();
+  expect(screen.queryByText(/sensitive diagnostic/)).toBeNull();
+  const select = () => screen.getByLabelText("Provider profile") as HTMLSelectElement;
+  await waitFor(() => expect(select().closest("fieldset")!.disabled).toBe(false));
+  fireEvent.change(select(), { target: { value: "astra" } });
+  expect(screen.queryByText(message)).toBeNull();
+  await waitFor(() => expect(select().closest("fieldset")!.disabled).toBe(false));
+  fireEvent.change(select(), { target: { value: id } });
+  expect(await screen.findByText(message)).toBeTruthy();
+  await waitFor(() => expect(button().closest("fieldset")!.disabled).toBe(false));
+  let complete!: () => void;
+  stubs.invoke.mockImplementationOnce(() => new Promise<void>(resolve => { complete = resolve; }));
+  fireEvent.click(button());
+  fireEvent.click(screen.getByRole("button", { name: /vision providers/i }));
+  await act(async () => complete());
+  fireEvent.click(screen.getByRole("button", { name: /vision providers/i }));
+  await waitFor(() => expect(select().closest("fieldset")!.disabled).toBe(false));
+  expect(screen.queryByText(message)).toBeNull();
+  expect(select().value).toBe(action === "save" ? id : "custom");
+  next.unmount();
+  open();
+  await waitFor(() => expect(select().closest("fieldset")!.disabled).toBe(false));
+  expect(screen.queryByText(message)).toBeNull();
+});
