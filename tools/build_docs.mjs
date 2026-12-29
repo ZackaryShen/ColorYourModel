@@ -425,6 +425,8 @@ for (const entry of readdirSync(ROOT)) {
     console.log(`pruned stale archive: ${entry}`);
   }
 }
+// This hand-authored bilingual design has no generated Markdown twin.
+const standaloneDesign = "docs/superpowers/specs/2026-12-04-reference-guided-segmentation-design.html";
 const walkHtml = (dir) => {
   for (const entry of readdirSync(dir)) {
     const full = join(dir, entry);
@@ -433,7 +435,7 @@ const walkHtml = (dir) => {
       walkHtml(full);
     } else if (entry.endsWith(".html")) {
       const rel = relative(ROOT, full).split(sep).join("/");
-      if (!generated.has(rel)) {
+      if (rel !== standaloneDesign && !generated.has(rel)) {
         rmSync(full);
         console.log(`pruned stale archive: ${rel}`);
       }

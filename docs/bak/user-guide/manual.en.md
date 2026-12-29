@@ -245,6 +245,18 @@ These work today, but know their edges — not bugs, just the honest water level
 | 👁 MultiView detection | A second-opinion channel (12-view projection consensus) | Pair with planar seeds; weak alone |
 | 🐞 Debug log (`Ctrl+Shift+L`) | Diagnostics: shows the frontend log ring | Attach a screenshot when filing bugs |
 
+### Reference-guided regions (experimental)
+
+Enable **Preferences → Experimental features → Reference-guided regions**. Import a mesh, show all regions, then choose **◉** in the left toolbar. In **Semantic regions**, choose a workflow.
+
+- **Local preview**. Use **Segment mesh locally** to get geometric proposals. Rotate the model and click to adjust the selection. This step needs no photos or provider account.
+- **Recognition without photos**. After the local preview, select **Identify mesh parts with AI**. The provider receives model and detail renders, region IDs, normalized dimensions, shared edges, support sections and connectivity cues. This action may make up to three model requests. It sends neither source mesh files nor reference photos.
+- **Reference photos**. Add one to five images. Start with a clear primary view and label other views as needed. Analysis sends reference images and model views to the selected service. Panda eye patches have a separate mode with editable positions and contours.
+
+Open **⚙ Vision providers** at the top right. Astra uses a signed-in local Codex CLI. You can specify the full path to a trusted executable. OpenAI-compatible services must accept images in Chat Completions. Anthropic uses its own Messages protocol. Enter an API base URL and a vision model ID available to your account. Verify with the colour test, then select **Save configuration**. macOS Keychain and Windows Credential Manager can store keys. Clear the key and save to remove it.
+
+**Review before confirming**. Named regions can cross component boundaries. Check hidden surfaces from other angles and opt into splits and merges separately. Stopping discards late replies. The provider may still process requests it has already received. Use trusted images, executables and services. Keep confidential work in the local geometry step.
+
 ### Known limitations (v0.1.1)
 
 - **Repeated passes within one stroke darken the colour**: the same face gets mixed multiple times inside a stroke. Slow down, or use fill/smart brush to avoid it.
