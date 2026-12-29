@@ -488,8 +488,8 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
   }).join("+");
   return <>
     <strong>{zh ? "白模多视角识别" : "Multi-view mesh review"}</strong>
-    <small>{zh ? `已请求 ${review.calls} 次，拆分默认关闭。名称一致仍需核对边界。` :
-      `${review.calls} requests. Splits are off by default. Check boundaries even when names agree.`}</small>
+    <small>{zh ? `已分析 ${review.calls} 轮，拆分默认关闭。名称一致仍需核对边界。` :
+      `Analysis rounds completed · ${review.calls}. Splits are off by default. Check boundaries even when names agree.`}</small>
     <small>{zh ? `多轮同名 ${confirmed} 区，${categories ? `仅类别一致 ${categories} 区，` : ""}${contacts ? `网格佐证 ${contacts} 区，` : ""}其余 ${rows.length-confirmed-categories-contacts} 区待核对。未选名称的区域保留编号。`
       : `${confirmed} names agree, ${categories ? `${categories} categories agree, ` : ""}${contacts ? `${contacts} supported by geometry, ` : ""}${rows.length-confirmed-categories-contacts} need review. Unnamed regions keep their IDs.`}</small>
     <small aria-live="polite">{zh ? `有名称的分区已选 ${r.chosenNamedCount} / ${r.namedCount}`
