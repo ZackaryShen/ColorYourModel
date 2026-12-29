@@ -255,7 +255,7 @@ Enable **Preferences → Experimental features → Reference-guided regions**. I
 
 Open **⚙ Vision providers** at the top right. Astra uses a signed-in local Codex CLI. You can specify the full path to a trusted executable. OpenAI-compatible services must accept images in Chat Completions. Anthropic uses its own Messages protocol. Enter an API base URL and a vision model ID available to your account. Verify with the colour test, then select **Save configuration**. macOS Keychain and Windows Credential Manager can store keys. Clear the key and save to remove it.
 
-**Review before confirming**. Named regions can cross component boundaries. Check hidden surfaces from other angles and opt into splits and merges separately. Stopping discards late replies. The provider may still process requests it has already received. Use trusted images, executables and services. Keep confidential work in the local geometry step.
+**Review before confirming**. Named regions can cross component boundaries. Check the named selection count and use **Select remaining named regions** if desired. Already selected unnamed regions stay selected. Check hidden surfaces from other angles and opt into splits and merges separately. Stopping discards late replies. The provider may still process requests it has already received. Use trusted images, executables and services. Keep confidential work in the local geometry step.
 
 ### Known limitations (v0.1.1)
 

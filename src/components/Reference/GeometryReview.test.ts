@@ -364,3 +364,94 @@ it.each(["shoe","wrist"] as const)("keeps %s names manual and restores the origi
   expect(screen.getByRole("status").textContent).toBe("原混区");
   expect((screen.getByLabelText("分区名称 20") as HTMLSelectElement).value).toBe("");
 });
+
+function NamedSelection({zh=false, disabled=false}: {zh?: boolean; disabled?: boolean}) {
+  const r = useGeometryReview([], undefined, zh);
+  useEffect(() => {
+    const groups = Array.from({length:133}, (_, i) => ({
+      id:String(i), name:"ID "+i, source:null, faceIndices:[2*i, 2*i+1],
+    }));
+    const children = ["left","right"].map((id,i) => ({id, name:id, source:null, faceIndices:[206+i]}));
+    const names = new Map<string,WhiteName>();
+    for (const [n,id] of ["0","1","100","101","102","103","left","right"].entries()) {
+      names.set(id, {number:n+1, choices:["shell"], suggested:"shell"});
+    }
+    names.set("101",{number:4,choices:["arm","leg"],poseConflict:true});
+    names.set("102",{number:5,choices:["leg"],poseSuggestion:"leg"});
+    r.showLocal({groups,pending:groups.length,split:0});
+    r.showWhite({names, cuts:[{parent:"103",children}], merges:[{name:"shell",members:["0","1"]}],
+      guides:[],detailIds:[],calls:2});
+  }, []);
+  return createElement("div",null,
+    createElement(GeometryReview,{review:r,zh,disabled,onPickStart:()=>{},items:[],onClassify:()=>{},references:[]}),
+    createElement("output",null,JSON.stringify(r.selected?.map(g=>[g.name,g.faceIndices]))));
+}
+
+it("adds only currently named regions across the first 100, keeping manual names and unnamed selections", () => {
+  const {rerender}=render(createElement(NamedSelection,{zh:true,disabled:true}));
+  const selected=()=>JSON.parse(screen.getByRole("status").textContent!) as [string,number[]][];
+  const add=()=>screen.getByText("补选有名称的分区");
+  expect(screen.getByText("有名称的分区已选 2 / 4")).toBeTruthy();
+  expect(add().matches(":disabled")).toBe(true);
+  expect(selected()).toHaveLength(100);
+  rerender(createElement(NamedSelection,{zh:true}));
+  const input=screen.getByLabelText("自填分区名称 4");
+  fireEvent.change(input,{target:{value:"自填手臂"}});
+  fireEvent.keyDown(input,{key:"Enter"});
+  expect(screen.getByText("有名称的分区已选 2 / 5")).toBeTruthy();
+  expect(selected()).toHaveLength(100);
+  fireEvent.click(add());
+  expect(screen.getByText("有名称的分区已选 5 / 5")).toBeTruthy();
+  expect(screen.queryByText("补选有名称的分区")).toBeNull();
+  expect(selected()).toHaveLength(103);
+  expect(selected()).toContainEqual(["ID 99",[198,199]]);
+  expect(selected().slice(-3)).toEqual([["shell",[200,201]],["自填手臂",[202,203]],["shell",[206,207]]]);
+  expect((screen.getByLabelText("分区名称 5") as HTMLSelectElement).value).toBe("");
+  expect(screen.queryByLabelText("分区名称 7")).toBeNull();
+  fireEvent.click(screen.getByLabelText("分区名称 3").closest("label")!.querySelector("input")!);
+  expect(screen.getByText("有名称的分区已选 4 / 5")).toBeTruthy();
+  expect(selected()).toHaveLength(102);
+  fireEvent.change(screen.getByLabelText("分区名称 3"),{target:{value:""}});
+  expect(screen.getByText("有名称的分区已选 4 / 4")).toBeTruthy();
+  expect(screen.queryByText("补选有名称的分区")).toBeNull();
+});
+
+it("does not re-enable a dormant merge when adding named rows and follows only active split children", () => {
+  render(createElement(NamedSelection));
+  const merge=screen.getByRole("checkbox",{name:/Merge shell/}) as HTMLInputElement;
+  const split=screen.getByRole("checkbox",{name:/Preview and use OpenSCAD split/});
+  fireEvent.click(merge);
+  expect(merge.checked).toBe(true);
+  fireEvent.click(screen.getByLabelText("Region name 1").closest("label")!.querySelector("input")!);
+  expect(merge.disabled).toBe(true);
+  fireEvent.click(split);
+  expect(screen.getByText("1 / 5 named regions selected")).toBeTruthy();
+  fireEvent.click(screen.getByText("Select remaining named regions"));
+  expect(screen.getByText("5 / 5 named regions selected")).toBeTruthy();
+  expect(merge.disabled).toBe(false);
+  expect(merge.checked).toBe(false);
+  const selected=JSON.parse(screen.getByRole("status").textContent!);
+  expect(selected.slice(-2)).toEqual([["shell",[206]],["shell",[207]]]);
+  expect(selected.slice(0,2)).toEqual([["shell",[0,1]],["shell",[2,3]]]);
+  fireEvent.click(split);
+  expect(screen.getByText("3 / 4 named regions selected")).toBeTruthy();
+});
+
+it("starts with zero named selections when all rows are cleared and preserves an active user merge", () => {
+  render(createElement(NamedSelection));
+  const all=screen.getByRole("checkbox",{name:/Select all geometry regions/}) as HTMLInputElement;
+  fireEvent.click(all);
+  fireEvent.click(all);
+  expect(screen.getByText("0 / 4 named regions selected")).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toBe("[]");
+  fireEvent.click(screen.getByText("Select remaining named regions"));
+  const merge=screen.getByRole("checkbox",{name:/Merge shell/}) as HTMLInputElement;
+  fireEvent.click(merge);
+  fireEvent.click(screen.getByLabelText("Region name 3").closest("label")!.querySelector("input")!);
+  fireEvent.click(screen.getByText("Select remaining named regions"));
+  expect(merge.checked).toBe(true);
+  expect(screen.getByText("4 / 4 named regions selected")).toBeTruthy();
+  expect(JSON.parse(screen.getByRole("status").textContent!)).toEqual([
+    ["shell",[0,1,2,3]],["shell",[200,201]],["shell",[206,207]],
+  ]);
+});

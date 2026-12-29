@@ -126,6 +126,24 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
       return next;
     });
   }
+  const named = white ? groups.filter(g => names.has(g.id) || manualNames.has(g.id)) : [];
+  const missing = new Set(named.filter(g => !chosen.has(g.id)).map(g => g.id));
+  function selectNamed() {
+    if (!white || !missing.size) return;
+    // Restoring an excluded member must not reactivate a disabled merge.
+    setJoins(previous => {
+      const next = new Set(previous);
+      for (const {members} of white.merges) {
+        if (members.some(id => missing.has(id))) next.delete(members[0]);
+      }
+      return next;
+    });
+    setOverrides(previous => {
+      const next = new Map(previous);
+      for (const id of missing) next.set(id,true);
+      return next;
+    });
+  }
   function setPending(value: boolean) {
     setIncludePending(value);
     const next = new Map(overrides);
@@ -190,6 +208,7 @@ export function useGeometryReview(items: SemanticCandidate[], ranges: Range[] | 
   }
   return { local, showLocal, white, showWhite, clearWhite, names, setNames, cuts, toggleCut, limit, more: () => setLimit(n => n+PAGE), pristine: enabled && !overrides.size && !classification && !includePending, groups, selected, joins, setJoins, canJoin, chosen, toggle, preview, enabled, setEnabled, setLabels, reset,
     manualNames, manuallyNameable, setManualName,
+    namedCount: named.length, chosenNamedCount: named.length - missing.size, selectNamed,
     remaining, setPending, picking, setPicking, pick, eligible, classes, conflicts, classification, approved, setApproved,
     choices, setChoices,
     setClassification(next: Classification) {
@@ -473,6 +492,11 @@ function WhitePanel({r,zh}: {r: Review; zh: boolean}) {
       `${review.calls} requests. Splits are off by default. Check boundaries even when names agree.`}</small>
     <small>{zh ? `多轮同名 ${confirmed} 区，${categories ? `仅类别一致 ${categories} 区，` : ""}${contacts ? `网格佐证 ${contacts} 区，` : ""}其余 ${rows.length-confirmed-categories-contacts} 区待核对。未选名称的区域保留编号。`
       : `${confirmed} names agree, ${categories ? `${categories} categories agree, ` : ""}${contacts ? `${contacts} supported by geometry, ` : ""}${rows.length-confirmed-categories-contacts} need review. Unnamed regions keep their IDs.`}</small>
+    <small aria-live="polite">{zh ? `有名称的分区已选 ${r.chosenNamedCount} / ${r.namedCount}`
+      : `${r.chosenNamedCount} / ${r.namedCount} named regions selected`}</small>
+    {r.chosenNamedCount < r.namedCount && <button type="button" className="cym-btn" onClick={r.selectNamed}>
+      {zh ? "补选有名称的分区" : "Select remaining named regions"}
+    </button>}
     {!!review.articulationPostures?.length && <details>
       <summary>{zh ? "姿态与接触实测" : "Measured pose and contacts"}</summary>
       {review.articulationPostures.map(({kind,members})=>{
