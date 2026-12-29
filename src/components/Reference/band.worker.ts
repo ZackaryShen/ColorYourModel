@@ -12,7 +12,6 @@ import { type WheelPrior, type PhotoBand, inspectWheelPhotos, type tireBandFromP
   fitWheelPrior, pairedWheels, tireBandsFromGeometry, tireRimFacesFromGeometry } from "./referenceTires";
 import { motorcycleSurfaces, type BodyFit } from "./motorcycleSurfaces";
 import type { MeshData } from "../../types/mesh";
-import { createOpenSCAD } from "openscad-wasm";
 import {
   bandFaces,
   bandTemplate,
@@ -57,8 +56,13 @@ export type TireResult = NonNullable<ReturnType<typeof tireBandFromPhotos>> & {
 export type WheelResult = { tire: TireResult | null; prior: WheelPrior[] | null; bodyFit?: BodyFit };
 
 // Each render consumes its OpenSCAD instance.
+async function newRenderer() {
+  const { createOpenSCAD } = await import("openscad-wasm");
+  return createOpenSCAD({ print: () => {}, printErr: () => {} });
+}
+
 async function render(source: string) {
-  const scad = await createOpenSCAD({ print: () => {}, printErr: () => {} });
+  const scad = await newRenderer();
   return scad.renderToStl(source);
 }
 
@@ -139,7 +143,7 @@ self.onmessage = async ({ data: job }: MessageEvent<{mode:"figure-envelope"} | T
   }
   try {
     const { mesh } = job;
-    const scad = await createOpenSCAD({ print: () => {}, printErr: () => {} });
+    const scad = await newRenderer();
     if (job.mode === "reference") {
       self.postMessage({ band: await findReferenceRimBand(mesh, job.images, scad.renderToStl) });
       return;

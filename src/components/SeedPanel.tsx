@@ -1,3 +1,4 @@
+import { listen } from "@tauri-apps/api/event";
 import { listenViewportKeydown } from "../utils/viewportKeyboard";
 import { isCurrentTabResult } from "../utils/tabCommand";
 import { useEffect, useRef, useState } from "react";
@@ -241,9 +242,8 @@ export function SeedPanel() {
     let cancelled = false;
     (async () => {
       try {
-        const { listen } = await import("@tauri-apps/api/event");
-        if (cancelled) return;
         const h = await listen<FuseDebugPayload>("fuse-debug", (e) => {
+          if (cancelled) return;
           const p = e.payload;
           // Iteration 82: ship the structured breakdown into the in-app
           // debug-log ring buffer (renders in the purple DebugLogViewer
@@ -268,7 +268,8 @@ export function SeedPanel() {
           (window as unknown as { __lastFuseDebug?: FuseDebugPayload }).__lastFuseDebug =
             p;
         });
-        unlisten = h;
+        if (cancelled) h();
+        else unlisten = h;
       } catch {
         /* non-Tauri context (unit tests): ignore */
       }

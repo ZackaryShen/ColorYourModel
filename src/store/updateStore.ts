@@ -1,3 +1,4 @@
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { create, type StateCreator } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import { invoke } from "@tauri-apps/api/core";
@@ -264,12 +265,8 @@ const createUpdateStore: StateCreator<UpdateStore, [], []> = (set, get) => {
       if (get().phase !== "ready") return;
       set({ phase: "installing" });
       invoke("install_update")
-        .then(() => import("@tauri-apps/api/window"))
-        .then(({ getCurrentWindow }) => getCurrentWindow().destroy())
+        .then(() => getCurrentWindow().destroy())
         .catch((e) => {
-          // Destroy already ran if install succeeded but the dynamic import
-          // failed (impossible in practice); a launcher failure leaves the
-          // app alive with an explanatory error instead of a dead window.
           log.error("update", "install_update failed", { error: String(e) });
           set({ phase: "error", errorFrom: "install", errorReason: String(e) });
         });

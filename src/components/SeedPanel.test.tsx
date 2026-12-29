@@ -39,6 +39,17 @@ const { mockInvoke, calls } = vi.hoisted(() => {
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mockInvoke }));
 
+const mockListen = vi.hoisted(() => vi.fn(async () => () => {}));
+vi.mock("@tauri-apps/api/event", () => ({ listen: mockListen }));
+
+it("releases fuse-debug if unmounted before Tauri finishes subscribing", async () => {
+  const unlisten = vi.fn();
+  mockListen.mockResolvedValueOnce(unlisten);
+  const { unmount } = render(<SeedPanel />);
+  unmount();
+  await waitFor(() => expect(unlisten).toHaveBeenCalledTimes(1));
+});
+
 const resetStore = () => {
   useAppStore.setState({
     activeTool: "seed",

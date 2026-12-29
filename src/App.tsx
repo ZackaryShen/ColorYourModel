@@ -1,11 +1,8 @@
 import { TabBar } from "./components/TabBar";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { ProjectionDialog } from "./components/Projection/ProjectionDialog";
-import { ReferenceDialog } from "./components/Reference/ReferenceDialog";
-import { BandDialog } from "./components/Reference/BandDialog";
-import type { MeshData } from "./types/mesh";
-import { projectionViewAxes, Viewport } from "./components/Viewport/Viewport";
+import { useModelDialog } from "./useModelDialog";
+import { Viewport } from "./components/Viewport/Viewport";
 import { Toolbar } from "./components/Toolbar/Toolbar";
 import { ColorPanel } from "./components/ColorPanel/ColorPanel";
 import { SegmentsPanel } from "./components/SegmentsPanel/SegmentsPanel";
@@ -44,27 +41,7 @@ function App() {
     useImportStl(textureImport.open);
   const { dragOver } = useDropImport(importFromPath);
   const [confirmExit, setConfirmExit] = useState(false);
-  const [projection, setProjection] = useState<{
-    kind: "projection" | "reference" | "band";
-    tab: number;
-    mesh: MeshData;
-    axes: ReturnType<typeof projectionViewAxes>;
-  } | null>(null);
-  const projectionOpen = useRef(false);
-  const projectionApplying = useRef(false);
-  const openModelDialog = (kind: "projection" | "reference" | "band") => {
-    const state = useAppStore.getState();
-    if (!state.activeTabId || !state.meshData || state.isLoading || state.importBusy ||
-        state.saveBusy || state.pendingImportPath || state.pendingCloseTabId != null) return;
-    projectionOpen.current = true;
-    useAppStore.setState({ importBusy: true });
-    setProjection({ kind, tab: state.activeTabId, mesh: state.meshData, axes: projectionViewAxes() });
-  };
-  const closeProjection = () => {
-    projectionOpen.current = false;
-    setProjection(null);
-    useAppStore.setState({ importBusy: false });
-  };
+  const { projection, projectionOpen, projectionApplying, openModelDialog, closeProjection } = useModelDialog();
   const [prefsOpen, setPrefsOpen] = useState(false);
   const t = useT();
 
@@ -167,9 +144,10 @@ function App() {
       {pendingReplacePath && (
         <DropReplaceDialog onCancel={cancelReplace} onConfirm={confirmReplace} />
       )}
-      {projection?.kind === "projection" && <ProjectionDialog {...projection} onClose={closeProjection} applying={projectionApplying} />}
-      {projection?.kind === "reference" && <ReferenceDialog {...projection} onClose={closeProjection} applying={projectionApplying} />}
-      {projection?.kind === "band" && <BandDialog {...projection} onClose={closeProjection} applying={projectionApplying} />}
+      {projection && (
+        <projection.Dialog tab={projection.tab} mesh={projection.mesh} axes={projection.axes}
+          onClose={closeProjection} applying={projectionApplying} />
+      )}
       {textureImport.session && (
         <TexturePreviewDialog
           session={textureImport.session}
