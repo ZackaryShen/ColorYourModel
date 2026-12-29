@@ -79,6 +79,7 @@ import {
 } from "./referencePlacement";
 import { circle, inside, isSimple, type Point } from "./referenceGeometry";
 import "../Projection/projection.css";
+import { VisionRequest } from "./visionRequest";
 import "./reference.css";
 
 function isMotorcycle({ subject, category }: Pick<SemanticAnalysis, "subject" | "category">) {
@@ -184,11 +185,16 @@ export function ReferenceDialog({
   const providerButton = useRef<HTMLButtonElement>(null);
   const providerPanel = useRef<HTMLElement>(null);
   const providerRevision = useRef(0);
-  const [config, setConfig] = useState<VisionConfig>(() => loadProvider(providerId)),
-    [verified, setVerified] = useState(() => wasVisionVerified(config));
-  const providerEndpointReady = isVisionConfigReady(config);
-  const needsHttpPermission = config.providerType !== "astra" && needsHttpOptIn(config.endpoint) && !config.allowPlainHttp;
-  const providerConfigured = providerEndpointReady && !needsHttpPermission;
+  const [loadingProvider, setLoadingProvider] = useState(true);
+  const [reloadProvider, setReloadProvider] = useState(0);
+  const [visionAction] = useState(() => new VisionRequest());
+  const [providerConfig, setConfig] = useState<VisionConfig>(() => loadProvider(providerId)),
+    [verified, setVerified] = useState(() => wasVisionVerified(providerConfig));
+  const providerEndpointReady = isVisionConfigReady(providerConfig);
+  const destination = providerConfig.providerType === "astra"
+    ? "Astra · Codex CLI (" + providerConfig.model + ")" : providerConfig.endpoint;
+  const needsHttpPermission = providerConfig.providerType !== "astra" && needsHttpOptIn(providerConfig.endpoint) && !providerConfig.allowPlainHttp;
+  const providerConfigured = providerEndpointReady && !needsHttpPermission && !loadingProvider;
   const [edgePick, setEdgePick] = useState(false);
   const [busy, setBusy] = useState(false),
     [saving, setSaving] = useState(false),
@@ -205,7 +211,7 @@ export function ReferenceDialog({
   const semanticChosen = semanticItems.find(item => item.id === semanticActive);
   const partitioned = useMemo(() => partitionSemanticCandidates(semanticItems), [semanticItems]);
   const viewHistory = useMemo<ViewHistory>(() => new Map(),
-    [tab, mesh, bound, language, config.model, config.endpoint]);
+    [tab, mesh, bound, language, providerConfig.model, providerConfig.endpoint, providerId]);
   const geometry = useGeometryReview(partitioned, bound?.authoredAssembly, language === "zh");
   const showPhotoTools = !geometry.local || !!source;
   const [rimFit, setRimFit] = useState<{
@@ -273,7 +279,7 @@ export function ReferenceDialog({
       live.current = false;
       binding = false;
       serial.current++;
-      void invoke("cancel_reference_vision").catch(() => undefined);
+      visionAction.stop();
       el.close();
     };
   }, [tab, mesh]);
@@ -287,6 +293,7 @@ export function ReferenceDialog({
   useEffect(() => {
     let mounted = true;
     const revision = providerRevision.current;
+    setLoadingProvider(true);
     setProviderError("");
     const current = loadProvider(providerId);
     restoreSavedProvider(providerId, current)
@@ -299,11 +306,15 @@ export function ReferenceDialog({
       .catch((error) => {
         if (mounted && revision === providerRevision.current)
           setProviderError(String(error));
+      })
+      .finally(() => {
+        if (mounted) setLoadingProvider(false);
       });
     return () => { mounted = false; };
-  }, [providerId]);
+  }, [providerId, reloadProvider]);
 
   function clearResult(keepManualWall = false) {
+    visionAction.stop();
     serial.current++;
     preserveOnStop.current = false;
     setItems([]);
@@ -376,7 +387,10 @@ export function ReferenceDialog({
   function updateProvider(id: string, next: VisionConfig) {
     if (!geometry.local) clearResult(true);
     providerRevision.current++;
-    setProviderError("");
+    if (providerId !== id) {
+      setLoadingProvider(true);
+      setProviderError("");
+    }
     editProvider(id, next);
     setProviderId(id);
     setConfig(next);
@@ -433,6 +447,7 @@ export function ReferenceDialog({
     cancelWallLock();
   }
   async function inspectMesh() {
+    if (visionAction.running) return;
     const local = geometry.local;
     const scene = viewport.current;
     if (!bound || !local || !scene || !providerConfigured || busy || saving || loading || applying.current) return;
@@ -452,6 +467,7 @@ export function ReferenceDialog({
       verify: l("正在核对肢体连接与支撑…", "Checking limb connections and supports…"),
     };
     setAnalysisStatus(steps.initial);
+    const config = visionAction.start(providerConfig);
     try {
       await afterPaint();
       const result = await analyzeWhiteMesh(local.groups,bound.mesh.faceCount,{
@@ -487,6 +503,7 @@ export function ReferenceDialog({
     } catch (e) {
       if (current()) setError(l("已保留原分区。","Original regions kept. ")+String(e));
     } finally {
+      visionAction.finish(config);
       if (current()) {
         preserveOnStop.current = false;
         setVisionStartedAt(undefined);
@@ -531,6 +548,7 @@ export function ReferenceDialog({
     }
   }
   async function analyze(ai: boolean, strategy: "replace" | "append" | "relief" | "structure" | "figure" = "replace") {
+    if (visionAction.running) return;
     if (
       !source ||
       (ai && !providerConfigured) ||
@@ -559,6 +577,7 @@ export function ReferenceDialog({
     const startedAt = performance.now();
     if (ai) setVisionStartedAt(startedAt);
     setAnalysisStatus(l("正在准备白模视图…", "Preparing the model view…"));
+    const config = ai ? visionAction.start(providerConfig) : providerConfig;
     try {
       await afterPaint();
       if (request !== serial.current) return;
@@ -1001,6 +1020,7 @@ export function ReferenceDialog({
             : message);
       }
     } finally {
+      visionAction.finish(config);
       if (request === serial.current) {
         preserveOnStop.current = false;
         setBusy(false);
@@ -1008,6 +1028,7 @@ export function ReferenceDialog({
     }
   }
   async function classifyGeometry() {
+    if (visionAction.running) return;
     if (busy || saving || !viewport.current || !bound || !geometry.eligible.length) return;
     if (!providerConfigured) { setProviderOpen(true); return; }
     const request = ++serial.current;
@@ -1021,6 +1042,7 @@ export function ReferenceDialog({
     geometry.setPicking(false);
     setVisionStartedAt(performance.now());
     setAnalysisStatus(l("正在为可见几何区编号…", "Numbering visible geometry regions…"));
+    const config = visionAction.start(providerConfig);
     try {
       await afterPaint();
       if (!current()) return;
@@ -1083,6 +1105,7 @@ export function ReferenceDialog({
     } catch (err) {
       if (current()) setError(l("归类失败，已保留原分区。", "Grouping failed. Kept the current regions. ") + String(err));
     } finally {
+      visionAction.finish(config);
       if (current()) {
         preserveOnStop.current = false;
         setVisionStartedAt(undefined);
@@ -1358,14 +1381,26 @@ export function ReferenceDialog({
               onProvider={(id) => {
                 updateProvider(id, loadProvider(id));
               }}
-              config={config}
+              config={providerConfig}
               verified={verified}
               onVerify={setVerified}
-              onSave={() => saveProvider(providerId, config)}
+              onSave={loadingProvider || (providerError && !providerConfig.apiKey) ? undefined
+                : async () => {
+                  const revision = providerRevision.current;
+                  await saveProvider(providerId, providerConfig);
+                  if (live.current && revision === providerRevision.current) setProviderError("");
+                }}
               onChange={(next) => updateProvider(providerId, next)}
-              disabled={loading || busy || saving || !!wallLock}
+              disabled={loadingProvider || loading || busy || saving || !!wallLock}
             />
-            {providerError && <small role="alert">{providerError}</small>}
+            {loadingProvider && <ReferenceProgress label={l("正在读取视觉服务配置…", "Reading provider configuration…")} />}
+            {providerError && <>
+              <small role="alert">{providerError}</small>
+              <button type="button" className="cym-btn" disabled={loadingProvider || !!providerConfig.apiKey}
+                onClick={() => setReloadProvider(value => value + 1)}>
+                {l("重新读取密钥", "Retry loading key")}
+              </button>
+            </>}
           </section>
         )}
       </header>
@@ -1520,7 +1555,7 @@ export function ReferenceDialog({
             {providerConfigured && <small style={{overflowWrap:"anywhere"}}>
               {l("发送白模与局部视图、编号、相对尺寸、共边、支撑截面、人物连接路径和局部折角。不发送参考图或网格文件。最多请求 3 次。服务地址 ",
                 "Sends renders, IDs, normalized bounds, seams, support sections, possible limb connections and local bend angles. No photos or mesh files. Up to 3 requests to ")}
-              {config.endpoint}
+              {destination}
             </small>}
           </>}
           <ReferenceImages
@@ -1561,7 +1596,7 @@ export function ReferenceDialog({
             <small>
               {needsHttpPermission
                 ? l("当前端点是 HTTP，请在视觉服务中勾选「允许此端点使用 HTTP」。", "Enable HTTP for this endpoint in Vision providers.")
-                : l("AI 分析会将参考图和白模视图发送至", "AI analysis sends the images and model view to") + " " + config.endpoint}
+                : l("AI 分析会将参考图和白模视图发送至", "AI analysis sends the images and model view to") + " " + destination}
             </small>
           )}
           {showPhotoTools && <button
@@ -1648,7 +1683,7 @@ export function ReferenceDialog({
               />
               {visionStartedAt !== undefined && (
                 <button type="button" className="cym-btn" onClick={() => {
-                  void invoke("cancel_reference_vision").catch(() => undefined);
+                  visionAction.stop();
                   if (preserveOnStop.current) {
                     serial.current++;
                     preserveOnStop.current = false;

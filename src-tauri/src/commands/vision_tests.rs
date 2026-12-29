@@ -4,6 +4,7 @@ use std::net::TcpListener;
 use std::sync::Mutex;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use tempfile::NamedTempFile;
 
 static ASTRA_TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -22,9 +23,19 @@ fn test_endpoint_for(
     count: usize,
     reply: impl Fn(usize, &Value) -> (&'static str, String) + Send + 'static,
 ) -> (VisionConfig, std::thread::JoinHandle<()>) {
+    test_protocol("openai-compatible", model, count, reply)
+}
+
+fn test_protocol(
+    protocol: &'static str,
+    model: &'static str,
+    count: usize,
+    reply: impl Fn(usize, &Value) -> (&'static str, String) + Send + 'static,
+) -> (VisionConfig, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let config = VisionConfig {
-        provider_type: "openai-compatible".into(),
+        request_id: None,
+        provider_type: protocol.into(),
         endpoint: format!("http://{}/test/v1", listener.local_addr().unwrap()),
         model: model.into(),
         api_key: "sample-test-key".into(),
@@ -46,7 +57,17 @@ fn test_endpoint_for(
                     break;
                 }
             }
-            assert!(headers.starts_with("POST /test/v1/chat/completions "));
+            let lower = headers.to_ascii_lowercase();
+            if protocol == "anthropic" {
+                assert!(headers.starts_with("POST /test/v1/messages "));
+                assert!(lower.contains("x-api-key: sample-test-key"));
+                assert!(lower.contains("anthropic-version: 2026-10-21"));
+                assert!(!lower.contains("authorization:"));
+            } else {
+                assert!(headers.starts_with("POST /test/v1/chat/completions "));
+                assert!(lower.contains("authorization: bearer sample-test-key"));
+                assert!(!lower.contains("x-api-key:"));
+            }
             let length: usize = headers
                 .lines()
                 .filter_map(|line| line.split_once(':'))
@@ -56,9 +77,6 @@ fn test_endpoint_for(
                 .trim()
                 .parse()
                 .unwrap();
-            assert!(headers
-                .to_ascii_lowercase()
-                .contains("authorization: bearer sample-test-key"));
             let mut body = vec![0; length];
             reader.read_exact(&mut body).unwrap();
             let request: Value = serde_json::from_slice(&body).unwrap();
@@ -77,7 +95,7 @@ fn astra_adapter_passes_images_to_codex_and_reads_last_message() {
     let script = NamedTempFile::new().unwrap();
     std::fs::write(
         script.path(),
-        b"#!/bin/sh\nout=\nprev=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf '{\"patches\":[],\"message\":\"astra\"}' > \"$out\"\n",
+        b"#!/bin/sh\nout=\nprev=\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\nprintf '{\"patches\":[],\"message\":\"astra\"}' > \"$out\"\nprintf '{\"type\":\"turn.completed\"}\\n'\n",
     )
     .unwrap();
     let mut permissions = std::fs::metadata(script.path()).unwrap().permissions();
@@ -85,6 +103,7 @@ fn astra_adapter_passes_images_to_codex_and_reads_last_message() {
     std::fs::set_permissions(script.path(), permissions).unwrap();
     let (image, _) = probe_image(7).unwrap();
     let config = VisionConfig {
+        request_id: None,
         provider_type: "astra".into(),
         endpoint: String::new(),
         model: "gpt-6.3-astra".into(),
@@ -114,6 +133,7 @@ fn astra_adapter_reaps_a_cancelled_child() {
     std::fs::set_permissions(script.path(), permissions).unwrap();
     let (image, _) = probe_image(9).unwrap();
     let config = VisionConfig {
+        request_id: Some("cancel-one".into()),
         provider_type: "astra".into(),
         endpoint: String::new(),
         model: "gpt-6.3-astra".into(),
@@ -125,9 +145,9 @@ fn astra_adapter_reaps_a_cancelled_child() {
     runtime.block_on(async {
         let task = tokio::spawn(async move { complete_astra(&config, "Reply", &[&image]).await });
         tokio::time::sleep(Duration::from_millis(100)).await;
-        cancel_reference_vision().await.unwrap();
+        cancel_reference_vision("cancel-one".into()).await.unwrap();
         let error = task.await.unwrap().unwrap_err();
-        assert_eq!(error, "Astra request cancelled.");
+        assert_eq!(error, "Vision request cancelled.");
     });
 }
 
@@ -1339,3 +1359,10 @@ fn authored_layout_rejects_a_proposal_for_the_neighboring_part() {
     assert_eq!(result["rejected"], 1);
     server.join().unwrap();
 }
+
+#[cfg(windows)]
+#[path = "vision_windows_tests.rs"]
+mod windows;
+
+#[path = "vision_transport_tests.rs"]
+mod transport;

@@ -106,3 +106,56 @@ it("marks only the invalid field when the model is missing", () => {
   expect(screen.getByLabelText(/endpoint with api prefix/i).getAttribute("aria-invalid")).toBe("false");
   expect(screen.getByLabelText("Model ID").getAttribute("aria-invalid")).toBe("true");
 });
+
+it("distinguishes removing a stored Anthropic key from sending a probe", async () => {
+  useAppStore.setState({ language: "en" });
+  const onSave = vi.fn().mockResolvedValue(undefined);
+  render(<VisionSettings
+    config={{ providerType: "anthropic", endpoint: "https://api.anthropic.com/v1", model: "vision", apiKey: "" }}
+    verified={false} onVerify={() => {}} onSave={onSave} onChange={() => {}}
+  />);
+  expect(screen.getByLabelText(/Anthropic Messages endpoint/)).toBeTruthy();
+  expect((screen.getByRole("button", {name: /verify vision/i}) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: /save configuration/i }));
+  await waitFor(() => expect(onSave).toHaveBeenCalledOnce());
+});
+
+it("can stop a probe and ignores its late success", async () => {
+  let complete!: (value: boolean) => void;
+  vi.mocked(probeVision).mockImplementation(() => new Promise((resolve) => { complete = resolve; }));
+  const verified = vi.fn();
+  useAppStore.setState({ language: "en" });
+  render(<VisionSettings config={{ providerType: "astra", endpoint: "", model: "model", apiKey: "" }}
+    verified={false} onVerify={verified} onChange={() => {}} />);
+  fireEvent.click(screen.getByRole("button", { name: /verify vision/i }));
+  expect(vi.mocked(probeVision).mock.calls.at(-1)?.[0].requestId).toMatch(/^[a-f0-9]{32}$/);
+  fireEvent.click(screen.getByRole("button", { name: /stop check/i }));
+  complete(true);
+  await waitFor(() => expect(screen.queryByRole("progressbar")).toBeNull());
+  expect(verified).not.toHaveBeenCalledWith(true);
+});
+
+it("reveals a failed save and its retry result without scrolling on profile-name blur", async () => {
+  useAppStore.setState({ language: "en" });
+  const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+  const revealed: string[] = [];
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+    configurable: true,
+    value(this: HTMLElement) { revealed.push(this.textContent ?? ""); },
+  });
+  try {
+    const save = vi.fn().mockRejectedValueOnce(Error("Storage unavailable")).mockResolvedValueOnce(undefined);
+    render(<VisionSettings providerId="custom-example" onProvider={() => {}}
+      config={{ endpoint: "https://example.test/v1", model: "vision", apiKey: "" }}
+      verified={false} onVerify={() => {}} onSave={save} onChange={() => {}} />);
+    fireEvent.blur(screen.getByLabelText("Profile name"));
+    expect(revealed).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+    await waitFor(() => expect(revealed).toContain("Storage unavailable"));
+    fireEvent.click(screen.getByRole("button", { name: "Save configuration" }));
+    await waitFor(() => expect(revealed.at(-1)).toBe("Vision provider saved"));
+  } finally {
+    if (original) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", original);
+    else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+  }
+});

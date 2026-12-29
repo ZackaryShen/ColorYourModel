@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { inside, isSimple } from "./referenceGeometry";
 export { extractLocalPatches } from "./localPatches";
 
-export type VisionProviderType = "openai-compatible" | "astra";
+export type VisionProviderType = "openai-compatible" | "anthropic" | "astra";
 
 export interface VisionConfig {
   providerType?: VisionProviderType;
@@ -11,13 +11,14 @@ export interface VisionConfig {
   apiKey: string;
   allowPlainHttp?: boolean;
   command?: string;
+  requestId?: string;
 }
 
 export const MAX_VISION_ENDPOINT_LENGTH = 2000;
 
 const storageKey = "cym-reference-provider";
 let sessionConfig: VisionConfig | null = null;
-const checks = new Map<string, { apiKey: string; valid: boolean }>();
+const checks = new Map<string, { apiKey: string; valid: boolean; requestId?: string }>();
 const providerId = (config: VisionConfig) =>
   JSON.stringify([
     config.providerType ?? "openai-compatible",
@@ -32,6 +33,11 @@ export function isAstraConfig(config: VisionConfig): boolean {
 }
 
 export function isVisionConfigReady(config: VisionConfig): boolean {
+  if (config.providerType === "anthropic" && !config.apiKey.trim()) return false;
+  return isVisionProfileValid(config);
+}
+
+export function isVisionProfileValid(config: VisionConfig): boolean {
   if (!config.model.trim() || config.model.length > 256) return false;
   if (isAstraConfig(config)) {
     const command = (config.command ?? "codex").trim();
@@ -58,7 +64,8 @@ export function canStoreEndpoint(endpoint: string): boolean {
     const url = new URL(endpoint);
     return (
       ["http:", "https:"].includes(url.protocol) &&
-      endpoint.length <= MAX_VISION_ENDPOINT_LENGTH &&
+      new TextEncoder().encode(endpoint.trim()).length <= MAX_VISION_ENDPOINT_LENGTH &&
+      !endpoint.includes("?") && !endpoint.includes("#") &&
       !url.username &&
       !url.password &&
       !url.search &&
@@ -67,6 +74,20 @@ export function canStoreEndpoint(endpoint: string): boolean {
   } catch {
     return false;
   }
+}
+
+// Use the same credential identity as Rust when editing trailing slashes or API suffixes.
+export function sameVisionEndpoint(first: string, second: string, anthropic: boolean): boolean {
+  if (first.trim() === second.trim()) return true;
+  if (!canStoreEndpoint(first) || !canStoreEndpoint(second)) return false;
+  const canonical = (endpoint: string) => {
+    const url = new URL(endpoint);
+    const suffix = anthropic ? "/messages" : "/chat/completions";
+    const path = url.pathname.replace(/\/+$/, "");
+    url.pathname = path.endsWith(suffix) ? path : path + suffix;
+    return url.href;
+  };
+  return canonical(first) === canonical(second);
 }
 
 export function loadVisionConfig(): VisionConfig {
@@ -235,8 +256,14 @@ export function parseVisionAnalysis(value: unknown): VisionAnalysis {
   return { patches: result, message: issues.filter(Boolean).join(" · ") };
 }
 
+export function forgetStoppedProbe(requestId: string) {
+  for (const [key, check] of checks) {
+    if (check.requestId === requestId) checks.delete(key);
+  }
+}
+
 export async function probeVision(config: VisionConfig): Promise<boolean> {
-  const check = { apiKey: config.apiKey, valid: false };
+  const check = { apiKey: config.apiKey, valid: false, requestId: config.requestId };
   checks.set(providerId(config), check);
   const ok = await invoke<boolean>("probe_reference_vision", { config });
   check.valid = ok;

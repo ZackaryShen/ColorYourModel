@@ -8,7 +8,7 @@ pub(crate) struct VisionCredential {
 }
 
 fn account(provider_id: &str, endpoint: &str) -> Result<String, String> {
-    let url = super::vision::chat_url(endpoint, true)?;
+    let url = super::vision::provider_url(endpoint, true, provider_id == "anthropic")?;
     if provider_id.is_empty()
         || provider_id.len() > 64
         || !provider_id
@@ -43,7 +43,11 @@ pub(crate) async fn load_vision_credential(
                 Err(_) => Err("Could not unlock the vision credential in Keychain.".into()),
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            windows_store::load(&service, &account)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = (service, account);
             Ok(None)
@@ -80,10 +84,14 @@ pub(crate) async fn save_vision_credential(
             set_generic_password(&service, &account, &bytes)
                 .map_err(|_| "Could not save the vision credential to Keychain.".into())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            windows_store::save(&service, &account, credential)
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = (service, account, credential);
-            Err("System storage for vision credentials is available on macOS.".into())
+            Err("System storage for vision credentials is available on macOS and Windows.".into())
         }
     })
     .await
@@ -118,3 +126,7 @@ mod tests {
         assert!(account("-custom", "https://example.org/v1").is_err());
     }
 }
+
+#[cfg(windows)]
+#[path = "vision_windows_credentials.rs"]
+mod windows_store;

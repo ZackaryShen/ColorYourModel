@@ -35,9 +35,11 @@ vi.mock("./vision", async (importOriginal) => ({
   rememberVisionConfig: () => {},
 }));
 vi.mock("./VisionSettings", () => ({
-  VisionSettings: ({ onChange }: any) => (
+  VisionSettings: ({ onChange, onSave, onProvider }: any) => (<>
     <button onClick={() => onChange({endpoint: "https://example.test/v1", model: "vision", apiKey: ""})}>test provider</button>
-  ),
+    <button onClick={() => onProvider("openai")}>switch provider</button>
+    {onSave && <button onClick={() => void onSave()}>save profile</button>}
+  </>),
 }));
 vi.mock("./whiteAtlas", () => ({
   whiteAtlas: (images: string[], groups: { id: string }[], _count: number, numbers = new Map()) => {
@@ -336,6 +338,7 @@ it("applies only selected visible face IDs as one transaction", async () => {
 });
 it("drops a late vision result after adding another reference", async () => {
   const close = start();
+  await screen.findByAltText("panda.png");
   let resolve!: (v: any) => void;
   stubs.analyze.mockImplementation(
     () =>
@@ -354,6 +357,9 @@ it("drops a late vision result after adding another reference", async () => {
   fireEvent.change(input, {
     target: { files: [new File(["b"], "other.png", { type: "image/png" })] },
   });
+  const { requestId } = stubs.analyze.mock.calls[0][0];
+  expect(requestId).toMatch(/^[a-f0-9]{32}$/);
+  expect(stubs.invoke).toHaveBeenCalledWith("cancel_reference_vision", {requestId});
   resolve(response);
   await screen.findByAltText("other.png");
   expect(screen.queryByText("Two patches")).toBeNull();
@@ -1033,7 +1039,10 @@ it("stops before the next request and keeps the local selection after a late ans
   fireEvent.click(screen.getByText("Stop waiting"));
   await act(async () => finish({parts:[[1,"saddle"]],split:[]}));
   expect(screen.getByText("2 / 2 selected")).toBeTruthy();
-  expect(stubs.invoke).toHaveBeenCalledTimes(2);
+  expect(stubs.invoke.mock.calls.filter(([cmd]) => cmd === "inspect_white_mesh")).toHaveLength(1);
+  const requestId = stubs.invoke.mock.calls[1][1].config.requestId;
+  expect(requestId).toMatch(/^[a-f0-9]{32}$/);
+  expect(stubs.invoke).toHaveBeenCalledWith("cancel_reference_vision", {requestId});
   expect(screen.queryByText("Multi-view mesh review")).toBeNull();
 });
 
@@ -1053,7 +1062,13 @@ it("keeps a restarted mesh review when the cancelled request answers after repea
   await screen.findByText("Multi-view mesh review");
   await act(async () => finish({parts:[[1,"old review"]],split:[]}));
   expect((screen.getByLabelText("Region name 1") as HTMLSelectElement).value).toBe("saddle");
-  expect(stubs.invoke.mock.calls.filter(([cmd])=>cmd==="inspect_white_mesh")).toHaveLength(3);
+  const inspections = stubs.invoke.mock.calls.filter(([cmd]) => cmd === "inspect_white_mesh");
+  expect(inspections).toHaveLength(3);
+  const [old, retry, review] = inspections.map(([, payload]) => payload.config.requestId);
+  expect(old).not.toBe(retry);
+  expect(review).toBe(retry);
+  expect(stubs.invoke.mock.calls.filter(([cmd]) => cmd === "cancel_reference_vision"))
+    .toEqual([["cancel_reference_vision", {requestId:old}]]);
 });
 
 it("offers a second look at a single glued region without applying a no-op", async () => {
@@ -1063,4 +1078,26 @@ it("offers a second look at a single glued region without applying a no-op", asy
   await screen.findByText(/Original regions kept/);
   expect((screen.getByText("Confirm selected regions") as HTMLButtonElement).disabled).toBe(true);
   expect(screen.getByText("1 / 1 selected")).toBeTruthy();
+});
+
+it("keeps the current profile's recovery action after a different profile finishes saving", async () => {
+  editProvider("custom", { endpoint: "https://example.test/v1", model: "vision", apiKey: "fixture" });
+  let completeSave!: () => void;
+  stubs.invoke.mockImplementation(async cmd => {
+    if (cmd === "save_vision_credential")
+      return new Promise<void>(resolve => { completeSave = resolve; });
+    if (cmd === "load_vision_credential") throw Error("Credential store unavailable");
+    throw Error(cmd);
+  });
+  render(<ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={vi.fn()} />);
+  const panel = screen.getByRole("button", { name: /vision providers/i });
+  fireEvent.click(panel);
+  fireEvent.click(await screen.findByText("save profile"));
+  fireEvent.click(panel);
+  fireEvent.click(panel);
+  fireEvent.click(screen.getByText("switch provider"));
+  await screen.findByText("Retry loading key");
+  await act(async () => completeSave());
+  expect(screen.getByText("Retry loading key")).toBeTruthy();
+  expect(screen.queryByText("save profile")).toBeNull();
 });

@@ -120,6 +120,7 @@
   max-height: min(540px, 74vh);
   box-sizing: border-box;
   overflow-y: auto;
+  overflow-wrap: anywhere;
   padding: 12px;
   background: var(--bg-panel);
   border: 1px solid var(--border);
@@ -145,6 +146,15 @@
 .reference-provider-actions .cym-btn {
   min-width: 0;
   white-space: normal;
+}
+.reference-provider-feedback {
+  padding: 6px 8px;
+  background: var(--bg-canvas);
+  border-left: 3px solid var(--accent);
+  scroll-margin-block: 8px;
+}
+.reference-provider-feedback[role="alert"] {
+  border-color: var(--danger, #c34343);
 }
 .ref-provider legend {
   font-weight: 600;

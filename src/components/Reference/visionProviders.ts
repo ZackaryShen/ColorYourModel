@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
-  canStoreEndpoint, isAstraConfig, loadVisionConfig, restoreVisionVerification,
+  canStoreEndpoint, sameVisionEndpoint, isAstraConfig, loadVisionConfig, restoreVisionVerification,
   wasVisionVerified, type VisionProviderType,
   type VisionConfig,
 } from "./vision";
@@ -19,6 +19,7 @@ export interface VisionProviderPreset {
 export const visionPresets: VisionProviderPreset[] = [
   { id: "astra", name: "Astra · Codex CLI", group: "astra", providerType: "astra", endpoint: "", model: "gpt-6.3-astra", command: "codex" },
   { id: "openai", name: "OpenAI · GPT-4.1 mini", group: "global", providerType: "openai-compatible", endpoint: "https://api.openai.com/v1", model: "gpt-4.1-mini" },
+  { id: "anthropic", name: "Anthropic · Claude Sonnet 5.6", group: "global", providerType: "anthropic", endpoint: "https://api.anthropic.com/v1", model: "claude-sonnet-5-6" },
   { id: "google", name: "Google · Gemini 3.1 Flash-Lite", group: "global", providerType: "openai-compatible", endpoint: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.1-flash-lite" },
   { id: "qwen", name: "Alibaba · Qwen3-VL Plus", group: "china", providerType: "openai-compatible", endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen3-vl-plus" },
   { id: "glm", name: "Zhipu · GLM-4.6V", group: "china", providerType: "openai-compatible", endpoint: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4.6v" },
@@ -32,27 +33,45 @@ const activeKey = "cym-reference-active-provider";
 const customKey = "cym-reference-provider-profiles";
 const session = new Map<string, VisionConfig>();
 
-function customProviders(): VisionProviderPreset[] {
+const pendingNames = new Map<string, string>();
+const storageError = "Could not persist the vision profile on this device.";
+
+function customProviders(strict = false): VisionProviderPreset[] {
+  let raw: unknown[];
   try {
-    const raw = JSON.parse(localStorage.getItem(customKey) || "[]");
-    if (!Array.isArray(raw)) return [];
-    return raw.flatMap((item): VisionProviderPreset[] => {
-      if (!item || typeof item !== "object") return [];
-      const value = item as Record<string, unknown>;
-      if (typeof value.id !== "string" || !/^custom-[a-z0-9-]+$/.test(value.id)) return [];
-      return [{
-        id: value.id,
-        name: typeof value.name === "string" && value.name.trim() ? value.name : "Custom provider",
-        group: "custom",
-        providerType: "openai-compatible",
-        endpoint: typeof value.endpoint === "string" ? value.endpoint : "",
-        model: typeof value.model === "string" ? value.model : "",
-        removable: true,
-      }];
-    });
+    raw = JSON.parse(localStorage.getItem(customKey) || "[]");
+    if (!Array.isArray(raw)) throw Error(storageError);
   } catch {
-    return [];
+    if (strict) throw Error(storageError);
+    raw = [];
   }
+  const entries = raw.flatMap((item): VisionProviderPreset[] => {
+    if (!item || typeof item !== "object") return [];
+    const value = item as Record<string, unknown>;
+    if (typeof value.id !== "string" || !/^custom-[a-z0-9-]+$/.test(value.id)) return [];
+    return [{
+      id: value.id,
+      name: typeof value.name === "string" && value.name.trim() ? value.name : "Custom provider",
+      group: "custom",
+      providerType: "openai-compatible",
+      endpoint: typeof value.endpoint === "string" ? value.endpoint : "",
+      model: typeof value.model === "string" ? value.model : "",
+      removable: true,
+    }];
+  });
+  for (const [id, name] of pendingNames) {
+    const existing = entries.find(item => item.id === id);
+    if (existing) existing.name = name;
+    else entries.push({ id, name, group: "custom", providerType: "openai-compatible",
+      endpoint: "", model: "", removable: true });
+  }
+  return entries;
+}
+
+function persistNames(removeId?: string) {
+  const profiles = customProviders(true).filter(item => item.id !== removeId);
+  localStorage.setItem(customKey, JSON.stringify(profiles.map(({ id, name }) => ({ id, name }))));
+  pendingNames.clear();
 }
 
 export function availableVisionProviders(): VisionProviderPreset[] {
@@ -65,37 +84,25 @@ export function createCustomProvider(name = "Custom provider"): string {
   let id = base;
   let suffix = 1;
   while (values.some((provider) => provider.id === id)) id = `${base}-${suffix++}`;
-  values.push({
-    id,
-    name,
-    group: "custom",
-    providerType: "openai-compatible",
-    endpoint: "",
-    model: "",
-    removable: true,
-  });
-  try {
-    localStorage.setItem(customKey, JSON.stringify(values.map(({ id: valueId, name }) => ({ id: valueId, name }))));
-  } catch {
-    // The in-memory profile is still selectable for this session.
-  }
+  updateCustomProvider(id, name);
   return id;
 }
 
 export function updateCustomProvider(id: string, name: string) {
   if (!id.startsWith("custom-")) return;
-  const values = customProviders().map((item) => item.id === id ? { ...item, name } : item);
+  pendingNames.set(id, name);
   try {
-    localStorage.setItem(customKey, JSON.stringify(values.map(({ id: valueId, name: valueName }) => ({ id: valueId, name: valueName }))));
+    persistNames();
   } catch {
-    // Best effort only. The current configuration remains in memory.
+    // Keep the profile selectable. Explicit save retries registration and reports failure.
   }
 }
 
 export function removeCustomProvider(id: string) {
   if (!id.startsWith("custom-")) return;
+  pendingNames.delete(id);
   try {
-    localStorage.setItem(customKey, JSON.stringify(customProviders().filter((item) => item.id !== id).map(({ id: valueId, name }) => ({ id: valueId, name }))));
+    persistNames(id);
     localStorage.removeItem(activeKey + "." + id);
   } catch {
     // Storage may be unavailable in private sessions.
@@ -120,19 +127,23 @@ export function loadProvider(id: string): VisionConfig {
   try {
     const raw = localStorage.getItem(activeKey + "." + id);
     if (raw) {
-      const { endpoint, model, allowPlainHttp, providerType, command } = JSON.parse(raw);
+      const { endpoint, model, allowPlainHttp, command } = JSON.parse(raw);
+      const providerType = preset?.providerType ?? "openai-compatible";
       if (typeof endpoint === "string" && typeof model === "string" &&
         (providerType === "astra" || canStoreEndpoint(endpoint)))
         return {
-          providerType: providerType === "astra" ? "astra" : "openai-compatible",
+          providerType,
           endpoint,
           model,
           apiKey: "",
           allowPlainHttp: allowPlainHttp === true,
-          ...(typeof command === "string" ? { command } : {}),
+          ...(providerType === "astra" && typeof command === "string" ? { command } : {}),
         };
     }
-    if (id === "custom" && !localStorage.getItem(activeKey)) return loadVisionConfig();
+    if (id === "custom" && !localStorage.getItem(activeKey)) {
+      const legacy = loadVisionConfig();
+      if (!isAstraConfig(legacy)) return legacy;
+    }
   } catch {
     // Fall back to preset defaults.
   }
@@ -151,22 +162,45 @@ export function editProvider(id: string, config: VisionConfig) {
 
 export function rememberProvider(id: string, config: VisionConfig, saveHttp = false) {
   editProvider(id, config);
+  persistProfile(id, config, saveHttp);
+}
+
+function profileJson(config: VisionConfig, saveHttp: boolean, retire: string[] = []) {
+  return JSON.stringify({
+    ...(config.providerType && config.providerType !== "openai-compatible"
+      ? { providerType: config.providerType } : {}),
+    endpoint: config.endpoint,
+    model: config.model,
+    ...(isAstraConfig(config) && config.command ? { command: config.command } : {}),
+    ...(saveHttp ? { allowPlainHttp: !!config.allowPlainHttp } : {}),
+    ...(retire.length ? { retire } : {}),
+  });
+}
+
+function persistProfile(id: string, config: VisionConfig, saveHttp: boolean, retire: string[] = []) {
   try {
-    localStorage.setItem(activeKey, id);
+    if (pendingNames.has(id)) persistNames();
     const slot = activeKey + "." + id;
+    const previous = localStorage.getItem(slot);
+    const active = localStorage.getItem(activeKey);
+    const restore = (key: string, value: string | null) =>
+      value == null ? localStorage.removeItem(key) : localStorage.setItem(key, value);
     if (isAstraConfig(config) || canStoreEndpoint(config.endpoint))
-      localStorage.setItem(slot, JSON.stringify({
-        ...(config.providerType && config.providerType !== "openai-compatible"
-          ? { providerType: config.providerType }
-          : {}),
-        endpoint: config.endpoint,
-        model: config.model,
-        ...(config.command ? { command: config.command } : {}),
-        ...(saveHttp ? { allowPlainHttp: !!config.allowPlainHttp } : {}),
-      }));
+      localStorage.setItem(slot, profileJson(config, saveHttp, retire));
     else localStorage.removeItem(slot);
+    try {
+      localStorage.setItem(activeKey, id);
+    } catch {
+      restore(slot, previous);
+      throw Error(storageError);
+    }
+    return () => {
+      restore(slot, previous);
+      if (localStorage.getItem(activeKey) === id) restore(activeKey, active);
+    };
   } catch {
-    // The active provider and its key still work in memory.
+    if (saveHttp) throw Error(storageError);
+    return () => {};
   }
 }
 
@@ -175,13 +209,18 @@ interface SavedCredential {
   verifiedModel: string | null;
 }
 
-function storedProviderEndpoint(id: string): string | undefined {
+function storedEndpoints(id: string): string[] {
+  const stored = localStorage.getItem(activeKey + "." + id);
+  if (!stored) return [];
+  let raw;
   try {
-    const raw = JSON.parse(localStorage.getItem(activeKey + "." + id) || "null");
-    return raw && typeof raw.endpoint === "string" ? raw.endpoint : undefined;
+    raw = JSON.parse(stored);
   } catch {
-    return undefined;
+    // A corrupt profile can still be replaced. No endpoint can be recovered from it.
+    return [];
   }
+  const endpoints = [raw?.endpoint, ...(Array.isArray(raw?.retire) ? raw.retire : [])];
+  return [...new Set(endpoints.filter((v): v is string => typeof v === "string" && canStoreEndpoint(v)))];
 }
 
 async function deleteProviderCredential(id: string, endpoint: string) {
@@ -193,43 +232,100 @@ async function deleteProviderCredential(id: string, endpoint: string) {
   });
 }
 
+const writing = new Set<string>();
+const reading = new Map<string, { endpoint: string; result: Promise<SavedCredential | null> }>();
+const unread = new Set<string>();
+
 export async function restoreSavedProvider(id: string, config: VisionConfig): Promise<VisionConfig> {
   if (isAstraConfig(config) || !canStoreEndpoint(config.endpoint) || config.apiKey) return config;
-  const saved = await invoke<SavedCredential | null>("load_vision_credential", {
-    providerId: id,
-    endpoint: config.endpoint,
-  });
-  if (!saved) return config;
-  const restored = { ...config, apiKey: saved.apiKey };
-  restoreVisionVerification(restored, saved.verifiedModel === config.model);
-  return restored;
+  let pending = reading.get(id);
+  if (writing.has(id) || (pending && pending.endpoint !== config.endpoint))
+    throw Error("A provider change is in progress. Please retry.");
+  if (!pending) {
+    pending = {
+      endpoint: config.endpoint,
+      result: invoke<SavedCredential | null>("load_vision_credential", {
+        providerId: id, endpoint: config.endpoint,
+      }),
+    };
+    reading.set(id, pending);
+  }
+  try {
+    const saved = await pending.result;
+    unread.delete(id);
+    if (!saved) return config;
+    const restored = { ...config, apiKey: saved.apiKey };
+    restoreVisionVerification(restored, saved.verifiedModel === config.model);
+    return restored;
+  } catch (error) {
+    unread.add(id);
+    throw error;
+  } finally {
+    if (reading.get(id) === pending) reading.delete(id);
+  }
 }
 
-export async function saveProvider(id: string, config: VisionConfig) {
+async function writeProfile(id: string, action: () => Promise<void>) {
+  if (writing.has(id) || reading.has(id)) throw Error("A provider change is in progress. Please retry.");
+  writing.add(id);
+  try {
+    await action();
+  } finally {
+    writing.delete(id);
+  }
+}
+
+export function saveProvider(id: string, config: VisionConfig) {
+  return writeProfile(id, () => saveProfile(id, config));
+}
+
+async function saveProfile(id: string, config: VisionConfig) {
+  const draft = session.get(id);
   if (!isAstraConfig(config)) {
     if (!canStoreEndpoint(config.endpoint)) throw Error("Invalid vision endpoint.");
-    const previousEndpoint = storedProviderEndpoint(id);
-    await invoke("save_vision_credential", {
-      providerId: id,
-      endpoint: config.endpoint,
-      credential: {
-        apiKey: config.apiKey,
-        verifiedModel: wasVisionVerified(config) ? config.model : null,
-      },
-    });
-    if (previousEndpoint && previousEndpoint !== config.endpoint) {
-      // Keep the old slot in localStorage until cleanup succeeds so a transient
-      // Keychain error can be retried without losing the previous credential.
-      await deleteProviderCredential(id, previousEndpoint);
+    if (unread.has(id) && !config.apiKey)
+      throw Error("Could not read the saved key. Retry loading before clearing it.");
+  }
+  const retire = isAstraConfig(config) ? [] : storedEndpoints(id).filter(endpoint =>
+    !sameVisionEndpoint(endpoint, config.endpoint, id === "anthropic"));
+  // Finish all required storage writes before changing even a same-endpoint key.
+  const rollback = persistProfile(id, config, true, retire);
+  if (!isAstraConfig(config)) {
+    try {
+      await invoke("save_vision_credential", {
+        providerId: id,
+        endpoint: config.endpoint,
+        credential: {
+          apiKey: config.apiKey,
+          verifiedModel: wasVisionVerified(config) ? config.model : null,
+        },
+      });
+    } catch (error) {
+      rollback();
+      throw error;
     }
   }
-  rememberProvider(id, config, true);
+  // The panel can close and reopen while the credential store is busy.
+  if (session.get(id) === draft) editProvider(id, config);
+  unread.delete(id);
+  if (retire.length) {
+    try {
+      for (const endpoint of retire) await deleteProviderCredential(id, endpoint);
+      localStorage.setItem(activeKey + "." + id, profileJson(config, true));
+    } catch {
+      // Deletion is idempotent. A retry can resume from the persisted endpoint list.
+      throw Error("Profile saved. Retry saving to finish removing the previous credential.");
+    }
+  }
 }
 
-export async function removeProviderCredential(id: string, config: VisionConfig) {
-  if (!isAstraConfig(config)) {
-    const endpoints = new Set([config.endpoint, storedProviderEndpoint(id)]);
-    for (const endpoint of endpoints) await deleteProviderCredential(id, endpoint ?? "");
-  }
-  removeCustomProvider(id);
+export function removeProviderCredential(id: string, config: VisionConfig) {
+  return writeProfile(id, async () => {
+    if (!isAstraConfig(config)) {
+      const endpoints = new Set([config.endpoint, ...storedEndpoints(id)]);
+      for (const endpoint of endpoints) await deleteProviderCredential(id, endpoint);
+    }
+    removeCustomProvider(id);
+    unread.delete(id);
+  });
 }
