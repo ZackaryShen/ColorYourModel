@@ -1218,3 +1218,32 @@ it.each(["save", "remove"])("reports a late %s failure only on the affected prof
   await waitFor(() => expect(select().closest("fieldset")!.disabled).toBe(false));
   expect(screen.queryByText(message)).toBeNull();
 });
+
+it.each(["zh", "en"] as const)("keeps a visible way back to regions after saving in %s", async language => {
+  const zh = language === "zh";
+  stubs.realSettings = true;
+  useAppStore.setState({ language });
+  rememberProvider("custom", { endpoint: "https://test.invalid/v1", model: "vision", apiKey: "fixture" });
+  stubs.invoke.mockResolvedValueOnce(undefined);
+  const { container } = render(<ReferenceDialog tab={5} mesh={mesh} axes={axes as any} onClose={vi.fn()} />);
+  fireEvent.change(container.querySelector("input[type=file]")!, {
+    target: { files: [new File(["image"], "ready.png", { type: "image/png" })] },
+  });
+  await screen.findByAltText("ready.png");
+  const suggest = screen.getByText(zh ? "建议语义分区" : "Suggest semantic regions") as HTMLButtonElement;
+  await waitFor(() => expect(suggest.disabled).toBe(false));
+  const toggle = screen.getByRole("button", { name: zh ? /视觉服务/ : /Vision providers/ });
+  fireEvent.click(toggle);
+  fireEvent.click(screen.getByRole("button", { name: zh ? "保存配置" : "Save configuration" }));
+  await screen.findByText(zh ? "已保存视觉服务" : "Vision provider saved");
+  expect(suggest.disabled).toBe(true);
+  expect(toggle.textContent).toContain(zh ? "返回分区" : "Back to regions");
+  expect(toggle.closest("header")).toBeTruthy();
+  expect(toggle.closest("#reference-provider-panel")).toBeNull();
+  fireEvent.click(toggle);
+  expect(document.activeElement).toBe(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(suggest.disabled).toBe(false);
+  expect(stubs.invoke).toHaveBeenCalledTimes(1);
+  expect(stubs.analyze).not.toHaveBeenCalled();
+});

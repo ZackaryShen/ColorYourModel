@@ -1427,9 +1427,13 @@ export function ReferenceDialog({
         </h2>
         <button ref={providerButton} type="button" className="cym-btn reference-provider-button"
           aria-expanded={providerOpen} aria-controls="reference-provider-panel"
+          aria-label={providerOpen ? l("返回分区，收起视觉服务", "Back to regions, close Vision providers") : undefined}
           onClick={() => providerOpen ? closeProvider() : setProviderOpen(true)}
           disabled={loading || saving || busy || !!wallLock}
-        >{l("⚙ 视觉服务", "⚙ Vision providers")}{writeError && !providerWrite && !providerOpen && " ⚠"}</button>
+        >
+          {providerOpen ? l("← 返回分区", "← Back to regions") : l("⚙ 视觉服务", "⚙ Vision providers")}
+          {writeError && !providerWrite && !providerOpen && " ⚠"}
+        </button>
         {providerOpen && (
           <section id="reference-provider-panel" className="reference-provider-panel"
             ref={providerPanel} tabIndex={-1} role="region"
